@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata 0.13.0
 
-> **Hakua 0.13.0 は、未署名の Windows x64 手動リリースとして公開されています。0.13.0 の All-Engines オールインワン ZIP は準備中です。**
+> **Hakua 0.13.0 は、未署名の Windows x64 手動リリースとして公開されています。0.13.0a の All-Engines オールインワン パッケージも公開されています。**
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
@@ -10,34 +10,42 @@
 
 ## Windows x64 · 手動インストール専用（未署名）
 
-**Hakua 0.12.7 は公開されています。** [v0.12.7 リリース](https://github.com/zapabob/Strata/releases/tag/v0.12.7)には Windows x64 用セットアップ、ポータブル ZIP、`SHA256SUMS` があります。
+**Hakua 0.13.0 は公開されています。** [v0.13.0 リリース](https://github.com/zapabob/Strata/releases/tag/v0.13.0)には Windows x64 用セットアップと `SHA256SUMS` があります。0.12.7 系列の All-Engines パッケージは [v0.12.7a](https://github.com/zapabob/Strata/releases/tag/v0.12.7a) と [v0.12.7b](https://github.com/zapabob/Strata/releases/tag/v0.12.7b)、0.13.0 のオールインワン パッケージは [v0.13.0a](https://github.com/zapabob/Strata/releases/tag/v0.13.0a) にあります。
 
-**Hakua 0.12.7a は準備中です。** All-Engines オールインワン パッケージになる予定です。8 つのエンジン実行ファイル（`strata`、`strata-q36`、`strata-hy4`、`strata-ling32`、`strata-inkling`、`strata-dsv41`、`strata_q38`、`strata-ergo`）、デスクトップ インストーラー、インストール手順メモを 1 つの ZIP にまとめ、対応するエンジン コンポーネント フォルダーも含みます。まだ何もダウンロードできません。公開されるまでは 0.12.7 をお使いください。
+**All-Engines オールインワン パッケージも公開されています。** v0.12.7a と v0.12.7b は CUDA 13.5 ランタイム付きのエンジン実行ファイルを収録し、v0.13.0a は 0.1.84 エンジン コンポーネント、デスクトップ インストーラー、ポータブル ZIP をまとめた 0.13.0 のオールインワンです。
 
-このリリース系列に含まれるもの:
+今回のリリースで加わったもの:
+
+- **すべてのファミリーが 1 つのエンジンに。** `strata.exe --families` は `qwen4exp qwen35moe nemochonk muse-glimmer` を出力します。NemoChonk と Muse-Glimmer は 1 つのエンジンの中で振り分けられ、別実行ファイルだった `strata-nemochonk` はなくなりました。
+- **Muse-Glimmer 1.5 30B。** 新しいファミリーです。52 ブロック、hidden 6656、ヘッドサイズ 128 で 32 個のクエリ ヘッドと 2 個の KV ヘッド、RoPE 500000、スライディング ウィンドウ（幅 2048）の層 3 つに全アテンション層 1 つ、そしてロジットのソフト キャップ。小さなテスト モデルでは、CUDA フォワード（C++20、CUDA 13.5）が CPU 参照と一致し、ロジットの最大相対差は RTX 5060 Ti（sm_120）で 2.74e-09、RTX 3080（sm_86）で 2.79e-09 でした。量子化した行列は GGUF ブロックのまま `iq_mmvq` を通ります。Q8_0/Q5_K のフィクスチャで最大相対差 0.00303、両カードで同じです。実在の Q4_K モデル 15.69 GB が両カードで動きました。
+- **大きなモデルを小さなカードで。** Muse-Glimmer と NemoChonk は重みを VRAM、ピン留め RAM、RAM、NVMe のスピル ファイルに振り分けます。`--print-placement` は段ごとの判断表（行列数、バイト数、1 GiB あたりのコスト、1 トークンあたりの推定ミリ秒）を表示します。NemoChonk のプランナーは CPU レーンも見積もります。価格は実測した段のコストに基づきます。PCIe で 25 GB/s、NVMe の逐次読み出しで 6 GB/s、CPU のエキスパート レーンはコピーと同時に動かすと 1 トークンあたり 19.1 秒待った実測です。
+- **初回読み込みプランナー。** 共通のナップサック プランナーが配置を一度決めて、モデルのそばの `knapsack_profile.bin` に保存します。次の読み込みではそれを読み戻し、`STRATA_KNAPSACK_REFRESH=1` で再計算します。
+- **MXFP4 の重み。** CUDA の量子化カーネルが ggml の型 39（MXFP4）を読めるようになり、RTX 30 向けのソフトウェア経路もあります。パリティ検査で不正な値は RTX 5060 Ti と RTX 3080 の両方で 0 件、逆量子化は 256 種類の E8M0 指数バイトすべてでビット完全一致でした。
+- **モデル ファイルのツール。** ストリーミング GGUF スプリッターは、DSV41 のファイルを trunk、Engram、MTP に（途中から再開できます）、NemoChonk のファイルを dense、experts、shared、MTP、DFlash2 に分けます。`--delete-consumed` は、すべてのバイトを書き終えたシャードを削除します。正確な dense-to-MoE エキスパート化ツールは、dense GGUF の FFN ブロックを配置用のエキスパート スタックに変えます。
+- **モデルを見つける。** `strata models remote` と Models 画面の「Browse HF Hub」ダイアログは、エンジンが動かせる Hugging Face の GGUF リポジトリを一覧します。何もダウンロードせず、一覧はキャッシュされます。
+
+この系列に含まれるその他のもの:
 
 - Control 0.8.2 と hakua-memory 0.5.1（最新の PyPI リリース）。Memory45 のスコープと、ハーネスが読む Ebbinghaus スキーマは 0.4.0 から変わっていません。
 - Windows 用 Irodori TTS v0.2.0。`208be31a` のソースを clang 22.1.8 でビルドしました（ワーカーは JSONL プロトコル 4 に応答します）。
-- `strata::plan` のネイティブ certified-KV プランナー。整数プランは、`2 * joint bound` が再計算したテーブルで観測したマージンを下回る場合にだけ受け入れます（Lean の `KVReload` 証明の仮定）。本番の Qwen4 経路は今も選択したすべてのページを取得します。
+- `strata::plan` の certified-KV プランナー。プランは、`2 * joint bound` が再計算したテーブルで観測したマージンを下回る場合にだけ受け入れます（Lean の `KVReload` 証明の仮定）。本番の Qwen4 経路は今も選択したすべてのページを取得します。
 - `research/moe-routing` のオプトイン 16 エキスパート ルーティング。モデル設定の `moe_topk_select` と `moe_topk_denom` で、より多くのエキスパートを選び、先頭 N で割ることができます。既定は 8 つ選択して 8 で割るままです。
-- ggml を使わずにビルドした CUDA 13.5 Windows エンジン。llama.cpp はテストの外部オラクルとしてだけ使い、エンジンにリンクもコピーもしません。
-- `sm_70` から `sm_121` までの CUDA 対応。検証は世代ごとに異なります。`sm_70`、`sm_86`、`sm_120`、`sm_121` にはそれぞれ実測済みの既定スイッチ テーブルがあり、他の世代は計測がはるかに少ない共通経路で動きます。ここの Windows エンジンは `sm_86` と `sm_120` 向けにビルドしています。
-- PQ2 カーネル スイープ（`engine/tests/pq2_sweep.py`、9 レイアウト、各 8 回、Holm 補正付きの正確な Wilcoxon 符号付き順位検定）。RTX 5060 Ti では最良のレイアウト `2x8x1` が 98.9 us、既定の `4x4x1` は 214.7 us でした。RTX 3080 では調整済みレイアウトが 91.0 us、既定は 114.0 us でした（p = 0.0078）。無効な 4 レイアウトは除外しました。
+- ggml を使わずにビルドした CUDA 13.5 Windows エンジン。llama.cpp はテストの外部オラクルとしてだけ使い、エンジンにリンクもコピーもしません。`sm_70` から `sm_121` までをカバーします。`sm_70`、`sm_86`、`sm_120`、`sm_121` にはそれぞれ実測済みの既定スイッチ テーブルがあり、この Windows エンジンは `sm_86` と `sm_120` 向けにビルドしています。PQ2 スイープ（9 レイアウト、各 8 回、Holm 補正付きの正確な Wilcoxon 符号付き順位検定）では、最良のレイアウト `2x8x1` が RTX 5060 Ti で 98.9 us、既定の `4x4x1` が 214.7 us、RTX 3080 では 91.0 us 対 114.0 us（p = 0.0078）でした。無効な 4 レイアウトは除外しました。
 - Volta（V100）: 公式エンジンは CUDA 12 です。CUDA 13.5 はコミュニティの `volta-forever` 回避策でのみ動きますが、サポート対象外です（ユーザー報告 1 件のみで、独立した再現はありません）。
 
-0.12.7 は手動リリースです。更新は自動更新フィードではなく、リリースページから入手します。[Hakua 導入ガイド](docs/HAKUA_INSTALL.md)はまだ旧版向けの記述です。
+0.13.0 は手動リリースです。更新は自動更新フィードではなく、リリースページから入手します。[Hakua 導入ガイド](docs/HAKUA_INSTALL.md)はまだ旧版向けの記述です。
 
 インストールする前に:
 
-1. Hakua 0.12.7 の Windows x64 用インストーラーまたはポータブル ZIP だけを使います。PowerShell で `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'` のファイル名を実物に置き換えて実行し、SHA-256 の全文を Hakua がそのファイル用に公表した値と照合します。公表値がない場合や一致しない場合は中止してください。
+1. Hakua 0.13.0 の Windows x64 用インストーラーまたはポータブル ZIP だけを使います。PowerShell で `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'` のファイル名を実物に置き換えて実行し、SHA-256 の全文を Hakua がそのファイル用に公表した値と照合します。公表値がない場合や一致しない場合は中止してください。
 2. ハッシュが一致しても発行元は確認できません。インストーラーには Authenticode 署名がありません。Microsoft Defender SmartScreen が警告したら、作業を止めて入手元を確認してください。警告を回避しないでください。
 3. 実行中のリクエストを完了し、トレイから Strata を終了して同梱サーバーを停止します。手動で更新する前に、設定とチャット履歴をインストール先の外へバックアップします。
 
-モデルの重みは別途入手してください。上流ガイドの Windows・Linux・macOS 用インストーラーは Strata 0.2.32 用で、Hakua 用ではありません。
+モデルの重みは別途入手してください。上流の Windows・Linux・macOS 用インストーラーは Strata 0.2.34 用で、Hakua 用ではありません。
 
 ## アプリと端末、どちらから始める？
 
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [上流 · Strata 0.2.32](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [上流 · Strata 0.2.34](docs/INSTALL.md)
 
 Strata Terminal を導入済みなら、ダウンロード前に計画を表示して GPU・ディスク空き容量・コンテキスト長を確認できます。最後のコマンドは接続先の一覧を表示するだけで、サーバーは起動しません。
 

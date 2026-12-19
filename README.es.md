@@ -12,17 +12,25 @@ Hola, soy Hakua (はくあ), tu guía con orejas de gato en esta variante de Str
 
 **Hakua 0.13.0 está publicada.** La [versión v0.13.0](https://github.com/zapabob/Strata/releases/tag/v0.13.0) incluye el instalador de Windows x64 y `SHA256SUMS`; los paquetes All-Engines de la línea 0.12.7 están en [v0.12.7a](https://github.com/zapabob/Strata/releases/tag/v0.12.7a) y [v0.12.7b](https://github.com/zapabob/Strata/releases/tag/v0.12.7b), y el paquete todo en uno de 0.13.0 en [v0.13.0a](https://github.com/zapabob/Strata/releases/tag/v0.13.0a).
 
-**Los paquetes todo en uno All-Engines están publicados.** v0.12.7a y v0.12.7b incluyen los ocho ejecutables de motor (`strata`, `strata-q36`, `strata-hy4`, `strata-ling32`, `strata-inkling`, `strata-dsv41`, `strata_q38`, `strata-ergo`) con el runtime de CUDA 13.5; v0.13.0a es el todo en uno de 0.13.0 con el componente de motor 0.1.84, el instalador de escritorio y el ZIP portátil.
+**Los paquetes todo en uno All-Engines están publicados.** v0.12.7a y v0.12.7b incluyen los ejecutables de motor con el runtime de CUDA 13.5; v0.13.0a es el todo en uno de 0.13.0 con el componente de motor 0.1.84, el instalador de escritorio y el ZIP portátil.
 
-Lo que incluye esta línea de versiones:
+Lo que añade esta versión:
+
+- **Un motor para todas las familias.** `strata.exe --families` imprime `qwen4exp qwen35moe nemochonk muse-glimmer`. NemoChonk y Muse-Glimmer se ejecutan dentro de este único motor; el ejecutable separado `strata-nemochonk` ya no existe.
+- **Muse-Glimmer 1.5 30B.** Una familia nueva: 52 bloques, 6656 ocultos, 32 cabezas de consulta y 2 de KV con tamaño de cabeza 128, RoPE 500000, tres capas de ventana deslizante (ventana 2048) por cada capa de atención completa, y logits con límite suave. En el modelo de prueba pequeño, el forward de CUDA (C++20, CUDA 13.5) coincide con la referencia de CPU: peor diferencia relativa de logits 2.74e-09 en la RTX 5060 Ti (sm_120) y 2.79e-09 en la RTX 3080 (sm_86). Las matrices cuantizadas se mantienen en sus bloques GGUF mediante `iq_mmvq`: 0.00303 de peor diferencia relativa en el conjunto de prueba Q8_0/Q5_K, en ambas tarjetas. Un modelo Q4_K real de 15.69 GB se ejecutó en ambas tarjetas.
+- **Modelos grandes en tarjetas más pequeñas.** Muse-Glimmer y NemoChonk reparten los pesos entre VRAM, RAM fijada, RAM y un archivo de desbordamiento en NVMe. `--print-placement` muestra la tabla de decisión: matrices, bytes, coste por GiB y milisegundos modelados por token para cada nivel. El planificador de NemoChonk también valora un carril de CPU. Los precios vienen de costes medidos por nivel: 25 GB/s por PCIe, 6 GB/s para una lectura secuencial de NVMe, y un carril de expertos de CPU que se midió esperando 19.1 s por token mientras corrían las copias.
+- **Un planificador de primera carga.** El planificador de mochila compartido elige una colocación una vez y la guarda en `knapsack_profile.bin` junto al modelo. Las cargas posteriores la leen; `STRATA_KNAPSACK_REFRESH=1` la recalcula.
+- **Pesos MXFP4.** Los kernels CUDA de cuantización leen el tipo 39 de ggml (MXFP4), con una ruta de software para tarjetas RTX 30. La prueba de paridad encontró 0 valores incorrectos en la RTX 5060 Ti y en la RTX 3080, y la desquantización es bit a bit exacta para los 256 bytes de exponente E8M0.
+- **Herramientas para archivos de modelos.** Los divisores GGUF en streaming cortan archivos DSV41 en partes trunk, Engram y MTP (se pueden reanudar) y archivos NemoChonk en partes dense, experts, shared, MTP y DFlash2; `--delete-consumed` elimina un fragmento cuando todos sus bytes están escritos. Un expertificador denso-a-MoE exacto convierte los bloques feed-forward de un GGUF denso en pilas de expertos para la colocación.
+- **Encontrar modelos.** `strata models remote` y el diálogo "Browse HF Hub" de la pantalla Models enumeran repositorios GGUF de Hugging Face que el motor puede ejecutar. No se descarga nada; la lista se guarda en caché.
+
+También en esta línea:
 
 - Control 0.8.2 con hakua-memory 0.5.1, la última versión de PyPI (los ámbitos de Memory45 y el esquema Ebbinghaus que lee el arnés no han cambiado desde 0.4.0).
 - Irodori TTS para Windows v0.2.0, compilado desde el código fuente en `208be31a` con clang 22.1.8 (el worker responde al protocolo JSONL 4).
-- Un planificador certificado de KV nativo en `strata::plan`: los planes enteros solo se aceptan cuando `2 * joint bound` está por debajo del margen observado en la tabla recalculada (las hipótesis de las demostraciones Lean `KVReload`). La ruta de producción de Qwen4 sigue obteniendo cada página seleccionada.
+- El planificador certificado de KV en `strata::plan`: un plan solo se acepta cuando `2 * joint bound` está por debajo del margen observado en la tabla recalculada (las hipótesis de las demostraciones Lean `KVReload`). La ruta de producción de Qwen4 sigue obteniendo cada página seleccionada.
 - Enrutamiento opcional de 16 expertos desde `research/moe-routing`: `moe_topk_select` y `moe_topk_denom` en la configuración del modelo seleccionan más expertos y pueden dividir entre los primeros N. El valor predeterminado sigue siendo 8 seleccionados, divididos entre 8.
-- Un motor de Windows CUDA 13.5 compilado sin ggml. llama.cpp se usa solo como oráculo externo en las pruebas; nunca se enlaza ni se copia en el motor.
-- Cobertura CUDA de `sm_70` a `sm_121`. La verificación varía según la generación: `sm_70`, `sm_86`, `sm_120` y `sm_121` tienen tablas de conmutación predeterminadas medidas propias, mientras que otras generaciones usan la ruta compartida con muchas menos mediciones. El motor de Windows de esta versión está compilado para `sm_86` y `sm_120`.
-- Un barrido de kernels PQ2 (`engine/tests/pq2_sweep.py`, 9 disposiciones, 8 repeticiones cada una, prueba exacta de rangos con signo de Wilcoxon con corrección de Holm). En la RTX 5060 Ti, la mejor disposición, `2x8x1`, tardó 98.9 us frente a 214.7 us de la predeterminada `4x4x1`. En la RTX 3080, la disposición ajustada tardó 91.0 us frente a 114.0 us (p = 0.0078). Se excluyeron cuatro disposiciones no válidas.
+- Un motor de Windows CUDA 13.5 compilado sin ggml. llama.cpp se usa solo como oráculo externo en las pruebas; nunca se enlaza ni se copia en el motor. Cubre de `sm_70` a `sm_121`: `sm_70`, `sm_86`, `sm_120` y `sm_121` tienen tablas de conmutación predeterminadas medidas propias, y este motor de Windows está compilado para `sm_86` y `sm_120`. En el barrido PQ2 (9 disposiciones, 8 repeticiones cada una, prueba exacta de rangos con signo de Wilcoxon con corrección de Holm), la mejor disposición `2x8x1` tardó 98.9 us en la RTX 5060 Ti frente a 214.7 us de la predeterminada `4x4x1`, y 91.0 us frente a 114.0 us en la RTX 3080 (p = 0.0078); se excluyeron cuatro disposiciones no válidas.
 - Volta (V100): CUDA 12 es el motor oficial. CUDA 13.5 solo funciona con la solución alternativa de la comunidad `volta-forever`, que no tiene soporte (un informe de usuario, no reproducido de forma independiente).
 
 0.13.0 es una versión manual: las actualizaciones llegan desde su página de versión, no desde un canal de actualización automática. La [guía de instalación de Hakua](docs/HAKUA_INSTALL.md) todavía describe versiones anteriores.
@@ -33,12 +41,11 @@ Antes de instalar:
 2. Un hash coincidente no identifica al editor. El instalador no tiene firma Authenticode. Si Microsoft Defender SmartScreen te avisa, detente y verifica el origen. No eludas el aviso.
 3. Termina las solicitudes activas, cierra Strata desde la bandeja del sistema y detén los servidores incluidos. Haz una copia de seguridad de la configuración y del historial de chat fuera de la carpeta de instalación antes de actualizar manualmente.
 
-Descarga los pesos de los modelos por separado. Los instaladores originales para Windows, Linux y macOS son de Strata 0.2.32, no de Hakua.
+Descarga los pesos de los modelos por separado. Los instaladores del proyecto original para Windows, Linux y macOS son de Strata 0.2.34, no de Hakua.
 
 ## ¿Aplicación o terminal?
 
-
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Proyecto original · Strata 0.2.32](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Proyecto original · Strata 0.2.34](docs/INSTALL.md)
 
 Con Strata Terminal instalado, revisa el plan antes de descargar nada. Comprueba la GPU, el espacio libre en disco y el tamaño del contexto. El último comando enumera las conexiones de clientes; no inicia un servidor.
 
@@ -58,12 +65,12 @@ Elige un paquete compatible. Para archivos GGUF locales, comprueba el motor adem
 
 ## Resultados anteriores
 
-La ilustración es de 0.12.6. Esa versión describía CUDA 13.5 y la transmisión Engram Q8_0 de DeepSeek. La gráfica con dos GPU que aparece abajo solo corresponde a Qwen4. Ninguna de las dos demuestra velocidad ni compatibilidad de hardware para esta línea de versiones.
+La ilustración es de 0.12.6. Esa versión describía CUDA 13.5 y el streaming de Engram Q8_0 de DeepSeek. El gráfico de dos GPU de abajo solo cubre Qwen4. Ninguno de los dos demuestra velocidad ni compatibilidad de hardware para esta línea de versiones.
 
 [Qwen4 · 2 GPU · **0.11.21**](docs/images/qwen4-v01121-2gpu-benchmark.jpg) · [Hakua](docs/HAKUA_RELEASE.md)
 
 ## Ayuda y código fuente
 
-Para clientes locales compatibles con OpenAI o Anthropic, limita el servidor a 127.0.0.1. Cada modelo tiene su propia licencia.
+Mantén el servidor en 127.0.0.1 para clientes locales de OpenAI o Anthropic. Las licencias de los modelos son aparte.
 
 [Terminal](docs/TERMINAL_LAUNCH.md) · [FAQ](docs/TROUBLESHOOTING.md) · [Strata](docs/SOURCE_INSTALL.md) · [MIT](LICENSE)

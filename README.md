@@ -12,17 +12,25 @@ Hi, I’m Hakua (はくあ), the cat-eared guide in this Windows-focused fork of
 
 **Hakua 0.13.0 is published.** The [v0.13.0 release](https://github.com/zapabob/Strata/releases/tag/v0.13.0) has the Windows x64 setup and `SHA256SUMS`; the All-Engines packages of the 0.12.7 line are on [v0.12.7a](https://github.com/zapabob/Strata/releases/tag/v0.12.7a) and [v0.12.7b](https://github.com/zapabob/Strata/releases/tag/v0.12.7b), and the 0.13.0 All-in-One package on [v0.13.0a](https://github.com/zapabob/Strata/releases/tag/v0.13.0a).
 
-**The All-Engines all-in-one packages are published.** v0.12.7a and v0.12.7b carry the eight engine executables (`strata`, `strata-q36`, `strata-hy4`, `strata-ling32`, `strata-inkling`, `strata-dsv41`, `strata_q38`, `strata-ergo`) with the CUDA 13.5 runtime; v0.13.0a is the 0.13.0 All-in-One with the 0.1.84 engine component, the desktop installer and the portable ZIP.
+**The All-Engines all-in-one packages are published.** v0.12.7a and v0.12.7b carry the engine executables with the CUDA 13.5 runtime; v0.13.0a is the 0.13.0 All-in-One with the 0.1.84 engine component, the desktop installer and the portable ZIP.
 
-What this release line carries:
+What this release adds:
+
+- **One engine for every family.** `strata.exe --families` prints `qwen4exp qwen35moe nemochonk muse-glimmer`. NemoChonk and Muse-Glimmer dispatch inside the one engine; the separate `strata-nemochonk` executable is gone.
+- **Muse-Glimmer 1.5 30B.** A new family: 52 blocks, 6656 hidden, 32 query and 2 KV heads at head size 128, RoPE 500000, three sliding-window layers (window 2048) to one full-attention layer, and soft-capped logits. On the tiny test model, the CUDA forward (C++20, CUDA 13.5) matches the CPU reference with a worst relative logit difference of 2.74e-09 on the RTX 5060 Ti (sm_120) and 2.79e-09 on the RTX 3080 (sm_86). Quantized matrices stay in their GGUF blocks through `iq_mmvq`: 0.00303 worst relative difference on the Q8_0/Q5_K fixture, on both cards. A real Q4_K model of 15.69 GB ran on both cards.
+- **Big models on smaller cards.** Muse-Glimmer and NemoChonk spread weights over VRAM, pinned RAM, RAM and an NVMe spill file. `--print-placement` shows the decision table: matrices, bytes, cost per GiB and modeled ms per token for each tier. The NemoChonk planner also prices a CPU lane. The prices come from measured tier costs: 25 GB/s over PCIe, 6 GB/s for a sequential NVMe read, and a CPU expert lane measured waiting 19.1 s per token while copies run.
+- **A first-load planner.** The shared knapsack planner chooses a placement once and saves it in `knapsack_profile.bin` beside the model. Later loads read it back; `STRATA_KNAPSACK_REFRESH=1` recomputes it.
+- **MXFP4 weights.** The CUDA quant kernels read ggml type 39 (MXFP4), with a software path for RTX 30 cards. The parity test found 0 bad values on the RTX 5060 Ti and on the RTX 3080, and dequantization is bit-exact for all 256 E8M0 exponent bytes.
+- **Model-file tools.** Streaming GGUF splitters cut DSV41 files into trunk, Engram and MTP parts (resumable) and NemoChonk files into dense, experts, shared, MTP and DFlash2 parts; `--delete-consumed` removes a shard once all its bytes are written. An exact dense-to-MoE expertifier turns a dense GGUF's feed-forward blocks into expert stacks for placement.
+- **Finding models.** `strata models remote` and the Models screen's "Browse HF Hub" dialog list Hugging Face GGUF repositories the engine can run. Nothing is downloaded; the list is cached.
+
+Also in this line:
 
 - Control 0.8.2 with hakua-memory 0.5.1, the latest PyPI release (Memory45 scopes and the Ebbinghaus schema the harness reads are unchanged from 0.4.0).
 - Irodori TTS for Windows v0.2.0, built from source at `208be31a` with clang 22.1.8 (the worker answers JSONL protocol 4).
-- A native certified-KV planner in `strata::plan`: integer plans are accepted only when `2 * joint bound` is below the margin observed on the recomputed table (the hypotheses of the Lean `KVReload` proofs). The production Qwen4 path still fetches every selected page.
+- The certified-KV planner in `strata::plan`: a plan is accepted only when `2 * joint bound` is below the margin observed on the recomputed table (the hypotheses of the Lean `KVReload` proofs). The production Qwen4 path still fetches every selected page.
 - Opt-in 16-expert routing from `research/moe-routing`: `moe_topk_select` and `moe_topk_denom` in the model config select more experts and may divide by the first N. The default stays 8 selected, divided by 8.
-- A CUDA 13.5 Windows engine built without ggml. llama.cpp is used only as an external oracle in tests, never linked or copied into the engine.
-- CUDA coverage from `sm_70` to `sm_121`. Verification differs by generation: `sm_70`, `sm_86`, `sm_120` and `sm_121` have measured default switch tables of their own, while other generations run the shared path with far fewer measurements. The Windows engine here is built for `sm_86` and `sm_120`.
-- A PQ2 kernel sweep (`engine/tests/pq2_sweep.py`, 9 layouts, 8 repetitions each, exact Wilcoxon signed-rank test with Holm correction). On the RTX 5060 Ti the best layout, `2x8x1`, took 98.9 us against 214.7 us for the default `4x4x1`. On the RTX 3080 the tuned layout took 91.0 us against 114.0 us (p = 0.0078). Four invalid layouts were excluded.
+- A CUDA 13.5 Windows engine built without ggml. llama.cpp is used only as an external oracle in tests, never linked or copied into the engine. It covers `sm_70` to `sm_121`: `sm_70`, `sm_86`, `sm_120` and `sm_121` have measured default switch tables of their own, and this Windows engine is built for `sm_86` and `sm_120`. On the PQ2 sweep (9 layouts, 8 repetitions each, exact Wilcoxon signed-rank test with Holm correction), the best layout `2x8x1` took 98.9 us on the RTX 5060 Ti against 214.7 us for the default `4x4x1`, and 91.0 us against 114.0 us on the RTX 3080 (p = 0.0078); four invalid layouts were excluded.
 - Volta (V100): CUDA 12 is the official engine. CUDA 13.5 works only through the community `volta-forever` workaround, which is unsupported (one user report, not independently reproduced).
 
 0.13.0 is a manual release: updates come from its release page, not from an automatic update feed. The [Hakua install guide](docs/HAKUA_INSTALL.md) still describes older versions.
@@ -33,12 +41,11 @@ Before you install:
 2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
 3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
 
-Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.32, not Hakua.
+Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.34, not Hakua.
 
 ## Desktop or terminal?
 
-
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.32](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.34](docs/INSTALL.md)
 
 With Strata Terminal installed, preview the plan before downloading anything. Check the GPU, free disk space and context size. The last command lists client connections; it does not start a server.
 
