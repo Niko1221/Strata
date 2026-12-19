@@ -506,6 +506,43 @@ strata launch --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS-abliterated
 **Measured** by a community tester, not by us (issue #9237, RTX 4080 SUPER, IQ3_XXS, set up as a custom build): refusals on 24 gray-area
 prompts went from 14 to 1 with thinking off, a 45-task quality check scored 135/135 like ISTA's file, and the speed was the same.
 
+### Abliterated (uncensored) UD-Q6_K_XL by Huihui
+
+[huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) (Apache-2.0)
+keeps Unsloth's UD quants with fewer refusals in its folder `unsloth/`. Strata offers its UD-Q6_K_XL. We compared its first file with
+Unsloth's, tensor by tensor: 87 tensors in layers 3 to 31 are changed (the expert and shared-expert down projections, and the attention and
+DeltaNet outputs). Every other tensor, the metadata and the draft layer `blk.40` are byte-identical, and the file is the same size. Its second
+file (the PLE table) is Unsloth's own. So Strata prepares and runs it exactly like Unsloth's UD-Q6_K_XL.
+
+| Build | File | Size |
+| --- | --- | ---: |
+| `UD-Q6_K_XL-abliterated` | `Qwen4-35B-A3B-UD-Q6_K_XL-abliterated-00001-of-00002.gguf` | 30.45 GB |
+
+Huihui publishes the file under Unsloth's name. Strata keeps it as `...-UD-Q6_K_XL-abliterated-...` so that it never replaces Unsloth's file
+in the same folder. The PLE table (21.76 GB) and the picture reader are Unsloth's files, shared with Unsloth's UD-Q6_K_XL: if that build is
+installed, they are not downloaded again. The app lists it as "UD-Q6_K_XL uncensored (Huihui GGUF)" from app 0.2.34; the Terminal has it now.
+Pick it by name; Strata never recommends it by itself:
+
+```sh
+strata launch --family qwen4-35b-a3b --model UD-Q6_K_XL-abliterated
+```
+
+**Measured** on one RTX 3090 (24 GB, Linux), Ryzen 9 7950X, 93 GB of RAM, the app 0.2.31's engine (`strata-q4-lite`) and run settings: 128K
+context, int8 KV, `--spec 2`, pictures on. The driver was NVIDIA's open kernel module 620.70.10 with the third-party
+[gpu-unlock](https://github.com/zagitta/gpu-unlock) 2.0.0 module loaded, not a stock setup: the speeds may differ on a stock driver; both
+files ran on the same setup, so the comparison holds. `tools/strata_bench.py`, three runs per test, against Unsloth's UD-Q6_K_XL, two rounds in both
+orders on 2026-12-14 (median tok/s):
+
+| Test | Unsloth, round 1 (first) | Huihui, round 1 (second) | Huihui, round 2 (first) | Unsloth, round 2 (second) |
+| --- | ---: | ---: | ---: | ---: |
+| Chat, output | 142.7 | 142.7 | 142.2 | 143.0 |
+| 4K prompt, reading | 4,319 | 4,227 | 4,344 | 4,356 |
+| 16K prompt, reading | 4,679 | 4,480 | 4,697 | 4,529 |
+
+The speed is the same. The model that ran second read the 16K prompt more slowly in both rounds, whichever one it was. In the agent session
+test the answers of the two models differ, so the drafts accepted differ too (Huihui 185 and 362 tok/s, Unsloth 359 and 351): that test
+measures what the model writes here, not the engine. Not measured: how often it refuses, and the quality of its answers.
+
 ## 15. EXACT by default on a Strix Halo and an RX 7900 (the .strata builds)
 
 The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or newer) start with the engine's EXACT form on two cards. The Control sets the switches in the engine's environment at every start; the engine itself stays opt-in for a bare command line.

@@ -39,3 +39,15 @@ test('the page and the host name the same GSQ-RCO builds, and no other list in a
     for (const build of GSQ) assert.ok(names.includes(build.toLowerCase()), `${re} lists ${build}`);
   }
 });
+
+test("Huihui's abliterated UD-Q6_K_XL is a Qwen4 GGUF build of its own: titled, and found again apart from Unsloth's UD-Q6_K_XL", () => {
+  const build = 'UD-Q6_K_XL-abliterated';
+  assert.equal(QWEN4_GGUF_BUILDS.at(-1), build, 'appended after every other build');
+  assert.equal(QWEN4_GGUF_TITLES[build], 'UD-Q6_K_XL uncensored (Huihui GGUF)');
+  assert.equal(qwen4GgufBuildOf(`qwen4-35b-a3b-${build.toLowerCase()}`), build);
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q6_k_xl-abliterated' }), build);
+  assert.equal(qwen4BuildOfConfig({ model_name: 'x', args: ['--native', '/m/trunk40-UD-Q6_K_XL-abliterated.gguf'] }), build, 'by its trunk file');
+  // Unsloth's own UD-Q6_K_XL is still Unsloth's, by name and by trunk file
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q6_k_xl' }), 'UD-Q6_K_XL');
+  assert.equal(qwen4BuildOfConfig({ model_name: 'x', args: ['--native', '/m/trunk40-UD-Q6_K_XL.gguf'] }), 'UD-Q6_K_XL');
+});
