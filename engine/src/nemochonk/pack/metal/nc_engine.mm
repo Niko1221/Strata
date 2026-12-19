@@ -1605,7 +1605,8 @@ static void run_golden(Engine& eng, const std::string& indir, const std::string&
 }
 
 // speculative (DMTP-5 style) greedy generation: MTP drafter chain + k+1 token verification per round
-static void run_spec(Engine& eng, const std::string& name, const std::vector<int>& ids, int gen, uint32_t k, FILE* fo) {
+static void run_spec(Engine& eng, const std::string& name, const std::vector<int>& ids, int gen, uint32_t k, FILE* fo,
+                     bool quiet = false, double* round_ms = nullptr) {
     eng.reset();
     const uint32_t saved_fuse = eng.fuse_max_t;
     eng.fuse_max_t = 0;
@@ -1672,6 +1673,8 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
     const double td = now_s() - t0;
     if (eng.prof) eng.prof_print(rounds);
     const int produced = int(out.size()) - 1;
+    if (round_ms) *round_ms = rounds ? td / rounds * 1e3 : 0.0;
+    if (quiet) return;
     fprintf(stderr, "[%s] spec decode (k=%u): %d tokens in %.2fs (%.2f tok/s), %d rounds, %.2f drafts accepted/round, %.2f tokens/round\n",
             name.c_str(), k, produced, td, produced / td, rounds, double(acc_total) / rounds, double(produced) / rounds);
     printf("%s spec-gen:", name.c_str());
@@ -1686,7 +1689,11 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
 //   stdin : GEN <max_new> [temperature=T|temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...   STOP   QUIT|EXIT
 //   stdout: INFO ...   READY <max_ctx> stop   [RESUME n]  PP <done> <total> <ms> <tok/s>  T <id> ...  DONE <made> <prompt_tokens>
 //           <prompt_ms> <decode_ms> <finish> <mtp_accepted> <mtp_drafted> <reused>      ERR <text>
-// Greedy unless temperature > 0. The conversation cache keeps the state of the last request: a prompt that continues it
+// Greedy unless temperature > 0. With `--spec-pack DMTP5.strata` (k=1 chain drafter; NC_SERVE_K=1 + --draft-k N for k>1) greedy
+// requests draft + verify, output identical to plain greedy; DONE reports accepted/drafted. A start-up calibration measures
+// round cost vs a pipelined plain step and a request backs off to plain when its windowed tokens/round fall below
+// 1.0 x break-even (round cost over a plain step) (NC_SPEC_MIN_TPR overrides, NC_SPEC_OFF=1 disables, NC_SERVE_STATS=1 logs per request).
+// The conversation cache keeps the state of the last request: a prompt that continues it
 // (same token prefix) only reads the new tokens.
 // ---------------------------------------------------------------------------------------------
 #include <deque>
@@ -1785,8 +1792,63 @@ struct LineQueue {
 };
 }  // namespace
 
-static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::string& pack_name) {
-    LineQueue lq;
+// DMTP5 inside --serve (greedy requests only). The MTP layer's cache holds the pair (embed(tok[p+1]), hidden[p]) at position p.
+// After a request the pairs of positions [Lm, Lm+Tc) are still pending (their hidden rows sit in HROWS, their next tokens in
+// IDSM; the last one is patched with the real next prompt token on resume), so a conversation that continues the cache
+// can go on drafting. Any request that does not keep the drafter in step (sampled, back-off) invalidates it.
+struct ServeSpec {
+    bool valid = false;  // pairs of positions < Lm + Tc are in the MTP cache or pending as described below
+    uint32_t Lm = 0, Tc = 0, next = 0;  // next == number of main-model tokens processed (== cached.size()) when valid
+};
+
+static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::string& pack_name, bool spec_on = false, uint32_t spec_k = 1) {
+    LineQueue& lq = *new LineQueue;  // outlives the detached reader thread (no destructor race at exit)
+    ServeSpec ss_;
+    // spec back-off: a spec round costs R = (round ms) / (pipelined plain step ms) and yields 1 + accepted tokens, so
+    // drafting only pays when the windowed tokens/round is above R. R is measured once at start (calibration below).
+    const bool spec_force_off = getenv("NC_SPEC_OFF") != nullptr;
+    double spec_min_tpr = 0.0;
+    if (spec_on && !spec_force_off) {
+        std::vector<int> cal;
+        cal.push_back(1); cal.push_back(3);
+        for (int i = 0; i < 10; ++i) cal.push_back(1000 + 997 * i);
+        // plain pipelined step time
+        // best of three of each (the GPU clocks ramp and the box is bimodal; the ratio of the fast states is what matters)
+        double tp_ms = 1e30, tr_ms = 1e30;
+        for (int rep = 0; rep < 3; ++rep) {
+            eng.reset();
+            eng.tok_slot = 0;
+            memcpy([eng.IDS contents], cal.data(), cal.size() * 4);
+            eng.run(uint32_t(cal.size()), 0, uint32_t(cal.size()) - 1, 1, true);
+            ((int*)[eng.IDS contents])[0] = ((const int*)[eng.OUTTOK contents])[0];
+            uint32_t cp = uint32_t(cal.size());
+            const int NCAL = 32;
+            id<MTLCommandBuffer> prev = nil;
+            double tc0 = 0.0;
+            for (int g = 1; g <= NCAL; ++g) {
+                id<MTLCommandBuffer> cb = eng.submit_decode(cp, g & 7);
+                ++cp;
+                if (prev) [prev waitUntilCompleted];
+                prev = cb;
+                if (g == 8) tc0 = now_s();
+            }
+            [prev waitUntilCompleted];
+            const double pm = (now_s() - tc0) / (NCAL - 7) * 1e3;
+            eng.tok_slot = 0;
+            double r = 0.0;
+            run_spec(eng, "calib", cal, 32, spec_k, nullptr, true, &r);
+            if (rep > 0) {  // pass 0 only warms up (pipeline compiles, clock ramp)
+                tp_ms = std::min(tp_ms, pm);
+                tr_ms = std::min(tr_ms, r);
+            }
+        }
+        eng.reset();
+        const double R = tp_ms > 0 ? tr_ms / tp_ms : 1.5;
+        spec_min_tpr = R;
+        if (const char* e = getenv("NC_SPEC_MIN_TPR")) spec_min_tpr = atof(e);
+        fprintf(stderr, "[serve spec] calibration: plain %.2f ms/step, spec round %.2f ms, break-even %.2f tokens/round, back-off below %.2f\n", tp_ms,
+                tr_ms, R, spec_min_tpr);
+    }
     std::thread reader([&]() {
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -1798,8 +1860,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         lq.cv.notify_all();
     });
     reader.detach();
-    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=44 vocab=262144 chunk=%u vram_experts=14336/14336 mtp=0 pack=%s\n",
-           eng.TMAX, pack_name.c_str());
+    printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=44 vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s\n",
+           eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? "dmtp5-k1-greedy" : "off", pack_name.c_str());
     printf("READY %u stop\n", ctx);
     fflush(stdout);
     std::vector<int> cached;  // tokens whose effect is in the engine state
@@ -1850,31 +1912,184 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             while (l < cached.size() && l < ids.size() && cached[l] == ids[l]) ++l;
             if (l == cached.size() && l > 0 && l < ids.size()) reused = uint32_t(l);
         }
-        if (reused == 0) { eng.reset(); cached.clear(); }
+        const bool greedy = sc.temperature <= 0.0;
+        if (reused == 0) { eng.reset(); cached.clear(); ss_.valid = false; }
+        // drafting needs the drafter's cache in step with the conversation cache (fresh request, or a resume right after a
+        // spec request); sampled requests and requests that do not fit the verify rows run plain
+        const bool use_spec = spec_on && !spec_force_off && greedy && !prefill_only && max_new > 0 &&
+                              uint64_t(n) + uint64_t(max_new) + spec_k + 2 < uint64_t(ctx) &&
+                              (reused == 0 || (ss_.valid && ss_.next == reused));
+        if (!use_spec) ss_.valid = false;
         if (reused > 0) { printf("RESUME %u\n", reused); fflush(stdout); }
+        eng.tok_slot = 0;
         const double t0 = now_s();
         uint32_t pos = reused;
         bool stopped = false;
+        const uint32_t saved_fuse = eng.fuse_max_t;
+        if (use_spec) ((uint32_t*)[eng.MBUF contents])[0] = 0xFFFFFFFFu;
+        if (use_spec && reused > 0 && ss_.Tc > 0) {
+            // the pairs left pending by the previous request: the last one's next token is the first token of this prompt
+            ((int*)[eng.IDSM contents])[ss_.Tc - 1] = ids[reused];
+            eng.run_cb([&]() { eng.encode_mtp(ss_.Tc, ss_.Lm, eng.HROWS, 0); });
+        }
+        if (use_spec) { eng.save_h = true; eng.fuse_max_t = 0; }
         while (pos < n) {
             const uint32_t T = std::min<uint32_t>(n - pos, eng.TMAX);
             memcpy([eng.IDS contents], ids.data() + pos, T * 4);
             const bool last = (pos + T == n);
             eng.run(T, pos, last ? T - 1 : 0, last ? 1 : 0, last);
+            if (use_spec) {
+                const uint32_t Tm = last ? T - 1 : T;
+                if (Tm > 0) {
+                    memcpy([eng.IDSM contents], ids.data() + pos + 1, Tm * 4);
+                    eng.run_cb([&]() { eng.encode_mtp(Tm, pos, eng.HFINP, 0); });
+                }
+                if (last) eng.run_cb([&]() { eng.copy_rows(eng.HFINP, size_t(T - 1) * 3072 * 4, eng.HROWS, 0, 3072 / 4); });
+            }
             pos += T;
             const double el = now_s() - t0;
             printf("PP %u %u %.1f %.1f\n", pos - reused, n - reused, el * 1e3, (pos - reused) / std::max(el, 1e-9));
             fflush(stdout);
             if (!last && lq.take_stop()) { stopped = true; break; }
         }
+        if (use_spec) {
+            eng.save_h = false;
+            eng.fuse_max_t = saved_fuse;
+            if (stopped) { ss_.valid = true; ss_.Lm = pos; ss_.Tc = 0; ss_.next = pos; }  // whole chunks only: every pair is in
+            else { ss_.valid = true; ss_.Lm = n - 1; ss_.Tc = 1; ss_.next = n; }          // last pair waits for its next token
+        }
         const double prompt_ms = (now_s() - t0) * 1e3;
         cached.assign(ids.begin(), ids.begin() + pos);
         std::string finish = "length";
-        int made = 0;
+        int made = 0, mtp_acc = 0, mtp_drafted = 0;
         double decode_ms = 0.0;
         if (stopped) {
             finish = "stopped";
         } else if (prefill_only || max_new <= 0) {
             finish = prefill_only ? "stop" : "length";
+        } else if (greedy) {
+            const double td0 = now_s();
+            int acc_total = 0, drafted = 0, rounds = 0;
+            // emit one token; true when the request is over
+            auto emit = [&](int t) -> bool {
+                printf("T %d\n", t);
+                fflush(stdout);
+                ++made;
+                if (t == eos_id) { finish = "stop"; return true; }
+                if (made >= max_new) { finish = "length"; return true; }
+                if (lq.take_stop()) { finish = "stopped"; return true; }
+                return false;
+            };
+            // pipelined plain greedy decode: `first` was emitted already and is unprocessed at position `p`; the CPU encodes
+            // step g while the GPU runs step g-1 (token ids chain on the GPU)
+            auto run_plain = [&](int first, uint32_t& p) {
+                const int made0 = made;
+                std::vector<int> E{first};
+                ((int*)[eng.IDS contents])[0] = first;
+                id<MTLCommandBuffer> prev = nil;
+                int prev_slot = 0, g = 0;
+                for (;;) {
+                    id<MTLCommandBuffer> cb = nil;
+                    int slot = 0;
+                    if (g < max_new - made0) { ++g; slot = g & 7; cb = eng.submit_decode(p, slot); ++p; }
+                    bool fin = false;
+                    if (prev) {
+                        [prev waitUntilCompleted];
+                        if ([prev error]) { fprintf(stderr, "command buffer error (serve pipeline)\n"); exit(5); }
+                        const int t = ((const int*)[eng.OUTTOK contents])[prev_slot];
+                        E.push_back(t);
+                        fin = emit(t);
+                    }
+                    prev = cb;
+                    prev_slot = slot;
+                    if (fin) {
+                        if (cb) { [cb waitUntilCompleted]; if ([cb error]) { fprintf(stderr, "command buffer error (serve pipeline)\n"); exit(5); } }
+                        break;
+                    }
+                    if (!cb) break;
+                }
+                for (int i = 0; i < g; ++i) cached.push_back(E[i]);  // the inputs of the steps that ran
+                eng.tok_slot = 0;
+            };
+            int cur = ((const int*)[eng.OUTTOK contents])[0];
+            if (!use_spec) {
+                if (!emit(cur)) run_plain(cur, pos);
+            } else {
+                const uint32_t k = spec_k;
+                uint32_t Lm = n - 1, ppos = n, Tc = 1;
+                ((int*)[eng.IDSM contents])[0] = cur;
+                bool fin = emit(cur);
+                int win_r = 0, win_a = 0;
+                const bool stats = getenv("NC_SERVE_STATS") != nullptr;
+                double tr_sum = 0.0;
+                auto restore_now = [&]() {
+                    if (((const uint32_t*)[eng.MBUF contents])[0] == 0xFFFFFFFFu) return;
+                    eng.run_cb([&]() {
+                        eng.PSO_SET("nc_restore_state");
+                        [eng.E setBuffer:eng.RHIST offset:0 atIndex:0];
+                        [eng.E setBuffer:eng.RECALL offset:0 atIndex:1];
+                        [eng.E setBuffer:eng.CHIST offset:0 atIndex:2];
+                        [eng.E setBuffer:eng.CONVALL offset:0 atIndex:3];
+                        [eng.E setBuffer:eng.MBUF offset:0 atIndex:4];
+                        const size_t n4 = size_t(32) * (196608 / 4) + size_t(32) * (16896 * 3 / 4);
+                        [eng.E dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    ((uint32_t*)[eng.MBUF contents])[0] = 0xFFFFFFFFu;
+                };
+                bool backoff = false;
+                while (!fin) {
+                    ((int*)[eng.IDS contents])[0] = cur;
+                    const double tr0 = now_s();
+                    eng.run_cb([&]() { eng.encode_spec_round(Tc, Lm, ppos, k); });
+                    tr_sum += now_s() - tr0;
+                    const int* g = (const int*)[eng.OUTTOK contents];
+                    const int* d = (const int*)[eng.IDS contents];
+                    uint32_t m = 0;
+                    while (m < k && d[m + 1] == g[m]) ++m;
+                    int E[8];
+                    for (uint32_t j = 0; j < m; ++j) E[j] = d[j + 1];
+                    E[m] = g[m];
+                    ++rounds;
+                    drafted += int(k);
+                    acc_total += int(m);
+                    win_r++;
+                    win_a += int(m);
+                    uint32_t e = 0;
+                    while (e <= m) {
+                        fin = emit(E[e]);
+                        ++e;
+                        if (fin) break;
+                    }
+                    // tokens whose effect is in the state: cur, E[0..e-2]; the pairs of those positions are the new pending set
+                    cached.push_back(cur);
+                    for (uint32_t j = 0; j + 1 < e; ++j) cached.push_back(E[j]);
+                    Lm = ppos;
+                    Tc = e;
+                    ppos += e;
+                    cur = E[e - 1];
+                    memcpy([eng.IDSM contents], E, e * 4);
+                    ((uint32_t*)[eng.MBUF contents])[0] = (e - 1 < k) ? (e - 1) : 0xFFFFFFFFu;
+                    if (!fin && win_r >= 24) {
+                        if (1.0 + double(win_a) / win_r < spec_min_tpr) { backoff = true; break; }
+                        win_r = win_a = 0;
+                    }
+                }
+                restore_now();
+                pos = ppos;
+                ss_.valid = true;
+                ss_.Lm = Lm;
+                ss_.Tc = Tc;
+                ss_.next = ppos;
+                if (stats) fprintf(stderr, "[serve spec] rounds %d, accepted %d/%d (%.2f tok/round), %.2f ms/round, backoff %d\n", rounds,
+                                   acc_total, drafted, rounds ? 1.0 + double(acc_total) / rounds : 0.0, rounds ? tr_sum / rounds * 1e3 : 0.0, backoff ? 1 : 0);
+                if (backoff) {
+                    ss_.valid = false;  // plain steps do not feed the drafter
+                    run_plain(cur, pos);
+                }
+            }
+            decode_ms = (now_s() - td0) * 1e3;
+            mtp_acc = acc_total;
+            mtp_drafted = drafted;
         } else {
             const double td0 = now_s();
             Rng rng(sc.seed);
@@ -1894,7 +2109,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             }
             decode_ms = (now_s() - td0) * 1e3;
         }
-        printf("DONE %d %u %.1f %.1f %s 0 0 %u\n", made, n, prompt_ms, decode_ms, finish.c_str(), reused);
+        printf("DONE %d %u %.1f %.1f %s %d %d %u\n", made, n, prompt_ms, decode_ms, finish.c_str(), mtp_acc, mtp_drafted, reused);
         fflush(stdout);
     }
     return 0;
@@ -1962,8 +2177,8 @@ int main(int argc, char** argv) {
     if (!trace_path.empty()) eng.trace_f = fopen(trace_path.c_str(), "wb");
     if (!bench_name.empty()) { bench_matrix(eng, bench_name, bench_m, 20); return 0; }
     if (!golden_in.empty()) { run_golden(eng, golden_in, golden_out); return 0; }
-    if (serve) return run_serve_protocol(eng, ctx, eos_id, std::filesystem::path(model).filename().string());
     if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) { fprintf(stderr, "drafter load failed: %s\n", err.c_str()); return 1; }
+    if (serve) return run_serve_protocol(eng, ctx, eos_id, std::filesystem::path(model).filename().string(), !spec_pack.empty(), std::min<uint32_t>(draft_k > 0 && getenv("NC_SERVE_K") ? draft_k : 1u, 3u));
     std::ifstream pf_file;
     if (!serve) pf_file.open(prompts);
     std::istream& pf = serve ? std::cin : static_cast<std::istream&>(pf_file);
