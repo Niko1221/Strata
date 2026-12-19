@@ -151,7 +151,7 @@ class Launcher(unittest.TestCase):
 
 
 class Install(unittest.TestCase):
-    def run_install(self, a, home_dir):
+    def run_install(self, a, home_dir, free=900.0):
         engine_dir = home_dir / "engine-nemochonk"
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / F.METAL_EXE
@@ -161,7 +161,7 @@ class Install(unittest.TestCase):
                 mock.patch.object(strata_setup, "nemochonk_backend", return_value="metal"), \
                 mock.patch.object(strata_setup, "engine_step", return_value=(None, engine_dir, {"version": "1", "component": "strata-nemochonk"}, [], gpu, "none")), \
                 mock.patch.object(strata_setup, "engine_exe", return_value=str(exe)), mock.patch.object(strata_setup, "data_folder_for", return_value=(home_dir / "data", False)), \
-                mock.patch.object(strata_setup, "free_gb", return_value=900.0), mock.patch.object(strata_setup, "hy4_pc", return_value=(None, 64.0, True)), \
+                mock.patch.object(strata_setup, "free_gb", return_value=free), mock.patch.object(strata_setup, "hy4_pc", return_value=(None, 64.0, True)), \
                 mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
                 mock.patch.object(strata_setup, "download", side_effect=AssertionError("a Mac start downloads no Vision or DMTP5 shard")), \
                 mock.patch("builtins.input", side_effect=AssertionError("no input with --yes")):
@@ -214,6 +214,31 @@ class Install(unittest.TestCase):
             self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
             self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
             self.assertFalse((folder / F.DMTP5_FILE).exists())
+
+    def test_a_full_disk_installs_the_model_without_the_drafter(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
+            home_dir = Path(td)
+            folder = self.prepare(home_dir)                                         # the model is there; 0.5 GB free: no room for the 1 GiB shard
+            self.assertEqual(self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536), home_dir, free=0.5), 0)   # download would raise
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])   # the plain engine
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+
+    def test_no_network_installs_the_model_without_the_drafter(self):
+        real = strata_setup.nemochonk_fetch
+
+        def fetch(a, name, folder, own):
+            if name == F.DMTP5_FILE:
+                raise SystemExit("no source answered")
+            return real(a, name, folder, own)
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):
+            home_dir = Path(td)
+            folder = self.prepare(home_dir)
+            with mock.patch.object(strata_setup, "nemochonk_fetch", side_effect=fetch):
+                self.assertEqual(self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536), home_dir), 0)
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
 
     def test_the_mac_default_fetches_the_dmtp5_shard(self):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "metal"}):

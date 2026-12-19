@@ -15958,16 +15958,26 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(f"{plan['words']}: the engine will not start on this PC as it is")
     if int(getattr(a, "parallel", None) or 1) > 1:
         warn(f"{fam['title']} answers one request at a time with this engine: --parallel {a.parallel} is not used")
-    left = 0.0
-    want = ([model_name] if (pack and local is None) else []) + ([nemochonk_family.VISION_FILE] if vision and not own else []) + ([nemochonk_family.DMTP5_FILE] if plan["dmtp5_planned"] and not own else [])
-    for n in want:
-        p = folder / n
-        if not nemochonk_have(a, p):
-            part = p.with_name(p.name + ".part")
-            left += (nemochonk_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    def _left(names) -> float:
+        total = 0.0
+        for n in names:
+            p = folder / n
+            if not nemochonk_have(a, p):
+                part = p.with_name(p.name + ".part")
+                total += (nemochonk_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+        return total
+    needed = [model_name] if (pack and local is None) else []
+    extras = ([nemochonk_family.VISION_FILE] if vision and not own else []) + ([nemochonk_family.DMTP5_FILE] if plan["dmtp5_planned"] and not own else [])
+    left, left_extra = _left(needed), _left(extras)
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    skip_extras = bool(left_extra and free is not None and free < left + left_extra + 1)      # the shards are optional: a full disk leaves them out (pictures / drafting off), never the model
+    if skip_extras:
+        warn(f"little free disk space in {folder} ({free:.1f} GB): the optional " + " and ".join(n for n in extras) + " are left out (" +
+             ("pictures and drafting" if len(extras) > 1 else "pictures" if nemochonk_family.VISION_FILE in extras else "drafting") + " off; run this again with more space to add them)")
+    else:
+        left += left_extra
     if left and free is not None and free < left + 1:
         warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
     if a.rope_scaling or a.rope_scale or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
@@ -16007,9 +16017,10 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         ok("tokenizer: read from the model files by the engine and by serve")
 
     step(7, "writing the start script")
-    vis_path = nemochonk_fetch_optional(a, nemochonk_family.VISION_FILE, folder, own, "pictures") if (vision and pack) else None
+    may_fetch = lambda n: not skip_extras or (folder / n).is_file()                    # a full disk: only a shard that is already there (no download)
+    vis_path = nemochonk_fetch_optional(a, nemochonk_family.VISION_FILE, folder, own, "pictures") if (vision and pack and may_fetch(nemochonk_family.VISION_FILE)) else None
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
-    dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, folder, own, "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack) else None
+    dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, folder, own, "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
         plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend)
