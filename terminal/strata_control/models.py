@@ -340,6 +340,42 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
+_QWEN4_HEADERS = {
+    "UD-Q4_K_XL": (912, 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"})),  # Unsloth 85a51187 / 252c8a4e, both shard headers
+    "UD-IQ4_XS": (912, 32_025_533_952, frozenset({"IQ4_XS", "Q4_K", "Q5_K"})),  # Unsloth 252c8a4e, both shard headers
+}
+
+
+def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+    """Recognize a pinned Qwen4 pair by its names, sizes and validated header layout, not by checksum."""
+    from strata_control import qwen4_family
+    if len(shards) != 2:
+        return None
+    model = qwen4_family.build_of_gguf_file(shards[0].name)
+    header = _QWEN4_HEADERS.get(model)
+    if header is None or (tensors, payload, frozenset(experts)) != header:
+        return None
+    files = qwen4_family.gguf_files(model)
+    shard1_name, shard1_size = files["shard1"][:2]
+    # files["shard2"][0] is the shared XL PLE name; derive the split shard 2 name from shard 1.
+    shard2_name = shard1_name.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
+    try:
+        actual = [(p.name, p.stat().st_size) for p in shards]
+    except OSError:
+        return None
+    # build_of_gguf_file also maps the trunk view to model, so require the exact shard 1 name.
+    if actual != [(shard1_name, shard1_size), (shard2_name, files["shard2"][1])]:
+        return None
+    return {
+        "family": qwen4_family.FAMILY,
+        "model": model,
+        "basis": "header_size_and_tensors",
+        "expected_expert_types": sorted(header[2]),
+        "expected_tensor_count": header[0],
+        "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)],
+    }
+
+
 def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
@@ -1169,7 +1205,9 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
-        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
             if candidate is not None:
