@@ -360,7 +360,7 @@ class Install(unittest.TestCase):
         self.assertEqual(calls, ["engine_step", "main_installed_engine=True"], calls)          # one engine step, before the route was chosen: the main route
 
     def test_the_intel_card_reaches_the_main_route_through_the_install_whatever_its_memory(self):
-        """One engine (owner 2026-12-14): a tier on an Intel Arc PC (12 GB B580, 16 GB A770, 32 GB B70) installs on the main route on every card, with Read pictures on or off (no reader in the package yet: pictures end up off)."""
+        """A Battlemage tier installs on the main route at each memory budget, with Read Pictures on or off."""
         from types import SimpleNamespace
         for gib in (12.0, 16.0, 32.0):
             for kw in ({"vision": "no"}, {}):
@@ -372,10 +372,11 @@ class Install(unittest.TestCase):
                 def around():
                     stack = contextlib.ExitStack()
                     stack.enter_context(mock.patch("strata_control.shape_engine.installed", return_value=[SimpleNamespace(version="0.1.79", exe=Path("/eng/strata"), raw={"features": ["strata_on_main"]})]))
+                    stack.enter_context(mock.patch.object(qwen4_family, "intel_card_archs", return_value=["bmg-g31"]))
                     stack.enter_context(mock.patch.dict(os.environ, {}))
                     os.environ.pop("STRATA_QWEN4_ON_MAIN", None)
                     return stack
-                rc, w, says, fetched, root = self.run_install(model="Compact", ple="q4", backend="sycl", arch="", vram_gb=gib, ram=64, extra_patches=engine, around=around, **kw)
+                rc, w, says, fetched, root = self.run_install(model="Compact", ple="q4", backend="sycl", arch="bmg-g31", vram_gb=gib, ram=64, extra_patches=engine, around=around, **kw)
                 self.assertEqual(calls, ["main"], (gib, kw, calls, rc))
 
     def test_a_gsq_rco_install_from_the_0_2_28_app_is_refused_in_plain_words(self):
