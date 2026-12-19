@@ -8632,6 +8632,22 @@ def calibration_targets(have: list, model: str | None, family: str | None) -> li
     return out
 
 
+def calibration_failure(have: list, model: str | None, family: str | None) -> tuple[str, str]:
+    """Why `calibration_targets` returned nothing for installed configs `have`."""
+    choices = [choices_from_config(c) for c in have]
+    names = ", ".join(sorted({ch["model"] or c.stem for c, ch in zip(have, choices)}))
+    if not (model or family):
+        return (f"--calibrate only tunes Flash-Next models (installed: {names})",
+                "other model families and custom builds do not use --calibrate")
+    matched = any((not model or ch["model"] == model) and (not family or ch["family"] == family)
+                  for ch in choices)
+    if matched:
+        return (f"--calibrate: {model or family} does not use Flash-Next calibration",
+                "--calibrate only tunes official Flash-Next models")
+    return (f"--calibrate: {model or family} is not installed (installed: {names})",
+            "calibrate an installed model, or set this one up first without --calibrate")
+
+
 def find_in(roots: list, rel: str):
     """The first of roots/rel that exists."""
     for r in roots:
@@ -16611,10 +16627,8 @@ def main() -> int:
                  + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
         targets = calibration_targets(have, a.model, a.family)
-        if not targets:                                # #2036: --model names a model that is not installed
-            names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
-            fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
-                 "calibrate an installed model, or set this one up first without --calibrate")
+        if not targets:                                # #2036: --model not installed, or only non-Flash-Next/custom installed
+            fail(*calibration_failure(have, a.model, a.family))
         have = targets
         engine_update_note()
         pick_cfg = have[0]
