@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 #include "../image/vae/safetensors_lite.hpp"
 
@@ -300,8 +301,37 @@ __global__ void k_df2_swiglu(const __nv_bfloat16* __restrict__ g,
     out[i] = __float2bfloat16_rn(s * uv);
 }
 
+// Optional Q8_0-style drafter weights (group 64, fp32 scale): halves drafter VRAM. Only the drafter's
+// acceptance can change; target verification stays exact.
+__global__ void k_df2_quant_q8_g64(const __nv_bfloat16* __restrict__ w, int8_t* __restrict__ q,
+                                   float* __restrict__ s, size_t n_groups) {
+    size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= n_groups) return;
+    const __nv_bfloat16* src = w + g * 64;
+    float amax = 0.0f;
+    for (int i = 0; i < 64; ++i) amax = fmaxf(amax, fabsf(__bfloat162float(src[i])));
+    const float sc = amax / 127.0f;
+    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    s[g] = sc;
+    for (int i = 0; i < 64; ++i) {
+        int v = __float2int_rn(__bfloat162float(src[i]) * inv);
+        q[g * 64 + i] = (int8_t)max(-127, min(127, v));
+    }
+}
+
+__global__ void k_df2_dequant_q8_g64(const int8_t* __restrict__ q, const float* __restrict__ s,
+                                     __nv_bfloat16* __restrict__ out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = __float2bfloat16_rn((float)q[i] * s[i >> 6]);
+}
+
 struct NcDFlash2 {
     bool loaded = false;
+    bool q8 = false;
+    struct QInfo { float* scale; size_t n; };
+    std::unordered_map<const void*, QInfo> qmap; // key: int8 weight pointer stored in the bf16* weight fields
+    __nv_bfloat16* d_wscratch = nullptr;
     int dev_id = 0;
     cublasHandle_t cublas = nullptr;
 
@@ -369,6 +399,7 @@ struct NcDFlash2 {
     __nv_bfloat16* d_mu = nullptr;         // [16, I]
     __nv_bfloat16* d_h_out = nullptr;      // [16, H]
 
+    size_t wscratch_elems = 0;
     int kv_len = 0; // number of valid context positions ingested [0..kv_len-1]
 
     std::vector<void*> allocs;
@@ -388,6 +419,8 @@ struct NcDFlash2 {
         d_x = d_xn = d_dyn = d_c = d_q = d_k = d_v = d_attn = d_proj = d_mg = d_mu = d_h_out = nullptr;
         kv_len = 0;
         vram_bytes = 0;
+        qmap.clear();
+        d_wscratch = nullptr;
         loaded = false;
     }
 
@@ -421,11 +454,27 @@ struct NcDFlash2 {
             err = std::string("NcDFlash2: shape mismatch for ") + name;
             return false;
         }
-        dst = dev_alloc<__nv_bfloat16>(n, err);
-        if (!dst) return false;
         std::vector<unsigned char> host_buf;
         std::string rerr = strata::image::st_read_tensor(path, st, info, host_buf);
         if (!rerr.empty()) { err = rerr; return false; }
+        if (q8 && n >= (size_t)1 << 20 && (n % 64) == 0) {
+            __nv_bfloat16* tmp = nullptr;
+            if (cudaMalloc(&tmp, n * 2) != cudaSuccess) { err = "NcDFlash2: q8 temp alloc failed"; return false; }
+            cudaMemcpy(tmp, host_buf.data(), n * 2, cudaMemcpyHostToDevice);
+            int8_t* qp = dev_alloc<int8_t>(n, err);
+            float* sp = qp ? dev_alloc<float>(n / 64, err) : nullptr;
+            if (!qp || !sp) { cudaFree(tmp); return false; }
+            const size_t ng = n / 64;
+            k_df2_quant_q8_g64<<<(unsigned)((ng + 255) / 256), 256>>>(tmp, qp, sp, ng);
+            cudaDeviceSynchronize();
+            cudaFree(tmp);
+            qmap[qp] = {sp, n};
+            dst = reinterpret_cast<__nv_bfloat16*>(qp);
+            if (n > wscratch_elems) wscratch_elems = n;
+            return true;
+        }
+        dst = dev_alloc<__nv_bfloat16>(n, err);
+        if (!dst) return false;
         cudaError_t ce = cudaMemcpy(dst, host_buf.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice);
         if (ce != cudaSuccess) {
             err = std::string("NcDFlash2 cudaMemcpy failed: ") + cudaGetErrorString(ce);
@@ -439,6 +488,12 @@ struct NcDFlash2 {
         dev_id = gpu_dev_id;
         cudaSetDevice(dev_id);
         cublasCreate(&cublas);
+        {
+            const char* e = std::getenv("STRATA_NC_DF2_Q8");
+            q8 = e && std::atoi(e) != 0;
+        }
+        qmap.clear();
+        wscratch_elems = 0;
 
         const std::string st_path = dir + "/model.safetensors";
         strata::image::StFile st;
@@ -476,6 +531,10 @@ struct NcDFlash2 {
             if (!(L.v_ring = dev_alloc<__nv_bfloat16>((size_t)sliding_window * kv_dim, err))) return false;
         }
 
+        if (q8 && wscratch_elems > 0) {
+            d_wscratch = dev_alloc<__nv_bfloat16>(wscratch_elems, err);
+            if (!d_wscratch) return false;
+        }
         d_taps_chunk = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * 5 * H, err);
         d_ctx_tmp    = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * H, err);
         d_ctx        = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * H, err);
@@ -505,6 +564,15 @@ struct NcDFlash2 {
     void gemm_bf16(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* Y,
                    int M_out, int N_tok, int K_in, cudaStream_t stream) {
         cublasSetStream(cublas, stream);
+        if (q8) {
+            auto it = qmap.find((const void*)W);
+            if (it != qmap.end()) {
+                const size_t n = it->second.n;
+                k_df2_dequant_q8_g64<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
+                    reinterpret_cast<const int8_t*>(W), it->second.scale, d_wscratch, n);
+                W = d_wscratch;
+            }
+        }
         float alpha = 1.0f, beta = 0.0f;
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      M_out, N_tok, K_in,
