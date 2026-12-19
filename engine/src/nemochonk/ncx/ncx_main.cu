@@ -64,6 +64,12 @@ static double now_s() {
 // available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
 // (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX  // std::min / std::max are used all over this file
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 static double ncx_host_avail_bytes() {
     MEMORYSTATUSEX ms;
