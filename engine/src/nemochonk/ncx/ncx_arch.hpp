@@ -65,6 +65,11 @@ struct ArchConfig {
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
     // --- drafting policy ---
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
+    // sp-draft: lossless speculative decode of `ncx serve` (verify windows, greedy output identical to plain). Lookup / predicted-output drafts are
+    // on wherever the pool covers enough experts; the DMTP-5 chain (spec_mtp) only where its measured window cost pays.
+    bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
+    int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
+    double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
     float dcut = 0.22f;
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
@@ -205,6 +210,11 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
+    if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;
+    k.spec_max_t = env_int("NCX_SPEC_MAXT", k.spec_max_t);
+    if (k.spec_max_t < 1) k.spec_max_t = 1;
+    if (k.spec_max_t > 8) k.spec_max_t = 8;
+    if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
