@@ -8,6 +8,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:net';
 import {createModelProviders} from '../server/model-providers.mjs';
+import { connectionReasoningEfforts } from '../server/agent/profile.mjs';
 import {createMockModelApi} from './mock-model-api.mjs';
 import {createVisionProbe} from '../server/vision-probe.mjs';
 import {ROOMY_HOST} from './helpers/hardware.mjs';
@@ -67,6 +68,32 @@ test('the explicit connection format selects Strata or DeepSeek fields without g
   assert.equal(payload.chat_template_kwargs, undefined);
  }
 });
+test('the explicit Strata connection keeps all Qwen4 efforts on the wire and in the agent profile', async t => {
+  const model = { id: 'Qwen4-35B-A3B-UD-Q4_K_XL' };
+  const f = await fixture(t, { models: [model], reasoningFormat: 'strata' });
+  for (const [thinking, effort] of [['Off', null], ['Low', 'low'], ['High', 'high'], ['Max', 'xhigh'], ['X-High', 'xhigh']]) {
+    const frames = [];
+    await f.service.stream({ selection: f.selection, message: 'Test', thinking, onFrame: frame => frames.push(frame) });
+    const { path, body } = f.mock.requests.at(-1);
+    assert.equal(path, '/v1/chat/completions');
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: effort !== null, ...(effort && { reasoning_effort: effort }) });
+    assert.equal(Object.hasOwn(body, 'reasoning_effort'), false);
+    assert.equal(frames.at(-1).type, 'done');
+  }
+  assert.equal(connectionReasoningEfforts(f.connection, model).max, 'xhigh');
+  const opts = { models: [{ ...model, reasoning: true }] };
+  const automatic = await fixture(t, opts);
+  await automatic.service.stream({ selection: automatic.selection, message: 'Test', thinking: 'Max', onFrame: () => {} });
+  assert.equal(automatic.mock.requests.at(-1).body.reasoning_effort, 'high');
+  assert.equal(Object.hasOwn(automatic.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+  const responses = await fixture(t, { ...opts, protocol: 'openai-responses' });
+  await responses.service.stream({ selection: responses.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
+  assert.equal(Object.hasOwn(responses.mock.requests.at(-1).body, 'reasoning'), false);
+  const disabled = await fixture(t, { models: [{ ...model, reasoning: false }], reasoningFormat: 'strata' });
+  await disabled.service.stream({ selection: disabled.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
+  assert.equal(Object.hasOwn(disabled.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+});
+
 test('host-owned probe support is used only when the saved answer is unknown',async t=>{
  for(const reasoning of [null,false]){
   const f=await fixture(t,{models:[{id:'mock-reasoning',reasoning}]});
