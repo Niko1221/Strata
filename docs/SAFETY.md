@@ -83,6 +83,10 @@ That is the full list found in the code. Some details:
 
 - **Chats, prompts, attached files and pictures** are handled by the engine on your PC. The app keeps chats in its own
   storage on your disk. Models are in the folder you chose.
+- **Deleting a chat does not erase every copy of its history.** When Delete succeeds, the app removes the chat file
+  and its list entry. The coding agent keeps separate session history on your disk. The app forgets an idle chat's
+  link to that session, but does not delete the session files. Do not rely on Delete to erase all local history.
+  (`app/host/server/chat-store.mjs`, `app/host/server/index.mjs`, `app/host/server/agent/agent-bridge.mjs`)
 - **API keys** you save for outside services are kept in a file that only your user account can open. They are not
   encrypted. (`app/host/server/model-providers.mjs`)
 - **The server listens on `127.0.0.1`**, this PC only. The app fixes that address (`STRATA_BIND=127.0.0.1`), and the engine
