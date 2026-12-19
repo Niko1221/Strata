@@ -14,7 +14,7 @@ import { ChatSearch } from './ChatSearch';
 import { allCodePreviews } from '../lib/code-preview';
 import { previewVersion } from '../lib/preview-merge';
 import { agentCounts } from '../lib/agents';
-import { dismissAgent, newSession, pushToast, setChatReplyWidth, useStore } from '../lib/store';
+import { dismissAgent, exportConversation, newSession, pushToast, setChatReplyWidth, useStore } from '../lib/store';
 import { chooseChatFolder, setChatFolder, useChatFolder } from '../lib/chat-folder';
 import { recordOf, updateHelperRecords, useHelperRecords } from '../lib/helper-records';
 import { plainFailureText } from '../lib/plain-errors';
@@ -148,6 +148,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
       <button role="menuitem" className="menu__item" disabled={!!remote} title={tr(remote ? "API models use their provider’s response settings." : undefined)} onClick={() => { setMenu(false); setSettings(true); }}><Icon name="sliders"/>{tr("Response settings")}</button>
       {tr(chatMode !== 'chat' && !session?.showcase ? <button role="menuitem" className="menu__item" disabled={streaming} title={activeFolder ? activeFolder.path : tr("Choose the folder this chat works in")} onClick={() => { setMenu(false); void chooseChatFolder(sessionId ?? (() => newSession().id)).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="folder"/><span>{activeFolder ? tr("Project folder: {0}. Change it.", [activeFolder.name]) : tr("Select a folder")}</span></button> : null)}
       {tr(chatMode !== 'chat' && sessionId && activeFolder ? <button role="menuitem" className="menu__item" disabled={streaming} onClick={() => { setMenu(false); void setChatFolder(sessionId, null).catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message)); }}><Icon name="x"/><span>{tr("Use the default folder")}</span></button> : null)}
+      <button role="menuitem" className="menu__item" disabled={!session || !session.messages.length} title={tr("Download the active conversation as Markdown")} onClick={() => { exportConversation(); setMenu(false); }}><Icon name="download"/>{tr("Export conversation")}</button>
       <button role="menuitem" className="menu__item" disabled={!session} onClick={() => { if (session)
         downloadSessionLog(session); setMenu(false); }}><Icon name="download"/>{tr("Download session log")}</button>
     </FloatingMenu> : null)}
