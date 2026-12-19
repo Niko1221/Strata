@@ -1,13 +1,21 @@
-// aux_cpus_test: the CPU-set derivation of --aux-cpus (pure functions, no GPU) and, on Linux, the placement of live
-// threads (a thread of the process moved to the aux set by the sweep, one that pins itself at creation, the owned ones
-// left alone, and the original placement put back).
+// aux_cpus_test: the CPU-set derivation of --aux-cpus (pure functions, no GPU) and, on Linux and Windows, the placement
+// of live threads (a thread of the process moved to the aux set, one created later, the owned ones left alone, and the
+// original placement put back).
 #include "strata/platform/aux_cpus.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace strata::aux_cpus;
 
@@ -198,8 +206,179 @@ void test_live() {
     late.join();
     pinned.join();
 }
+#elif defined(_WIN32)
+int here() {
+    PROCESSOR_NUMBER n{};
+    GetCurrentProcessorNumberEx(&n);
+    return n.Group * 64 + n.Number;
+}
+
+// A thread that notes every CPU it finds itself on; it sleeps between looks, so each look is a new placement.
+struct Walker {
+    std::array<std::atomic<bool>, 1024> seen{};
+    std::atomic<int> looks{0};
+    std::atomic<bool> stop{false};
+    std::thread t;
+    explicit Walker(int hard_pin = -1, ULONG selection = 0) : t([this, hard_pin, selection] {
+        if (selection != 0) SetThreadSelectedCpuSets(GetCurrentThread(), &selection, 1);   // as the host thread places itself
+        if (hard_pin >= 0) {   // as the pool pins its workers
+            GROUP_AFFINITY g{};
+            g.Group = (WORD) (hard_pin / 64);
+            g.Mask = KAFFINITY(1) << (hard_pin % 64);
+            SetThreadGroupAffinity(GetCurrentThread(), &g, nullptr);
+        }
+        while (!stop.load()) {
+            Sleep(1);
+            if (const int c = here(); c < 1024) seen[(size_t) c] = true;
+            ++looks;
+        }
+    }) {}
+    ~Walker() { stop = true; t.join(); }
+    // the CPUs of the next `n` looks
+    V on(int n = 300) {
+        const int settle = looks + 3;
+        while (looks < settle) Sleep(1);
+        for (auto& s : seen) s = false;
+        const int until = looks + n;
+        while (looks < until) Sleep(1);
+        V out;
+        for (int c = 0; c < 1024; ++c)
+            if (seen[(size_t) c]) out.push_back(c);
+        return out;
+    }
+};
+
+bool inside(const V& some, const V& set) {
+    return !some.empty() && std::all_of(some.begin(), some.end(), [&](int c) { return std::find(set.begin(), set.end(), c) != set.end(); });
+}
+
+// The process default is empty unless somebody set one: then every CPU is open to a thread without a place of its own.
+std::vector<ULONG> default_ids() {
+    ULONG n = 0;
+    GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &n);
+    std::vector<ULONG> ids(n);
+    if (n != 0) CHECK(GetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), n, &n));
+    return ids;
+}
+size_t default_cpu_sets() { return default_ids().size(); }
+
+// The CPU Set id of a CPU: the one a thread selected for it runs on.
+ULONG id_of(int cpu) {
+    ULONG bytes = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+    std::vector<unsigned char> buf(bytes);
+    if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), bytes, &bytes, GetCurrentProcess(), 0)) return 0;
+    for (size_t at = 0; at < bytes;) {
+        const auto* i = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + at);
+        if (i->CpuSet.Group * 64 + i->CpuSet.LogicalProcessorIndex == cpu) return i->CpuSet.Id;
+        at += i->Size;
+    }
+    return 0;
+}
+
+void test_live() {
+    std::string err;
+    CHECK(configure("auto", err));
+    const std::vector<LogicalCpu> all = read_topology({});
+    if (all.size() < 4) {
+        std::printf("aux_cpus_test: live placement skipped (needs 4 CPUs, have %zu)\n", all.size());
+        return;
+    }
+    CHECK(default_cpu_sets() == 0);
+    Walker floater;                                       // created before the plan (a CUDA driver thread's case)
+
+    // a list: exactly its CPUs, without the host's and the workers'
+    const int host = all[0].cpu, worker = all[1].cpu, a = all[2].cpu, b = all[3].cpu;
+    const V list{a, b};
+    CHECK(configure(std::to_string(host) + "," + std::to_string(worker) + "," + std::to_string(a) + "," + std::to_string(b), err));
+    CHECK(!enabled());
+    std::printf("%s\n", set_topology(host, V{worker}).c_str());
+    CHECK(plan() == list);
+    CHECK(enabled());
+    Walker pool_worker(worker), host_thread(-1, id_of(host));
+    CHECK(inside(floater.on(), list));
+    {
+        Walker late;                                      // created while the placement is on
+        CHECK(inside(late.on(), list));
+    }
+    CHECK(pool_worker.on() == V{worker});                 // a hard-pinned worker stays
+    CHECK(host_thread.on() == V{host});                   // and so does the host, which selects its CPU
+    set_enabled(true);                                    // every request asks again: the way back is still the start's
+    set_enabled(false);
+    CHECK(!enabled());
+    CHECK(default_cpu_sets() == 0);
+    set_enabled(false);
+    CHECK(default_cpu_sets() == 0);
+    set_enabled(true);
+    CHECK(inside(floater.on(), list));
+    set_enabled(false);
+
+    // a default the process already had comes back
+    {
+        const std::vector<ULONG> before{id_of(worker), id_of(b)};
+        CHECK(SetProcessDefaultCpuSets(GetCurrentProcess(), before.data(), (ULONG) before.size()));
+        set_enabled(true);
+        CHECK(inside(floater.on(), list));
+        set_enabled(false);
+        CHECK(default_ids() == before);
+        CHECK(SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0));
+    }
+
+    // a pool with workers that have no CPU of their own: the default would move them too, so nothing is placed
+    {
+        const std::string line = set_topology(host, V{worker}, 1);
+        std::printf("%s\n", line.c_str());
+        CHECK(line.find("1 pool worker") != std::string::npos);
+        CHECK(plan().empty());
+        set_enabled(true);
+        CHECK(!enabled());
+        CHECK(default_cpu_sets() == 0);
+    }
+
+    // a list with no usable CPU says so, not that every CPU is taken
+    CHECK(configure("99999", err));
+    CHECK(set_topology(host, V{worker}).find("none of the listed CPUs") != std::string::npos);
+    CHECK(!enabled());
+
+    // auto: the plan is the spare CPUs, and the threads may also use the host's own
+    V siblings, workers;
+    for (const LogicalCpu& c : all) {
+        if (c.cpu == host) continue;
+        if (c.pkg == all[0].pkg && c.core == all[0].core) siblings.push_back(c.cpu);
+        else workers.push_back(c.cpu);
+    }
+    CHECK(configure("auto", err));
+    if (!siblings.empty() && !workers.empty()) {
+        std::printf("%s\n", set_topology(host, workers).c_str());
+        CHECK(plan() == siblings);
+        CHECK(enabled());
+        V core = siblings;
+        core.push_back(host);
+        CHECK(inside(floater.on(), core));
+        set_enabled(false);
+        CHECK(default_cpu_sets() == 0);
+        workers.insert(workers.end(), siblings.begin(), siblings.end());
+    }
+    // nothing spare: nothing is placed, and asking for it changes nothing
+    std::printf("%s\n", set_topology(host, workers).c_str());
+    CHECK(plan().empty());
+    set_enabled(true);
+    CHECK(!enabled());
+    CHECK(default_cpu_sets() == 0);
+
+    // off at the start, on by a request
+    CHECK(configure("off", err));
+    set_topology(host, V{worker});
+    CHECK(!enabled());
+    CHECK(default_cpu_sets() == 0);
+    CHECK(!plan().empty());
+    set_enabled(true);
+    CHECK(enabled());
+    set_enabled(false);
+    CHECK(!configure("fast", err));
+}
 #else
-void test_live() { std::printf("aux_cpus_test: live placement is Linux only\n"); }
+void test_live() { std::printf("aux_cpus_test: live placement is Linux and Windows only\n"); }
 #endif
 
 }  // namespace
