@@ -84,6 +84,7 @@ struct ArchConfig {
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
+    int grouped_i8 = 0;            // sp-pp: INT8 mma.sync m16n8k32 grouped prefill experts (ncx_expert_grouped_i8.inc): 0 = TF32 grouped, 1 = int8 activation plane, 2 = two planes; sm_80+ only
     bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     double cpu_on_pool_frac = 0;  // > 0: CPU experts for the misses even below 16 host threads while the pool holds less than this share of the experts (sp-fleet: 2080 Ti +47% decode)
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
@@ -289,6 +290,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
+    k.grouped_i8 = env_int("NCX_GROUPED_I8", k.grouped_i8);
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
 }

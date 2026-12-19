@@ -57,7 +57,8 @@ __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[
     }
 }
 
-__global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
+template <int GPCV>
+__global__ void k_group_pairs_t(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
                               int* __restrict__ wl_c, int* __restrict__ ng_out) {
     __shared__ int cnt[512], start[512], fill[512], gstart[512];
     const int tid = threadIdx.x;
@@ -71,7 +72,7 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
             start[e] = s;
             s += cnt[e];
             gstart[e] = g;
-            g += (cnt[e] + NCX_GPC - 1) / NCX_GPC;
+            g += (cnt[e] + GPCV - 1) / GPCV;
         }
         *ng_out = g;
     }
@@ -83,11 +84,11 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
     }
     for (int e = tid; e < 512; e += blockDim.x) {
         const int c = cnt[e];
-        for (int k = 0; k * NCX_GPC < c; ++k) {
+        for (int k = 0; k * GPCV < c; ++k) {
             const int g = gstart[e] + k;
             wl_e[g] = e;
-            wl_s[g] = start[e] + k * NCX_GPC;
-            wl_c[g] = min(NCX_GPC, c - k * NCX_GPC);
+            wl_s[g] = start[e] + k * GPCV;
+            wl_c[g] = min(GPCV, c - k * GPCV);
         }
     }
 }
@@ -212,6 +213,8 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     }
 }
 
+#include "ncx_expert_grouped_i8.inc"
+
 struct GroupedScratch {
     int* order = nullptr;
     int* wl = nullptr;  // wl_e | wl_s | wl_c, each cap2 ints
@@ -250,7 +253,22 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
-    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    if (g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
+        static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
+        int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : (g_cur_T < 3000 ? 4 : 8));
+        if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
+#define NCX_I8_GO(NTV)                                                                                                                                       \
+    k_group_pairs_t<8 * NTV><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);                \
+    if (g_grouped_i8 >= 2) launch_i8_chain<true, NTV>(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, st);  \
+    else launch_i8_chain<false, NTV>(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, st);
+        if (nt >= 8) { NCX_I8_GO(8) }
+        else if (nt >= 4) { NCX_I8_GO(4) }
+        else if (nt >= 2) { NCX_I8_GO(2) }
+        else { NCX_I8_GO(1) }
+#undef NCX_I8_GO
+        return true;
+    }
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);

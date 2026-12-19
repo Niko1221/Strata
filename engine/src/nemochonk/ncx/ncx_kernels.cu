@@ -405,6 +405,11 @@ int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
 
 void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
+#if !defined(STRATA_USE_HIP)
+void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
+#else
+void set_grouped_i8(int) {}
+#endif
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {

@@ -828,7 +828,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
@@ -2496,6 +2496,50 @@ int main(int argc, char** argv) {
                     mean += r / (double)ids.size();
                 }
                 std::printf("      int8 path vs float path: per-pair relL2 mean %.4f worst %.4f\n", mean, worst);
+            }
+            if (Tk >= 32) {   // sp-pp: grouped prefill experts: TF32 mma (ncx_expert_grouped.inc) and INT8 mma (ncx_expert_grouped_i8.inc) vs the per-pair float kernels, plus timing
+                const size_t ny = ids.size() * 768;
+                std::vector<float> yref(ny), yv(ny);
+                const int saved_i8 = ncx::g_expert_i8;
+                ncx::set_expert_rows(Tk);
+                ncx::launch_expert_prep(e.d_latent, Tk, e.xs, e.st);
+                auto run_mode = [&](int tf32_on, int i8mode, std::vector<float>& out, double* us) {
+                    ncx::set_grouped_prefill(tf32_on != 0);
+                    ncx::set_grouped_i8(i8mode);
+                    ncx::g_expert_i8 = tf32_on ? saved_i8 : 0;
+                    ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                    CK(cudaStreamSynchronize(e.st));
+                    CK(cudaMemcpy(out.data(), e.xs.y, ny * 4, cudaMemcpyDeviceToHost));
+                    cudaEvent_t g0, g1;
+                    CK(cudaEventCreate(&g0)); CK(cudaEventCreate(&g1));
+                    CK(cudaEventRecord(g0, e.st));
+                    for (int w = 0; w < 20; ++w) ncx::launch_expert_pairs(e.d_exp + 3 * NEXP, e.d_topk_ids, nullptr, (int)ids.size(), TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                    CK(cudaEventRecord(g1, e.st));
+                    CK(cudaEventSynchronize(g1));
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, g0, g1));
+                    *us = 1000.0 * ms / 20;
+                    CK(cudaEventDestroy(g0)); CK(cudaEventDestroy(g1));
+                };
+                double us_ref = 0;
+                run_mode(0, 0, yref, &us_ref);
+                std::printf("      grouped prefill T=%d per-pair float kernels: %.1f us/layer-call\n", Tk, us_ref);
+                const char* nm[3] = {"TF32 grouped   ", "INT8 grouped x1 ", "INT8 grouped x16"};
+                for (int m = 0; m < 3; ++m) {
+                    double us = 0;
+                    run_mode(1, m, yv, &us);
+                    double nd = 0, nr = 0, worst = 0;
+                    for (size_t pi = 0; pi < ids.size(); ++pi) {
+                        double d1 = 0, r1 = 0;
+                        for (int j = 0; j < 768; ++j) { const double a1 = yref[pi * 768 + j], b1 = yv[pi * 768 + j]; d1 += (a1 - b1) * (a1 - b1); r1 += a1 * a1; }
+                        nd += d1; nr += r1;
+                        worst = std::max(worst, std::sqrt(d1 / std::max(1e-30, r1)));
+                    }
+                    std::printf("      %s vs float: relL2 %.5f worst-pair %.5f, %.1f us/layer-call (%.2fx vs per-pair float)\n", nm[m], std::sqrt(nd / std::max(1e-30, nr)), worst, us, us_ref / us);
+                }
+                ncx::set_grouped_i8(0);
+                ncx::set_grouped_prefill(true);
+                ncx::g_expert_i8 = saved_i8;
             }
             uint64_t bytes = 0;
             for (int v : ids) bytes += e.pack.expert(3, v).bytes;
