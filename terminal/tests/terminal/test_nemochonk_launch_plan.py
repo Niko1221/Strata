@@ -362,5 +362,84 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
             self.assertEqual(value(ok["args"], "--dmtp5"), str(Path(td) / F.DMTP5_FILE))
 
 
+class MtpOnAnInstalledModel(unittest.TestCase):
+    """Live 0.2.35 (live-qa-lin B1): `strata launch --mtp on` on an installed NemoChonk said "already installed with these choices": describe_config names no "mtp", so desc_matches
+    never saw the difference.  with_installed_mtp reads it from the run config's DMTP5 key."""
+
+    DESC = {"model": "nemochonk-compact", "context": 131072, "kv": None, "images": "on"}
+
+    def test_the_installed_drafter_is_read_from_the_key(self):
+        plain = {"args": ["--model", PACK], "arch": "nemochonk"}
+        drafted = {**plain, F.DMTP5_CONFIG_KEY: DM}
+        self.assertEqual(R.with_installed_mtp(self.DESC, plain, "nemochonk")["mtp"], "off")
+        self.assertEqual(R.with_installed_mtp(self.DESC, drafted, "nemochonk")["mtp"], "on")
+        self.assertNotIn("mtp", self.DESC)                                         # the input is not touched
+        self.assertIs(R.with_installed_mtp(self.DESC, plain, "qwen"), self.DESC)     # other families: as they were
+        self.assertIsNone(R.with_installed_mtp(None, plain, "nemochonk"))
+        self.assertEqual(R.with_installed_mtp({**self.DESC, "mtp": "on"}, plain, "nemochonk")["mtp"], "on")
+
+    def test_mtp_on_or_off_runs_setup_again_and_a_plain_launch_does_not(self):
+        plain = {"args": ["--model", PACK], "arch": "nemochonk"}
+        drafted = {**plain, F.DMTP5_CONFIG_KEY: DM}
+
+        def matches(installed, **kw):
+            s = S.LaunchSettings(family="nemochonk", model="Compact", context=131072, vision="on", **kw)
+            return R.desc_matches(R.with_installed_mtp(self.DESC, installed, "nemochonk"), s, arch="nemochonk")
+        self.assertFalse(matches(plain, mtp="on"))                                 # installed without the shard: `--mtp on` runs setup (which fetches it and writes the key)
+        self.assertTrue(matches(drafted, mtp="on"))                                # once installed with it: no setup run on the next `--mtp on`
+        self.assertFalse(matches(drafted, mtp="off"))                              # `--mtp off` takes it out through setup
+        self.assertTrue(matches(plain, mtp="off"))
+        self.assertTrue(matches(plain))                                            # nothing said: never runs setup again
+        self.assertTrue(matches(drafted))
+
+
+class OwnFolderTokenizer(unittest.TestCase):
+    """Live 0.2.35 (live-qa-lin B3): a pack in the person's folder had no tokenizer and the plan never said so; the plan now lists it (setup fetches it into Strata's folder)."""
+
+    def test_the_plan_lists_the_tokenizer_when_it_is_nowhere(self):
+        from strata_cli.launch import modelstate
+        with tempfile.TemporaryDirectory() as td:
+            own, data = Path(td) / "predl", Path(td) / "data"
+            own.mkdir()
+            part = modelstate.nemochonk_tokenizer_part(own, [data])
+            self.assertIsNotNone(part)
+            self.assertEqual(part.kind, "tokenizer")
+            self.assertAlmostEqual(part.gb, 0.06, places=2)
+            (own / F.TOKENIZER_DIR).mkdir()
+            for n in F.TOKENIZER_NEEDED:
+                (own / F.TOKENIZER_DIR / n).write_text("{}", encoding="utf-8")
+            self.assertIsNone(modelstate.nemochonk_tokenizer_part(own, [data]))         # beside the pack
+            for n in F.TOKENIZER_NEEDED:
+                (own / F.TOKENIZER_DIR / n).unlink()
+            kept = data / "models" / F.FAMILY / F.TOKENIZER_DIR
+            kept.mkdir(parents=True)
+            for n in F.TOKENIZER_NEEDED:
+                (kept / n).write_text("{}", encoding="utf-8")
+            self.assertIsNone(modelstate.nemochonk_tokenizer_part(own, [data]))         # Strata's own copy (setup fetched it there before)
+
+    def test_adopt_finds_stratas_own_tokenizer(self):
+        with tempfile.TemporaryDirectory() as td:
+            own, data = Path(td) / "predl", Path(td) / "data"
+            own.mkdir()
+            with open(own / F.MODEL_FILES["Compact"], "wb") as f:
+                sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
+            kept = data / "models" / F.FAMILY / F.TOKENIZER_DIR
+            kept.mkdir(parents=True)
+            for n in F.TOKENIZER_NEEDED:
+                (kept / n).write_text("{}", encoding="utf-8")
+            cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=own, data_dir=data, src=Path(td), context=65536, kv=None, model_name="nemochonk-compact",
+                                       family_def={}, log=Path(td) / "x.log", backend="cuda", vram_gb=8.0, ram_gb=64.0)
+            self.assertEqual(problems, [])
+            self.assertEqual(Path(cfg["tokenizer"]), kept.parent / F.SERVE_TOKENIZER_DIR)
+
+    def test_the_scan_lists_the_tokenizer_as_prepared(self):
+        from strata_control import model_scan
+        sets = [s for s in model_scan.build_sets() if s["family"] == F.FAMILY]
+        self.assertTrue(sets)
+        for s in sets:
+            self.assertEqual([p["name"] for p in s["prepared"]], [F.TOKENIZER_DIR + "/"])
+            self.assertGreater(s["prepared"][0]["bytes"], 50_000_000)
+
+
 if __name__ == "__main__":
     unittest.main()

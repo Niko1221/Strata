@@ -306,7 +306,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
         native = shards[0]
         tag = (pack_name or (nemochonk_family.TAG + model)).lower()
-        tokenizer = nemochonk_family.tokenizer_dir_of(native) or (Path(data_dir) / "packs" / tag / "tokenizer")
+        tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
+                     or (Path(data_dir) / "packs" / tag / "tokenizer"))
         if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:

@@ -260,6 +260,17 @@ def read_config(path: Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def with_installed_mtp(desc: dict | None, installed: dict | None, family: str | None) -> dict | None:
+    """The installed model's description with the drafter it was installed with, for desc_matches.  describe_config (tools/strata_mcp.py) names no "mtp", so `desc.get("mtp")` was None and a
+    `strata launch --mtp on|off` on an installed NemoChonk said "already installed with these choices" and fetched nothing (live 0.2.35, live-qa-lin B1).  NemoChonk drafts when its run config
+    names the DMTP5 shard (nemochonk_family.DMTP5_CONFIG_KEY): "on" with the key, "off" without it.  A launch that names no --mtp still matches (desc_matches skips mtp when s.mtp is None), so a
+    plain launch never runs setup again.  Other families and a description that already says "mtp" are returned as they are."""
+    if family != "nemochonk" or not isinstance(desc, dict) or not isinstance(installed, dict) or "mtp" in desc:
+        return desc
+    from strata_control import nemochonk_family
+    return {**desc, "mtp": "on" if installed.get(nemochonk_family.DMTP5_CONFIG_KEY) else "off"}
+
+
 def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) -> bool:
     """Does the installed model's config already carry the context, memory format and picture choice of these settings?
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
@@ -2334,6 +2345,7 @@ class Runner:
             installed = read_config(path) if path is not None and desc is not None else None
         except (OSError, ValueError):
             installed = None                                    # setup can recreate an unreadable saved config
+        desc = with_installed_mtp(desc, installed, s.family)
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)

@@ -15785,6 +15785,11 @@ def nemochonk_folder(a) -> Path:
     return Path(getattr(a, "models_dir", None) or (home() / "models")) / nemochonk_family.FAMILY
 
 
+def nemochonk_store(a) -> Path:
+    """Strata's own NemoChonk folder (<models>/nemochonk), also when the person named their own files (--gguf-dir): where the files their folder lacks are downloaded (the tokenizer, Vision, DMTP5)."""
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / nemochonk_family.FAMILY
+
+
 def nemochonk_offered(a=None, hip=None, gpu=None) -> bool:
     """Is NemoChonk in the menu: released (data/nemochonk-sources.json), a download source by hand, STRATA_NEMOCHONK_SHOW=1, or its files are already in the model folder.  (`hip` and `gpu` are
     PR #10138's arguments of the same name: NVIDIA, AMD, Intel and Apple get their own engine package, so they do not change the answer.)"""
@@ -16051,16 +16056,21 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(f"{plan['words']}: the engine will not start on this PC as it is")
     if int(getattr(a, "parallel", None) or 1) > 1:
         warn(f"{fam['title']} answers one request at a time with this engine: --parallel {a.parallel} is not used")
+    own_pack = bool(own and pack and local is not None and local.suffix.lower() == ".strata")
+    store = nemochonk_store(a) if own_pack else folder         # one of our packs from the person's folder (--gguf-dir / --model-path): what is not beside it (tokenizer, Vision, DMTP5) goes to Strata's own folder
+    side = lambda n: folder if (own_pack and (folder / n).is_file()) else store     # where a shard is (or goes): beside the person's pack, else Strata's folder
+
     def _left(names) -> float:
         total = 0.0
         for n in names:
-            p = folder / n
+            p = side(n) / n
             if not nemochonk_have(a, p):
                 part = p.with_name(p.name + ".part")
                 total += (nemochonk_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
         return total
     needed = [model_name] if (pack and local is None) else []
-    extras = ([nemochonk_family.VISION_FILE] if vision and not own else []) + ([nemochonk_family.DMTP5_FILE] if plan["dmtp5_planned"] and not own else [])
+    fetch_extras = own_pack or not own
+    extras = ([nemochonk_family.VISION_FILE] if vision and fetch_extras else []) + ([nemochonk_family.DMTP5_FILE] if plan["dmtp5_planned"] and fetch_extras else [])
     left, left_extra = _left(needed), _left(extras)
     free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
     if left and free is not None and free < left:
@@ -16099,7 +16109,10 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
-    tokdir = nemochonk_tokenizer_files(a, folder, own) if (pack and local is None) or (local is not None and local.suffix.lower() == ".strata") else None
+    if own_pack:                                       # the person's own pack: its tokenizer/ beside it, else fetched (pinned size and SHA-256) into Strata's own folder (live 0.2.35: the engine stopped, tokenizer missing)
+        tokdir = nemochonk_family.tokenizer_dir_of(local) or nemochonk_tokenizer_files(a, store, False)
+    else:
+        tokdir = nemochonk_tokenizer_files(a, folder, own) if (pack and local is None) or (local is not None and local.suffix.lower() == ".strata") else None
     pack_tok = data / "packs" / tag.lower() / "tokenizer"
     if tokdir is not None:
         ok(f"tokenizer: {tokdir}")
@@ -16110,10 +16123,11 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         ok("tokenizer: read from the model files by the engine and by serve")
 
     step(7, "writing the start script")
-    may_fetch = lambda n: not skip_extras or (folder / n).is_file()                    # a full disk: only a shard that is already there (no download)
-    vis_path = nemochonk_fetch_optional(a, nemochonk_family.VISION_FILE, folder, own, "pictures") if (vision and pack and may_fetch(nemochonk_family.VISION_FILE)) else None
+    may_fetch = lambda n: not skip_extras or (side(n) / n).is_file()                   # a full disk: only a shard that is already there (no download)
+    shard_own = lambda n: own and not own_pack or (own_pack and side(n) == folder)     # the person's file beside their pack is used as it is; Strata's own copy is checked and fetched
+    vis_path = nemochonk_fetch_optional(a, nemochonk_family.VISION_FILE, side(nemochonk_family.VISION_FILE), shard_own(nemochonk_family.VISION_FILE), "pictures") if (vision and pack and may_fetch(nemochonk_family.VISION_FILE)) else None
     ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
-    dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, folder, own, "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
+    dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
         plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu)

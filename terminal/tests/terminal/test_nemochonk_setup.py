@@ -227,5 +227,73 @@ class Install(unittest.TestCase):
             self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
 
 
+class OwnPackFolder(unittest.TestCase):
+    """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").
+    Setup now fetches what the folder lacks into Strata's own folder (<models>/nemochonk), pinned; the person's files are used where they are and never downloaded again."""
+
+    def run_own(self, beside=(), vram=8.0):
+        nv = {"index": 0, "name": f"{vram:g} GB card", "vram_gb": vram, "arch": "86"}
+        td = tempfile.TemporaryDirectory(prefix="strata-nemo-own-")
+        self.addCleanup(td.cleanup)
+        home_dir = Path(td.name)
+        own = home_dir / "predl"
+        own.mkdir()
+        with open(own / F.MODEL_FILES["Compact"], "wb") as f:
+            sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
+        for n in beside:
+            if n == F.TOKENIZER_DIR:
+                (own / F.TOKENIZER_DIR).mkdir()
+                for t in F.TOKENIZER_NEEDED:
+                    (own / F.TOKENIZER_DIR / t).write_text("{}", encoding="utf-8")
+            else:
+                with open(own / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+        store = home_dir / "models" / F.FAMILY
+        fetched = []
+
+        def fetch(a, name, folder, own_flag):
+            fetched.append((name, Path(folder), own_flag))
+            dst = Path(folder) / (f"{F.TOKENIZER_DIR}/{name}" if name in F.TOKENIZER_FILES else name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if name in F.TOKENIZER_FILES:
+                dst.write_text("{}", encoding="utf-8")
+            else:
+                with open(dst, "wb") as f:
+                    sparse_sized(f, F.FILES[name][0])
+            return dst
+        a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(own), model="Compact", context=65536)
+        with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                mock.patch.object(strata_setup, "nemochonk_fetch", side_effect=fetch), mock.patch.object(strata_setup, "own_strata_check"):
+            self.assertEqual(Install.run_install(self, a, nv, 64.0, home_dir), 0)
+        cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+        return cfg, own, store, fetched
+
+    def test_the_tokenizer_and_vision_come_to_stratas_folder(self):
+        cfg, own, store, fetched = self.run_own()
+        names = [n for n, _f, _o in fetched]
+        self.assertNotIn(F.MODEL_FILES["Compact"], names)                         # the person's pack is used where it is
+        for t in F.TOKENIZER_NEEDED:
+            self.assertIn((t, store, False), fetched)                             # checked against the pin (own=False), into Strata's folder
+        self.assertIn((F.VISION_FILE, store, False), fetched)
+        self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(own / F.MODEL_FILES["Compact"]))
+        self.assertEqual(Path(cfg["tokenizer"]), store / F.SERVE_TOKENIZER_DIR)     # serve converts store/tokenizer into store/tokenizer-serve
+        self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(store / F.VISION_FILE))
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision") + 1], str(store / F.VISION_FILE))
+
+    def test_files_beside_the_pack_are_used_and_nothing_is_fetched(self):
+        cfg, own, store, fetched = self.run_own(beside=(F.TOKENIZER_DIR, F.VISION_FILE))
+        self.assertEqual(fetched, [])
+        self.assertEqual(Path(cfg["tokenizer"]), own / F.SERVE_TOKENIZER_DIR)
+        self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(own / F.VISION_FILE))
+
+    def test_a_planned_drafter_is_fetched_too_and_one_beside_is_used(self):
+        cfg, own, store, fetched = self.run_own(vram=23.6, beside=(F.TOKENIZER_DIR,))
+        self.assertIn((F.DMTP5_FILE, store, False), fetched)                      # drafting on by default on a 24 GB card (bea64f5f01): planned, so fetched
+        self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(store / F.DMTP5_FILE))
+        cfg2, own2, _s2, fetched2 = self.run_own(vram=23.6, beside=(F.TOKENIZER_DIR, F.VISION_FILE, F.DMTP5_FILE))
+        self.assertEqual(fetched2, [])
+        self.assertEqual(cfg2[F.DMTP5_CONFIG_KEY], str(own2 / F.DMTP5_FILE))
+
+
 if __name__ == "__main__":
     unittest.main()
