@@ -835,6 +835,69 @@ class TestNemochonkTui(unittest.TestCase):
             "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
         )
 
+    def test_catalog_resolve_nemochonk_variants(self):
+        from strata_cli.launch.catalog import Catalog
+
+        cat = Catalog(TERMINAL_DIR)
+        self.assertEqual(cat.resolve("q4_k_m", "nemochonk"), ("nemochonk", "Q4_K_M"))
+        self.assertEqual(cat.resolve("bf16-mxfp4", "nemochonk"), ("nemochonk", "BF16-MXFP4"))
+        self.assertEqual(cat.resolve("BF16-MXFP4"), ("nemochonk", "BF16-MXFP4"))
+
+    def test_install_nemochonk_honors_gpu_ctx_mtp_and_preserves_sampling(self):
+        gpu0 = {"index": 0, "name": "RTX 5080", "vram_gb": 16.0, "arch": "120"}
+        gpu1 = {"index": 1, "name": "RTX 4060 Ti", "vram_gb": 16.0, "arch": "89"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-opts-") as td:
+            home_dir = Path(td)
+            exe_dir = home_dir / f"engine-{shape_engine.NEMOCHONK_SHAPE}"
+            exe_dir.mkdir()
+            exe_file = exe_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
+            exe_file.write_bytes(b"stub")
+
+            model_dir = home_dir / "NemoChonk-Nano-95B"
+            model_dir.mkdir()
+            (model_dir / "params.json").write_text("{}", encoding="utf-8")
+            (model_dir / "tekken.json").write_text("{}", encoding="utf-8")
+
+            out_cfg = home_dir / "strata-nemochonk-bf16-mxfp4.json"
+            out_cfg.write_text(json.dumps({"sampling": {"temperature": 0.65, "top_p": 0.9}}), encoding="utf-8")
+
+            args = argparse.Namespace(
+                yes=True, build=False, model=None, gguf_dir=str(model_dir),
+                models_dir=str(home_dir / "models"), backend=None,
+                context=65536, mtp="off",
+            )
+            with mock.patch.object(strata_setup.sys, "platform", "linux"), \
+                    mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "gpus", return_value=[gpu0, gpu1]):
+                rc = strata_setup.install_nemochonk(args, "nemochonk", gpu1, False, [], 13, [], 8080, 64.0, None)
+            self.assertEqual(rc, 0)
+            written = json.loads(out_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(written["ctx"], 65536)
+            self.assertFalse(written["mtp"])
+            self.assertIn("--ctx", written["args"])
+            self.assertEqual(written["args"][written["args"].index("--ctx") + 1], "65536")
+            self.assertIn("--gpu-ids", written["args"])
+            self.assertEqual(written["args"][written["args"].index("--gpu-ids") + 1], "1")
+            self.assertNotIn("--peer-device", written["args"])
+            self.assertEqual(written["sampling"], {"temperature": 0.65, "top_p": 0.9})
+
+            # Explicit multi-GPU list uses the requested cards
+            args_multi = argparse.Namespace(
+                yes=True, build=False, model=None, gguf_dir=str(model_dir),
+                models_dir=str(home_dir / "models"), backend=None,
+                context=131072, mtp="on",
+            )
+            with mock.patch.object(strata_setup.sys, "platform", "linux"), \
+                    mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "gpus", return_value=[gpu0, gpu1]):
+                rc2 = strata_setup.install_nemochonk(args_multi, "nemochonk", gpu0, False, [], 13, [0, 1], 8080, 64.0, None)
+            self.assertEqual(rc2, 0)
+            written2 = json.loads(out_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(written2["ctx"], 131072)
+            self.assertTrue(written2["mtp"])
+            self.assertIn("--peer-device", written2["args"])
+            self.assertEqual(written2["sampling"], {"temperature": 0.65, "top_p": 0.9})
+
 
 if __name__ == "__main__":
     unittest.main()
