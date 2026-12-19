@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -5471,6 +5472,12 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
+    if (!d.reference_hits.empty()) {
+        d.failed = true;
+        d.fail = "reference placement requires the window expert plan";
+        d.fail_layer = d.layers;
+        return;
+    }
 
     using namespace strata::kernels::cpu;
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
@@ -5668,6 +5675,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    const bool reference = !d.reference_hits.empty();
+    if (reference && (!d.plan || n > d.plan->cap || d.plan->device_hits_only || d.plan->host_zeroes_hits ||
+                      d.plan->staging_cap <= 0 || d.plan->staging_cap > 64 || !d.host_res ||
+                      d.n_expert <= 0 || d.layers < 0 || size_t(d.layers) >= d.reference_hits.size() / size_t(d.n_expert))) {
+        d.failed = true;
+        d.fail = "reference placement requires the host window plan";
+        d.fail_layer = d.layers;
+        return;
+    }
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
@@ -5747,6 +5763,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
+        // Reject incompatible dispatch before publishing any groups to the GPU.
+        if (reference && (tail_rank || !pcie_ok || d.pcie_num != 256 || d.pcie_model.on || m != nmiss ||
+                          d.peer || d.remote_count || d.fs || d.fetch_admit || fetch_on)) {
+            d.failed = true;
+            d.fail = "reference placement requires a static full PCIe share";
+            d.fail_layer = d.layers;
+            return;
+        }
+        ReferenceWindow window{P.staging_cap};
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
@@ -5776,8 +5801,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
-                const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
-                if (slot >= 0) {
+                const size_t index = size_t(d.layers) * size_t(d.n_expert) + size_t(e);
+                const int32_t slot = d.host_res[index];
+                if (reference && window.cpu(d.reference_hits[index])) {
+                    kd = -1;
+                } else if (slot >= 0) {
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
@@ -5931,7 +5959,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !d.plan->host_zeroes_hits);
     bool any_cpu = false;
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {

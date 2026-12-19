@@ -111,6 +111,12 @@ public:
     bool sam_mode() const { return sam_mode_; }
     size_t sam_state_count() const;
     size_t sam_memory_bytes() const;
+    /// Opt-in causal JSON-schema & source-offset copy proposer (STRATA_DRAFT_COPY=1; unset/0 = off).
+    /// Pure host C++20 (0 B VRAM), lazily armed on JSON structural cues with zero decode/encode calls on prose.
+    static void set_draft_copy_default(bool on);
+    static bool draft_copy_default();
+    void set_draft_copy(bool on) { draft_copy_ = on; }
+    bool draft_copy_enabled() const { return draft_copy_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -155,7 +161,8 @@ public:
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
-    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow
+    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow,
+    /// 6 = draft_copy_schema, 7 = draft_copy_source
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
@@ -182,6 +189,7 @@ private:
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
     bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
     bool sam_mode_ = false;           // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1)
+    bool draft_copy_ = false;         // opt-in STRATA_DRAFT_COPY=1 causal schema + source-offset proposer
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;

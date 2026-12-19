@@ -341,3 +341,15 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
   endif()
 endif()
 endmacro()
+
+option(STRATA_ENABLE_MOE_PROVIDER "Compile CUDA MoE/dense provider dispatch (runtime opt-in)" ON)
+
+function(strata_configure_moe_provider)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906
+     AND STRATA_ENABLE_MOE_PROVIDER)
+    # Verifier has a provider member. PUBLIC on strata_kernels keeps all targets
+    # including verify.hpp (strata_kernels, strata_engine, strata_prefill, strata)
+    # in agreement on layout while keeping every runtime switch off by default.
+    target_compile_definitions(strata_kernels PUBLIC STRATA_MOE_PROVIDER=1)
+  endif()
+endfunction()

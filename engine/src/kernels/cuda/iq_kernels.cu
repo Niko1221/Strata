@@ -25,6 +25,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
@@ -10459,4 +10460,9 @@ bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, c
     return false;
 }
 }  // namespace strata::kernels
+#endif
+
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+#include "../../backends/cuda/prepared_moe.hpp"
+#include "../../backends/cuda/routed_launch.cuh"
 #endif

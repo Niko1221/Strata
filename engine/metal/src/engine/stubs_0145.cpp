@@ -172,3 +172,21 @@ auto strata::prefill::Gemm::set_dequant_side(uint16_t* p0, std::string& p1) -> b
 namespace strata::kernels { void argmax_rows_val_idx(const float* p0, int p1, int p2, int p3, void* p4, float* p5, int32_t* p6, void* p7) { strata::metal_engine::missing("strata::kernels::argmax_rows_val_idx"); } }
 namespace strata::kernels { void argmax_merge_halves(const float* p0, const int32_t* p1, const float* p2, const int32_t* p3, int p4, int32_t* p5, void* p6) { strata::metal_engine::missing("strata::kernels::argmax_merge_halves"); } }
 namespace strata::kernels { void or_u32_rows(uint32_t* p0, const uint32_t* p1, int p2, void* p3) { strata::metal_engine::missing("strata::kernels::or_u32_rows"); } }
+// STRATA_E12_DECODE (opt-in, CUDA only): off on Metal; no-op stubs keep Metal links clean if referenced directly.
+namespace strata::kernels { void e12_decode_register_pooled(const float*, int8_t*, uint32_t*, int64_t, bool) { } }
+namespace strata::kernels { void e12_decode_unregister_pooled(const float*) { } }
+namespace strata::kernels { bool e12_decode_lookup_pooled(const float*, strata::kernels::E12PooledShadow&) { return false; } }
+namespace strata::kernels { void e12_decode_quantize_pooled_rows(const float*, int8_t*, uint32_t*, int64_t, int64_t, void*) { } }
+namespace strata::kernels { void e12_decode_zero_pooled(float*, int8_t*, uint32_t*, int64_t, void*) { } }
+namespace strata::kernels { bool qsa_e12_decode_prepare_scratch(int, void*, int64_t, int64_t) { return true; } }
+namespace strata::kernels { void qsa_e12_decode_release_scratch(int, void*) { } }
+namespace strata::kernels { void* qsa_e12_decode_set_capture_key(void*) { return nullptr; } }
+namespace strata::kernels { bool qsa_decode_attn_slots_cascade(const float*, const strata::kernels::QsaAttnSlotPools&, const int32_t*, const int32_t*, int64_t, const strata::kernels::QsaShapes&, float*, int, float*, int64_t, const strata::kernels::QsaCascadeDesc*, void*) { return false; } }
+// STRATA_SHARED_IDX_POOL (B2, CUDA-only opt-in): off on Metal.
+namespace strata::kernels { void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*) { strata::metal_engine::missing("strata::kernels::qsa_idx_gather_paged"); } }
+namespace strata::kernels { void qsa_block_scores_paged(const float*, const float*, const int32_t*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*, int64_t) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_paged"); } }
+namespace strata::kernels { void qsa_block_scores_paged(const operations::SelectorOp&, const float*, const float*, const int32_t*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*, int64_t) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_paged"); } }
+namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&, const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { bool qsa_block_scores_slots_paged(const float* const*, const float* const*, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { return false; } }
+namespace strata::kernels { void qsa_block_scores_rows_paged(const QsaScoreRows&, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_rows_paged"); } }

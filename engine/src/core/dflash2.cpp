@@ -185,14 +185,16 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (!blob_shared_) fr(blob_);
 #ifdef STRATA_RTX30_CUDA
     fr(landing_);
-    if (dpend_) {
-        if (dpend_pinned_) cudaFreeHost(dpend_);
-        else std::free(dpend_);
-        dpend_ = nullptr;
-    }
+    dpend_.clear([this](float* p) {
+        if (dpend_pinned_) cudaFreeHost(p);
+        else std::free(p);
+    });
+    dpend_bytes_ = 0;
+    dpend_pinned_ = true;
+    dpend_pooled_ = false;
     fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #else  // not STRATA_RTX30_CUDA: the base text
-    fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #endif  // STRATA_RTX30_CUDA
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -1257,54 +1259,56 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
 #ifdef STRATA_RTX30_CUDA
 void Dflash2Drafter::clear_deferred() {
     dpend_lo_ = dpend_hi_ = 0;
-    if (dpend_ != nullptr && device_ >= 0 &&
+    if (dpend_pooled_ && device_ >= 0 &&
         rtx30_q4_active(device_) && rtx30_q4_feature_exact("STRATA_RTX30_Q4_BOUNDED_DPEND", true)) {
-        rtx30_dpend_pool().release(dpend_, dpend_bytes_, dpend_pinned_);
-        dpend_ = nullptr;
+        dpend_.clear([this](float* p) {
+            rtx30_dpend_pool().release(p, dpend_bytes_, dpend_pinned_);
+        });
         dpend_bytes_ = 0;
         dpend_pinned_ = true;
+        dpend_pooled_ = false;
     }
 }
 
 #endif  // STRATA_RTX30_CUDA
-float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err, bool batch) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
 #endif
-    if (dpend_ == nullptr) {
+    const size_t width = taps_.size() * (size_t) N_;
+#ifdef STRATA_RTX30_CUDA
+    const size_t whole_bytes = (size_t) kRing2048 * width * sizeof(float);
+#endif  // STRATA_RTX30_CUDA
+    float* dst = dpend_.reserve(pos0, n, width, batch, [&](size_t bytes) -> float* {
         const OnDevice on_device(device_);
 #ifdef STRATA_RTX30_CUDA
-        const size_t bytes = (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4;
-        if (rtx30_q4_active(device_) && rtx30_q4_feature_exact("STRATA_RTX30_Q4_BOUNDED_DPEND", true)) {
-            dpend_ = rtx30_dpend_pool().acquire(bytes, dpend_pinned_);
-            if (dpend_ == nullptr) {
-                err = "dflash2: the deferred-rows buffer allocation failed";
-                return nullptr;
+        if (!batch && bytes == whole_bytes &&
+            rtx30_q4_active(device_) && rtx30_q4_feature_exact("STRATA_RTX30_Q4_BOUNDED_DPEND", true)) {
+            float* p = rtx30_dpend_pool().acquire(bytes, dpend_pinned_);
+            if (p != nullptr) {
+                dpend_bytes_ = bytes;
+                dpend_pooled_ = true;
             }
-            dpend_bytes_ = bytes;
-        } else {
-            dpend_pinned_ = true;
-            if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dpend_ = nullptr;
-                err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
-                return nullptr;
-            }
-            dpend_bytes_ = bytes;
-#else  // not STRATA_RTX30_CUDA: the base text
-        if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            dpend_ = nullptr;
-            err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
-            return nullptr;
-#endif  // STRATA_RTX30_CUDA
+            return p;
         }
+        dpend_pinned_ = true;
+        dpend_pooled_ = false;
+        dpend_bytes_ = bytes;
+#endif  // STRATA_RTX30_CUDA
+        float* p = nullptr;
+        if (cudaHostAlloc((void**) &p, bytes, cudaHostAllocPortable) == cudaSuccess) return p;
+        (void) cudaGetLastError();
+        return nullptr;
+    });
+    if (!dst) {
+        err = "dflash2: invalid deferred span or insufficient pinned memory";
+        return nullptr;
     }
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }
     dpend_hi_ = pos0 + n;
     if (dpend_hi_ - dpend_lo_ > kRing2048) dpend_lo_ = dpend_hi_ - kRing2048;
     n_deferred_rows += n;
-    return dpend_ + (size_t) (pos0 % kRing2048) * (size_t) (taps_.size() * (size_t) N_);
+    return dst;
 }
 
 bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
@@ -1322,16 +1326,16 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     while (from < upto) {
         const int m = (int) std::min<int64_t>(chunk_cap, upto - from);
         if (!context_wait(err)) return false;
-        const int64_t off0 = from % kRing2048;
-        const int n1 = (int) std::min<int64_t>(m, kRing2048 - off0);
-        if (cudaMemcpyAsync(landing_, dpend_ + (size_t) off0 * row, (size_t) n1 * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "dflash2: the deferred rows' upload";
-            return false;
-        }
-        if (n1 < m &&
-            cudaMemcpyAsync(landing_ + (size_t) n1 * row, dpend_, (size_t) (m - n1) * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "dflash2: the deferred rows' upload";
-            return false;
+        // Split only the transport. Context receives the original m rows at once.
+        for (int done = 0; done < m;) {
+            const int part = std::min(m - done, dpend_.contiguous(from + done));
+            const float* src = deferred_row(from + done);
+            if (!src || cudaMemcpyAsync(landing_ + (size_t) done * row, src, (size_t) part * row * sizeof(float),
+                                        cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "dflash2: the deferred rows' upload";
+                return false;
+            }
+            done += part;
         }
         if (!context(landing_, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse the landing)
         from += m;

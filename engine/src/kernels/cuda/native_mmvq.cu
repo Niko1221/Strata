@@ -1,3 +1,6 @@
+#if defined(STRATA_PAIRED_Q8_BUILD) && STRATA_VERIFY_MAX_T == 32 && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "../../backends/cuda/paired_q8.hpp"
+#endif
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
 // and ggml/src/ggml-common.h. See docs/native-mmvq.md for exact scope.
@@ -27,7 +30,9 @@
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
+#include "strata/kernels/q8_tc_exact_v2_contract.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include <atomic>
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -37,6 +42,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "strata/kernels/mmvq_wide_exact.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
@@ -49,7 +55,9 @@
 #include "q8_1_il.cuh"
 #endif
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/q8_tc_exact_contract.hpp"
 
+#include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -57,13 +65,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include "strata/kernels/t32_dense_exact_contract.hpp"
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include "strata/kernels/q8_tc_exact_w32_contract.hpp"
+#include "strata/program/batch_window_planner.hpp"
 #include <string>
 #include <unordered_map>
 #include <cstdio>
 #include <vector>
+#include <atomic>
+#include "strata/kernels/q6k_tc_exact_contract.hpp"
 
 namespace strata::kernels {
 
@@ -2524,6 +2538,68 @@ void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, 
 }
 #endif
 
+#if STRATA_VERIFY_MAX_T > 8
+// Opt-in STRATA_MMVQ_WIDE_EXACT=1 (default 0 = off): single-pass 0-ULP ncols = 9..16 for Q8_0, Q4_K, Q5_K, Q6_K,
+// IQ4_XS via native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, TS, false> + launch_pdl.  Never instantiated when
+// STRATA_VERIFY_MAX_T == 8.
+template<typename F>
+struct WideExactTraits {
+    static constexpr bool ok = false;
+    static constexpr int type = 0;
+};
+template<> struct WideExactTraits<SmallTraits<Q80Block, 8>> { static constexpr bool ok = true; static constexpr int type = 8; };
+template<> struct WideExactTraits<Q4KTraits>                { static constexpr bool ok = true; static constexpr int type = 12; };
+template<> struct WideExactTraits<Q5KTraits>                { static constexpr bool ok = true; static constexpr int type = 13; };
+template<> struct WideExactTraits<Q6KTraits>                { static constexpr bool ok = true; static constexpr int type = 14; };
+template<> struct WideExactTraits<IQ4XSTraits>              { static constexpr bool ok = true; static constexpr int type = 23; };
+
+int mmvq_wide_exact_mode() {
+    static const int mode = mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT"));
+    return mode;
+}
+
+template<typename F, int NCOLS>
+void launch_wide_exact_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 threads(WARP, WARPS);
+    const typename F::Block* const no_w2 = nullptr;
+    float* const no_y2 = nullptr;
+    strata::dispatch::Stats::get().note("mmvq_wide_exact");
+    if (s26_tsum_on())
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s,
+                   w, x, y, n_in, n_out, no_w2, no_y2);
+    else
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s,
+                   w, x, y, n_in, n_out, no_w2, no_y2);
+}
+
+template<typename F>
+bool try_launch_wide_exact(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                           cudaStream_t s) {
+    if constexpr (!WideExactTraits<F>::ok) {
+        (void) weights; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) s;
+        return false;
+    } else {
+        const int mode = mmvq_wide_exact_mode();
+        if (!mmvq_wide_exact_eligible(mode, g_multi_exact, WideExactTraits<F>::type, ncols, MAX_NCOLS)) return false;
+        switch (ncols) {
+            case 9:  launch_wide_exact_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 10: launch_wide_exact_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 11: launch_wide_exact_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 12: launch_wide_exact_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); return true;
+#if STRATA_VERIFY_MAX_T > 12
+            case 13: launch_wide_exact_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 14: launch_wide_exact_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 15: launch_wide_exact_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); return true;
+            case 16: launch_wide_exact_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); return true;
+#endif
+            default: return false;
+        }
+    }
+}
+#endif
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
@@ -2566,6 +2642,9 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
             }
         }
     }
+#endif
+#if STRATA_VERIFY_MAX_T > 8
+    if (ncols > 8 && try_launch_wide_exact<F>(weights, x_q8_1, y, n_in, n_out, ncols, s)) return;
 #endif
     // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
     // Supported dense formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS) already run single-pass ncols=9..16 in dense_i8_tc_mmvq;
@@ -4789,6 +4868,8 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q4_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+#include "q6k_tc_exact.cuh"
+
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -4801,6 +4882,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+    if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q6KTraits)
     if (ncols > 1) {
@@ -4852,6 +4934,20 @@ void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+#include "q8_tc_exact_v2.cuh"
+
+bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
+                                   const void* w0, float* y0, int n0,
+                                   const void* w1, float* y1, int n1,
+                                   const void* w2, float* y2, int n2,
+                                   void* stream) {
+    if (!q8_tc_exact_v2_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream)) {
+        return false;
+    }
+    strata::dispatch::kernel(strata::dispatch::kDense, 0, 8, n_in, n0 + n1 + n2, ncols);
+    return true;
 }
 
 template<int NCOLS>
@@ -4956,6 +5052,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
+#include "q8_tc_exact.cuh"
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -4984,6 +5082,7 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         return;
     }
 #endif
+    if (q8_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_TC_EXACT=1|2 (0-ULP)
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -5003,7 +5102,8 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
         return;
     }
 #endif
-    if (!q8_packed_registry().empty() && q8_packed_registry().count(weights)) {
+    if ((!q8_packed_registry().empty() && q8_packed_registry().count(weights)) ||
+        (q8_tc_exact_mode() > 0 && ncols > 8 && ncols <= q8_tc_exact::kTileCols)) {
         validate_shape(n_in, ncols, 32);
         if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
         validate_pointer(weights);
@@ -5018,6 +5118,30 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+#if defined(STRATA_PAIRED_Q8_BUILD) && STRATA_VERIFY_MAX_T == 32 && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "paired.cuh"
+static thread_local bool paired_active=false;
+bool set_paired_capture(bool enable) {
+    const bool previous=paired_active;
+    if(enable) {
+        // Qualified for one physical device and one process-owned context.
+        static thread_local const bool ready=paired_q8::prepare<2048>() && paired_q8::prepare<4096>();
+        enable=ready;
+    }
+    paired_active=enable;
+    return previous;
+}
+#endif
+#include "q8_tc_exact_w32.cuh"
+
+bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
+                                    const void* w0, float* y0, int n0,
+                                    const void* w1, float* y1, int n1,
+                                    const void* w2, float* y2, int n2,
+                                    void* stream) {
+    return q8_tc_exact_w32_launch_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
+}
+
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -5026,6 +5150,16 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+#include "t32_dense_exact.cuh"
+
+bool native_t32_dense_exact_q8_multi(const void* x_q8_1, int n_in, int ncols,
+                                     const void* w0, float* y0, int n0,
+                                     const void* w1, float* y1, int n1,
+                                     const void* w2, float* y2, int n2,
+                                     void* stream) {
+    return t32_dense_exact_q8_multi_impl(x_q8_1, n_in, ncols, w0, y0, n0, w1, y1, n1, w2, y2, n2, stream);
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
@@ -5076,6 +5210,9 @@ static int dense_i8_tc_min_t() {
 }
 
 static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
+    if (q8_tc_exact_v2::blocks_dense_tc(q8_tc_exact_v2_mode(), g_multi_exact, ggml_type, n_out, ncols, MAX_NCOLS)) {
+        return false;
+    }
     static const bool q8_only = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_Q8_ONLY");
         return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
@@ -5086,6 +5223,22 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (ncols > 16 && ncols <= 32 && (ggml_type == 8 || ggml_type == 14) &&
+        t32_dense_exact_try_single(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 33, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
+    // Opt-in 0-ULP Q6_K INT8 Tensor Core wide path (STRATA_Q6K_TC_EXACT=1|2, ncols=9..16):
+    // tried directly before non-0-ULP dense_i8_tc so any declined shape (mode=2 n_out<1024,
+    // !g_multi_exact, sm_75, host-pinned ptrs, unaligned x) falls through cleanly without a gap.
+    if (q6k_tc_exact::blocks_dense_tc(q6k_tc_exact_mode(), g_multi_exact, ggml_type, n_out, ncols, MAX_NCOLS) &&
+        (q6_packed_registry().empty() || g_q6_bypass || q6_packed_registry().find(weights) == q6_packed_registry().end()) &&
+        q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);
+        return;
+    }
 #if !defined(__HIPCC__)
     // 0.000000-ULP exact CUDA path under STRATA_KQP_CUDA=1 / STRATA_KQP_PARALLEL=1 (EXACT):
     // handles Q8_0 (dense/trunk/HC) and Q6_K (LM head) across T=8..128 bit-identically to T=1 DP4A.
@@ -5108,7 +5261,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
-        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
+        dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols) &&
+        !q8_tc_exact::blocks_dense_tc(q8_tc_exact_mode(), ggml_type, ncols, MAX_NCOLS)) {
         // In-place Q8 replaces the GGUF blocks with separate code and scale planes.
         // Only a separate packed copy leaves the original usable by the TC reader.
         const int8_t* qs = nullptr;
@@ -5150,6 +5304,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
     // window of up to 16 rows in a wide build, nor of up to 8 in a narrow one: a guard for a caller that asks for more.)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+    if (ggml_type == 8 && ncols > 16 && ncols <= 32 &&
+        q8_tc_exact_w32_try_single(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        strata::dispatch::kernel(strata::dispatch::kDense, 32, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
     if (ncols > MAX_NCOLS) {
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {
@@ -5164,7 +5325,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 8:
+        if (q8_tc_exact_v2_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) break;
+        native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;

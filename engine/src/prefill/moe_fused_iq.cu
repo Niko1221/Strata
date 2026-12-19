@@ -20,6 +20,8 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "../backends/cuda/schedule_scope.hpp"
+#include "strata/core/dispatch_stats.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
@@ -1246,11 +1248,32 @@ template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-    [[maybe_unused]] constexpr bool DM16 = false;
+    [[maybe_unused]] constexpr bool DM16 = false, scheduled = false;
 #include "moe_fused_iq_body.inc"
 }
 
 #if !defined(__HIPCC__)
+// Keep the original grid-stride kernel and its shared-memory requirements for
+// callers outside the qualified schedule, including the other model shapes.
+template <int WT, bool GU>
+__global__ void __launch_bounds__(THREADS, 1)
+queued_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    [[maybe_unused]] constexpr int WW = 2, NT = THREADS;
+    [[maybe_unused]] constexpr bool F16 = false, DM16 = false, scheduled = true;
+#include "moe_fused_iq_body.inc"
+}
+
+template<int WT, bool GU, int Choice=2, int WW=2, int NT=Choice==4 ? 256 : 512, bool F16=false>
+__global__ void __launch_bounds__(NT, (Choice==1 || Choice==4) ? 2 : 1)
+whole_stage_kernel(const Batch b,const NativeGeom geo,const Tables tb,const uint8_t* __restrict__ act,
+         const int32_t* __restrict__ src,uint8_t* __restrict__ out,float* __restrict__ dm) {
+    constexpr bool DM16=false, direct=Choice==1 || Choice==4;
+    constexpr bool whole5=Choice==2 && WT==T_Q5_K, whole6=Choice==2 && WT==T_Q6_K;
+    constexpr bool whole=whole5||whole6;
+    constexpr int local_ld=whole6?64:WLD;
+#include "whole_stage.inc"
+}
 template <int WT, int WW>
 __global__ void __launch_bounds__(THREADS, 1)
 native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -1258,7 +1281,7 @@ native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const u
     [[maybe_unused]] constexpr bool GU = false;
     [[maybe_unused]] constexpr int NT = THREADS;
     [[maybe_unused]] constexpr bool F16 = false;
-    [[maybe_unused]] constexpr bool DM16 = true;
+    [[maybe_unused]] constexpr bool DM16 = true, scheduled = false;
 #include "moe_fused_iq_body.inc"
 }
 #endif
@@ -3713,6 +3736,58 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
             return;
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_FUSED_GEO_N_EMBD)
+    if constexpr (GU ? (T == T_Q4_K || T == T_Q5_K) : (T == T_Q5_K || T == T_Q6_K)) {
+        const auto& schedule = cuda_provider::active_schedule;
+        if (ww == 2 && schedule.routed_whole_stage) {
+            // place_kernel has finished using fill. No consumer reads it after placement.
+            if constexpr (T == T_Q5_K || (!GU && T == T_Q6_K)) {
+                if (grid == 170) {
+                    constexpr int bytes = T == T_Q6_K
+                      ? 2*128*(64+16)+128*(2*80+4)+2*128*224
+                      : 2*128*96+128*(3*80+4)+2*128*176;
+                    static_assert(bytes<=101376 && 18432<=2*128*(64+16));
+                    static thread_local const bool enabled=[] {
+                        if constexpr (T == T_Q6_K) {
+                            cudaFuncAttributes attributes{};
+                            if (cudaFuncGetAttributes(&attributes, whole_stage_kernel<T, GU>) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                return false;
+                            }
+                            if (!cuda_provider::supports_whole_q6(attributes.binaryVersion, attributes.ptxVersion))
+                                return false;
+                        }
+                        auto e=cudaFuncSetAttribute(whole_stage_kernel<T,GU>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
+                        if(e!=cudaSuccess)cudaGetLastError();
+                        return e==cudaSuccess;
+                    }();
+                    if (enabled) {
+                        ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
+                        whole_stage_kernel<T,GU><<<grid,THREADS,bytes,s>>>(b,g,tb,a,src,o,dm);
+                        strata::dispatch::Stats::get().note(GU ? "routed_whole_stage_gu" : "routed_whole_stage_down");
+                        return;
+                    }
+                }
+            }
+        }
+        if (ww == 2 && schedule.routed_queue) {
+            // A specialized kernel needs its own opt-in shared-memory limit.
+            constexpr int queued_bytes = (int) smem_bytes(T, 2, ASTAGES, THREADS, false, GU);
+            static thread_local const bool queued_ready = [] {
+                const auto status = cudaFuncSetAttribute(queued_kernel<T, GU>,
+                                                          cudaFuncAttributeMaxDynamicSharedMemorySize, queued_bytes);
+                if (status != cudaSuccess) (void) cudaGetLastError();
+                return status == cudaSuccess;
+            }();
+            if (queued_ready) {
+                ck(cudaMemsetAsync(tb.fill, 0, sizeof(int), s), "reset prompt expert queue");
+                strata::dispatch::Stats::get().note(GU ? "routed_queue_gu" : "routed_queue_down");
+                queued_kernel<T, GU><<<grid, THREADS, queued_bytes, s>>>(b, g, tb, a, src, o, dm);
+                return;
+            }
+        }
+    }
+#endif
 #endif
     if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
     else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);

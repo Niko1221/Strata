@@ -1,3 +1,6 @@
+#include "../backends/cuda/native_bf16.cuh"
+#include "../backends/cuda/schedule_scope.hpp"
+#include "strata/core/dispatch_stats.hpp"
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/qsa_query_rows.hpp"
@@ -2360,6 +2363,225 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
 // the same scan on the tensor cores (STRATA_GDN_TC=1, gdn_rec_tc below); src/prefill/gdn_rec_parity.cu includes the
 // same text
 #include "gdn_tc.cuh"
+#include "gdn_double.cuh"
+__global__ void __launch_bounds__(128) only_values(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                                         const float* __restrict__ w, float* __restrict__ h, int64_t T,
+                                                         float eps) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t by = (int64_t) (gridDim.y - 1 - blockIdx.y);
+    const int64_t tb = (by * 4 + warp) * CONVW_TOK;
+    if (tb >= T) return;
+    const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
+    const int c0 = (blockIdx.x + 2*HK) * 128 + lane * 4;
+    const bool norm = false;   // q / k heads
+    float wr[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) wr[i][k] = w[(c0 + i) * 4 + k];
+    float4 p0, p1, p2;   // inputs t - 3, t - 2, t - 1
+    auto input = [&](int64_t t) -> float4 {
+        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
+                           hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
+    };
+    p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
+#pragma unroll 4
+    for (int64_t t = tb; t < te; ++t) {
+        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        const float xv[4] = {x.x, x.y, x.z, x.w}, a0[4] = {p0.x, p0.y, p0.z, p0.w}, a1[4] = {p1.x, p1.y, p1.z, p1.w},
+                    a2[4] = {p2.x, p2.y, p2.z, p2.w};
+        float o[4];
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float s = a0[i] * wr[i][0] + a1[i] * wr[i][1] + a2[i] * wr[i][2] + xv[i] * wr[i][3];
+            o[i] = s / (1.0f + __expf(-s));
+            if (norm) sq = fmaf(o[i], o[i], sq);
+        }
+        if (norm) {
+#pragma unroll
+            for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
+            const float rn = rsqrtf(sq + eps);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] *= rn;
+        }
+        *reinterpret_cast<float4*>(h + t * C + c0) = make_float4(o[0], o[1], o[2], o[3]);
+        p0 = p1; p1 = p2; p2 = x;
+    }
+}
+// One warp owns one (time,head). The shuffle tree and four FMA terms match conv_w.
+__device__ __forceinline__ float4 read_convolution(const float* hist,const float* qkv,const float* weights,
+        int64_t t,int c0,int64_t T) {
+    if(t>=T)return make_float4(0,0,0,0);
+    float4 data[4];
+    #pragma unroll
+    for(int j=0;j<4;j++){
+        const int64_t at=t+j-3;
+        data[j]=at>=0?*reinterpret_cast<const float4*>(qkv+at*C+c0):
+            make_float4(hist[(c0+0)*3+at+3],hist[(c0+1)*3+at+3],hist[(c0+2)*3+at+3],hist[(c0+3)*3+at+3]);
+    }
+    float v[4],ss=0.f;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        const float4 w=*reinterpret_cast<const float4*>(weights+(c0+i)*4);
+        float s=reinterpret_cast<float*>(&data[0])[i]*w.x+reinterpret_cast<float*>(&data[1])[i]*w.y+
+                reinterpret_cast<float*>(&data[2])[i]*w.z+reinterpret_cast<float*>(&data[3])[i]*w.w;
+        v[i]=s/(1.f+__expf(-s));
+        ss=fmaf(v[i],v[i],ss);
+    }
+    #pragma unroll
+    for(int m=16;m;m>>=1)ss+=__shfl_xor_sync(0xffffffffu,ss,m);
+    float rn=rsqrtf(ss+1e-6f);
+    return make_float4(v[0]*rn,v[1]*rn,v[2]*rn,v[3]*rn);
+}
+
+template <int NP_PREP = 3>
+__global__ void __launch_bounds__(256) conv_prep(const float* __restrict__ hist,const float* __restrict__ qkv,const float* __restrict__ w, const float* __restrict__ gate,
+                                                          const float* __restrict__ beta, uint16_t* __restrict__ ti,
+                                                          float* __restrict__ te, float4* __restrict__ sc,
+                                                          uint16_t* __restrict__ kq, uint16_t* __restrict__ pi, int64_t t0,
+                                                          int64_t T) {
+    extern __shared__ __align__(16) float gsm[];
+    uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
+    float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
+    float* sqk = skk + GCH * GTP;                      // [GCH][GTP]  q_t.k_i
+    float* sa = gsm;                                   // [VPK][GCH][GTP]  A, then T below the diagonal (over the
+                                                       // images: read by then)
+    const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t tb = t0 + (int64_t) ch * GCH;
+    const int n = (int) min((int64_t) GCH, T - tb);
+    // after the Gram: warps j and VPK + j take value head j (lane i: token i), the first A, the solve and T, the
+    // second P and the token scalars; their beta and gate (past the end: gate 0, beta 0, no effect on S) are loaded
+    // now so that they are in by then
+    const int j = warp % VPK, vh = qh + j * HK, i = lane;
+    const bool pv = warp < 2 * VPK && i < n;
+    const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
+    float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
+    {   // k and q as float4, every load issued before the first store; the images to shared and to global
+        constexpr int NP = GCH * S / 4 / 256;   // float4 a thread, each of k and q
+        float4 kv[NP], qv[NP];
+#pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            kv[m]=read_convolution(hist,qkv,w,tb+t,HK*S+qh*S+r,T);
+            qv[m]=read_convolution(hist,qkv,w,tb+t,qh*S+r,T);
+        }
+        uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
+#pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int o = t * GTC_KP + r;
+            if constexpr (NP_PREP == 1) {
+                gtc_hi_store4(im + o, kv[m], 256.0f);
+                gtc_hi_store4(im + 2 * GCH * GTC_KP + o, qv[m], 256.0f);
+                gtc_hi_store4(img + t * S + r, kv[m], 256.0f);
+                gtc_hi_store4(img + 2 * GCH * S + t * S + r, qv[m], 256.0f);
+            } else {
+                gtc_split_store4(im + o, im + GCH * GTC_KP + o, kv[m], 256.0f);
+                gtc_split_store4(im + 2 * GCH * GTC_KP + o, im + 3 * GCH * GTC_KP + o, qv[m], 256.0f);
+                gtc_split_store4(img + t * S + r, img + GCH * S + t * S + r, kv[m], 256.0f);
+                if constexpr (NP_PREP == 3)
+                    gtc_split_store4(img + 2 * GCH * S + t * S + r, img + 3 * GCH * S + t * S + r, qv[m], 256.0f);
+                else
+                    gtc_hi_store4(img + 2 * GCH * S + t * S + r, qv[m], 256.0f);
+            }
+        }
+    }
+    __syncthreads();
+    {   // the Gram products: warp w takes product w >> 2 (k_t.k_i, q_t.k_i), rows 16 ((w >> 1) & 1).. (the A
+        // tile, by ldmatrix as a row-major [t][r] 16 x 16), columns 16 (w & 1).. (two n-tiles: B = k^T, stored
+        // [n][k] = the k rows, by ldmatrix as the scan's gtc_prod_state); the accumulators come out x 2^16
+        const int pr = warp >> 2, mt = (warp >> 1) & 1, np = warp & 1;
+        const uint16_t* ah_ = im + 2 * pr * GCH * GTC_KP + (16 * mt + (lane & 7) + 8 * ((lane >> 3) & 1)) * GTC_KP + 8 * (lane >> 4);
+        const uint16_t* bh_ = im + (16 * np + 8 * (lane >> 4) + (lane & 7)) * GTC_KP + 8 * ((lane >> 3) & 1);
+        float c[2][4] = {};
+#pragma unroll
+        for (int kk = 0; kk < S / 16; ++kk) {
+            uint32_t ah[4], bh[4];
+            gtc_ldsm_x4(ah, ah_ + 16 * kk);
+            gtc_ldsm_x4(bh, bh_ + 16 * kk);
+            if constexpr (NP_PREP == 1) {
+                gtc_mma_f16(c[0], ah, bh[0], bh[1]);
+                gtc_mma_f16(c[1], ah, bh[2], bh[3]);
+            } else {
+                uint32_t al[4], bl[4];
+                gtc_ldsm_x4(al, ah_ + GCH * GTC_KP + 16 * kk);
+                gtc_ldsm_x4(bl, bh_ + GCH * GTC_KP + 16 * kk);
+                gtc_mma3_f16(c[0], ah, al, bh[0], bh[1], bl[0], bl[1]);
+                gtc_mma3_f16(c[1], ah, al, bh[2], bh[3], bl[2], bl[3]);
+            }
+        }
+        float* g = pr ? sqk : skk;
+        const int gid = lane >> 2, tig = lane & 3;
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int t = 16 * mt + gid + 8 * (q >> 1), i = 16 * np + 8 * j + 2 * tig + (q & 1);
+                g[t * GTP + i] = i <= t ? c[j][q] * gtc_pow2(-16) : 0.0f;
+            }
+    }
+    __syncthreads();
+    if (warp >= 2 * VPK) return;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float u = __shfl_up_sync(0xffffffffu, gam, o);
+        if (lane >= o) gam += u;
+    }
+    if (warp >= VPK) {   // P = exp(gamma_t - gamma_i) q_t.k_i (i <= t) x 2^8 as f16 hi / lo; the scalars
+        uint16_t* Ph = pi + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+        uint16_t* Pl = Ph + GCH * GCH;
+#pragma unroll
+        for (int t = 0; t < GCH; ++t) {
+            const float gt = __shfl_sync(0xffffffffu, gam, t);
+            const float p = (i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f) * 256.0f;
+            const __half hi = __float2half_rn(p);
+            Ph[t * GCH + i] = __half_as_ushort(hi);
+            if constexpr (NP_PREP == 3) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
+        }
+        const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
+        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        return;
+    }
+    float* a = sa + j * GCH * GTP;
+#pragma unroll
+    for (int t = 0; t < GCH; ++t) {
+        const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
+        a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+    }
+    __syncwarp();
+    // T = (I + A)^-1 by forward substitution, row by row: T[t][i] = -sum_{k < t} A[t][k] T[k][i] over the finished
+    // rows (diagonal 1, zeros above it: the terms k < i add an exact 0, so the same bits as summing from k = i).
+    // Lane i keeps its column T[.][i] in registers, so a row needs only A's row t (a broadcast load a term) and A
+    // is never written: no store and no __syncwarp a row
+    float tv[GCH];
+    tv[0] = i == 0 ? 1.0f : 0.0f;
+#pragma unroll
+    for (int t = 1; t < GCH; ++t) {
+        float v = 0.0f;
+#pragma unroll
+        for (int k = 0; k < t; ++k) v = fmaf(-a[t * GTP + k], tv[k], v);
+        tv[t] = i < t ? v : (i == t ? 1.0f : 0.0f);
+    }
+    // T's images x 2^et (its largest entry in [2^14, 2^15), as the scan scales its own operands)
+    float mt4[4] = {};
+#pragma unroll
+    for (int t = 0; t < GCH; ++t) mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
+    const int et = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3]))));
+    const float sT = gtc_pow2(et);
+    uint16_t* Th = ti + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+    uint16_t* Tl = Th + GCH * GCH;
+#pragma unroll
+    for (int t = 0; t < GCH; ++t) {
+        const float x = tv[t] * sT;
+        const __half hi = __float2half_rn(x);
+        Th[t * GCH + i] = __half_as_ushort(hi);
+        if constexpr (NP_PREP >= 2) Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
+    }
+    if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
+}
+
 
 // The scratch, one a device: allocated on first use at its largest (GSB / GCH chunks of T, P and gamma: 25.6 MB) and
 // kept (a device runs its prompt on one stream).  A stream-ordered allocation and free per call, even from a pool that
@@ -2486,7 +2708,8 @@ struct GdnTcNorm {
     int64_t ld16;
 };
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
+                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
+                       float* hist=nullptr, const float* qkv=nullptr, const float* weights=nullptr, float* values=nullptr) {
     if (T <= 0) return cudaSuccess;
     // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
     // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
@@ -2565,9 +2788,17 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
+    if (hist) {
+        if (!use_8c4 || np!=3 || !qkv || !weights || h!=values || GSB<8 || C!=2*HV*S) return cudaErrorNotSupported;
+        // qkv and y may have a common base. Before each later prepare the earlier scan
+        // has overwritten at most t0/2 input rows. The next read starts at t0-3.
+        only_values<<<dim3(HV,(unsigned)((T+127)/128)),128,0,s>>>(hist,qkv,weights,values,T,1e-6f);
+    }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
+            hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
+        else if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
@@ -2594,6 +2825,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
     static std::atomic<bool> announced[64] = {};
+    if (hist) gdn_conv_hist_kernel<<<C/128,128,0,s>>>(hist,qkv,T);
     if (split && any_sms_env && sms_count < HV && any_sms_dev >= 0 && any_sms_dev < 64 &&
         !announced[any_sms_dev].exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (CUDA%d, split scan, %d SMs < %d value heads)\n",
@@ -3920,7 +4152,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                  strata::kernels::KvHostPools host, strata::kernels::KvHostPools stage,
-                                 int64_t ld_kv STRATA_KVF8_PARAM(fp8)) {
+                                 int64_t ld_kv, memory::KvFormat storage STRATA_KVF8_PARAM(fp8)) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
@@ -3931,7 +4163,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
     const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
-        const uint16_t h = hf(x);
+        const uint16_t h = storage==memory::KvFormat::Bf16 ? kv16::write_bf16(x) : hf(x);
         if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
         if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
         if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
@@ -4910,12 +5142,14 @@ __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __re
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage,
-               int64_t ld_kv) {
+               int64_t ld_kv, memory::KvFormat storage) {
     if (T <= 0) return;
+    strata::dispatch::Stats::get().note(!k_pool?"kv_prefill_int8":
+        storage==memory::KvFormat::Bf16?"kv_prefill_bf16":"kv_prefill_fp16");
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
         host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{},
-        ld_kv > 0 ? ld_kv : 512 STRATA_KVF8_ARG);
+        ld_kv > 0 ? ld_kv : 512, storage STRATA_KVF8_ARG);
     check("kv_append");
 }
 void set_act_f16(bool on) {
@@ -5956,7 +6190,66 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 #if defined(__HIPCC__)
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #else
-    (void) out_bf16; (void) qkv_ld; (void) z_ld; (void) qkv_bf16; (void) z_bf16;
+    const auto& schedule = cuda_provider::active_schedule;
+    if ((!schedule.gdn_inline && !schedule.gdn_inline_double_stage) || !y16) return false;
+    static const bool eligible=[]{
+        const auto* tc=std::getenv("STRATA_GDN_TC");
+        const auto* mode=std::getenv("STRATA_GDN_CONVL2");
+        const auto* np=std::getenv("STRATA_GDN_TC_NP");
+        return tc && std::atoi(tc)!=0 && mode && std::atoi(mode)==2 && (!np || std::atoi(np)==3)
+            && !std::getenv("STRATA_GDN_CONV_SERIAL") && !std::getenv("STRATA_GDN_REC_HEADS");
+    }();
+    if (eligible && T>=2048 && T<=32768 && !qkv_ld && !z_ld && !qkv_bf16 && !z_bf16 && eps==1e-6f &&
+        l2eps==eps && !gdn_probe_get() && gdn_tc_tiles()==4) {
+        const auto cs=(cudaStream_t)stream;
+        int dev=0, major=0, minor=0;
+        if (cudaGetDevice(&dev)!=cudaSuccess ||
+            cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)!=cudaSuccess ||
+            cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)!=cudaSuccess ||
+            major!=12 || minor!=0) return false;
+        if (schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
+            qkv!=y && ((uintptr_t)y & 7u)==0) {
+            static thread_local const bool enabled=[] {
+                cudaFuncAttributes attributes{};
+                if (cudaFuncGetAttributes(&attributes, gdn_scan_double<4,3>) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return false;
+                auto e=cudaFuncSetAttribute(gdn_scan_double<4,3>,cudaFuncAttributeMaxDynamicSharedMemorySize,100464);
+                if(e!=cudaSuccess)cudaGetLastError();
+                return e==cudaSuccess;
+            }();
+            auto sc=gdn_tc_scratch();
+            if(enabled && sc.ti){
+                const auto stride=ld16>0?ld16:HV*S;
+                for(int i=0;i<T;i+=2048){
+                    const int t=(int)std::min<int64_t>(2048,T-i), count=(t+31)/32;
+                    range_values<<<dim3(HV,(t+127)/128),128,0,cs>>>(history,qkv,conv_w,hbuf,T,eps,i);
+                    conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
+                    gdn_scan_double<4,3><<<HV*4,128,100464,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
+                    gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y+i*HV*S,y16+i*stride,stride);
+                }
+                gdn_conv_hist_kernel<<<C/128,128,0,cs>>>(history,qkv,T);
+                check("ordered double-stage GDN");
+                strata::dispatch::Stats::get().note("gdn_qk_prep");
+                strata::dispatch::Stats::get().note("gdn_double_stage");
+                if(out_bf16)*out_bf16=false;
+                return true;
+            }
+        }
+        // Inline preparation copies the values first. With aliased storage,
+        // the scan can overwrite only QKV rows consumed by earlier blocks.
+        if (!schedule.gdn_inline || C != 2 * HV * S || GSB < 8) return false;
+        if (gdn_rec_tc(state,hbuf,gate,beta,y,T,cs,true,3,nullptr,4,history,qkv,conv_w,hbuf)!=cudaSuccess) return false;
+        check("inline GDN");
+        strata::dispatch::Stats::get().note("gdn_inline");
+        strata::dispatch::Stats::get().note("gdn_qk_prep");
+        gdn_out_norm_kernel<<<dim3((unsigned)T,HV),S,0,cs>>>(z,gamma,eps,y,y16,ld16>0?ld16:HV*S);
+        check("GDN with inline QK convolution");
+        if (out_bf16) *out_bf16=false;
+        return true;
+    }
     (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
     (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
     return false;
@@ -6338,3 +6631,18 @@ void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst
 #include "qsa_attn_r9700.inc"
 
 }  // namespace strata::prefill
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+namespace strata::cuda_provider {
+__global__ void check_gr_projection(const unsigned* a,const unsigned* b,int n,unsigned* bad) {
+    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<n;i+=gridDim.x*blockDim.x)
+        if(a[i]!=b[i] || (a[i]&0x7f800000u)==0x7f800000u)atomicOr(bad,1u);
+}
+bool match_gr(const float* a,const float* b,int n,unsigned* bad,cudaStream_t s){
+    unsigned flag=1;
+    if(cudaMemsetAsync(bad,0,sizeof(flag),s))return false;
+    check_gr_projection<<<4096,256,0,s>>>((const unsigned*)a,(const unsigned*)b,n,bad);
+    return !cudaMemcpyAsync(&flag,bad,sizeof(flag),cudaMemcpyDeviceToHost,s) && !cudaStreamSynchronize(s) && !flag;
+}
+}
+#endif

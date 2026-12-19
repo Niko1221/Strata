@@ -21,6 +21,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/kqp_parallel.hpp"
+#include "strata/program/batch_window_planner.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -2596,6 +2597,8 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     sm_cnt_out = sm_cache[dev].load(std::memory_order_relaxed);
     if (sm_cnt_out <= 0) sm_cnt_out = 1;
     if (want > 0) return want;
+    if (!strata::program::batch_window_planner::allow_tier2_w64_tc(
+            want, strata::program::batch_window_planner::planner_mode())) return 0;
 #ifdef STRATA_RTX30_CUDA
     // Default mode 1 on desktop sm_120 (#8211 opt-in) or sm_86 under STRATA_RTX30_Q4=1 fast mode
     // (measured -17.1% at T=64 on RTX 3090 vs base, rel_rms <= 1e-4; never enabled in _EXACT=1):

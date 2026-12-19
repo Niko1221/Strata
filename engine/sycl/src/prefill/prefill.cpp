@@ -6845,7 +6845,10 @@ bool Prefill::run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, 
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     static strata::kernels::two_pass::RequestStatus tp_status(std::getenv("STRATA_SELECT_TWO_PASS"));
+    static strata::kernels::two_pass::RequestStatus tp_f16_status(std::getenv("STRATA_SELECT_F16_EXACT"),
+                                                                  "STRATA_SELECT_F16_EXACT", true);
     (void) tp_status.on("SYCL");   // the two-pass scorer is CUDA-only: say once that a set switch is not used
+    (void) tp_f16_status.on("SYCL");
     const bool body_ok = run_impl(tokens, n, pos0, err);
 
     std::string drain_err;
