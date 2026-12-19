@@ -27,9 +27,18 @@
     }
     // true when the store is there; false: memory only (and the page has been told)
     async function start() {
-      db = await open();
-      if (!db) problem("memory");
-      return !!db;
+      const opened = await open();
+      db = opened;
+      if (opened) {
+        opened.onclose = () => {
+          if (db !== opened) return;
+          db = null;
+          problem("memory");
+        };
+      } else {
+        problem("memory");
+      }
+      return !!opened;
     }
     function all() {
       return new Promise((resolve) => {
