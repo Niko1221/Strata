@@ -6,10 +6,10 @@
     constexpr int WT_BYTES = WR * WLDX, WS_FLOATS = F16 ? 0 : WR * 4, ACT_STAGE = TR * AB;
     constexpr bool TWO_PASS = NT != THREADS;   // the two-pass loads (load_unit_l) only in the opt-in NT = 256 kernels
     static_assert(!(TWO_PASS && WT == T_Q5_0), "the NT = 256 kernels have no Q5_0 form");
-    static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
+    static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q2_K || WT == T_Q3_K || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
     constexpr bool SWT = sw_inst(WT, GU, WW, NT, F16) && ASTAGES_DEV == ASTAGES;   // weight staging (see sw_on)
     // (A1b) the K-quant gate/up's lean loads (kq_lean_load); a staged K-quant DOWN (Q5_K / Q6_K, K = 512) gathers the same lean words from its slot's windows (sw_q5 / sw_q6)
-    constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K));
+    constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K)) || (WT == T_Q2_K || WT == T_Q3_K);
     constexpr int RAW = KLEAN ? kq_lean_words<WT>() : raw_words(WT) > 5 ? raw_words(WT) : 5;   // the raw words of a sub-block: 5, Q5_0's 6
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
@@ -81,7 +81,7 @@
 #endif
         // gate/up in Q2_0 (64-value blocks): a block per stage, as the down rows read theirs; in Q8_0 (32-value blocks, CUDA
         // STRATA_PF_FUSED_Q8GU=1): two blocks a stage, as the Q8_0 down rows read theirs
-        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
+        constexpr bool GU256 = (GU || ((WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
         constexpr bool B128 = is_tq(WT);   // (CUDA, STRATA_PF_FUSED_TQ=1) 128-value blocks, gate/up and down: a block per two stages, sub-blocks 0-3
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (B128) return wrow + (s >> 1) * BS;
@@ -218,7 +218,9 @@
             if constexpr (SWT) {
                 if constexpr (WT == T_Q5_K) sw_q5(s, w);
                 else if constexpr (WT == T_Q6_K) sw_q6(s, w);
-                else if constexpr (WT == T_Q4_K && GU) {
+                else if constexpr (WT == T_Q2_K || WT == T_Q3_K) {
+                    kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);
+                } else if constexpr (WT == T_Q4_K && GU) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                     if (wrow_al16) {   // BS=144 is a multiple of 16 -> 2x LDS.128
                         const int j = s / SW_SPB;
@@ -420,6 +422,22 @@
                         }
                     uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq, sa + b_off + 32 * h);
+                    int q2_u0[2][2], q2_u1[2][2];
+                    if constexpr (WT == T_Q2_K) {
+#pragma unroll
+                        for (int nn = 0; nn < 2; ++nn) {
+                            int t0 = __dp4a((int) bq[2 * nn], 0x01010101, 0);
+                            int t1 = __dp4a((int) bq[2 * nn + 1], 0x01010101, 0);
+                            t0 += __shfl_xor_sync(0xffffffffu, t0, 1);
+                            t0 += __shfl_xor_sync(0xffffffffu, t0, 2);
+                            t1 += __shfl_xor_sync(0xffffffffu, t1, 1);
+                            t1 += __shfl_xor_sync(0xffffffffu, t1, 2);
+                            q2_u0[nn][0] = __shfl_sync(0xffffffffu, t0, 8 * tig);
+                            q2_u0[nn][1] = __shfl_sync(0xffffffffu, t0, 8 * tig + 4);
+                            q2_u1[nn][0] = __shfl_sync(0xffffffffu, t1, 8 * tig);
+                            q2_u1[nn][1] = __shfl_sync(0xffffffffu, t1, 8 * tig + 4);
+                        }
+                    }
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
@@ -427,6 +445,14 @@
                         const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
                         const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
                         const float wa0 = swa.x, wa1 = swa.y, wb0 = swb.x, wb1 = swb.y;
+                        float da_min = 0.0f, db_min = 0.0f;
+                        int ma0 = 0, ma1 = 0, mb0 = 0, mb1 = 0;
+                        if constexpr (WT == T_Q2_K) {
+                            const uint32_t pa = __float_as_uint(wa1), pb = __float_as_uint(wb1);
+                            da_min = half_at(pa); db_min = half_at(pb);
+                            ma0 = (int) ((pa >> 16) & 15u); ma1 = (int) ((pa >> 20) & 15u);
+                            mb0 = (int) ((pb >> 16) & 15u); mb1 = (int) ((pb >> 20) & 15u);
+                        }
 #pragma unroll
                         for (int n = 0; n < 2; ++n) {
                             if constexpr (K16) {
@@ -438,6 +464,17 @@
                                 for (int q = 0; q < 4; ++q) {
                                     const float v = fmaf(q < 2 ? wa1 : wb1, dotf(d1[q]), (q < 2 ? wa0 : wb0) * dotf(d0[q]));
                                     acc[i][n][q] = fmaf(dxh[n][q & 1], v, acc[i][n][q]);
+                                }
+                            } else if constexpr (WT == T_Q2_K) {
+                                int d[4];
+                                mma32(d, a, bq[2 * n], bq[2 * n + 1]);
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const int cc = q & 1;
+                                    const int b_min = (q < 2) ? (ma0 * q2_u0[n][cc] + ma1 * q2_u1[n][cc])
+                                                              : (mb0 * q2_u0[n][cc] + mb1 * q2_u1[n][cc]);
+                                    const float v = (q < 2 ? wa0 : wb0) * dotf(d[q]) - (q < 2 ? da_min : db_min) * (float) b_min;
+                                    acc[i][n][q] = fmaf(dxh[n][cc], v, acc[i][n][q]);
                                 }
                             } else {
                                 int d[4];
@@ -554,6 +591,22 @@
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
                     uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq, sa + b_off + 32 * h);
+                    int q2_u0[2][2], q2_u1[2][2];
+                    if constexpr (WT == T_Q2_K) {
+#pragma unroll
+                        for (int nn = 0; nn < 2; ++nn) {
+                            int t0 = __dp4a((int) bq[2 * nn], 0x01010101, 0);
+                            int t1 = __dp4a((int) bq[2 * nn + 1], 0x01010101, 0);
+                            t0 += __shfl_xor_sync(0xffffffffu, t0, 1);
+                            t0 += __shfl_xor_sync(0xffffffffu, t0, 2);
+                            t1 += __shfl_xor_sync(0xffffffffu, t1, 1);
+                            t1 += __shfl_xor_sync(0xffffffffu, t1, 2);
+                            q2_u0[nn][0] = __shfl_sync(0xffffffffu, t0, 8 * tig);
+                            q2_u0[nn][1] = __shfl_sync(0xffffffffu, t0, 8 * tig + 4);
+                            q2_u1[nn][0] = __shfl_sync(0xffffffffu, t1, 8 * tig);
+                            q2_u1[nn][1] = __shfl_sync(0xffffffffu, t1, 8 * tig + 4);
+                        }
+                    }
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
@@ -561,6 +614,14 @@
                         const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
                         const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
                         const float wa0 = swa.x, wa1 = swa.y, wb0 = swb.x, wb1 = swb.y;
+                        float da_min = 0.0f, db_min = 0.0f;
+                        int ma0 = 0, ma1 = 0, mb0 = 0, mb1 = 0;
+                        if constexpr (WT == T_Q2_K) {
+                            const uint32_t pa = __float_as_uint(wa1), pb = __float_as_uint(wb1);
+                            da_min = half_at(pa); db_min = half_at(pb);
+                            ma0 = (int) ((pa >> 16) & 15u); ma1 = (int) ((pa >> 20) & 15u);
+                            mb0 = (int) ((pb >> 16) & 15u); mb1 = (int) ((pb >> 20) & 15u);
+                        }
 #pragma unroll
                         for (int n = 0; n < 2; ++n) {
                             if (n == 1 && !on1) break;
@@ -573,6 +634,17 @@
                                 for (int q = 0; q < 4; ++q) {
                                     const float v = fmaf(q < 2 ? wa1 : wb1, dotf(d1[q]), (q < 2 ? wa0 : wb0) * dotf(d0[q]));
                                     acc[i][n][q] = fmaf(h ? dx[n][q & 1].y : dx[n][q & 1].x, v, acc[i][n][q]);
+                                }
+                            } else if constexpr (WT == T_Q2_K) {
+                                int d[4];
+                                mma32(d, a, bq[2 * n], bq[2 * n + 1]);
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const int cc = q & 1;
+                                    const int b_min = (q < 2) ? (ma0 * q2_u0[n][cc] + ma1 * q2_u1[n][cc])
+                                                              : (mb0 * q2_u0[n][cc] + mb1 * q2_u1[n][cc]);
+                                    const float v = (q < 2 ? wa0 : wb0) * dotf(d[q]) - (q < 2 ? da_min : db_min) * (float) b_min;
+                                    acc[i][n][q] = fmaf(h ? dx[n][cc].y : dx[n][cc].x, v, acc[i][n][q]);
                                 }
                             } else {
                                 int d[4];
@@ -653,6 +725,23 @@
                         // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum
                         // per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
+                        int code[4], cs = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
+                        if (r < nrows) {
+                            uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
+                            const int hh = blk & 1;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code[i];
+                            if (g == 0) {
+                                *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                                *(float*) (o + 72 + 4 * hh) = (float) cs;
+                            }
+                        }
+                    } else if (kKqDownGeo && has_min(geo.d_type)) {
+                        // Independent stage dispatch (e.g. 42x12, 11x12): down consumer needs 32-wide activation code sums even when GU does not.
                         int code[4], cs = 0;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }

@@ -120,5 +120,6 @@
   "guic119": "保存快照",
   "guic120": "编写新技能，或添加包含 SKILL.md 的文件夹。",
   "guic121": "点击快捷键后按下您想要的按键组合。更改将保存在此设备上。按 Escape 取消录制。",
-  "guic122": "本地文件"
+  "guic122": "本地文件",
+  "guic123": "Windows 暂不支持这款内置于处理器的 Intel 显卡。Strata 的 Windows Intel 引擎可在 Arc Pro B70 / B65 上运行。"
 }
