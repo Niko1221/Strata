@@ -168,14 +168,20 @@ class StartScreenTests(Base):
 
     def test_delete_asks_then_removes_only_the_preset(self):
         store.save(S.LaunchSettings(name="Old", family="qwen", model="Q2_0", context=32768))
+        download = self.home.base / "models" / "flash-next-q2_0.gguf"
+        download.parent.mkdir()
+        download.write_bytes(b"downloaded model fixture")
 
         async def case(app, pilot, ctx):
             await press(pilot, "d")
-            t = text_of(app)
+            t = flat(app)
             self.assertIn("Delete the preset 'Old'?", t)
-            self.assertIn("Only the saved choices go", t)
-            await press(pilot, "enter")                              # first option: Delete it
+            self.assertIn("Model files and tuning results stay.", t)
+            self.assertIn("Models in the Strata desktop app", t)
+            self.assertIn("Delete preset", t)
+            await press(pilot, "enter")
             self.assertEqual(store.list_presets(), [])
+            self.assertEqual(download.read_bytes(), b"downloaded model fixture")
             self.assertIn("No saved presets yet", text_of(app))
         self.run_app(case)
 
@@ -188,7 +194,7 @@ class StartScreenTests(Base):
             self.assertIn("Delete the preset 'Old'?", text_of(app))
             await press(pilot, "escape")
             self.assertEqual([p.name for p in store.list_presets()], ["Old"])
-            await press(pilot, "delete", "enter")                    # first option: Delete it
+            await press(pilot, "delete", "enter")
             self.assertEqual(store.list_presets(), [])
         self.run_app(case)
 
