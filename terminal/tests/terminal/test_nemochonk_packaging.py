@@ -245,6 +245,100 @@ class PrEngineTree(unittest.TestCase):
         self.assertEqual(self.plan("metal", "macos-arm64")["manifest_archs"], ["apple-gpu"])
 
 
+NCSY_CMAKE = """cmake_minimum_required(VERSION 3.24)
+project(ncsy LANGUAGES C CXX)
+set(NCSY_TARGETS "intel_gpu_bmg_g31" CACHE STRING "SYCL AOT device targets")
+set(NCSY_VERSION "0.1.85" CACHE STRING "version printed by --version")
+add_executable(ncsy ncsy_main.cpp ncsy_engine.cpp)
+set_target_properties(ncsy PROPERTIES OUTPUT_NAME strata-nemochonk)
+"""
+
+
+class EngineTreePerBackend(unittest.TestCase):
+    """Which CMake tree and target each backend ships (rc0235-sw 12-19): SYCL is nc-sycl's own project engine/src/nemochonk/sycl/ncsy (target ncsy, OUTPUT_NAME strata-nemochonk),
+    never the root CMake's NEMOCHONK_SYCL build of the pack's SYCL files; CUDA / HIP stay on engine/src/nemochonk; Metal is the clang script."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="strata-ncsy-")
+        self.addCleanup(self.dir.cleanup)
+        self.repo = Path(self.dir.name)
+        self.nc = self.repo / "engine" / "src" / "nemochonk"
+        (self.nc / "sycl" / "ncsy").mkdir(parents=True)
+        (self.repo / "engine" / "CMakeLists.txt").write_text("project(strata VERSION 0.1.85 LANGUAGES CXX)\n", encoding="utf-8")
+        (self.nc / "CMakeLists.txt").write_text(PR_CMAKE + "add_executable(ncx ncx/ncx_main.cu)\n", encoding="utf-8")
+        (self.nc / "sycl" / "ncsy" / "CMakeLists.txt").write_text(NCSY_CMAKE, encoding="utf-8")
+
+    def plan(self, backend, platform="windows-x86_64", **kw):
+        return build.make_plan(backend=backend, platform=platform, repo=self.repo, commit="3f9a1c0b2d4e", **kw)
+
+    def src_of(self, p):
+        return Path(p["configure"][p["configure"].index("-S") + 1]).as_posix()
+
+    def test_sycl_builds_the_ncsy_project_and_ships_its_program(self):
+        for platform, cxx in (("windows-x86_64", "icx"), ("linux-x86_64", "icpx")):
+            p = self.plan("sycl", platform)
+            cfg = p["configure"]
+            self.assertTrue(self.src_of(p).endswith("engine/src/nemochonk/sycl/ncsy"), self.src_of(p))
+            self.assertEqual(p["dialect"], "ncsy")
+            self.assertEqual(p["build_json"]["cmake_dialect"], "ncsy")
+            self.assertEqual((p["build"][3], p["build"][4]), ("--target", "ncsy"))
+            self.assertEqual(p["built"], ["strata-nemochonk", "ncsy"])                     # OUTPUT_NAME strata-nemochonk first; an older ncsy tree made ncsy[.exe]
+            for word in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + cxx, "-DNCSY_TARGETS=intel_gpu_bmg_g31", "-DNCSY_VERSION=0.1.85"):
+                self.assertIn(word, cfg)
+            self.assertFalse([x for x in cfg if "NEMOCHONK_SYCL" in x or "VENDORED_ZSTD" in x or "NCX_FLEET" in x], cfg)   # none of the root CMake's options
+            self.assertEqual(p["manifest_archs"], ["bmg-g31"])                               # AOT only: Control's arch gate word (feed.engine_fit_reasons)
+            self.assertEqual(p["program"], "strata-nemochonk.exe" if platform.startswith("windows") else "strata-nemochonk")
+            self.assertEqual(p["version"], "0.1.85")
+        self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", self.plan("sycl", "linux-x86_64")["configure"])
+
+    def test_the_manifest_words_meet_the_control_arch_gate(self):
+        from strata_control import feed as fm
+        p = self.plan("sycl")
+        pkg = fm.EnginePackage(version=p["version"], platform="windows-x86_64", backend="sycl", variant="", archs=tuple(p["manifest_archs"]), min_driver={}, min_runtime=None,
+                               build_id=p["build_id"], url="https://example.invalid/x.zip", format="zip", size=1, sha256="0" * 64, manifest_sha256="0" * 64, installed_bytes=1,
+                               shape="nemochonk")
+        hw = {"platform": "windows-x86_64", "backend": "sycl"}
+        self.assertEqual(fm.engine_fit_reasons(pkg, dict(hw, intel_archs=["bmg-g31"])), [])
+        self.assertTrue(fm.engine_fit_reasons(pkg, dict(hw, intel_archs=["acm-g10"])))            # an Alchemist PC is not offered a Battlemage-only build
+
+    def test_the_target_list_and_the_version_can_be_named(self):
+        p = self.plan("sycl", sycl_targets="intel_gpu_bmg_g31,intel_gpu_bmg_g21", jobs=4)
+        self.assertIn("-DNCSY_TARGETS=intel_gpu_bmg_g31,intel_gpu_bmg_g21", p["configure"])
+        self.assertEqual(p["manifest_archs"], ["bmg-g31", "bmg-g21"])
+        self.assertEqual(p["build"][-2:], ["-j", "4"])
+        self.assertEqual(build.ncsy_arch_words("spir64,intel_gpu_acm_g10"), ["spir64", "acm-g10"])
+
+    def test_the_other_backends_keep_the_root_tree(self):
+        c = self.plan("cuda")
+        self.assertTrue(self.src_of(c).endswith("engine/src/nemochonk"), self.src_of(c))
+        self.assertEqual((c["dialect"], c["build"][4]), ("pr", "ncx"))
+        self.assertEqual(c["built"], ["ncx"])
+        m = self.plan("metal", "macos-arm64")
+        self.assertTrue(m["configure"][1].replace("\\", "/").endswith("engine/src/nemochonk/pack/metal/build_mac.sh"))
+        with self.assertRaises(SystemExit):
+            self.plan("cuda", dialect="ncsy")                                                   # ncsy is the SYCL tree only
+
+    def test_without_the_ncsy_project_sycl_is_the_old_rule(self):
+        (self.nc / "sycl" / "ncsy" / "CMakeLists.txt").unlink()
+        with self.assertRaises(SystemExit) as cm:                                               # the PR / ncx root tree has no SYCL build: refused with the reason, as before
+            self.plan("sycl")
+        self.assertIn("no sycl build", str(cm.exception))
+        with self.assertRaises(SystemExit):
+            self.plan("sycl", dialect="ncsy")
+        p = self.plan("sycl", dialect="pack")                                                   # an explicit --dialect pack is still the root CMake's NEMOCHONK_SYCL line
+        self.assertIn("-DNEMOCHONK_SYCL=ON", p["configure"])
+        self.assertTrue(self.src_of(p).endswith("engine/src/nemochonk"))
+
+    def test_dry_run_of_the_sycl_row(self):
+        env = dict(os.environ, PATH=os.path.dirname(sys.executable))
+        r = subprocess.run([sys.executable, "-I", "-B", str(NC / "build.py"), "--backend", "sycl", "--platform", "windows-x86_64", "--repo", str(self.repo), "--commit", "3f9a1c0b2d4e",
+                            "--jobs", "6", "--dry-run"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        plan = json.loads(r.stdout)
+        self.assertEqual((plan["dialect"], plan["target"], plan["manifest_archs"]), ("ncsy", "ncsy", ["bmg-g31"]))
+        self.assertEqual(plan["build"][-2:], ["-j", "6"])
+
+
 class BuildId(unittest.TestCase):
     """Rows of the feed differ by id: <12hex source commit>+<toolchain>-<platform word>, and the id reaches the manifest and BUILD.json."""
 
