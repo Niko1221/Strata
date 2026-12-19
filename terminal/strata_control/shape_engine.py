@@ -151,6 +151,7 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
+#: Mistral 5 NemoChonk-Nano-95B-A7B is the fourth (`strata-nemochonk`, component id strata-nemochonk by the general rule): own program, no Qwen geometry, `--version` names it.
 NEMOCHONK_SHAPE = "nemochonk"
 CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE})
 
@@ -173,8 +174,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
-#: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B"}
+#: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -296,6 +297,7 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
         if not first.startswith("strata-ling32"):
             return False, NO_SHAPE_ANSWER
     elif shape == NEMOCHONK_SHAPE:
+        # NemoChonk-Nano-95B-A7B's engine has no Qwen geometry either: `strata-nemochonk --version` names it ("strata-nemochonk <version> ...")
         if not first.startswith("strata-nemochonk"):
             return False, NO_SHAPE_ANSWER
     elif shape:
@@ -434,7 +436,7 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
 
 
 def title_of(shape: str) -> str | None:
-    """The title a person reads for the engine of `shape` when no feed is at hand (an engine file): Inkling-2-Mini's; None for the others (their geometry's name is shown)."""
+    """The title a person reads for the engine of `shape` when no feed is at hand (an engine file): Inkling-2-Mini's; the model's own name for Qwen4 and NemoChonk (PROGRAM_TITLES); None for the others (their geometry's name is shown)."""
     if shape == INKLING_SHAPE:
         from strata_control import inkling_family
         return inkling_family.TITLE

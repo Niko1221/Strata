@@ -1,17 +1,21 @@
 #!/bin/bash
 # =============================================================================
-# engine/src/nemochonk/metal/build_mac.sh
+# engine/src/nemochonk/pack/metal/build_mac.sh
 #
-# Builds `strata-nemochonk-metal` for Apple Silicon macOS (M1/M2/M3/M4/M5 Max/Ultra
-# UMA) using Apple Command Line Tools clang++ (`-std=c++20 -fobjc-arc -x objective-c++`).
+# Builds `strata-nemochonk-metal` (Apple Silicon, Metal 3.1+) with the Apple Command Line Tools + Xcode Metal
+# toolchain only (no cmake / brew): vendored zstd decoder, the pack reader, the .mm engine, and the metallib.
+#   OUT_DIR   (default engine/build-nemochonk-metal/bin)
+# Needs the Metal Toolchain component (xcodebuild -downloadComponent MetalToolchain) for `xcrun metal`.
 # =============================================================================
 set -euo pipefail
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"   # the app's minimum macOS (tools/packaging/binary_deps.py MAC_MIN_OS)
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-ENGINE_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)"
+ENGINE_ROOT="$(cd -- "$SCRIPT_DIR/../../../.." && pwd -P)"
 OUT_DIR="${OUT_DIR:-$ENGINE_ROOT/build-nemochonk-metal/bin}"
 OBJ_DIR="${OBJ_DIR:-$ENGINE_ROOT/build-nemochonk-metal/obj}"
 ZSTD_DIR="$ENGINE_ROOT/third_party/zstd-dec"
+NC_SRC="$ENGINE_ROOT/src/nemochonk/pack"
 
 mkdir -p "$OUT_DIR" "$OBJ_DIR/zstd"
 
@@ -41,20 +45,23 @@ for src in \
     fi
 done
 
-READER_OBJ="$OBJ_DIR/strata_reader.o"
-if [ ! -f "$READER_OBJ" ] || [ "$ENGINE_ROOT/src/artifact/strata_reader.cpp" -nt "$READER_OBJ" ]; then
-    clang++ -std=c++20 -O3 -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" \
-        -c "$ENGINE_ROOT/src/artifact/strata_reader.cpp" -o "$READER_OBJ"
+# pack reader (single-file / multi-part .strata v1.2 / v3.1, manifest, expert directory)
+READER_OBJ="$OBJ_DIR/nemochonk_file.o"
+if [ ! -f "$READER_OBJ" ] || [ "$NC_SRC/nemochonk_file.cpp" -nt "$READER_OBJ" ]; then
+    clang++ -std=c++20 -O2 -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" -c "$NC_SRC/nemochonk_file.cpp" -o "$READER_OBJ"
 fi
 
-clang++ -std=c++20 -O3 -fobjc-arc -x objective-c++ \
+# Metal library
+xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math ${NC_METAL_FLAGS:-} -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
+xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.metallib"
+
+clang++ -std=c++20 -O2 -fobjc-arc -x objective-c++ \
     -Wno-deprecated-declarations \
     -DNEMOCHONK_VERSION="\"$NC_VER\"" \
     -I"$ENGINE_ROOT/include" -I"$SCRIPT_DIR" -I"$ZSTD_DIR" \
-    "$SCRIPT_DIR/nemochonk_metal_main.cpp" \
-    "$READER_OBJ" "$OBJ_DIR/zstd/"*.o \
-    -framework Metal -framework Foundation -lpthread \
+    "$SCRIPT_DIR/nc_engine.mm" \
+    -x none "$READER_OBJ" "$OBJ_DIR/zstd/"*.o \
+    -framework Metal -framework MetalPerformanceShaders -framework Foundation -lpthread \
     -o "$OUT_DIR/strata-nemochonk-metal"
 
-cp -f "$SCRIPT_DIR/"*.metal "$OUT_DIR/"
-echo "built: $OUT_DIR/strata-nemochonk-metal (version $NC_VER)"
+echo "built: $OUT_DIR/strata-nemochonk-metal (version $NC_VER) + nc_kernels.metallib"

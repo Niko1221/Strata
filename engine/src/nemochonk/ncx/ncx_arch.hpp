@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, RDNA4, RDNA3, RDNA35, RDNA2 };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -38,6 +38,10 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::TURING: return "Turing";
         case ArchClass::VOLTA: return "Volta";
         case ArchClass::PASCAL: return "Pascal";
+        case ArchClass::RDNA4: return "RDNA4";
+        case ArchClass::RDNA3: return "RDNA3";
+        case ArchClass::RDNA35: return "RDNA3.5";
+        case ArchClass::RDNA2: return "RDNA2";
         default: return "unknown";
     }
 }
@@ -111,10 +115,23 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.name = p.name;
     a.integrated = p.integrated != 0;
     a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
+#if defined(STRATA_USE_HIP)
+    // AMD: HIP reports gfx1201 as compute capability 12.0 and gfx1100 as 11.0, which the NVIDIA classes above would claim: classify by the gfx name
+    {
+        const std::string g = p.gcnArchName;  // "gfx1201:sramecc-:xnack-"
+        if (g.rfind("gfx1201", 0) == 0 || g.rfind("gfx1200", 0) == 0) a.cls = ArchClass::RDNA4;
+        else if (g.rfind("gfx1151", 0) == 0 || g.rfind("gfx1150", 0) == 0) a.cls = ArchClass::RDNA35;
+        else if (g.rfind("gfx110", 0) == 0) a.cls = ArchClass::RDNA3;
+        else if (g.rfind("gfx103", 0) == 0) a.cls = ArchClass::RDNA2;
+        else a.cls = ArchClass::UNKNOWN;
+        a.name += std::string(" (") + g.substr(0, g.find(':')) + ")";
+    }
+#endif
     if (const char* f = std::getenv("NCX_ARCH_CLASS")) {  // force a class (testing a table entry on another card)
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
-                                                            {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL}};
+                                                            {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
+                                                            {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
     return true;
@@ -153,7 +170,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;
             k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
-            k.spec_mtp = true;  // sp-draft 12-19: self-gating policy (measured verify-window cost decides per cycle): sp-fleet 5080 x1.10, 5060 Ti x1.06, 5070 x1.02 (identical output); serve drafts only when no CPU experts are in play
+            k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::ADA:
@@ -162,6 +179,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;
             k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
+            k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
             k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
             break;
@@ -172,6 +190,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
             k.expert_i8 = 2;
             k.grouped_prefill = true;  // sp-moe 12-19: 3090 4096-token prefill 745 -> 1192 (tmax 1024), 1469 (tmax 4096); PCIe bound after that
+            k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
@@ -204,6 +223,20 @@ inline ArchConfig arch_table(ArchClass c) {
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
             k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens; DMTP-5 x0.88 on the 1080 Ti so off";
             break;
+        // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
+        // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
+        case ArchClass::RDNA4:
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.source = "sp-hip: int8 dot4 experts, not fully measured: R9700 gfx1201"; break;
+        case ArchClass::RDNA3:
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.source = "sp-hip: int8 dot4 experts, not fully measured: RX 7900 XT gfx1100"; break;
+        case ArchClass::RDNA35:
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.source = "sp-hip: int8 dot4 experts, not fully measured: Strix Halo gfx1151, UMA"; break;
+        case ArchClass::RDNA2:
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.source = "sp-hip: int8 dot4 experts, not fully measured: gfx103x"; break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }

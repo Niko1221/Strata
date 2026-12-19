@@ -1,6 +1,15 @@
 // ncx_tkbench.inc - `ncx tkbench`: cold-cache (L2 flushed) timing of the single-token trunk kernels, one at a time (sp-trunk lane).
 // Included by ncx_main.cu after the Engine is complete. Weights come from the real pack; activations are whatever the scratch holds.
 // streaming read of n16 uint4 words by `blocks` x 256 threads, UNROLL independent loads per thread per step (what a pure bandwidth-bound GEMV could reach)
+#if defined(STRATA_USE_HIP)
+__device__ __forceinline__ uint4 tk_ldcs(const uint4* p) {  // no __ldcs(uint4) on HIP: non-temporal 16-byte load
+    typedef unsigned int tk_u32x4 __attribute__((ext_vector_type(4)));
+    const tk_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const tk_u32x4*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+#else
+__device__ __forceinline__ uint4 tk_ldcs(const uint4* p) { return __ldcs(p); }
+#endif
 template <int UNROLL>
 __global__ void k_readonly(const uint4* __restrict__ p, size_t n16, unsigned* __restrict__ sink) {
     uint32_t acc = 0;
@@ -9,11 +18,11 @@ __global__ void k_readonly(const uint4* __restrict__ p, size_t n16, unsigned* __
     for (; i + (UNROLL - 1) * stride < n16; i += UNROLL * stride) {
         uint4 v[UNROLL];
         #pragma unroll
-        for (int u = 0; u < UNROLL; ++u) v[u] = __ldcs(p + i + (size_t)u * stride);
+        for (int u = 0; u < UNROLL; ++u) v[u] = tk_ldcs(p + i + (size_t)u * stride);
         #pragma unroll
         for (int u = 0; u < UNROLL; ++u) acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w;
     }
-    for (; i < n16; i += stride) { const uint4 v = __ldcs(p + i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
+    for (; i < n16; i += stride) { const uint4 v = tk_ldcs(p + i); acc ^= v.x ^ v.y ^ v.z ^ v.w; }
     if (acc == 0x12345678u) sink[0] = acc;
 }
 static int cmd_tkbench(Engine& e) {

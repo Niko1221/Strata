@@ -155,12 +155,12 @@ struct Spec2 {
         auto it = pidx.find(pkey(H.data() + H.size() - 3));
         if (it == pidx.end()) return;
         int best = -1, best_len = 0;
-        int64_t best_d = INT64_C(1) << 40;
+        long long best_d = 1LL << 40;  // 64-bit on every OS (a 32-bit long, as on Windows, made the 1L << 40 shift undefined)
         for (int end : it->second) {
             int len = 0;
             while (len < 48 && end - len >= 0 && (int)H.size() - 1 - len >= (int)gen_start && P[(size_t)(end - len)] == H[H.size() - 1 - (size_t)len]) ++len;
             if (len < 3) continue;
-            const int64_t d = std::llabs((long long)(end + 1) - (long long)plast);
+            const long long d = std::llabs((long long)(end + 1) - (long long)plast);
             if (len > best_len || (len == best_len && d < best_d)) { best = end; best_len = len; best_d = d; }
         }
         if (best >= 0) { pcur = best + 1; plast = pcur; prun = best_len; }

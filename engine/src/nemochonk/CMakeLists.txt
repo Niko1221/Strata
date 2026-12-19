@@ -220,8 +220,12 @@ add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pa
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
-if(UNIX AND NOT APPLE)
-  # fleet tarball: the CUDA libs sit next to the binary (lib/), found through $ORIGIN
+# `--version` prints the shared engine version (engine/CMakeLists.txt), as build.py and verify_pkg.py check
+target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
+# NCX_FLEET_RPATH: the fleet tarball layout (CUDA libs in lib/ next to the binary, DT_RPATH $ORIGIN:$ORIGIN/lib).  Off for release packages:
+# tools/packaging/nemochonk/build.py sets CMAKE_INSTALL_RPATH / CMAKE_BUILD_WITH_INSTALL_RPATH, so the program gets RUNPATH $ORIGIN only.
+option(NCX_FLEET_RPATH "ncx: DT_RPATH $ORIGIN:$ORIGIN/lib for the fleet tarball layout (release packages leave it off)" ON)
+if(UNIX AND NOT APPLE AND NCX_FLEET_RPATH)
   target_link_options(ncx PRIVATE "LINKER:--disable-new-dtags" "LINKER:-rpath,$ORIGIN:$ORIGIN/lib")
 endif()
 if(_nc_target_cuda_archs)
