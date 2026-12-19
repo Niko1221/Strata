@@ -30,7 +30,7 @@ const nodeExe = resolve(args.node ?? join(staged, 'node', process.platform === '
 const work = mkdtempSync(join(tmpdir(), 'strata-ui-flows-'));
 const shots = resolve(args.shots ?? join(work, 'shots'));
 mkdirSync(shots, { recursive: true });
-const only = new Set(String(args.only ?? 'download,models,custom,profile,ui2,ui2d,tune,fail,delete,theme,restart,perf,polish,stop,latest').split(','));
+const only = new Set(String(args.only ?? 'download,models,custom,profile,ui2,ui2d,tune,fail,delete,theme,restart,perf,composer-resize,polish,stop,latest').split(','));
 const isWin = process.platform === 'win32';
 const { chromium } = await import(pathToFileURL(join(repoHost, 'node_modules/playwright-core/index.mjs')).href).catch(() => import('playwright-core'));
 const CHROME = process.env.CHROME ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome'].find(existsSync);
@@ -582,6 +582,42 @@ await scenario('perf', { installed: true }, async ({ base, api, browser, shot })
   const long = await page.evaluate(() => window.__long);
   console.log('info  chat opened in', open, 'ms; long tasks', JSON.stringify(long), 'requests', JSON.stringify(requests.filter(r => r[1] > 100)), 'all', requests.length);
   check(open < 1500 && Math.max(0, ...long) < 300, 'Models to Chat opens at once, with no long block', open + ' ms, longest task ' + Math.max(0, ...long) + ' ms');
+});
+
+// A preview changes the composer's width without resizing the window. Exercise the JS fallback in Chromium too.
+await scenario('composer-resize', {}, async ({ base, browser }) => {
+  const page = await newPage(browser, base, { viewport: { width: 1170, height: 760 } });
+  await page.getByRole('button', { name: /Go straight to the app/i }).first().evaluate(button => button.click());
+  await page.waitForURL(/#\/models/);
+  await page.addStyleTag({ content: '.composer .st-composer textarea { field-sizing: fixed; height: 44px; }' });
+  await page.evaluate(() => {
+    const supports = CSS.supports.bind(CSS);
+    CSS.supports = (...args) => args[0] === 'field-sizing' ? false : supports(...args);
+    location.hash = '#/chat';
+  });
+  const draft = 'The command starts local inference, checks a fixed context and writes an independent record to a local output file. '.repeat(5);
+  const box = page.getByRole('textbox', { name: 'Message Strata' });
+  await box.fill(draft);
+  await page.locator('.composer input[type=file][multiple][accept]').setInputFiles({
+    name: 'notes.md', mimeType: 'text/markdown', buffer: Buffer.from('# An attachment to preview'),
+  });
+  const preview = page.locator('.composer-att__btn');
+  await preview.waitFor();
+  await page.waitForFunction(() => document.querySelector('.st-composer textarea').clientHeight > 44);
+  const before = await box.evaluate(el => ({ width: el.clientWidth, height: el.clientHeight, viewport: innerWidth }));
+  await preview.click();
+  await page.locator('.chatsplit[data-preview="true"]').waitFor();
+  await page.waitForFunction(({ width, height }) => {
+    const el = document.querySelector('.st-composer textarea');
+    return el.clientWidth < width && el.clientHeight > height && el.scrollHeight <= el.clientHeight + 1;
+  }, before, { timeout: 5000 });
+  await clickText(page, /Collapse preview sidebar/i);
+  await page.waitForFunction(({ width, height }) => {
+    const el = document.querySelector('.st-composer textarea');
+    return el.clientWidth === width && Math.abs(el.clientHeight - height) <= 1;
+  }, before, { timeout: 5000 });
+  check(await box.inputValue() === draft && await page.evaluate(() => innerWidth) === before.viewport,
+    'the preview resizes the textarea in both directions without changing the draft or viewport');
 });
 
 // ------------------------------------------------------------------------------------------------ polish
