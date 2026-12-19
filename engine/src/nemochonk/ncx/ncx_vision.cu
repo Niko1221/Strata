@@ -80,7 +80,7 @@ __device__ __forceinline__ float block_max(float v, float* red) {
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x < 32) {
-        float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : -INFINITY;
+        float t = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : -__int_as_float(0x7f800000);   // -inf (MSVC's INFINITY is (float)1e300: nvcc #221 warning)
         for (int o = 16; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
         if (threadIdx.x == 0) red[0] = t;
     }
@@ -126,7 +126,7 @@ __global__ void k_softmax(const float* __restrict__ S, int n, float scale, T* __
     __shared__ float red[32];
     const size_t r = blockIdx.x;
     const float* s = S + r * n;
-    float mx = -INFINITY;
+    float mx = -__int_as_float(0x7f800000);   // -inf (MSVC's INFINITY is (float)1e300: nvcc #221 warning)
     for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, s[j] * scale);
     mx = block_max(mx, red);
     float l = 0.f;

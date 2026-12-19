@@ -21,14 +21,16 @@ import { FirstRunLanguage } from './FirstRunLanguage';
 import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
-import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
+import { withoutUnofferedNemochonk } from '../lib/nemochonk-catalog';
+import { nemochonkPicturesDevice, nemochonkPicturesNote } from '../lib/nemochonk-pictures';
+import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, NEMOCHONK_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
 function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
 const steps = ['Welcome', 'Your model', 'Prepare', 'Make it yours'];
 export function GuidedSetup() {
     const native = useNative(), setup = useStore(s => s.setup), hardware = useStore(s => s.hardware);
-    const families = nativeCatalogModels(native?.catalog?.families ?? []);
+    const families = withoutUnofferedNemochonk(nativeCatalogModels(native?.catalog?.families ?? []));
     const saved = !setup?.complete && !setup?.choices?.onboarding?.manual ? setup?.choices?.onboarding : undefined;
     const [step, setStep] = useState(saved?.manual || setup?.complete ? 1 : saved?.step ?? 1);
     /* Only what the person (or an earlier visit) chose is state. Until then the start is worked out from the catalog on every render: a model already
@@ -40,6 +42,7 @@ export function GuidedSetup() {
     const size = chosenSize || start?.size || '';
     /* 128K for every configuration unless the person picks another, on every card. The warning for a card
        it leaves little room on is under the chooser; nothing is lowered. */
+    const setupCard = [...(native?.hardware?.gpus ?? [])].filter(g => g.usable !== false).sort((x, y) => y.vram_gb - x.vram_gb)[0] ?? null;
     const topCardGb = Math.max(0, ...(native?.hardware?.gpus ?? []).filter(g => g.usable !== false).map(g => g.vram_gb));
     const [pickedContext, setContext] = useState<number | undefined>(saved?.context), [contextTouched, setContextTouched] = useState(false);
     const [vision, setVision] = useState(saved?.vision ?? true), [directory, setDirectory] = useState(saved?.directory ?? '');
@@ -286,7 +289,7 @@ export function GuidedSetup() {
      {tr(!isHy4Selected ? <><OnboardingResources profile={profile}/>
      <div className="onboard-resource-options" role="radiogroup" aria-label={tr("Computer resource preference")} onKeyDown={radioKeys}>{tr(([{ id: 'work', icon: 'computer', title: 'Leave room for my work', hint: 'Keeps 5-8 GB of memory free for other programs.', badge: 'Everyday choice' }, { id: 'performance', icon: 'bolt', title: 'Use full performance', hint: 'Focus this computer on your AI.', badge: '100% priority' }] as const).map(option => <button key={option.id} role="radio" tabIndex={profile === option.id ? 0 : -1} aria-checked={profile === option.id} data-selected={profile === option.id} onClick={() => setProfile(option.id)}><span className="onboard-resource-option-top"><span className="onboard-resource-option-icon"><Icon name={option.icon} size={22}/></span><span className="onboard-version-radio">{tr(profile === option.id ? <Icon name="check" size={12}/> : null)}</span></span><strong>{tr(option.title)}</strong><p>{tr(option.hint)}</p><small>{tr(option.badge)}</small></button>))}</div>
      <details className="onboard-resource-honesty"><summary>{tr("How resource sharing works")}</summary><p>{tr("We reserve GPU memory and limit CPU expert workers to leave headroom for other apps. Actual usage varies with your model. Model RAM requirements and system safety reserves still apply.")}</p></details></> : null)}
-     {tr(version?.images ? <label className="onboard-picture onboard-load-vision"><OnboardingCheckbox checked={vision} onChange={setVision}/><Icon name="image" size={20}/><span><strong>{tr("Read pictures when this model loads")}</strong><small>{tr("Understand photos and screenshots. Vision files are already downloaded.")}</small></span></label> : null)}
+     {tr(version?.images ? <label className="onboard-picture onboard-load-vision"><OnboardingCheckbox checked={vision} onChange={setVision}/><Icon name="image" size={20}/><span><strong>{tr("Read pictures when this model loads")}</strong><small>{tr("Understand photos and screenshots. Vision files are already downloaded.")}</small>{tr(version.sourceFamily === NEMOCHONK_FAMILY && vision ? <small className="native-vision-note">{tr(nemochonkPicturesNote(nemochonkPicturesDevice(setupCard, null, version.nemochonk?.unified)))}</small> : null)}</span></label> : null)}
      {tr(!isHy4Selected ? (native?.capabilities.calibration ? <label className="onboard-calibration"><OnboardingCheckbox checked={calibrate} onChange={setCalibrate}/><Icon name="gauge" size={20}/><span><strong>{tr("Find the fastest settings for this PC")}</strong><small>{tr("One-time measurement \u00B7 about 5\u201310 minutes. Your computer will be busy.")}</small></span></label> : <p className="onboard-calibration-note">{tr("We\u2019ll apply your preference and run a short speed check.")}</p>) : null)}
      {tr(tuneJob && ['error', 'cancelled'].includes(tuneJob.state) ? <ErrorNotice message={tuneJob.error ?? (isHy4Selected ? 'Loading stopped. Your model files are safe.' : 'Tuning stopped. Your model files are safe.')} next={tr(isHy4Selected ? 'Try again.' : 'Try again, or turn off the longer measurement above.')}/> : null)}
     </>)}

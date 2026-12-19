@@ -66,6 +66,12 @@ static double now_s() {
 // available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
 // (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX  // std::min / std::max are used all over this file
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 static double ncx_host_avail_bytes() {
     MEMORYSTATUSEX ms;
@@ -236,6 +242,27 @@ struct Engine {
     ncx::ExpDesc* h_tab_ring = nullptr;  // sp-moe: pinned staging rings of the decode-step table / pair list (see pool_group)
     int* h_pairs_ring = nullptr;
     int ring_i = 0;
+    // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
+    // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
+    ncx::ExpDesc* d_tab_all = nullptr;
+    std::vector<ncx::ExpDesc> h_tab_all;
+    std::vector<char> tab_dirty;
+    bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
+    void tab_build_layer(int slot) {
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t g = (size_t)slot * NEXP + e;
+            ncx::ExpDesc d = h_tab_meta[g];
+            const int r = tier.res[g];
+            d.base = (r >= 0 && r < tier.nhot) ? tier.d_pool + tier.slot_off[(size_t)r] : nullptr;
+            h_tab_all[g] = d;
+        }
+    }
+    void tab_flush(int slot) {
+        if (!d_tab_all || !tab_dirty[(size_t)slot]) return;
+        tab_build_layer(slot);
+        CK(cudaMemcpyAsync(d_tab_all + (size_t)slot * NEXP, h_tab_all.data() + (size_t)slot * NEXP, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        tab_dirty[(size_t)slot] = 0;
+    }
     int* d_pairs = nullptr;         // pair list scratch
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
@@ -286,7 +313,7 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -299,6 +326,11 @@ struct Engine {
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
+    float* h_ycpu_m = nullptr;   // sp-moe: mapped pinned CPU-expert output / pair index of decode steps (T <= 6), read by the scatter kernel in place
+    float* d_ycpu_m = nullptr;
+    int* h_cpidx_m = nullptr;
+    int* d_cpidx_m = nullptr;
+    bool cpu_mapped = std::getenv("NCX_CPU_MAPPED") == nullptr || std::atoi(std::getenv("NCX_CPU_MAPPED")) != 0;
     int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
@@ -794,6 +826,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_rd, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
+    ncx::dm_init_slots(st2);
+    ncx::dm_set_global(acfg.dm_global);
     CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));
@@ -1209,6 +1243,14 @@ void Engine::setup_experts() {
 #endif
             d_ycpu = dalloc<float>((size_t)Tmax * TOPK * LAT);
             d_cpidx = dalloc<int>((size_t)Tmax * TOPK);
+            if (cpu_mapped) {
+                const size_t nm = (size_t)6 * TOPK;
+                if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
+                    cudaHostAlloc((void**)&h_cpidx_m, nm * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_cpidx_m, h_cpidx_m, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    cpu_mapped = false;
+                }
+            }
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
         }
     }
@@ -1254,6 +1296,13 @@ void Engine::setup_experts() {
     const int hot_slots = tier.nhot;
     for (int s = 0; s < hot_slots && s < (int)order.size(); ++s) fetch_expert(order[(size_t)s], s), tier.res[(size_t)order[(size_t)s]] = s, tier.slot_g[(size_t)s] = order[(size_t)s], tier.last[(size_t)s] = 1;
     CK(cudaStreamSynchronize(st));
+    tab_dirty.assign(total_experts / NEXP, 0);
+    if (early_on && !peer) {
+        d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
+        h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        for (size_t sl = 0; sl < total_experts / NEXP; ++sl) tab_build_layer((int)sl);
+        CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+    }
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
@@ -1336,6 +1385,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    ncx::set_expert_rows(T);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
@@ -1356,9 +1406,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
             cpool->wait();
-            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-            copy_cpidx(pp.cpair);
-            ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+            if (cpu_mapped && T <= 6) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
+                std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
+                ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
+            } else {
+                CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+                copy_cpidx(pp.cpair);
+                ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+            }
         }
         ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
@@ -1369,14 +1424,18 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool use_cpu = cpool && decode_like && cpu_experts_on;  // nc-fastmtp: off while drafting, so an expert is computed by the same kernel in a window and in a plain step
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3) {
+        pp.early = early_on && d_tab_all && decode_like && !peer && !pool_heat && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
-        if (phase == 1) {  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
-            CK(cudaEventRecord(ev_ids, st));
-            return;
+        CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
+        if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+            ncx::set_expert_rows(T);
+            ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
         }
-        CK(cudaStreamSynchronize(st));
+        if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
+        if (pp.early) CK(cudaEventSynchronize(ev_ids));
+        else CK(cudaStreamSynchronize(st));
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }
@@ -1401,7 +1460,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     // resident experts first: no copies
     if (!resident.empty()) {
         for (int e : resident) { tier.last[(size_t)tier.res[(size_t)(base_g + e)]] = tier.clock++; ++tier.hits; }
-        if (phase == 3 && pool_fuse) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
+        if (pp.early) {}  // already running (early launch)
+        else if (phase == 3 && pool_fuse) pp.res_list = resident;  // launched together with the promoted misses in phase 2 (one launch pair, no idle wait for the copies)
         else run_group(resident);
     }
     // CPU experts: start them now so they run while the GPU works on the resident group and the promoted misses
@@ -1425,7 +1485,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.flags = h_tab_meta[(size_t)g].flags;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
-                j.y = h_ycpu.data() + cjobs.size() * LAT;
+                j.y = ((cpu_mapped && T <= 6) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
                 cjobs.push_back(j);
                 cpair.push_back(p);
             }
@@ -1469,12 +1529,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
             fetch_expert(g, s, stc);
             tier.res[(size_t)g] = s;
+            tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
             tier.last[(size_t)s] = tier.clock++;
             ++tier.misses;
             pp.grp.push_back(e);
         }
         if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
+        tab_flush(l.moe_slot);
         pp.base_g = base_g;
         pp.active = true;
         if (prof) { ht_sync += ht_b - ht_a; ht_host += now_s() - ht_b; ++ht_n; }
@@ -1531,6 +1593,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
             fetch_expert(g, s);
             tier.res[(size_t)g] = s;
+            if (hot) tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
             tier.last[(size_t)s] = tier.clock++;
             ++tier.misses;
@@ -1551,10 +1614,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     if (!cjobs.empty()) {
         cpool->wait();
-        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-        copy_cpidx(cpair);
-        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+        if (cpu_mapped && T <= 6) {
+            std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
+            ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
+        } else {
+            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+            copy_cpidx(cpair);
+            ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+        }
     }
+    if (decode_like) tab_flush(l.moe_slot);
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
 
