@@ -13,8 +13,11 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
+
+struct SessionState;   // session.hpp: the mark is host bookkeeping on the carves
 
 struct SessionStreamConfig {
     uint64_t piece_bytes = 16ull << 20;   // the format's segment size — the ring's piece
@@ -65,5 +68,26 @@ private:
     bool busy_[2]{false, false};
     SessionStreamHooks hooks_{};
 };
+
+// ---- the abort-to-watermark mark (spec 2026-12-18-session-streaming-design.md §2) ----------------
+// Captured AFTER the switch's own eviction (the outgoing conversation's cells leaving is part of
+// the SWITCH, not of the restore — an abort does not resurrect them) and BEFORE the first pool
+// write.  An abort returns every carve's watermark to the captured value (direct assignment — the
+// only direction a low-water mark cannot go by itself) and re-truncates any shared-KV binding to
+// the mark's point, releasing the partial restore's pages.  The pools' partial bytes stay: the
+// restored watermark is what un-trusts them, and the conversation continues as a cold prefill.
+struct SessionRestoreMark {
+    std::vector<int64_t> kv_first_dirty;   // one snapshot per carve, in the sessions' order
+    int64_t shared_truncate_cells = 0;     // truncate every binding back to here on abort (the
+                                           // switch's own eviction truncates to zero pages)
+    bool has_shared_kv = false;            // any carve carried a binding (abort truncates them)
+};
+
+// `sessions` must be non-null for every entry (the handler's carves are); the abort validates and
+// refuses a mark that does not describe the carves — THAT refusal is the FATAL class (the abort
+// itself failed; the engine's exit message stays).
+SessionRestoreMark session_restore_mark_capture(const std::vector<SessionState*>& sessions);
+bool session_restore_mark_abort(const SessionRestoreMark& mark, const std::vector<SessionState*>& sessions,
+                                std::string& error);
 
 } // namespace strata::core
