@@ -437,6 +437,17 @@ A single unbatched run can select one Battlemage GPU even when other GPUs are vi
 
 For a portable or Battlemage AOT build with Level Zero, `-DSTRATA_SYCL_TLA_EXPERT_GU=AUTO` (default) uses local sycl-tla headers from `STRATA_SYCL_TLA_DIR` or `engine/third_party/sycl-tla`. Use `ON` to require the kernels at configure time or `OFF` to omit them even with the headers present. This build option is independent of prompt attention. The row-count rules for combining gate/up and down GEMMs were checked with icpx 2026.1.1 and oneMKL 2026.1.0. When changing oneMKL, rerun the oneMKL split/merged, direct and gate/up byte-parity tests against the installed library and check windowed generations against the unmodified engine.
 
+The Linux Arc Pro B60 build reported in [#9614](https://github.com/Niko1221/Strata/issues/9614) used the Intel `sycl-tla` revision below.
+From the Strata checkout, clone it alongside Strata:
+
+```sh
+git clone https://github.com/intel/sycl-tla.git ../sycl-tla
+git -C ../sycl-tla checkout --detach 4b30dfe378fced73129423a2ab791cc800823763
+```
+
+Pass `-DSTRATA_SYCL_TLA_DIR=/absolute/path/to/sycl-tla` when configuring CMake, using the path of that checkout. The routed expert build needs `include/cute/arch/mma_xe_legacy.hpp`
+and `include/cute/arch/copy_xe_legacy_builtin.hpp`. With a `sycl-tla` revision that lacks those headers, `AUTO` omits the expert kernels and `ON` stops at configure time.
+
 The paired walk can borrow fewer expert-cache slots. For full host-mirror coverage, set `STRATA_LEND_MIRROR` to cover the loan reported at startup.
 
 ## Switch reference
