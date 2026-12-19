@@ -6279,13 +6279,21 @@ struct WideGrQ81Block {
 static_assert(sizeof(WideGrQ81Block) == 36, "Q8_1 block size");
 
 constexpr int kWideDownKS = 8;
+constexpr size_t kWideBarBankWords = 64u;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// #10247: fast HC uses coop_bar slots 0..2 while exact uses 0..1 and both share +48 as the
+// generation counter; allocate a second 64-word bank on wave32 HIP to isolate exact from fast.
+constexpr size_t kWideBarWords = 2u * kWideBarBankWords;
+#else
+constexpr size_t kWideBarWords = kWideBarBankWords;
+#endif
 
 struct WideGrScratch {
     uint8_t* xn_q8 = nullptr;   // kFusedGrWideT * (D / 32) * 36
     uint8_t* lo_q8 = nullptr;   // kFusedGrWideT * (LR / 32) * 36
     float* u_buf = nullptr;     // kFusedGrWideT * D
     float* down_part = nullptr; // kWideDownKS * kFusedGrWideT * LR
-    uint32_t* bar = nullptr;    // 64 uint32s (4 cache-line-isolated monotonic barrier counters)
+    uint32_t* bar = nullptr;    // kWideBarWords uint32s (64-word bank(s) of 4 cache-line-isolated barrier counters)
     bool attempted = false;
 };
 WideGrScratch g_wide_gr_scr[64];
@@ -6299,11 +6307,12 @@ static void wide_gr_ensure_scratch(int dev) {
     const size_t b_lo = (size_t) kFusedGrWideT * (size_t) (LR / 32) * 36u;
     const size_t b_u  = (size_t) (STRATA_VERIFY_MAX_T > kFusedGrWideT ? STRATA_VERIFY_MAX_T : kFusedGrWideT) * (size_t) D * sizeof(float);
     const size_t b_dp = std::max<size_t>((size_t) kWideDownKS * (size_t) kFusedGrWideT, (size_t) 32u * 16u) * (size_t) (LR + HC) * sizeof(float);
+    const size_t b_bar = kWideBarWords * sizeof(uint32_t);
     if (cudaMalloc(&s.xn_q8, b_xn) != cudaSuccess ||
         cudaMalloc(&s.lo_q8, b_lo) != cudaSuccess ||
         cudaMalloc(&s.u_buf, b_u) != cudaSuccess ||
         cudaMalloc(&s.down_part, b_dp) != cudaSuccess ||
-        cudaMalloc(&s.bar, 64u * sizeof(uint32_t)) != cudaSuccess) {
+        cudaMalloc(&s.bar, b_bar) != cudaSuccess) {
         if (s.xn_q8) cudaFree(s.xn_q8);
         if (s.lo_q8) cudaFree(s.lo_q8);
         if (s.u_buf) cudaFree(s.u_buf);
@@ -6312,7 +6321,7 @@ static void wide_gr_ensure_scratch(int dev) {
         s.xn_q8 = nullptr; s.lo_q8 = nullptr; s.u_buf = nullptr; s.down_part = nullptr; s.bar = nullptr;
         (void) cudaGetLastError();
     } else {
-        (void) cudaMemset(s.bar, 0, 64u * sizeof(uint32_t));
+        (void) cudaMemset(s.bar, 0, b_bar);
     }
 }
 
@@ -10166,18 +10175,20 @@ static bool fused_gr_q8_r97_coop_exact(const FusedGrArgs* a, int n_tok, void* st
     }
     WideGrScratch& scr = g_wide_gr_scr[dev];
     if (scr.u_buf == nullptr || scr.bar == nullptr) return false;
+    // #10247: place exact in the second 64-word bank so its 2-slot barriers stay isolated from fast.
+    uint32_t* exact_bar = scr.bar + kWideBarBankWords;
     float* part  = scr.u_buf;
     float* ssg_w = scr.u_buf + (size_t) 32 * Q8_NKC * PR;
     GrContigR97 g{a[0], has_inj, want_q8};
 
     if (n_tok <= 4) {
-        fused_gr_coop_exact_r97_kernel<4, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, scr.bar, n_tok);
+        fused_gr_coop_exact_r97_kernel<4, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, exact_bar, n_tok);
     } else if (n_tok <= 8) {
-        fused_gr_coop_exact_r97_kernel<8, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, scr.bar, n_tok);
+        fused_gr_coop_exact_r97_kernel<8, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, exact_bar, n_tok);
     } else if (n_tok <= 16) {
-        fused_gr_coop_exact_r97_kernel<16, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, scr.bar, n_tok);
+        fused_gr_coop_exact_r97_kernel<16, 1><<<64u, 512u, 0, st>>>(g, part, ssg_w, exact_bar, n_tok);
     } else {
-        fused_gr_coop_exact_r97_kernel<16, 2><<<64u, 512u, 0, st>>>(g, part, ssg_w, scr.bar, n_tok);
+        fused_gr_coop_exact_r97_kernel<16, 2><<<64u, 512u, 0, st>>>(g, part, ssg_w, exact_bar, n_tok);
     }
     if (stamp_buf) {
         gpu_stamp(stamp_buf, stamp_i0, (void*) st);
