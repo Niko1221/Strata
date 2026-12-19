@@ -1661,6 +1661,32 @@ def _norm_card(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
+def windows_intel_cards() -> list:
+    """The Windows Intel reader's adapters, in reader order, with the matching registry driver when available."""
+    if os.name != "nt" or sys.platform != "win32":
+        return []
+    try:
+        adapters = _IntelWin._query_cards()
+    except (OSError, AttributeError):
+        return []
+    if not adapters:
+        return []
+
+    def name_key(name: str) -> str:
+        return _norm_card(re.sub(r"\((?:r|tm)\)|[®™]", "", name, flags=re.I))
+
+    registry = windows_display_adapters("intel")
+    cards = []
+    for name, total, _, _, unified in adapters:
+        matched = [row for row in registry if name_key(row["name"]) == name_key(name)]
+        versions = {row["driver"].strip() for row in matched
+                    if isinstance(row["driver"], str) and row["driver"].strip()}
+        cards.append({"name": name, "vram_bytes": total, "unified": unified,
+                      "driver": next(iter(versions)) if len(versions) == 1 else None,
+                      "aliases": tuple(row["name"] for row in matched)})
+    return cards
+
+
 def _dx_amd_absent() -> set:
     """Normalized Descriptions of AMD adapters the DirectX adapter list knows but reports as not plugged in now
     (AdapterLuid 0; the app's own host reads the same key).  The display class keeps the driver key of a card that
