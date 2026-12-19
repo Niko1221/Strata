@@ -7,6 +7,9 @@ Zero-copy inspection and streaming GGUF splitter for `nemochonk` files
   - experts: the routed expert stacks (ffn_*_exps), so they can live on NVMe or another drive
              while the dense file stays with the engine
   - shared:  everything else (metadata tensors such as token maps)
+  - mtp:     the next-token-prediction / NextN heads (mtp.*, nextn, eh_proj, enorm, hnorm, shared_head)
+  - dflash2: the draft / flash drafter (dflash, dspark, draft, markov_*, conf_proj, fc.weight,
+             enc.output_norm)
 
 The tensor names are the engine's NemoChonk layout table (engine/include/strata/core/family_layout.hpp:
 layer_tensors / global_tensors), i.e. the published IQ1_S's tensor directory that src/nemochonk reads.
@@ -41,7 +44,7 @@ _CONTROL_TOOLS = Path(r"C:\Users\downl\AppData\Local\Programs\Strata\control\too
 if _CONTROL_TOOLS.is_dir():
     sys.path.append(str(_CONTROL_TOOLS))
 
-ROLES: tuple[str, ...] = ("dense", "experts", "shared")
+ROLES: tuple[str, ...] = ("dense", "experts", "shared", "mtp", "dflash2")
 CHUNK_BYTES = 16 << 20           # tensor bytes copied per read/write
 GGUF_STRING = 8                 # GGUF metadata value type: string
 GGUF_UINT32 = 4                 # GGUF metadata value type: uint32
@@ -49,6 +52,18 @@ GGUF_UINT32 = 4                 # GGUF metadata value type: uint32
 # The routed expert stacks: ffn_up_exps / ffn_down_exps / ffn_gate_exps (one tensor a layer, every
 # expert stacked inside).  The shared experts are spelled `shexp` and do not match.
 _EXPERTS_RE = re.compile(r"_exps(?:\.|$)")
+
+# The MTP (next-token-prediction / NextN) heads: the DSV41 splitter's _MTP_RE (dsv41_split_gguf.py):
+# mtp.N.*, blk.N.mtp.*, and the NextN block's eh_proj / enorm / hnorm / shared_head tensors.
+_MTP_RE = re.compile(r"(?:^mtp\.|\.mtp\.|nextn|eh_proj|enorm|hnorm|shared_head)", re.I)
+
+# The DFlash2 draft / flash drafter: explicit names (dflash, dspark, draft, markov_*, conf_proj) and
+# the generic head tensors the DS41214 DSpark drafter used (fc.weight, enc.output_norm).  Checked
+# before _MTP_RE, because a packed drafter's head tensors can sit under an mtp.N.* prefix
+# (tools/dsv41/pack_gguf.py renames fc -> mtp.0.main_proj and markov_w1 -> mtp.N.markov_head.embed).
+_DFLASH2_RE = re.compile(
+    r"(?:dflash|dspark|draft|markov_|conf_proj|(?:^|\.)fc\.weight$|(?:^|\.)enc\.output_norm)", re.I
+)
 
 # The dense part, everything the engine touches for every token: attention projections, the
 # sparse-attention indexer, the GDN mixer, the hyper-connections, the router (ffn_gate_inp and its
@@ -69,7 +84,11 @@ _EXTRA_TYPES = {
 
 
 def classify_tensor(name: str) -> str:
-    """Classify a GGUF tensor name into 'dense', 'experts' or 'shared'."""
+    """Classify a GGUF tensor name into one of ROLES."""
+    if _DFLASH2_RE.search(name):
+        return "dflash2"
+    if _MTP_RE.search(name):
+        return "mtp"
     if _EXPERTS_RE.search(name):
         return "experts"
     if _DENSE_RE.search(name):

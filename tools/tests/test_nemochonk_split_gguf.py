@@ -2,10 +2,11 @@
 
     python -m pytest tools/tests/test_nemochonk_split_gguf.py
 
-Two tiny synthetic `nemochonk` shards carry tensors of every role (dense attention / norm / router /
-shared expert, routed expert stacks, a token map); the tests check the role table, the inspect counts
-and sizes, that a full split reproduces every tensor byte for byte, that --delete-consumed removes
-only fully written shards, and that a .gguf.tmp resumes when one shard is gone.
+Three tiny synthetic `nemochonk` shards carry tensors of every role (dense attention / norm / router /
+shared expert, routed expert stacks, a token map, an MTP head and DFlash2 drafter tensors); the tests
+check the role table, the inspect counts and sizes, that a full split reproduces every tensor byte for
+byte, the --roles selection, that --delete-consumed removes a shard only once every role in it was
+written, and that a .gguf.tmp resumes when one shard is gone.
 """
 from __future__ import annotations
 
@@ -38,8 +39,15 @@ SHARD2 = [
     ("blk.0.ffn_latent_down.weight", F32, [4], 16),
     ("tokenizer.ggml.token_map", I32, [4], 16),
     ("output_norm.weight", F32, [4], 16),
+    ("blk.40.nextn.eh_proj.weight", F32, [4], 16),
 ]
-ALL = SHARD1 + SHARD2
+SHARD3 = [
+    ("mtp.0.enorm.weight", F32, [4], 16),
+    ("dspark.markov_w1.weight", F32, [4], 16),
+    ("enc.output_norm.weight", F32, [4], 16),
+    ("fc.weight", F32, [4], 16),
+]
+ALL = SHARD1 + SHARD2 + SHARD3
 
 
 def tensor_payload(name: str, nbytes: int) -> bytes:
@@ -103,11 +111,12 @@ def read_tensors(path: Path) -> dict[str, tuple[int, list[int], bytes]]:
     return out
 
 
-def write_shards(src: Path) -> tuple[Path, Path]:
-    s1, s2 = src / "m-00001-of-00002.gguf", src / "m-00002-of-00002.gguf"
+def write_shards(src: Path) -> tuple[Path, Path, Path]:
+    s1, s2, s3 = (src / ("m-%05d-of-00003.gguf" % i) for i in (1, 2, 3))
     write_fixture(s1, SHARD1)
     write_fixture(s2, SHARD2)
-    return s1, s2
+    write_fixture(s3, SHARD3)
+    return s1, s2, s3
 
 
 KV = {"general.architecture": "nemochonk", "general.name": "NemoChonk-Synthetic"}
@@ -116,6 +125,7 @@ KV = {"general.architecture": "nemochonk", "general.name": "NemoChonk-Synthetic"
 class ClassifyTensor(unittest.TestCase):
     def test_roles_of_the_real_nemochonk_tensor_names(self):
         # names from the engine's NemoChonk layout table (family_layout.hpp: layer_tensors / global_tensors)
+        # and from the DFlash2 / DSpark packs (tools/dflash2_pack.py, tools/dsv41/pack_gguf.py)
         table = {
             "token_embd.weight": "dense",
             "output.weight": "dense",
@@ -146,6 +156,24 @@ class ClassifyTensor(unittest.TestCase):
             "blk.7.ffn_gate_exps.weight": "experts",
             "tokenizer.ggml.token_map": "shared",
             "blk.0.something_unlisted.weight": "shared",
+            # MTP / NextN heads
+            "blk.40.nextn.eh_proj.weight": "mtp",
+            "blk.40.nextn.enorm.weight": "mtp",
+            "blk.40.nextn.hnorm.weight": "mtp",
+            "blk.40.nextn.shared_head_norm.weight": "mtp",
+            "mtp.0.encoder.weight": "mtp",
+            "blk.40.mtp.proj.weight": "mtp",
+            # DFlash2 drafter tensors
+            "dspark.markov_head.markov_w1.weight": "dflash2",
+            "markov_w2.weight": "dflash2",
+            "conf_proj.weight": "dflash2",
+            "enc.output_norm.weight": "dflash2",
+            "fc.weight": "dflash2",
+            "model.fc.weight": "dflash2",
+            "dflash2.encoder.weight": "dflash2",
+            "draft.head.weight": "dflash2",
+            # an explicit drafter name wins over an mtp prefix (a packed drafter's heads sit under mtp.N.*)
+            "mtp.0.markov_w1.weight": "dflash2",
         }
         for name, role in table.items():
             self.assertEqual(SPLIT.classify_tensor(name), role, name)
@@ -155,14 +183,18 @@ class Inspect(unittest.TestCase):
     def test_counts_sizes_and_only_shards(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td)
-            s1, s2 = write_shards(src)
-            info = SPLIT.inspect_shards([s1, s2])
-            self.assertEqual(info["counts"], {"dense": 6, "experts": 2, "shared": 1})
+            s1, s2, s3 = write_shards(src)
+            info = SPLIT.inspect_shards([s1, s2, s3])
+            self.assertEqual(
+                info["counts"], {"dense": 6, "experts": 2, "shared": 1, "mtp": 2, "dflash2": 3}
+            )
             self.assertEqual(info["bytes"]["dense"], 128 + 16 + 32 + 32 + 16 + 16)
             self.assertEqual(info["bytes"]["experts"], 68 + 32)
             self.assertEqual(info["bytes"]["shared"], 16)
+            self.assertEqual(info["bytes"]["mtp"], 16 + 16)
+            self.assertEqual(info["bytes"]["dflash2"], 16 + 16 + 16)
             info1 = SPLIT.inspect_shards([s1])
-            self.assertEqual(info1["counts"], {"dense": 2, "experts": 2, "shared": 0})
+            self.assertEqual(info1["counts"], {"dense": 2, "experts": 2, "shared": 0, "mtp": 0, "dflash2": 0})
             self.assertEqual(info1["bytes"]["dense"], 128 + 16)
             out = Path(td) / "out"
             rc = SPLIT.main(
@@ -170,7 +202,9 @@ class Inspect(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             manifest = json.loads((out / "split_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["counts"], {"dense": 4, "experts": 0, "shared": 1})
+            self.assertEqual(
+                manifest["counts"], {"dense": 4, "experts": 0, "shared": 1, "mtp": 1, "dflash2": 0}
+            )
 
     def test_inspect_only_writes_no_role_files(self):
         with tempfile.TemporaryDirectory() as td:
@@ -179,7 +213,9 @@ class Inspect(unittest.TestCase):
             self.assertEqual(SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--inspect-only"]), 0)
             self.assertEqual(list(out.glob("nemochonk-*.gguf*")), [])
             manifest = json.loads((out / "split_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["counts"], {"dense": 6, "experts": 2, "shared": 1})
+            self.assertEqual(
+                manifest["counts"], {"dense": 6, "experts": 2, "shared": 1, "mtp": 2, "dflash2": 3}
+            )
             self.assertNotIn("tensors", manifest)
 
 
@@ -197,16 +233,35 @@ class Split(unittest.TestCase):
                 got.update(tensors)
             self.assertEqual(got, want)
 
+    def test_roles_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            write_shards(src)
+            rc = SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "dflash2,mtp"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                sorted(p.name for p in out.glob("nemochonk-*.gguf")),
+                ["nemochonk-dflash2.gguf", "nemochonk-mtp.gguf"],
+            )
+            got = {}
+            for role in ("mtp", "dflash2"):
+                got.update(read_tensors(out / ("nemochonk-%s.gguf" % role)))
+            want = {n: v for n, v in expected(ALL).items() if SPLIT.classify_tensor(n) in ("mtp", "dflash2")}
+            self.assertEqual(got, want)
+            with self.assertRaises(SystemExit):
+                SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "bogus"])
+
     def test_delete_consumed_removes_only_fully_written_shards(self):
         with tempfile.TemporaryDirectory() as td:
             src, out = Path(td) / "src", Path(td) / "out"
-            s1, s2 = write_shards(src)
+            s1, s2, s3 = write_shards(src)
             rc = SPLIT.main(
                 ["--input-dir", str(src), "--out-dir", str(out), "--roles", "dense,experts", "--delete-consumed"]
             )
             self.assertEqual(rc, 0)
             self.assertFalse(s1.exists(), "every tensor of the first shard was written")
-            self.assertTrue(s2.exists(), "the shared token map was not requested: its shard must survive")
+            self.assertTrue(s2.exists(), "the shared token map and the MTP head were not requested")
+            self.assertTrue(s3.exists(), "no DFlash2 or MTP tensor was requested")
             self.assertIn("tokenizer.ggml.token_map", read_tensors(s2))
             got = {}
             for role in ("dense", "experts"):
@@ -214,11 +269,33 @@ class Split(unittest.TestCase):
             want = {n: v for n, v in expected(ALL).items() if SPLIT.classify_tensor(n) in ("dense", "experts")}
             self.assertEqual(got, want)
 
+    def test_delete_consumed_waits_for_every_role_of_a_shard(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            s1, s2, s3 = write_shards(src)
+            # shard 3 holds mtp and dflash2: writing mtp only must keep it
+            rc = SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "mtp", "--delete-consumed"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(s3.exists())
+            # once both of its roles are written, shard 3 is fully consumed
+            rc = SPLIT.main(
+                ["--input-dir", str(src), "--out-dir", str(out), "--roles", "mtp,dflash2", "--delete-consumed"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(s3.exists())
+            self.assertTrue(s1.exists(), "no dense or expert tensor was requested")
+            self.assertTrue(s2.exists(), "its shared token map was not requested")
+            got = {}
+            for role in ("mtp", "dflash2"):
+                got.update(read_tensors(out / ("nemochonk-%s.gguf" % role)))
+            want = {n: v for n, v in expected(ALL).items() if SPLIT.classify_tensor(n) in ("mtp", "dflash2")}
+            self.assertEqual(got, want)
+
     def test_resume_after_a_shard_is_deleted(self):
         with tempfile.TemporaryDirectory() as td:
             src, out, ref = Path(td) / "src", Path(td) / "out", Path(td) / "ref"
-            s1, s2 = write_shards(src)
-            entries = SPLIT.inspect_shards([s1, s2])["tensors"]["dense"]
+            s1, s2, s3 = write_shards(src)
+            entries = SPLIT.inspect_shards([s1, s2, s3])["tensors"]["dense"]
             target = out / "nemochonk-dense.gguf"
             # a run that wrote the data but crashed before the rename keeps the .tmp and its manifest
             with mock.patch.object(SPLIT.Path, "replace", side_effect=OSError("simulated crash")):
@@ -231,7 +308,7 @@ class Split(unittest.TestCase):
             SPLIT.write_split_gguf(ref / "nemochonk-dense.gguf", KV, entries, "dense")
             s1.unlink()
             # the first shard is gone; the tmp already holds its region, so the run resumes and finishes
-            SPLIT.write_split_gguf(target, KV, SPLIT.inspect_shards([s2])["tensors"]["dense"], "dense")
+            SPLIT.write_split_gguf(target, KV, SPLIT.inspect_shards([s2, s3])["tensors"]["dense"], "dense")
             self.assertFalse(tmp.exists())
             self.assertFalse(tmp.with_name(tmp.name + ".manifest.json").exists())
             self.assertEqual(target.read_bytes(), (ref / "nemochonk-dense.gguf").read_bytes())
@@ -239,8 +316,8 @@ class Split(unittest.TestCase):
     def test_resume_refuses_when_a_gone_shards_tensor_is_not_in_the_tmp(self):
         with tempfile.TemporaryDirectory() as td:
             src, out = Path(td) / "src", Path(td) / "out"
-            s1, s2 = write_shards(src)
-            entries = SPLIT.inspect_shards([s1, s2])["tensors"]["dense"]
+            s1, s2, s3 = write_shards(src)
+            entries = SPLIT.inspect_shards([s1, s2, s3])["tensors"]["dense"]
             target = out / "nemochonk-dense.gguf"
             with mock.patch.object(SPLIT.Path, "replace", side_effect=OSError("simulated crash")):
                 with self.assertRaises(OSError):
@@ -251,7 +328,7 @@ class Split(unittest.TestCase):
                 f.truncate(manifest["header_bytes"] + 1)
             s1.unlink()
             with self.assertRaises(SystemExit):
-                SPLIT.write_split_gguf(target, KV, SPLIT.inspect_shards([s2])["tensors"]["dense"], "dense")
+                SPLIT.write_split_gguf(target, KV, SPLIT.inspect_shards([s2, s3])["tensors"]["dense"], "dense")
 
 
 if __name__ == "__main__":
