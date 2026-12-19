@@ -99,6 +99,10 @@ struct Engine {
     id<MTLBuffer> IDS, LOGITS, PV, PI, OUTTOK, MCNT, MCUR, MOFF, MMETA, MTILES, MORD;
     uint32_t gemm_min_m = 16; uint32_t force_bm = 0;
     bool skip_e = false, skip_g = false, skip_a = false, skip_m = false, skip_h = false; int skm = 0;
+    uint32_t er = getenv("NC_ER") ? uint32_t(atoi(getenv("NC_ER"))) : 1u;  // rows per simdgroup of the generic expert GEMV (1, 2, 4)
+    bool s1gen = getenv("NC_S1OLD") == nullptr;  // stage 1 through the generic expert GEMV + act kernel (faster than the 1024-thread fused s1)
+    bool fused_moe = getenv("NC_NOFUSED") == nullptr;  // T == 1: routed stage + shared matrix in one dispatch
+    uint32_t fix_exp = getenv("NC_FIXEXP") ? uint32_t(atoi(getenv("NC_FIXEXP"))) : 0u;  // debug: route to experts 0..9 (memory-locality probe; wrong output)
     std::map<int, id<MTLBuffer>> kc, vc, ikc;
     std::map<int, int> gdp_idx;
     id<MTLBuffer> CONVALL = nil, RECALL = nil, CHIST = nil, RHIST = nil;
@@ -199,7 +203,7 @@ struct Engine {
         SEL = nb(T * 2048 * 4); SCORES = nb(size_t(T) * maxctx * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
-        HQ = nb(T * 10 * 4096 * 4); AQ = nb(T * 10 * 4096 * 4); AHQ = nb(T * 10 * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
+        HQ = nb((T * 10 + 1) * 4096 * 4); AQ = nb((T * 10 + 1) * 4096 * 4); AHQ = nb((T * 10 + 1) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
         ZN = nb(T * 768 * 4); XSH = nb(T * 3072 * 4); ZNH = nb(T * 768 * 4); UPD2 = nb(T * 3072 * 4);
         HD = nb(T * 12288 * 4); HDH = nb(T * 12288 * 4); SH = nb(T * 4096 * 4); SHH = nb(T * 4096 * 4);
         MCNT = nb(512 * 4); MCUR = nb(512 * 4); MOFF = nb(513 * 4); MMETA = nb(16);
@@ -235,6 +239,7 @@ struct Engine {
         id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&ne];
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
+        if (getenv("NC_PSOINFO")) fprintf(stderr, "PSO %-26s maxThreads %4lu width %lu tgmem %lu\n", name, (unsigned long)[p maxTotalThreadsPerThreadgroup], (unsigned long)[p threadExecutionWidth], (unsigned long)[p staticThreadgroupMemoryLength]);
         return p;
     }
 
@@ -425,7 +430,7 @@ struct Engine {
         [E setBuffer:y offset:yoff atIndex:2];
         GemvP p{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
         [E setBytes:&p length:sizeof(p) atIndex:3];
-        [E setBuffer:sec1 offset:e8p_off atIndex:4];
+        [E setBuffer:E8F offset:0 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake((w.rows + 3) / 4, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -686,7 +691,7 @@ struct Engine {
             [E setBuffer:y offset:0 atIndex:5];
             ExpertP p{stage, uint32_t(slot), T * 10, 0};
             [E setBytes:&p length:sizeof(p) atIndex:6];
-            [E setBuffer:sec1 offset:e8p_off atIndex:7];
+            [E setBuffer:E8F offset:0 atIndex:7];
             const uint32_t rows = (stage == 1) ? 4096 : 768;
             [E dispatchThreadgroups:MTLSizeMake((rows + 3) / 4, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         };
@@ -774,7 +779,15 @@ struct Engine {
     uint32_t fuse_max_t = 8;
     id<MTLBuffer> QKV = nil, MOEF = nil, QIW = nil, PACC = nil, PML = nil;
 
+    // E8P decode tables for the decode kernels: [256][8] float magnitudes, then [256][8] uint sign masks (bit 31 where the sign bit is set)
+    id<MTLBuffer> E8F = nil;
+    void build_e8f() {
+        E8F = nb(4096);
+        memcpy([E8F contents], (const uint8_t*)[sec1 contents] + e8p_off, 2048);
+    }
+
     void alloc_fast() {
+        build_e8f();
         const size_t T = TMAX;
         QKV = nb(T * (4096 + 256 + 256 + 128) * 4);
         MOEF = nb(T * (512 + 768) * 4);
@@ -860,7 +873,7 @@ struct Engine {
         [E setBuffer:x1 offset:0 atIndex:2];
         [E setBuffer:y offset:yoff atIndex:3];
         [E setBytes:&p length:sizeof(p) atIndex:4];
-        [E setBuffer:sec1 offset:e8p_off atIndex:5];
+        [E setBuffer:E8F offset:0 atIndex:5];
         [E dispatchThreadgroups:MTLSizeMake(tiles, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -874,7 +887,7 @@ struct Engine {
         [E setBuffer:y offset:0 atIndex:2];
         GemvP p{w.rows, w.cols, ldx, ldy, M, 0u, w.code, 0};
         [E setBytes:&p length:sizeof(p) atIndex:3];
-        [E setBuffer:sec1 offset:e8p_off atIndex:4];
+        [E setBuffer:E8F offset:0 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(w.rows / 128, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     }
 
@@ -983,7 +996,7 @@ struct Engine {
         const int slot = moe_slot[lid];
         read2(pre, pf + "shortcut_moe_reader.read_logit", pf + "shortcut_moe_pre_norm.weight", T, false, XS, nil);
         const Tensor &gate = T_(pf + "gate.weight"), &down = T_(pf + "routed_expert_down_proj.weight");
-        multi_gemv({{&gate, 0, 0, 512}, {&down, 0, T * 512, 768}}, XS, 0, 3072, XS, 3072, MOEF, 0, T);
+        if (!(skm & 1)) multi_gemv({{&gate, 0, 0, 512}, {&down, 0, T * 512, 768}}, XS, 0, 3072, XS, 3072, MOEF, 0, T);
         PSO_SET("nc_route2");
         [E setBuffer:MOEF offset:0 atIndex:0];
         [E setBuffer:sec1 offset:T_(pf + "router_biases").off atIndex:1];
@@ -993,9 +1006,61 @@ struct Engine {
         [E setBytes:&rs length:4 atIndex:4];
         [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:5];
         [E setBuffer:ZINH offset:0 atIndex:6];
+        set_u32(fix_exp, 7);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         const Tensor &sw1 = T_(pf + "shared_experts.w1.weight"), &sw2 = T_(pf + "shared_experts.w2.weight");
+        if (T == 1 && fused_moe && !skm) {
+            // plain decode: routed stage + the shared expert's matching matrix in ONE dispatch per stage (the shared matrix streams at
+            // bandwidth while the routed kernels wait on latency); item 10 of HQ / AQ / AHQ holds the shared expert's hidden vector
+            struct FusedPH { uint32_t stage, moe_slot, nrouted, pad, sh_rows, sh_K, sh_code, pad2; };
+            const size_t shoff = size_t(10) * 4096 * 4;
+            for (uint32_t st = 1; st <= 2; ++st) {
+                const Tensor& sw = (st == 1) ? sw1 : sw2;
+                PSO_SET("nc_moe_fused");
+                [E setBuffer:sec4 offset:0 atIndex:0];
+                [E setBuffer:sec3 offset:0 atIndex:1];
+                [E setBuffer:IDX offset:0 atIndex:2];
+                [E setBuffer:(st == 1 ? MOEF : AQ) offset:(st == 1 ? size_t(T) * 512 * 4 : 0) atIndex:3];
+                [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
+                [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
+                const uint32_t nrouted = (st == 1) ? 10u * (4096u / 4u) : 10u * (768u / 4u);
+                FusedPH fp{st, uint32_t(slot), nrouted, 0, sw.rows, sw.cols, sw.code, 0};
+                [E setBytes:&fp length:sizeof(fp) atIndex:6];
+                [E setBuffer:E8F offset:0 atIndex:7];
+                [E setBuffer:sec1 offset:sw.off atIndex:8];
+                if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:9];
+                else [E setBuffer:AHQ offset:shoff atIndex:9];
+                [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
+                [E dispatchThreadgroups:MTLSizeMake(nrouted + (sw.rows + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (st == 1) {
+                    PSO_SET("nc_expert_act");
+                    [E setBuffer:HQ offset:0 atIndex:0];
+                    [E setBuffer:AQ offset:0 atIndex:1];
+                    [E setBuffer:AHQ offset:0 atIndex:2];
+                    [E dispatchThreads:MTLSizeMake(size_t(11) * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+        } else {
         // routed stage 1 overlaps the shared expert's first matrix (independent buffers)
+        if (!(skm & 2) && s1gen) {
+            PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
+            [E setBuffer:sec4 offset:0 atIndex:0];
+            [E setBuffer:sec3 offset:0 atIndex:1];
+            [E setBuffer:IDX offset:0 atIndex:2];
+            [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
+            [E setBuffer:ZINH offset:0 atIndex:4];
+            [E setBuffer:HQ offset:0 atIndex:5];
+            ExpertP pg{1, uint32_t(slot), T * 10, 0};
+            [E setBytes:&pg length:sizeof(pg) atIndex:6];
+            [E setBuffer:E8F offset:0 atIndex:7];
+            [E dispatchThreadgroups:MTLSizeMake(1024 / (er > 1 ? er : 1), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            PSO_SET("nc_expert_act");
+            [E setBuffer:HQ offset:0 atIndex:0];
+            [E setBuffer:AQ offset:0 atIndex:1];
+            [E setBuffer:AHQ offset:0 atIndex:2];
+            [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            nobar = true;
+        } else if (!(skm & 2)) {
         PSO_SET("nc_expert_s1");
         [E setBuffer:sec4 offset:0 atIndex:0];
         [E setBuffer:sec3 offset:0 atIndex:1];
@@ -1006,12 +1071,14 @@ struct Engine {
         [E setBuffer:AHQ offset:0 atIndex:6];
         ExpertP p1{1, uint32_t(slot), T * 10, 0};
         [E setBytes:&p1 length:sizeof(p1) atIndex:7];
-        [E setBuffer:sec1 offset:e8p_off atIndex:8];
+        [E setBuffer:E8F offset:0 atIndex:8];
         [E dispatchThreadgroups:MTLSizeMake(32, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         nobar = true;
-        gemv_act_rot(sw1, sw1.fwht ? XH : X, 3072, SHH, 4096, T);
+        }
+        if (!(skm & 16)) gemv_act_rot(sw1, sw1.fwht ? XH : X, 3072, SHH, 4096, T);
         // stage 2 overlaps the shared expert's second matrix (own output buffer UPD2)
-        PSO_SET("nc_expert_gemv");
+        if (!(skm & 4)) {
+        PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
         [E setBuffer:sec4 offset:0 atIndex:0];
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
@@ -1020,12 +1087,15 @@ struct Engine {
         [E setBuffer:YQ offset:0 atIndex:5];
         ExpertP p2{2, uint32_t(slot), T * 10, 0};
         [E setBytes:&p2 length:sizeof(p2) atIndex:6];
-        [E setBuffer:sec1 offset:e8p_off atIndex:7];
-        [E dispatchThreadgroups:MTLSizeMake(192, T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E setBuffer:E8F offset:0 atIndex:7];
+        [E dispatchThreadgroups:MTLSizeMake(192 / (er > 1 ? er : 1), T * 10, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nobar = true;
-        gemv(sw2, SHH, 0, 4096, UPD2, 0, 3072, T, false, true);
+        }
+        if (!(skm & 32)) gemv(sw2, SHH, 0, 4096, UPD2, 0, 3072, T, false, true);
+        }
         // combine + rms + up projection
         const Tensor& up = T_(pf + "routed_expert_up_proj.weight");
+        if (skm & 8) return;
         PSO_SET("nc_up_combine");
         [E setBuffer:YQ offset:0 atIndex:0];
         [E setBuffer:WGT offset:0 atIndex:1];
@@ -1033,7 +1103,7 @@ struct Engine {
         [E setBuffer:UPD offset:0 atIndex:3];
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:4];
-        [E setBuffer:sec1 offset:e8p_off atIndex:5];
+        [E setBuffer:E8F offset:0 atIndex:5];
         [E dispatchThreadgroups:MTLSizeMake(768, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -1286,7 +1356,7 @@ struct Engine {
         [E setBuffer:DLG offset:0 atIndex:2];
         GemvP gp{32768, 3072, 3072, 32768, 1, 0, 9, 0};
         [E setBytes:&gp length:sizeof(gp) atIndex:3];
-        [E setBuffer:sec1 offset:e8p_off atIndex:4];
+        [E setBuffer:E8F offset:0 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(32768 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         PSO_SET("nc_argmax1");
         [E setBuffer:DLG offset:0 atIndex:0];
@@ -1886,7 +1956,9 @@ int main(int argc, char** argv) {
     eng.max_blocks = max_blocks; eng.gemm_min_m = gemm_min; eng.fuse_max_t = fuse_max; eng.use_mps = !no_mps; eng.use_mpp = !no_mpp;
     if (getenv("NC_PROF")) eng.prof_init();
     if (const char* sk = getenv("NC_SKIP")) { eng.skip_e = strchr(sk, 'e'); eng.skip_g = strchr(sk, 'g'); eng.skip_a = strchr(sk, 'a'); eng.skip_m = strchr(sk, 'm'); eng.skip_h = strchr(sk, 'h'); }
-    if (const char* sm = getenv("NC_SKIPM")) { if (strchr(sm, 'x')) eng.skm |= 1; if (strchr(sm, 'u')) eng.skm |= 2; if (strchr(sm, 's')) eng.skm |= 4; }
+    if (const char* sm = getenv("NC_SKIPM")) { /* fast_moe parts: g gate+down, 1 stage 1, 2 stage 2, u up_combine, w shared w1, v shared w2 */
+        if (strchr(sm, 'g')) eng.skm |= 1; if (strchr(sm, '1')) eng.skm |= 2; if (strchr(sm, '2')) eng.skm |= 4; if (strchr(sm, 'u')) eng.skm |= 8;
+        if (strchr(sm, 'w')) eng.skm |= 16; if (strchr(sm, 'v')) eng.skm |= 32; }
     if (!trace_path.empty()) eng.trace_f = fopen(trace_path.c_str(), "wb");
     if (!bench_name.empty()) { bench_matrix(eng, bench_name, bench_m, 20); return 0; }
     if (!golden_in.empty()) { run_golden(eng, golden_in, golden_out); return 0; }

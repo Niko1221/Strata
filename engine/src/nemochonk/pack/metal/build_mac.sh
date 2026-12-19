@@ -52,7 +52,7 @@ if [ ! -f "$READER_OBJ" ] || [ "$NC_SRC/nemochonk_file.cpp" -nt "$READER_OBJ" ];
 fi
 
 # Metal library
-xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
+xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math ${NC_METAL_FLAGS:-} -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
 xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.metallib"
 
 clang++ -std=c++20 -O2 -fobjc-arc -x objective-c++ \
