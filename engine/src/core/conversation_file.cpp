@@ -2487,23 +2487,38 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
             return false;
         }
         rf2.force_buffered();
+        // Phase 2 moves bytes the phase-1 ticker already charged: the SESSION accounting counts the
+        // file twice (read+verify, then re-read+assemble) — monotone and in range for the exchange's
+        // parser — and every layer beats the watchdog while the pool writes run (the review's minor
+        // #6: phase 2 had no progress at all; a 100k+ conversation's assembly or a lowered watchdog
+        // setting would have risked EngineSilent).
+        uint64_t phase2 = 0;
+        const auto beat = [&]() {
+            if (limits.progress) limits.progress(covered + phase2, covered * 2);
+        };
         if (kv_layer) {
             for (uint64_t j = 0; j < w.layers; ++j) {
                 ConversationKv k;
                 if (!assemble_v3_layer(rf2, w, j, k, error)) { st.error = rf2.kind(); return false; }
+                phase2 += w.last_to[j][0] + w.last_to[j][1] + w.last_to[j][2] + w.last_to[j][3] + w.last_to[j][4];
+                beat();
                 if (!kv_layer(k, j)) {
                     st.error = SessionError::invalid;
                     error = "session file: " + path + ": the consumer aborted the stream";
                     return false;
                 }
+                beat();
             }
         } else {
             small.kv.resize(w.layers);  // the parity-oracle mode: every layer into the image
-            for (uint64_t j = 0; j < w.layers; ++j)
+            for (uint64_t j = 0; j < w.layers; ++j) {
                 if (!assemble_v3_layer(rf2, w, j, small.kv[(size_t) j], error)) {
                     st.error = rf2.kind();
                     return false;
                 }
+                phase2 += w.last_to[j][0] + w.last_to[j][1] + w.last_to[j][2] + w.last_to[j][3] + w.last_to[j][4];
+                beat();
+            }
         }
         bytes = (size_t) covered;  // the trusted chain's coverage (garbage past it is never read)
         st.error = SessionError::none;
@@ -2516,13 +2531,20 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
     return false;
 }
 
-bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
-               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
-    error.clear();
-    st = {};
-    st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
-    RawFile raw;
-    uint64_t size = 0;
+// The shared pre-payload validation (the review's #8: both readers ran it verbatim — a copy is a
+// divergence machine waiting to happen; the next check added to one must reach the other).  Open,
+// size, max size, descriptor, progress, header read, magic, the v3 dispatch decision, and the v2
+// header's checks — the exact sequence both readers ran, in order, with the exact refusal texts.
+// `raw`/`f` are the caller's (FileSource holds the RawFile by reference; it is constructed before
+// the open, which the sequence never depended on).  `v3` says the header is a genuine v3 one: the
+// caller dispatches to its format reader (which opens its own descriptors); on the v2 path the
+// parsed `payload` and the opened `f` continue the read.
+bool session_open_validated(const std::string& path, const SessionFileIdentity& id, RawFile& raw, FileSource& f,
+                            std::string& error, const SessionReadLimits& limits, SessionStatus& st,
+                            uint64_t& size, uint64_t& payload, bool& v3) {
+    size = 0;
+    payload = 0;
+    v3 = false;
     if (!raw.open_session(path, size)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
@@ -2535,7 +2557,6 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -2543,7 +2564,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
     uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    uint64_t model = 0, config = 0, r0 = 0, r1 = 0, hh = 0;
     std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
     std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
     std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
@@ -2551,8 +2572,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (version == kVersion3) {
         uint64_t root32 = 0;
         std::memcpy(&root32, h + 32, 8);
-        if (root32 == session_hash64(h, 32, 0))  // a genuine v3 header never reaches the v2 parse
-            return read_v3(path, id, image, bytes, error, limits, st);
+        if (root32 == session_hash64(h, 32, 0)) { v3 = true; return true; }  // a genuine v3 header never reaches the v2 parse
         // version 3 in a v2-shaped header: falls through to the "unsupported version" refusal below
     }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
@@ -2565,6 +2585,20 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 std::to_string(kHeader + payload + kTrailer) + ")";
         return false;
     }
+    return true;
+}
+
+bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
+               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    error.clear();
+    st = {};
+    st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
+    RawFile raw;
+    FileSource f(raw);
+    uint64_t size = 0, payload = 0;
+    bool v3 = false;
+    if (!session_open_validated(path, id, raw, f, error, limits, st, size, payload, v3)) return false;
+    if (v3) return read_v3(path, id, image, bytes, error, limits, st);
     if (limits.admit) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
@@ -3049,10 +3083,11 @@ uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits) {
 
 namespace {
 
-// The streaming read's body: read_impl's validation sequence verbatim up to the payload, then the
-// parse with the layer hook. A genuine v3 header (the append log) delegates to the v3 streaming
-// reader: the same candidate cascade and verification, the K/V assembled and delivered one layer
-// at a time, the bounded ask per candidate attempt.
+// The streaming read's body: the shared pre-payload validation (session_open_validated — the same
+// sequence read_impl runs, so the two cannot diverge) up to the payload, then the parse with the
+// layer hook. A genuine v3 header (the append log) delegates to the v3 streaming reader: the same
+// candidate cascade and verification, the K/V assembled and delivered one layer at a time, the
+// bounded ask per candidate attempt.
 bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& small,
                       const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,
                       size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
@@ -3060,84 +3095,11 @@ bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, Sa
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
     RawFile raw;
-    uint64_t size = 0;
-    if (!raw.open_session(path, size)) {
-        st.error = raw.refused() ? SessionError::invalid : raw.kind();
-        error = "session file: " + path + ": " + raw.error();
-        return false;
-    }
-    if (size < kHeader + kTrailer) {
-        error = "session file: size " + std::to_string(size) + " is below the minimum";
-        return false;
-    }
-    const uint64_t max_size = session_read_max_file_bytes(limits);
-    if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) {
-        error = "session file: size " + std::to_string(size) + " exceeds this engine's limit" +
-                (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
-        return false;
-    }
     FileSource f(raw);
-    if (!f.ok()) {
-        st.error = SessionError::memory;
-        error = "session file: " + f.error();
-        return false;
-    }
-    if (limits.progress) f.progress.emplace(limits.progress);
-    f.expected = size;
-    uint8_t h[kHeader];
-    if (!f.read(h, kHeader)) {
-        st.error = f.kind();
-        error = "session file: header read error: " + f.error();
-        return false;
-    }
-    uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
-    std::memcpy(&version, h + 8, 4);
-    std::memcpy(&hsize, h + 12, 4);
-    std::memcpy(&model, h + 16, 8);
-    std::memcpy(&config, h + 24, 8);
-    std::memcpy(&payload, h + 32, 8);
-    std::memcpy(&r0, h + 40, 8);
-    std::memcpy(&r1, h + 48, 8);
-    std::memcpy(&hh, h + 56, 8);
-    if (std::memcmp(h, kMagic, 8) != 0) {
-        error = "session file: not a Strata session file (magic)";
-        return false;
-    }
-    if (version == kVersion3) {
-        uint64_t root32 = 0;
-        std::memcpy(&root32, h + 32, 8);
-        if (root32 == session_hash64(h, 32, 0)) {
-            // a genuine v3 header: the v3 streaming reader serves the append log (Task 2b)
-            return read_v3_streaming(path, id, small, kv_layer, bytes, error, limits, st);
-        }
-        // version 3 in a v2-shaped header: falls through to the "unsupported version" refusal below
-    }
-    if (hh != session_hash64(h, 56, 0)) {
-        error = "session file: header checksum mismatch";
-        return false;
-    }
-    if (version != kVersion) {
-        error = "session file: unsupported version " + std::to_string(version);
-        return false;
-    }
-    if (hsize != kHeader || r0 || r1) {
-        error = "session file: invalid header fields";
-        return false;
-    }
-    if (model != id.model) {
-        error = "session file: saved with another model (model fingerprint differs)";
-        return false;
-    }
-    if (config != id.config) {
-        error = "session file: saved with another engine configuration (config fingerprint differs)";
-        return false;
-    }
-    if (payload > size || size - kHeader - kTrailer != payload) {
-        error = "session file: size " + std::to_string(size) + " does not match the header (" +
-                std::to_string(kHeader + payload + kTrailer) + ")";
-        return false;
-    }
+    uint64_t size = 0, payload = 0;
+    bool v3 = false;
+    if (!session_open_validated(path, id, raw, f, error, limits, st, size, payload, v3)) return false;
+    if (v3) return read_v3_streaming(path, id, small, kv_layer, bytes, error, limits, st);
     // The bounded preflight: asked ONCE, before any payload allocation — the streaming parse's
     // peak does not accumulate (one layer at a time, spec §3). A bounded path without a bounded
     // gate is not bounded: a missing admit refuses rather than materializes.
