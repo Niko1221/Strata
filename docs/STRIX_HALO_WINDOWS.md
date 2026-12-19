@@ -2,7 +2,9 @@
 
 This page is for a Windows PC with a Ryzen AI Max "Strix Halo" chip (Radeon 8060S / 8050S, `gfx1151`). It says what Strata does there out
 of the box, what speed to expect with Qwen3.8-Flash-Next IQ3_S, and the traps on this hardware. The Linux
-build, the toolchain and the opt-in switches are on [STRIX_HALO.md](STRIX_HALO.md).
+build, the toolchain and the opt-in switches are on [STRIX_HALO.md](STRIX_HALO.md). A Qwen4-35B-A3B
+(UD-Q4_K_XL) setup on the same chip, with the hand-built GGUF pipeline and MTP numbers, is on
+[QWEN4_35B_STRIX_HALO_WINDOWS.md](QWEN4_35B_STRIX_HALO_WINDOWS.md).
 
 The structure of this page comes from the first Windows guide for this PC, written by HaiYunChuang (pull request #3029). It measured
 engines 0.1.41 to 0.1.47 with a hand-made configuration (`--mmap-experts`, a list of switches, a batch file). Since then the app and
