@@ -2818,7 +2818,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++gg.n;
                     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)                    // no deferred-GDN kernels in the wave64 build: take the plain path
+                    bool deferred = false;
+#else
                     bool deferred = batch_gdn_deferred_on() && keep_rows;
+#endif
                     for (int t = tb; deferred && t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -2835,8 +2839,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             dg.first[dg.n] = t;
                             dg.ntok[dg.n++] = 1;
                         }
+#if !defined(STRATA_HIP_GFX906)
                         strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
                             (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
+#endif
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
