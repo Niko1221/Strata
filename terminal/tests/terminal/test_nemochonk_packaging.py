@@ -283,7 +283,8 @@ class EngineTreePerBackend(unittest.TestCase):
             self.assertEqual(p["build_json"]["cmake_dialect"], "ncsy")
             self.assertEqual((p["build"][3], p["build"][4]), ("--target", "ncsy"))
             self.assertEqual(p["built"], ["strata-nemochonk", "ncsy"])                     # OUTPUT_NAME strata-nemochonk first; an older ncsy tree made ncsy[.exe]
-            for word in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + cxx, "-DNCSY_TARGETS=intel_gpu_bmg_g31", "-DNCSY_VERSION=0.1.85"):
+            for word in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + cxx, "-DNCSY_TARGETS=intel_gpu_bmg_g31", "-DNCSY_VERSION=0.1.85",
+                         "-DNCSY_WITH_PACK_KERNELS=OFF"):                                          # the pack's sycl/nemochonk_sy_*.cpp are not in the release tree (and not the forward pass)
                 self.assertIn(word, cfg)
             self.assertFalse([x for x in cfg if "NEMOCHONK_SYCL" in x or "VENDORED_ZSTD" in x or "NCX_FLEET" in x], cfg)   # none of the root CMake's options
             self.assertEqual(p["manifest_archs"], ["bmg-g31"])                               # AOT only: Control's arch gate word (feed.engine_fit_reasons)

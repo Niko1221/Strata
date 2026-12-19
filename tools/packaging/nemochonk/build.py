@@ -318,7 +318,8 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     elif backend == "sycl" and dialect == "ncsy":
         cmake_archs = sycl_targets or NCSY_TARGETS
         manifest_archs = ncsy_arch_words(cmake_archs)
-        cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), f"-DNCSY_TARGETS={cmake_archs}", f"-DNCSY_VERSION={ver}"]
+        cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), f"-DNCSY_TARGETS={cmake_archs}", f"-DNCSY_VERSION={ver}",
+                "-DNCSY_WITH_PACK_KERNELS=OFF"]       # the pack's own sycl/nemochonk_sy_*.cpp: only for `--spills` (not the forward pass), and the release tree (ncx root) does not have them
         toolkit = "oneapi"
         target = target or "ncsy"
     elif backend == "sycl":
