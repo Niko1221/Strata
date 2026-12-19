@@ -9,7 +9,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(NCSY_TARGETS "intel_gpu_bmg_g31" CACHE STRING "SYCL AOT device targets")
 set(NCSY_EXTRA_FLAGS "" CACHE STRING "extra compile+link flags")
 set(NCSY_VERSION "0.1.85" CACHE STRING "version printed by --version")
-option(NCSY_WITH_PACK_KERNELS "also build the pack's own SYCL kernels into the binary" ON)
+# OFF by default: the pack's own SYCL kernel files (sycl/nemochonk_sy_*.cpp) are not called by the forward pass; the shipped binary must not carry them (nemochonk_sy_k_moe_xmx.cpp adds 0.5 to the E8P magnitudes, the wire spec says 0)
+option(NCSY_WITH_PACK_KERNELS "also build the pack's own SYCL kernels into the binary (spill report only)" OFF)
 get_filename_component(_ncroot "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)  # engine/
 
 # the bundled zstd decoder (the pack manifest, Section 0, is a zstd frame)
