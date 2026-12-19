@@ -4861,14 +4861,22 @@ int main(int argc, char** argv) {
                         std::strncmp(od.gcnArchName, ad.gcnArchName, 7) != 0) { all_igpu = false; (void) cudaGetLastError(); break; }
                 }
             }
+            uint64_t min_vram_bytes = static_cast<uint64_t>(ad.totalGlobalMem);
             {   // Linux, every visible card gfx12: the chunked GDN scan from the first chunk (owner yes 2026-11-07; was the launcher's GDN_STACK_GFX12).
                 // Before apply_arch_defaults, so its "30,000+ tokens" line is not printed when the variable is set.
                 bool all_gfx12 = true;
                 int nd12 = 0;
                 if (cudaGetDeviceCount(&nd12) != cudaSuccess || nd12 < 1) all_gfx12 = false;
-                for (int d = 0; all_gfx12 && d < nd12 && d < 64; ++d) {
+                for (int d = 0; d < nd12 && d < 64; ++d) {
                     cudaDeviceProp od{};
-                    if (cudaGetDeviceProperties(&od, d) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(od.gcnArchName)) all_gfx12 = false;
+                    if (cudaGetDeviceProperties(&od, d) != cudaSuccess) {
+                        all_gfx12 = false;
+                        min_vram_bytes = 0;
+                        continue;
+                    }
+                    if (!strata::kernels::gfx_arch_is_gfx12(od.gcnArchName)) all_gfx12 = false;
+                    const uint64_t od_vram = static_cast<uint64_t>(od.totalGlobalMem);
+                    if (od_vram < min_vram_bytes) min_vram_bytes = od_vram;
                 }
                 (void) cudaGetLastError();
 #if defined(_WIN32)
@@ -4877,7 +4885,7 @@ int main(int argc, char** argv) {
                 strata::core::apply_gdn_chunked_default(true, all_gfx12);
 #endif
             }
-            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt, min_vram_bytes);
 #if defined(_WIN32)
             const bool win_host = true;
 #else

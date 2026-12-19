@@ -354,7 +354,7 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
     return t;
 }
 
-std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int batch_slots, bool mmq_built) {
+std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int batch_slots, bool mmq_built, uint64_t vram_bytes) {
     std::vector<std::string> set;
     // the community-made gfx1010 / gfx1030 changes (amd_community.hpp): one line, and only on those two cards
     if (const std::string note = strata::amd_community::startup_line(gcn_arch); !note.empty())
@@ -423,7 +423,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     }
     {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
         std::vector<std::string> extra;
-        for (const auto& kv : gfx12_exact_extra_env(gcn_arch)) {
+        for (const auto& kv : gfx12_exact_extra_env(gcn_arch, strata::qwen_defaults_026(), kGfx12PromptDefaultsOn, vram_bytes)) {
             if (std::getenv(kv.first.c_str()) != nullptr) continue;
             set_default(kv);
             extra.push_back(kv.first);
@@ -431,6 +431,18 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         if (!extra.empty()) {
             std::fprintf(stderr, "strata: gfx12 (RDNA4): exact extra switches on by default (STRATA_GFX12_DEFAULTS=0 turns them off; a switch you set is kept): ");
             for (size_t i = 0; i < extra.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", extra[i].c_str() + 7);
+            std::fprintf(stderr, "\n");
+        }
+        std::vector<std::string> par12;
+        for (const auto& kv : gfx12_parallel_env(gcn_arch, batch_slots)) {
+            if (std::getenv(kv.first.c_str()) != nullptr) continue;
+            set_default(kv);
+            par12.push_back(kv.first);
+        }
+        if (!par12.empty()) {
+            std::fprintf(stderr, "strata: gfx12 (RDNA4): exact parallel-request switches on for %d batch slots (STRATA_GFX12_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                         batch_slots);
+            for (size_t i = 0; i < par12.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", par12[i].c_str() + 7);
             std::fprintf(stderr, "\n");
         }
     }

@@ -13,6 +13,7 @@
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -160,7 +161,8 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
 /// environment where the user has not set the variable, prints one line to stderr per table when it set anything, and
 /// returns the names it set.  `integrated` is true when every visible GPU is an integrated one.  Call once, before any
 /// engine code reads its switches (they are read lazily, at first use).  `mmq_built`: llama.cpp's MMQ prompt kernels are in the build (the caller knows:
-/// STRATA_PREFILL_MMQ is defined on strata_prefill only); the gfx12 K-quant line names them only then.
-std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated = false, int batch_slots = 0, bool mmq_built = true);
+/// STRATA_PREFILL_MMQ is defined on strata_prefill only); the gfx12 K-quant line names them only then.  `vram_bytes`: smallest visible card's
+/// totalGlobalMem (0 = unknown, keeps VRAM-costly switches like gfx12 STRATA_Q8_PACKED opt-in).
+std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated = false, int batch_slots = 0, bool mmq_built = true, uint64_t vram_bytes = 0);
 
 }  // namespace strata::core
