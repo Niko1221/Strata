@@ -153,7 +153,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
                                  headers={"Content-Type": "application/json",
                                           **({"Authorization": "Bearer " + key} if key else {})})
     t0 = time.perf_counter()
-    first, text, usage, timings, err, pieces = None, [], None, None, None, 0
+    first, text, usage, timings, err, pieces, finish = None, [], None, None, None, 0, None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             for raw in r:
@@ -177,6 +177,8 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
                             first = time.perf_counter() - t0
                         pieces += 1
                         text.append(dl.get("content") or "")
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
                 if j.get("usage"):
                     usage = j["usage"]
                 if j.get("timings"):
@@ -187,7 +189,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
         err = repr(e)[:300]
     total = time.perf_counter() - t0
     return {"first": first, "total": total, "text": "".join(text), "usage": usage, "timings": timings, "err": err,
-            "pieces": pieces}
+            "pieces": pieces, "finish": finish}
 
 
 def digest(r: dict) -> dict:
@@ -210,10 +212,19 @@ def digest(r: dict) -> dict:
     return {"ok": r.get("err") is None and r.get("first") is not None,
             "err": r.get("err"), "ttft_s": None if r.get("first") is None else round(r["first"], 3),
             "total_s": round(r["total"], 3), "prompt_tokens": prompt_tokens, "reused_tokens": cached,
-            "read_tokens": read, "generated_tokens": gen, "prompt_tps": pp, "prompt_tps_source": psrc,
+            "read_tokens": read, "generated_tokens": gen, "finish": r.get("finish"), "prompt_tps": pp, "prompt_tps_source": psrc,
             "decode_tps": dec, "decode_tps_source": dsrc if dec is not None else None,
             "prompt_ms": t.get("prompt_ms"), "decode_ms": t.get("predicted_ms"),
             "drafts_offered": t.get("draft_n"), "drafts_accepted": t.get("draft_n_accepted")}
+
+
+def all_at_max(rows) -> bool:
+    """True when every successful request of a stage ended with finish_reason="length": the model never stopped on
+    its own.  Usually harmless (a continuation simply wants more room), but a degenerate never-stop decode looks
+    identical in the speed columns, so the suite records the flag and says so; a report with it set should compare
+    generated_tokens and the draft acceptance against a known-good anchor before the decode numbers are published."""
+    good = [r for r in rows if r.get("ok")]
+    return bool(good) and all(r.get("finish") == "length" for r in good)
 
 
 # ----------------------------------------------------------------------------------------------------- statistics
@@ -314,9 +325,13 @@ class Suite:
                     self.log(f"  run {run + 1} q{i + 1}: decode {d['decode_tps']} tok/s, first token {d['ttft_s']} s, "
                              f"{d['generated_tokens']} tokens")
         good = [r for r in rows if r["ok"]]
+        at_max = all_at_max(rows)
         self.out["chat"] = {"requests": rows, "decode_tps": stat(r["decode_tps"] for r in good),
                             "ttft_s": stat(r["ttft_s"] for r in good), "generated_tokens": stat(r["generated_tokens"] for r in good),
-                            "prompt_tokens": stat(r["prompt_tokens"] for r in good)}
+                            "prompt_tokens": stat(r["prompt_tokens"] for r in good), "all_at_max_tokens": at_max}
+        if at_max:
+            self.log("  note: every chat request ran to max_tokens (finish_reason=length); before publishing these "
+                     "decode numbers, compare generated_tokens and the draft acceptance with a known-good run")
 
     def run_prompt(self, tokens: int, label: str):
         if self.ctx and tokens + LONG_MAX_TOKENS + 256 > self.ctx:
@@ -335,11 +350,16 @@ class Suite:
                 self.log(f"  run {run + 1}: {d['prompt_tokens']} tokens, prompt {d['prompt_tps']} tok/s "
                          f"({d['reused_tokens'] or 0} reused), first token {d['ttft_s']} s")
         good = [r for r in rows if r["ok"]]
+        at_max = all_at_max(rows)
         self.out["prompts"][label] = {"target_tokens": tokens, "requests": rows,
                                       "prompt_tps": stat(r["prompt_tps"] for r in good),
                                       "ttft_s": stat(r["ttft_s"] for r in good),
                                       "prompt_tokens": stat(r["prompt_tokens"] for r in good),
-                                      "reused_tokens": stat(r["reused_tokens"] or 0 for r in good)}
+                                      "reused_tokens": stat(r["reused_tokens"] or 0 for r in good),
+                                      "all_at_max_tokens": at_max}
+        if at_max:
+            self.log(f"  note: every {label} request ran to max_tokens (finish_reason=length); the same check as the "
+                     "chat stage applies before publishing its decode numbers")
 
     def agent_files(self) -> list[tuple[str, str]]:
         """Five pieces of text a coding agent would read: the repo's own documents when they exist (nothing personal),
@@ -1003,7 +1023,9 @@ def render_readme(res: dict) -> str:
         L += ["", "### Skipped and failed", ""]
         L += [f"- skipped {k}: {v}" for k, v in out["skipped"].items()]
         L += [f"- failed {f['where']}: {f['error']}" for f in out["failures"]]
-    L += ["", "Per-request data: `results.json`. Engine log lines from the start: `engine-log-excerpt.txt` (when this run started the server).", "",
+    L += ["", "Per-request data: `results.json` (each request's `finish` reason too: a stage flagged `all_at_max_tokens` "
+              "ran every request to max_tokens — check it against a known-good run before publishing its decode numbers). "
+              "Engine log lines from the start: `engine-log-excerpt.txt` (when this run started the server).", "",
           "## Correctness and limitations", "",
           "Not measured: this is a speed suite. The conversation uses the model's own replies, so token counts differ a little between runs. "
           "Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. "

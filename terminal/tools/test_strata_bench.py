@@ -27,9 +27,10 @@ class FakeStrata(ThreadingHTTPServer):
     previous prompt (4 characters = 1 token)."""
     daemon_threads = True
 
-    def __init__(self, ctx=32768, fail_after=None):
+    def __init__(self, ctx=32768, fail_after=None, finish="stop"):
         super().__init__(("127.0.0.1", 0), Handler)
         self.ctx, self.prev, self.requests, self.fail_after = ctx, "", 0, fail_after
+        self.finish = finish
         self.lock = threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -101,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
         chunk({"role": "assistant"})
         for _ in range(gen):
             chunk({"content": "word "})
-        chunk({}, "stop", usage={"prompt_tokens": prompt, "completion_tokens": gen, "total_tokens": prompt + gen,
+        chunk({}, getattr(s, "finish", "stop"), usage={"prompt_tokens": prompt, "completion_tokens": gen, "total_tokens": prompt + gen,
                                  "prompt_tokens_details": {"cached_tokens": cached}},
               timings={"cache_n": cached, "prompt_n": prompt - cached, "prompt_ms": 100.0,
                        "prompt_per_second": 1000.0 + n, "predicted_n": gen, "predicted_ms": 200.0, "predicted_per_second": 60.0})
@@ -463,6 +464,33 @@ class AgentCorpusLayoutTests(unittest.TestCase):
         diff = B.compare_table(base, other)
         self.assertIn("agent corpus: repo_docs (aaaa1111bbbb) -> generated (cccc2222dddd)", diff)
         self.assertIn("not directly comparable", diff)
+
+
+class FinishGateTests(unittest.TestCase):
+    """The suite records each request's finish_reason and flags a stage that never saw the model stop."""
+
+    def suite(self, srv):
+        return B.Suite(srv.base, "", 32768, 1, False, log=lambda *a: None)
+
+    def test_finish_is_recorded_and_stop_is_quiet(self):
+        srv = FakeStrata()
+        out = self.suite(srv).run()
+        reqs = out["chat"]["requests"]
+        self.assertTrue(reqs and all(r["finish"] == "stop" for r in reqs))
+        self.assertFalse(out["chat"]["all_at_max_tokens"])
+        self.assertFalse(out["prompts"]["4K"]["all_at_max_tokens"])
+
+    def test_all_length_is_flagged(self):
+        srv = FakeStrata(finish="length")
+        out = self.suite(srv).run()
+        self.assertTrue(all(r["finish"] == "length" for r in out["chat"]["requests"]))
+        self.assertTrue(out["chat"]["all_at_max_tokens"])
+        self.assertTrue(out["prompts"]["4K"]["all_at_max_tokens"])
+
+    def test_mixed_finish_never_flags(self):
+        rows = [{"ok": True, "finish": "length"}, {"ok": True, "finish": "stop"}]
+        self.assertFalse(B.all_at_max(rows))
+        self.assertFalse(B.all_at_max([{"ok": False, "finish": "length"}]))  # failed requests do not count
 
 
 if __name__ == "__main__":
