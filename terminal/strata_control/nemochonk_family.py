@@ -3,10 +3,11 @@
 AtomicChat's NemoChonk-Nano-95B-A7B-Preview-Uncensored (GGUF architecture ``nemochonk``: a hybrid
 Mamba/GDN + full-attention stack with hyper-connections, a sparse-attention indexer and a latent MoE).
 The Strata engine reads and checks its metadata and tensor layout (engine/include/strata/artifact/
-gguf_reader.hpp, engine/include/strata/core/family_layout.hpp), and the local ``strata-nemochonk`` runner
-computes it (engine/src/nemochonk).  No engine component is distributed yet, so the family is listed with
-UNAVAILABLE_REASON unless a local build is present (local_engine); data/nemochonk-sources.json holds the
-source list and the release switch (``released``), false until a distributed engine exists.
+gguf_reader.hpp, engine/include/strata/core/family_layout.hpp), and its main entry dispatches to the
+NemoChonk runner for the family (engine/src/nemochonk): one engine binary, strata.exe, carries it.
+No model is downloaded yet: the family is listed with UNAVAILABLE_REASON until it is announced
+(local_engine finds a build the person has); data/nemochonk-sources.json holds the source list and the
+release switch (``released``).
 """
 
 from __future__ import annotations
@@ -33,11 +34,12 @@ UNAVAILABLE_ADVICE = "use a model this Strata version runs (strata --families li
 
 SOURCES_FILE = Path(__file__).resolve().parents[1] / "data" / "nemochonk-sources.json"
 SOURCE_ENV = "STRATA_NEMOCHONK_SOURCE"
-#: The engine program this family runs on (a local build until a component is distributed): `strata-nemochonk`.
+#: The engine program this family runs on: the one Strata engine (`strata` / `strata.exe`), whose main entry
+#: dispatches NemoChonk.  A dedicated `strata-nemochonk` build from before the merge is still accepted.
 EXE_ENV = "STRATA_NEMOCHONK_EXE"
 MODEL_ENV = "STRATA_NEMOCHONK_MODEL"
-ENGINE_DIR = "engine-nemochonk"          # beside the engine, the DeepSeek package's own folder's shape (setup.py DSV41_ENGINE_DIR)
-EXE_NAMES = ("strata-nemochonk.exe", "strata-nemochonk")
+ENGINE_DIR = "engine-nemochonk"          # an optional folder beside the engine holding a build
+EXE_NAMES = ("strata.exe", "strata", "strata-nemochonk.exe", "strata-nemochonk")
 
 
 def _exe_in(folder: Path) -> Path | None:
@@ -49,9 +51,10 @@ def _exe_in(folder: Path) -> Path | None:
 
 
 def local_engine(engine_dir: Path | None = None) -> Path | None:
-    """The locally built `strata-nemochonk` program, or None: STRATA_NEMOCHONK_EXE (a file or its folder), then its own
-    folder beside the engine, the engine folder itself, and PATH.  A distributed engine component is not this: the
-    release switch (`released`) stays false until one exists, but a build the person has runs."""
+    """The engine program that runs NemoChonk, or None: STRATA_NEMOCHONK_EXE (a file or its folder), then a `strata`
+    (or old `strata-nemochonk`) build beside the engine or in its engine-nemochonk folder, then the installed Strata
+    engine component, then PATH.  NemoChonk is dispatched inside the one Strata engine now, so the main engine is the
+    program: the release switch (`released`) stays false until the family is announced, but a build the person has runs."""
     own = (os.environ.get(EXE_ENV) or "").strip()
     if own:
         p = Path(own)
@@ -62,8 +65,17 @@ def local_engine(engine_dir: Path | None = None) -> Path | None:
         found = _exe_in(root) or _exe_in(Path(root) / ENGINE_DIR)
         if found is not None:
             return found
+    try:                                                  # the installed engine package (what serve and the app start)
+        from strata_control import engine_component
+        newest = engine_component.newest_installed_version()
+        found, _ = engine_component.scan()
+        installed = next((item for item in found if item.version == newest), None)
+        if installed is not None and installed.exe.is_file():
+            return installed.exe
+    except Exception:                                     # noqa: BLE001 - no component folder, no engine
+        pass
     import shutil
-    which = shutil.which("strata-nemochonk")
+    which = shutil.which("strata.exe") if os.name == "nt" else shutil.which("strata")
     return Path(which) if which else None
 
 
@@ -97,8 +109,8 @@ def gguf_at(path: Path | str | None) -> Path | None:
 
 
 def available(engine_dir: Path | None = None) -> bool:
-    """Can this family run here: it is released, or the person has a local `strata-nemochonk` build.  The reason below is
-    for the other case; never a download source on its own."""
+    """Can this family run here: it is released, or the person has an engine that carries it (local_engine).  The reason
+    below is for the other case; never a download source on its own."""
     return released() or local_engine(engine_dir) is not None
 
 
@@ -113,7 +125,7 @@ def availability(engine_dir: Path | None = None) -> tuple[bool, str]:
 
 
 def released(shipped: Path | None = None) -> bool:
-    """Is NemoChonk released: the one switch in data/nemochonk-sources.json (``"released": true``).  False today: no engine runs it."""
+    """Is NemoChonk released: the one switch in data/nemochonk-sources.json (``"released": true``).  False until the family is announced."""
     try:
         data = json.loads((shipped or SOURCES_FILE).read_text(encoding="utf-8"))
         return isinstance(data, dict) and data.get("released") is True

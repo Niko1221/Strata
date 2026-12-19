@@ -1099,19 +1099,18 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_
   target_link_libraries(hit_cpu_order_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 endif()
 
-# NemoChonk (nemochonk): the reference CPU forward and its `strata` dispatch, opt-in until its gates
-# pass.  The forward itself is header-only (include/strata/nemochonk/forward.hpp) and its test builds
-# in every configuration above; the runner library is what `strata` switches to for a nemochonk file.
-# It needs strata_quant to dequantize the file's rows (a build without the quant layer keeps refusing
-# nemochonk, as before).
-option(STRATA_BUILD_NEMOCHONK "Build the NemoChonk (nemochonk) reference runner and its `strata` dispatch (opt-in until its gates pass)" OFF)
+# NemoChonk (nemochonk): the reference CPU forward and its `strata` dispatch, part of the one engine
+# binary (owner requirement: the release ships strata.exe with NemoChonk inside, never a second
+# strata-nemochonk.exe).  The forward itself is header-only (include/strata/nemochonk/forward.hpp)
+# and its test builds in every configuration above; the runner library is what `strata` switches to
+# for a nemochonk file.  It needs strata_quant to dequantize the file's rows (a build without the
+# quant layer keeps refusing nemochonk, as before).
+option(STRATA_BUILD_NEMOCHONK "Build the NemoChonk (nemochonk) runner into the one `strata` engine binary" ON)
 if(STRATA_BUILD_NEMOCHONK AND TARGET strata)
   if(TARGET strata_quant)
     add_library(strata_nemochonk STATIC src/nemochonk/nemochonk_main.cpp)
     target_include_directories(strata_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(strata_nemochonk PRIVATE strata_artifact strata_quant strata_warnings)
-    add_executable(strata-nemochonk src/nemochonk/nemochonk_cli.cpp)
-    target_link_libraries(strata-nemochonk PRIVATE strata_nemochonk)
     # The CUDA forward (src/nemochonk/nemochonk_gpu.cu): opt-in at run time (STRATA_NEMOCHONK_CUDA=1)
     # and built with the engine's CUDA kernels, whose native quantized GEMV reads the GGUF rows.  The
     # CPU reference stays the default and the fallback.
@@ -1318,4 +1317,54 @@ if(STRATA_BUILD_TESTS)
   message(STATUS "strata tests: ON - ${_strata_test_kinds}")
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+endif()
+
+# ================================================================================================
+# Muse-Glimmer 1.5 30B (muse-glimmer): the CPU reference forward, the CUDA forward, the runner and
+# the test.  Appended as its own block (a parallel family module): the forward is header-only
+# (src/muse_glimmer/forward.hpp); the runner (src/muse_glimmer) reads a GGUF and needs the quant
+# layer to dequantize its rows.  The `strata` main entry dispatches to the runner for a
+# muse-glimmer file (STRATA_HAVE_MUSE_GLIMMER), so the family ships in the one engine binary; the
+# standalone strata-muse-glimmer stays as the module's own development executable.
+# ================================================================================================
+option(STRATA_BUILD_MUSE_GLIMMER "Build the Muse-Glimmer (muse-glimmer) reference module and its runner" ON)
+if(STRATA_BUILD_MUSE_GLIMMER AND TARGET strata_quant)
+  add_library(strata_muse_glimmer STATIC src/muse_glimmer/muse_glimmer_main.cpp)
+  target_include_directories(strata_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer)
+  target_link_libraries(strata_muse_glimmer PRIVATE strata_artifact strata_quant strata_warnings)
+  # The CUDA forward (src/muse_glimmer/muse_glimmer_gpu.cu): C++20, F32 kernels, chosen at run time by
+  # --device/--gpus (the CPU reference stays the default).  Never in the HIP gfx906 configuration, where
+  # every .cu is compiled as HIP.
+  if(STRATA_ENABLE_CUDA AND TARGET strata_kernels AND NOT STRATA_HIP_GFX906)
+    add_library(strata_muse_glimmer_cuda STATIC src/muse_glimmer/muse_glimmer_gpu.cu)
+    set_target_properties(strata_muse_glimmer_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    target_include_directories(strata_muse_glimmer_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer)
+    # the quantized matvec and the q8_1 activation are the engine's own kernels (strata_kernels)
+    target_link_libraries(strata_muse_glimmer_cuda PUBLIC strata_artifact PRIVATE strata_kernels ${_strata_gpu_runtime_target} strata_warnings)
+    target_compile_definitions(strata_muse_glimmer_cuda PUBLIC STRATA_HAVE_MUSE_GLIMMER_CUDA=1)
+    target_link_libraries(strata_muse_glimmer PRIVATE strata_muse_glimmer_cuda)
+  endif()
+  add_executable(strata-muse-glimmer src/muse_glimmer/muse_glimmer_cli.cpp)
+  target_link_libraries(strata-muse-glimmer PRIVATE strata_muse_glimmer)
+  # the one engine binary carries the family: generate.cpp routes a muse-glimmer model to
+  # strata::muse_glimmer::run (the same single-engine dispatch as NemoChonk and qwen35)
+  if(TARGET strata)
+    target_link_libraries(strata PRIVATE strata_muse_glimmer)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1)
+  endif()
+elseif(STRATA_BUILD_MUSE_GLIMMER)
+  message(STATUS "STRATA_BUILD_MUSE_GLIMMER: no strata_quant in this build; the muse-glimmer runner is not built")
+endif()
+if(STRATA_BUILD_TESTS)
+  # the layout table and the forward on synthetic GGUFs (no GPU, no model); with CUDA, per-card parity
+  add_executable(muse_glimmer_test tests/muse_glimmer/muse_glimmer_test.cpp)
+  target_include_directories(muse_glimmer_test PRIVATE include src/muse_glimmer)
+  target_link_libraries(muse_glimmer_test PRIVATE strata_artifact)
+  if(TARGET strata_quant)
+    target_link_libraries(muse_glimmer_test PRIVATE strata_quant)   # the CPU view of the quantized fixture rows
+  endif()
+  if(TARGET strata_muse_glimmer_cuda)
+    target_link_libraries(muse_glimmer_test PRIVATE strata_muse_glimmer_cuda)
+  endif()
+  add_test(NAME muse_glimmer_test COMMAND muse_glimmer_test)
 endif()

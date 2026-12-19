@@ -711,6 +711,23 @@ int main(int argc, char** argv) {
         const PlacementPlan all = plan_expert_placement(feet, big);
         check(all.tier_count[0] == 8 && all.all_resident, "placement: everything is VRAM-resident when it fits");
     }
+    {
+        // ---- the placement cost model: the CPU lane is priced as shared with the copies ------------
+        using namespace strata::nemochonk;
+        const PlacementCostModel cm;
+        const double vram = tier_miss_ms(cm, ExpertTier::kVram, 1 << 30);
+        const double ram = tier_miss_ms(cm, ExpertTier::kRamPinned, 1 << 30);
+        const double nvme = tier_miss_ms(cm, ExpertTier::kNvme, 1 << 30);
+        const double cpu = tier_miss_ms(cm, ExpertTier::kCpuLane, 1 << 30);
+        check(vram == 0.0 && ram < nvme && nvme < cpu,
+              "cost model: resident < RAM < NVMe spill < the shared CPU lane");
+        check(cpu > 1000.0 / cm.cpu_alone_gbps,
+              "cost model: the CPU lane is priced above its solo bandwidth (it is shared)");
+        PlacementCostModel pf;
+        pf.cross_layer_prefetch = true;
+        check(tier_miss_ms(pf, ExpertTier::kNvme, 1 << 30) > nvme,
+              "cost model: speculative prefetch adds its bandwidth share to the NVMe cost");
+    }
 #ifdef STRATA_HAVE_NEMOCHONK_CUDA
     {
         // ---- the CUDA forward agrees with the CPU reference on the same weights --------------------
@@ -763,6 +780,15 @@ int main(int argc, char** argv) {
             check(ok && near_vec(a, b, 2e-4f),
                   "a placement plan (VRAM/RAM/NVMe/CPU lane) gives the same logits" +
                       (ok ? std::string() : ": " + err));
+            PlacementPlan plan2 = plan;
+            plan2.adaptive_cache = true;
+            plan2.cross_layer_prefetch = true;
+            auto gpu2 = make_cuda_model(cfg, W, 16, err, &plan2);
+            std::vector<float> c;
+            const bool ok2 = gpu2 != nullptr && run_tokens(*gpu2, {3, 1, 4, 2}, c, err);
+            check(ok2 && near_vec(a, c, 2e-4f),
+                  "the adaptive cache policy and prefetch keep the same logits" +
+                      (ok2 ? std::string() : ": " + err));
         }
     }
 #endif

@@ -1,7 +1,7 @@
-"""NemoChonk through serve (serve/nemochonk_kind.py): the engine program is `strata-nemochonk`, so it is recognised by
-its arch or its program name, its start is the config's own arguments (none of the Flash-Next flags), and a request
-for logprobs or a logit bias is refused with a 400 instead of being silently ignored.  Another model's config goes
-through the unchanged path.
+"""NemoChonk through serve (serve/nemochonk_kind.py): the engine program is the one Strata engine (`strata.exe`), so
+it is recognised by the model's arch (an old `strata-nemochonk` build by its name), its start is the config's own
+arguments (none of the Flash-Next flags), and a request for logprobs or a logit bias is refused with a 400 instead
+of being silently ignored.  Another model's config goes through the unchanged path.
 
     python -m pytest serve/test_nemochonk_kind.py
 """
@@ -25,11 +25,13 @@ class _Engine:
 
 class KindTest(unittest.TestCase):
     def test_recognised_by_arch_or_program_never_by_another(self):
-        self.assertTrue(K.is_nemochonk({"arch": "nemochonk"}))
-        self.assertTrue(K.is_nemochonk({"exe": r"H:\Strata\nemochonk-build\strata-nemochonk.exe"}))
+        self.assertTrue(K.is_nemochonk({"arch": "nemochonk", "exe": r"H:\Strata\components\engine\strata.exe"}))
+        self.assertTrue(K.is_nemochonk({"exe": r"H:\Strata\nemochonk-build\strata-nemochonk.exe"}))   # an old dedicated build
         self.assertTrue(K.is_nemochonk({"exe": "component:strata-nemochonk"}))
+        self.assertTrue(K.is_nemochonk_exe("strata.exe", arch="nemochonk"))     # the one engine, for a nemochonk model
+        self.assertFalse(K.is_nemochonk_exe("strata.exe"))                       # the one engine alone says nothing
         self.assertTrue(K.is_nemochonk_exe("strata-nemochonk"))
-        self.assertFalse(K.is_nemochonk({"arch": "qwen4exp", "exe": "component:strata-engine"}))
+        self.assertFalse(K.is_nemochonk({"arch": "qwen4exp", "exe": r"H:\Strata\components\engine\strata.exe"}))
         self.assertFalse(K.is_nemochonk(None))
 
     def test_engine_args_are_the_configs_own(self):

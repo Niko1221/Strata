@@ -417,14 +417,17 @@ struct Serve {
 };
 
 void usage() {
-    std::printf("usage: strata-nemochonk --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
-                "       strata-nemochonk --model FILE.gguf --serve [--ctx N]\n"
+    std::printf("usage: strata --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
+                "       strata --model FILE.gguf --serve [--ctx N]\n"
                 "  the NemoChonk (nemochonk) reference path: the prompt's ids run through the model one at a time,\n"
                 "  then N tokens (default 0, greedy).  --serve speaks the engine protocol serve/server.py drives:\n"
                 "  READY, then GEN <max_new> [key=value ...] <ids> answered with PP / T / DONE (STOP cancels).\n"
                 "  --model may name any shard of a split model.\n"
         "  --vram-experts N, --reserve-mib M, --ram-budget M, --nvme-dir DIR place the experts by tier\n"
-        "  (VRAM, pinned RAM, RAM, NVMe spill, CPU lane) for the CUDA path; --print-placement shows the table.\n");
+        "  (VRAM, pinned RAM, RAM, NVMe spill, CPU lane) for the CUDA path; --print-placement shows the table.\n"
+        "  --cache-policy lru|adaptive A/B's the eviction policy (LRU is the default; LFU was slower in\n"
+        "  the ESPA/LUMI measurements, so adaptive must be measured here); --prefetch reads the next\n"
+        "  layer ahead (speculative: ~2% double-miss hits, shares the bandwidth).\n");
 }
 
 }  // namespace
@@ -437,11 +440,12 @@ int run(int argc, char** argv) {
     int64_t vram_experts = -1, reserve_mib = -1, ram_budget_mib = -1;
     std::vector<std::string> nvme_dirs;
     bool print_placement = false;
+    bool adaptive_cache = false, prefetch = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "strata-nemochonk: %s needs a value\n", what);
+                std::fprintf(stderr, "strata: %s needs a value\n", what);
                 std::exit(2);
             }
             return argv[++i];
@@ -455,7 +459,7 @@ int run(int argc, char** argv) {
                 char* end = nullptr;
                 const long long v = std::strtoll(s, &end, 10);
                 if (end == s) {
-                    std::fprintf(stderr, "strata-nemochonk: --tokens is not a comma-separated id list\n");
+                    std::fprintf(stderr, "strata: --tokens is not a comma-separated id list\n");
                     return 2;
                 }
                 tokens.push_back((int64_t) v);
@@ -477,25 +481,35 @@ int run(int argc, char** argv) {
             nvme_dirs.push_back(next("--nvme-dir"));
         } else if (a == "--print-placement") {
             print_placement = true;
+        } else if (a == "--cache-policy") {
+            const std::string v = next("--cache-policy");
+            if (v == "adaptive") {
+                adaptive_cache = true;
+            } else if (v != "lru") {
+                std::fprintf(stderr, "strata: --cache-policy is lru or adaptive\n");
+                return 2;
+            }
+        } else if (a == "--prefetch") {
+            prefetch = true;
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
         } else if (a == "--help" || a == "-h") {
             usage();
             return 0;
         } else if (a == "--version" || a == "-V") {
-            std::printf("strata-nemochonk %s\n", STRATA_VERSION);
+            std::printf("strata %s\n", STRATA_VERSION);
             return 0;
         } else {
-            std::fprintf(stderr, "strata-nemochonk: unknown argument %s (--help lists them)\n", a.c_str());
+            std::fprintf(stderr, "strata: unknown argument %s (--help lists them)\n", a.c_str());
             return 2;
         }
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "strata-nemochonk: --model is required (--help)\n");
+        std::fprintf(stderr, "strata: --model is required (--help)\n");
         return 2;
     }
     if (!serve_mode && !print_placement && tokens.empty()) {
-        std::fprintf(stderr, "strata-nemochonk: --tokens is required: this runner takes token ids, not text\n");
+        std::fprintf(stderr, "strata: --tokens is required: this runner takes token ids, not text\n");
         return 2;
     }
     try {
@@ -503,11 +517,11 @@ int run(int argc, char** argv) {
         Config cfg;
         std::string err;
         if (!config_from_gguf(model.meta(), cfg, err)) {
-            std::fprintf(stderr, "strata-nemochonk: %s\n", err.c_str());
+            std::fprintf(stderr, "strata: %s\n", err.c_str());
             return 2;
         }
         std::fprintf(stderr,
-                     "strata-nemochonk: %s: %lld layers, hidden %lld, %lld attention / %lld GDP mixers, %lld experts "
+                     "strata: %s: %lld layers, hidden %lld, %lld attention / %lld GDP mixers, %lld experts "
                      "top-%lld, latent %lld\n",
                      model_family_title(cfg.g.family), (long long) cfg.g.n_layers, (long long) cfg.g.n_embd,
                      (long long) cfg.g.n_qsa_layers(), (long long) cfg.g.n_gdn_layers(), (long long) cfg.g.n_expert,
@@ -520,8 +534,8 @@ int run(int argc, char** argv) {
         GgufWeights weights(model);
         // The expert placement plan (opt-in): where each expert's weights live this run.
         PlacementBudgets budgets;
-        const bool placement_requested =
-            vram_experts >= 0 || reserve_mib >= 0 || ram_budget_mib >= 0 || !nvme_dirs.empty();
+        const bool placement_requested = vram_experts >= 0 || reserve_mib >= 0 || ram_budget_mib >= 0 ||
+                                         !nvme_dirs.empty() || adaptive_cache || prefetch;
         PlacementPlan plan;
         if (placement_requested || print_placement) {
             std::vector<ExpertFootprint> feet;
@@ -541,12 +555,12 @@ int run(int argc, char** argv) {
                 if (dm.device == dev) {
                     const int64_t reserve = (reserve_mib >= 0 ? reserve_mib : 1024) << 20;
                     budgets.vram_bytes.push_back(std::max<int64_t>(0, dm.free_bytes - reserve));
-                    std::fprintf(stderr, "strata-nemochonk: placement for CUDA device %d (%lld MiB free, %lld MiB reserved)\n",
+                    std::fprintf(stderr, "strata: placement for CUDA device %d (%lld MiB free, %lld MiB reserved)\n",
                                  (int) dev, (long long) (dm.free_bytes >> 20), (long long) (reserve >> 20));
                 }
 #else
             (void) dev;
-            std::fprintf(stderr, "strata-nemochonk: the placement flags need the CUDA path; this build streams nothing\n");
+            std::fprintf(stderr, "strata: the placement flags need the CUDA path; this build streams nothing\n");
 #endif
             if (ram_budget_mib >= 0) budgets.ram_pinned_bytes = ram_budget_mib << 20;
             for (const std::string& dir : nvme_dirs) {
@@ -558,8 +572,13 @@ int run(int argc, char** argv) {
             budgets.cpu_lane_bytes = -1;
             budgets.vram_experts = vram_experts;
             plan = plan_expert_placement(feet, budgets);
-            std::fprintf(stderr, "strata-nemochonk: expert placement (%lld experts):\n%s",
-                         (long long) feet.size(), placement_table(plan).c_str());
+            plan.adaptive_cache = adaptive_cache;
+            plan.cross_layer_prefetch = prefetch;
+            PlacementCostModel cm;
+            cm.adaptive_cache = adaptive_cache;
+            cm.cross_layer_prefetch = prefetch;
+            std::fprintf(stderr, "strata: expert placement (%lld experts):\n%s",
+                         (long long) feet.size(), placement_table(plan, cm).c_str());
         }
         if (print_placement) return 0;
         std::unique_ptr<Runner> runner;
@@ -569,7 +588,7 @@ int run(int argc, char** argv) {
             runner = make_cuda_model(cfg, weights, need_ctx, err, placement_requested ? &plan : nullptr);
             if (!runner)
                 std::fprintf(stderr,
-                             "strata-nemochonk: the CUDA path is unavailable, running the CPU reference: %s\n",
+                             "strata: the CUDA path is unavailable, running the CPU reference: %s\n",
                              err.c_str());
         }
 #endif
@@ -582,7 +601,7 @@ int run(int argc, char** argv) {
         std::vector<float> logits;
         for (int64_t t : tokens)
             if (!m.step(t, logits, err)) {
-                std::fprintf(stderr, "strata-nemochonk: %s\n", err.c_str());
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
                 return 2;
             }
         std::vector<int64_t> gen;
@@ -592,7 +611,7 @@ int run(int argc, char** argv) {
                 if (logits[(size_t) v] > logits[(size_t) best]) best = v;
             gen.push_back(best);
             if (!m.step(best, logits, err)) {
-                std::fprintf(stderr, "strata-nemochonk: %s\n", err.c_str());
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
                 return 2;
             }
         }
@@ -602,14 +621,14 @@ int run(int argc, char** argv) {
         if (!dump.empty()) {
             std::ofstream out(dump, std::ios::binary | std::ios::trunc);
             if (!out) {
-                std::fprintf(stderr, "strata-nemochonk: cannot write %s\n", dump.c_str());
+                std::fprintf(stderr, "strata: cannot write %s\n", dump.c_str());
                 return 2;
             }
             out.write((const char*) logits.data(), (std::streamsize) (logits.size() * sizeof(float)));
         }
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "strata-nemochonk: %s\n", e.what());
+        std::fprintf(stderr, "strata: %s\n", e.what());
         return 2;
     }
 }

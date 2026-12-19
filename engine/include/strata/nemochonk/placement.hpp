@@ -75,6 +75,41 @@ struct PlacementBudgets {
     }
 };
 
+/// The measured cost model behind the tiers (ESPA/LUMI, arXiv:2612.29160v1, Appendix H, and our own
+/// DS41214 run).  The CPU is not a second accelerator on consumer hardware: its expert kernel falls
+/// from 10.7 GB/s alone to 3.7-7.5 GB/s while copies run (the memory controller is shared), and our
+/// CPU lane waited 19.1 s per token.  So the CPU lane is priced at its shared bandwidth, which puts
+/// an NVMe spill - whose read overlaps the PCIe copy - ahead of it.  The defaults are assumptions
+/// anchored on those measurements, all in one place so they are easy to re-measure.
+struct PlacementCostModel {
+    double pcie_gbps = 25.0;            ///< host <-> device copy (the measured CPU streaming read = the link)
+    double nvme_gbps = 6.0;             ///< sequential NVMe read
+    double cpu_alone_gbps = 10.7;       ///< the CPU expert kernel with nothing else running
+    double cpu_shared_factor = 0.5;     ///< 3.7-7.5 of 10.7 with SSD reads + PCIe copies running
+    bool adaptive_cache = false;      ///< the A/B hook: LRU (off) vs adaptive LFU+LRU (on; LFU was 78% slower)
+    bool cross_layer_prefetch = false; ///< speculative next-layer reads (~2% double-miss hits, 20% slower decode)
+    double prefetch_bandwidth_frac = 0.2;  ///< the bandwidth the speculative reads steal when on
+};
+
+/// The modeled time of one miss on `tier`, in milliseconds per GiB of weights (VRAM is resident: 0).
+inline double tier_miss_ms(const PlacementCostModel& cm, ExpertTier tier, int64_t bytes) {
+    if (tier == ExpertTier::kVram || bytes <= 0) return 0.0;
+    const double gb = (double) bytes / (1024.0 * 1024.0 * 1024.0);
+    // the speculative reads share the link and the disk, so every copy stretches by their share
+    const double contention = cm.cross_layer_prefetch ? 1.0 / (1.0 - cm.prefetch_bandwidth_frac) : 1.0;
+    const double pcie = gb / cm.pcie_gbps * 1000.0 * contention;
+    switch (tier) {
+        case ExpertTier::kVram: return 0.0;
+        case ExpertTier::kRamPinned: return pcie;
+        case ExpertTier::kRam: return pcie * 1.5;   // pageable memory copies slower
+        case ExpertTier::kNvme: return std::max(gb / cm.nvme_gbps * 1000.0 * contention, pcie);  // read overlapped
+        case ExpertTier::kCpuLane:
+            // the kernel's own rate, shared with the copies around it, and the extra contention
+            return gb / (cm.cpu_alone_gbps * cm.cpu_shared_factor) * 1000.0 * contention;
+    }
+    return 0.0;
+}
+
 /// One decision: where expert `expert` of `layer` lives, and where in that tier.
 struct PlacedExpert {
     int64_t layer = 0;
@@ -96,6 +131,8 @@ struct PlacementPlan {
     int64_t pinned_capacity = 0;         ///< the pinned-RAM budget it planned within
     int64_t ram_capacity = 0;            ///< the pageable-RAM budget it planned within
     std::vector<std::string> nvme_dirs;   ///< the spill paths, in nvme_bytes order
+    bool adaptive_cache = false;        ///< the A/B hook: LRU (off) vs adaptive LFU+LRU (on)
+    bool cross_layer_prefetch = false;  ///< speculative next-layer reads, off by default
 };
 
 /// Assigns every expert to a tier, hottest first: VRAM (device by device), then pinned
@@ -172,9 +209,10 @@ inline PlacementPlan plan_expert_placement(std::vector<ExpertFootprint> experts,
     return p;
 }
 
-/// The tiers as rows: count, bytes and the devices / paths they use.  This is the
-/// decision table the runner prints with --print-placement.
-inline std::string placement_table(const PlacementPlan& p) {
+/// The tiers as rows of the decision table (count, bytes, modeled miss cost, devices / paths
+/// used), the form the runner prints with --print-placement.  `cm` prices each tier and its
+/// policy / prefetch fields are the table's footer.
+inline std::string placement_table(const PlacementPlan& p, const PlacementCostModel& cm = {}) {
     auto human = [](int64_t bytes) {
         char buf[32];
         const double b = (double) bytes;
@@ -184,7 +222,7 @@ inline std::string placement_table(const PlacementPlan& p) {
         else std::snprintf(buf, sizeof buf, "%lld B", (long long) bytes);
         return std::string(buf);
     };
-    std::string s = "tier        experts       bytes   where\n";
+    std::string s = "tier        experts       bytes   ms/GiB   where\n";
     for (int t = 0; t < kExpertTierCount; ++t) {
         std::string where;
         for (const PlacedExpert& e : p.experts) {
@@ -192,11 +230,17 @@ inline std::string placement_table(const PlacementPlan& p) {
             std::string w = (e.tier == ExpertTier::kVram ? "dev" : "nvme") + std::to_string(e.tier_slot);
             if (where.find(w) == std::string::npos) where += (where.empty() ? "" : ",") + w;
         }
-        char row[160];
-        std::snprintf(row, sizeof row, "%-10s %7lld %11s   %s\n", expert_tier_name((ExpertTier) t),
-                      (long long) p.tier_count[t], human(p.tier_bytes[t]).c_str(), where.c_str());
+        char row[180];
+        std::snprintf(row, sizeof row, "%-10s %7lld %11s %8.1f   %s\n", expert_tier_name((ExpertTier) t),
+                      (long long) p.tier_count[t], human(p.tier_bytes[t]).c_str(),
+                      tier_miss_ms(cm, (ExpertTier) t, (int64_t) 1 << 30), where.c_str());
         s += row;
     }
+    s += std::string("policy: ") + (cm.adaptive_cache ? "adaptive LFU+LRU (A/B hook; LFU measured 78% slower)" : "LRU") +
+         "; prefetch: " + (cm.cross_layer_prefetch ? "on (shares the bandwidth)" : "off") + "\n";
+    if (p.tier_count[(int) ExpertTier::kCpuLane] > 0)
+        s += "note: the CPU lane is priced at its shared bandwidth, not as a second accelerator; an\n"
+             "      NVMe spill path (or more RAM) keeps those experts cacheable instead\n";
     return s;
 }
 

@@ -350,6 +350,7 @@ private:
         size_t bytes = 0;
         int type = -1;   // the iq_mmvq ggml type of the rows, or -1 for f32
         uint64_t used = 0;
+        uint64_t hits = 0;   // the adaptive cache policy's counter (the A/B hook)
     };
 
     // tensor access
@@ -407,6 +408,7 @@ private:
     std::vector<Spill> spill_;
     size_t staged_used_ = 0, staged_pinned_used_ = 0, staged_budget_ = 0, staged_pinned_budget_ = 0;
     bool plan_active_ = false;
+    bool adaptive_cache_ = false, prefetch_ = false, in_prefetch_ = false;
     std::map<std::string, float*> vecs_;
     size_t cache_used_ = 0, cache_budget_ = 0;
     uint64_t tick_ = 0;
@@ -568,6 +570,8 @@ GpuModel::GpuModel(const Config& cfg, const WeightSource& weights, int64_t conte
         // The plan's tiers become this run's budgets: the VRAM share caps the weight cache (never
         // past what is free now), the RAM shares size the staging arena, the paths the spill files.
         plan_active_ = true;
+        adaptive_cache_ = plan->adaptive_cache;
+        prefetch_ = plan->cross_layer_prefetch;
         for (const PlacedExpert& e : plan->experts) expert_tier_[{e.layer, e.expert}] = e.tier;
         if (plan->tier_bytes[(int) ExpertTier::kVram] > 0)
             cache_budget_ = std::min<size_t>((size_t) plan->tier_bytes[(int) ExpertTier::kVram], free_b);
@@ -637,8 +641,19 @@ const float* GpuModel::vec(const std::string& name, int64_t n) {
 
 void GpuModel::evict_one() {
     auto victim = cache_.end();
-    for (auto it = cache_.begin(); it != cache_.end(); ++it)
-        if (victim == cache_.end() || it->second.used < victim->second.used) victim = it;
+    for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+        if (victim == cache_.end()) {
+            victim = it;
+            continue;
+        }
+        // LRU by default; the adaptive policy (the A/B hook) weighs the hit count too.  ESPA/LUMI
+        // measured LFU 78% slower than LRU, so adaptive is opt-in and must be measured here.
+        const bool older = adaptive_cache_ ? (it->second.hits < victim->second.hits ||
+                                              (it->second.hits == victim->second.hits &&
+                                               it->second.used < victim->second.used))
+                                           : (it->second.used < victim->second.used);
+        if (older) victim = it;
+    }
     if (victim == cache_.end()) return;
     if (staged_budget_ > 0) stage_entry(victim->first, victim->second);
     cache_used_ -= victim->second.bytes;
@@ -724,12 +739,34 @@ const uint8_t* GpuModel::mat_rows(const std::string& name, const Mat& m, int64_t
     auto it = cache_.find(key);
     if (it != cache_.end() && it->second.type == ktype) {
         it->second.used = ++tick_;
+        ++it->second.hits;
         type = it->second.type;
         return it->second.d.get();
     }
     if (it != cache_.end()) {   // the same rows once asked for in another format
         cache_used_ -= it->second.bytes;
         cache_.erase(it);
+    }
+    // speculative next-layer read (--prefetch): the measured double-miss hit rate is ~2% and it
+    // shares the bandwidth, so it is off by default and never recurses
+    if (plan_active_ && prefetch_ && !in_prefetch_) {
+        const size_t dot = name.find('.', 4);
+        if (name.rfind("blk.", 0) == 0 && dot != std::string::npos) {
+            const int64_t l = std::atoll(name.c_str() + 4);
+            if (l + 1 < cfg_.g.n_layers) {
+                const std::string next = "blk." + std::to_string(l + 1) + name.substr(dot);
+                const Mat nm = w_.mat(next);
+                if (nm && row0 < nm.rows) {
+                    int nt = -1;
+                    in_prefetch_ = true;
+                    try {
+                        mat_rows(next, nm, row0, std::min(nrows, nm.rows - row0), nt);
+                    } catch (...) {
+                    }
+                    in_prefetch_ = false;
+                }
+            }
+        }
     }
     const size_t bytes = row_bytes * (size_t) nrows;
     while (cache_used_ + bytes > cache_budget_ && !cache_.empty()) evict_one();

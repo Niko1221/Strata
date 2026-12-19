@@ -227,6 +227,12 @@
 #if defined(STRATA_HAVE_NEMOCHONK)
 #include "strata/nemochonk/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+// src/muse_glimmer/forward.hpp declares the family's entry point; the module has no public header yet.
+namespace strata::muse_glimmer {
+int run(int argc, char** argv);
+}
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4383,6 +4389,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_NEMOCHONK)
             std::printf(" nemochonk");
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+            std::printf(" muse-glimmer");
+#endif
             std::printf("\n");
             return 0;
         }
@@ -4562,6 +4571,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_HAVE_NEMOCHONK)
         if (family == strata::ModelFamily::NemoChonk) return strata::nemochonk::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+        if (family == strata::ModelFamily::MuseGlimmer) return strata::muse_glimmer::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);

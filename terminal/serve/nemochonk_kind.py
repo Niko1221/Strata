@@ -1,4 +1,4 @@
-"""The NemoChonk engine as serve sees it: another engine program (`strata-nemochonk`) behind the same `--serve` line protocol.
+"""The NemoChonk engine as serve sees it: the one Strata engine program (`strata` / `strata.exe`) behind the `--serve` line protocol.
 
 NemoChonk-Nano-95B-A7B (GGUF architecture `nemochonk`) is the hybrid Mamba/GDN + full-attention stack with hyper-connections,
 a sparse-attention indexer and a latent MoE of engine/include/strata/nemochonk/forward.hpp.  The runner takes token ids and
@@ -7,6 +7,10 @@ serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds t
 card-fit rules, `--vram-reserve-mib`, `--resident-budget-gib`, `--batch`, the expert profile, the saved tuning): it refuses a
 flag it does not know.  So for this engine `engine_args` returns the config's own arguments and every step that would
 rewrite them is skipped by one test, `is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
+
+The family is the model's architecture, not the program: NemoChonk is dispatched inside the one Strata engine now, so a plain
+`strata.exe` says nothing on its own (`is_nemochonk_exe` needs the arch).  A dedicated `strata-nemochonk` build from before the
+merge is still recognised by its name.
 
 The protocol (engine/src/nemochonk/nemochonk_main.cpp):
     READY <max_ctx> stop
@@ -17,7 +21,11 @@ penalty_repeat penalty_freq penalty_present seed; any other key is ignored.
 from __future__ import annotations
 
 ARCH = "nemochonk"
-EXE_PREFIX = "strata-nemochonk"
+#: the one engine program that runs the family (NemoChonk is dispatched inside it)
+EXE_PREFIX = "strata"
+#: a dedicated build from before the one-engine merge (its configs still start)
+LEGACY_EXE_PREFIX = "strata-nemochonk"
+#: the old dedicated component's reference (no NemoChonk component is distributed)
 REFERENCE = "component:strata-nemochonk"
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent)
 REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk engine",
@@ -30,17 +38,22 @@ def _base(exe) -> str:
 
 
 def is_nemochonk(cfg: dict | None) -> bool:
-    """A run config for the NemoChonk engine: its arch, or its program."""
+    """A run config for the NemoChonk engine: its arch, or an old dedicated program."""
     if not isinstance(cfg, dict):
         return False
     if cfg.get("arch") == ARCH:
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+    return exe == REFERENCE or _base(exe).startswith(LEGACY_EXE_PREFIX)
 
 
-def is_nemochonk_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+def is_nemochonk_exe(exe, arch=None) -> bool:
+    """The NemoChonk engine program: the one Strata engine for a nemochonk model (`arch`), or an old dedicated build.
+    The program name alone never says NemoChonk: strata.exe runs every family."""
+    base = _base(exe)
+    if str(arch or "").strip().lower() == ARCH:
+        return base in ("strata", "strata.exe") or base.startswith(LEGACY_EXE_PREFIX)
+    return base.startswith(LEGACY_EXE_PREFIX)
 
 
 def model_path(cfg: dict):
