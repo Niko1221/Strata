@@ -32,6 +32,7 @@ _SHAPE_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP}shapes{_SEP}
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
 SKIP_KEYS = ("log",)                      # paths the engine writes, not reads
 SKIP_FLAGS = ("--expert-profile-save",)
+SHIPPED_PROFILES = {"expert-profile.bin", "expert-profile-coder.bin", "expert-profile-sycl.bin"}
 
 
 def _key(name: str) -> tuple:
@@ -67,9 +68,19 @@ def _components() -> Path:
     return ec.components_dir()
 
 
+def _shipped_profile(rest: str) -> bool:
+    parts = re.split(_SEP, rest)
+    return len(parts) == 2 and parts[0] == "data" and parts[1] in SHIPPED_PROFILES
+
+
+def _partial_control_prune(old: Path) -> bool:
+    # Windows can leave the Python directory when removing an old Control with a file in use.
+    return (old.parent.absolute() == (_components() / "control").absolute() and not old.is_symlink()
+            and (old / "python").is_dir() and not (old / "strata.py").exists())
+
+
 def resolve_path(value: str) -> tuple[str, bool] | None:
-    """For a string that names a file in a version folder of Strata's own that is gone: (the same file in the current version, True) when it is there,
-    (value, False) when it is nowhere; None when the string is not such a path or its version folder still exists (nothing to do)."""
+    """Return a repaired component path, an unresolved path, or None when no repair applies."""
     if not isinstance(value, str) or len(value) < 8 or "\n" in value:
         return None
     m = _COMPONENT.match(value)
@@ -90,6 +101,12 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
         # same file in the current version when that has it; when it has not, nothing is guessed (the start says what is missing).
         if not rest or (old / rest).exists():
             return None
+        if shape is None and m["kind"] == "control" and _shipped_profile(rest):
+            # A missing profile in an intact Control may be a person's customized profile.
+            if not _partial_control_prune(old):
+                return None
+            profile = _current(m, shape, rest)
+            return (str(profile), True) if profile is not None and profile.is_file() else (value, False)
         found = _current(m, shape, rest)
         return (str(found), True) if found is not None and found != old / rest else None
     current = _current_folder(m, shape)
@@ -137,7 +154,7 @@ def _walk(obj, found: list, lost: list, key: str = ""):
 
 
 def resolve_config(cfg: dict) -> tuple[dict, list, list]:
-    """(the config with every path of a removed version folder pointed at the current one, [(old, new)], [(old, "") that exist nowhere])."""
+    """Return the resolved config, the old and new paths, and the paths that remain missing."""
     found: list = []
     lost: list = []
     return _walk(cfg, found, lost), found, [(old, "") for old, _ in lost]
