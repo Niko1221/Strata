@@ -127,6 +127,30 @@ Control component. The app, Control and engine have separate version numbers, so
 Use `strata components rollback` to return to the previous engine. See [update details](../tools/packaging/UPDATES.md).
 Source checkouts have a [separate update workflow](SOURCE_INSTALL.md#updating).
 
+
+### Which engine version is included?
+
+The App is the desktop chat interface. Control runs the Terminal commands and manages installation and updates.
+The engine runs the model. Its package depends on the model family, operating system, and GPU backend.
+
+For example, [Strata v0.2.31](https://github.com/Niko1221/Strata/releases/tag/v0.2.31) ships App `0.2.31` and
+Control `0.1.80`. These engine versions come from the release's signed
+[main update feed](https://github.com/Niko1221/Strata/releases/download/v0.2.31/strata-feed.json) and
+[Linux ARM64 update feed](https://github.com/Niko1221/Strata/releases/download/v0.2.31/strata-feed-linux-aarch64.json).
+
+| Model family | Engine package | Version in v0.2.31 |
+| --- | --- | --- |
+| Qwen3.8-Flash-Next | Main engine (`engine`) | `0.1.73` |
+| Qwen4-35B-A3B | Standalone Qwen4 (`q4_lite`) | `0.1.79` |
+| Qwen4-35B-A3B on legacy Intel SYCL | Legacy Intel Qwen4 (`q4_lite`) | `0.1.74` |
+| Inkling-2-Mini | `inkling2` | `0.1.73` |
+| Ling-3.2-Air | `ling32` | `0.1.73` |
+| HY4-Flash | `hy4` | `0.1.67` |
+| DeepSeek-V4.1-Flash | `dsv41` | `0.1.59` |
+
+For a different release, use its update feed. To see the engine packages installed on your machine, run
+`strata components engines`.
+
 ## Where things are stored
 
 | Item | Default location |
