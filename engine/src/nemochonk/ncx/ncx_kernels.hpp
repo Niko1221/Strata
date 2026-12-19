@@ -78,6 +78,15 @@ bool pp_trunk_init(int max_rows, int max_k, int x16);
 bool pp_trunk_ready(int M, int K);
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st);
+// DP4A S8_K prefill. K must be a multiple of 128. Scratch holds the activation planes and scales.
+inline size_t pp_dp4a_bytes(int M, int K, bool x16) {
+    const size_t elems = (size_t)M * K;
+    return elems * (x16 ? 2 : 1) + elems / 128 * sizeof(float);
+}
+void launch_pp_dp4a_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
+                              __nv_bfloat16* y, bool x16, void* scratch, cudaStream_t st);
+void launch_pp_dp4a_gemm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht,
+                             float* y, bool x16, void* scratch, cudaStream_t st);
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
 // sp-pp-old (sm_70 / sm_75, NVIDIA): FP16 tensor-core prefill of the trunk (ncx_oldtc.cuh)
