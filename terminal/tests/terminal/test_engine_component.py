@@ -304,6 +304,26 @@ class WindowsAmd(unittest.TestCase):
         self.assertEqual(ec._windows_vendor_backend(self.TESTER_A), "hip")
         self.assertEqual([c["arch"] for c in ec.windows_amd_cards(self.TESTER_A)], ["gfx1201"])
 
+    def test_a_removed_amd_card_left_in_the_registry_is_filtered_by_cim(self):
+        old = {"vendor": "1002", "device": 0x7480, "name": "AMD Radeon RX 7600", "vram_gb": 8.0}
+        new = self.TESTER_A[0]
+        igpu = self.IGPU_ONLY[0]
+        intel = {"vendor": "8086", "device": 0xA780, "name": "Intel(R) UHD Graphics", "vram_gb": 1.0}
+        registry = [intel, igpu, old, new]
+        for live, expected in (([{**new, "vram_gb": 4.0}], [intel, igpu, new]),
+                               ([new, old], registry), ([], registry), ([intel], registry), ([igpu], registry)):
+            with self.subTest(live=live), mock.patch.object(ec, "_windows_display_adapters_registry", return_value=registry), \
+                    mock.patch.object(ec, "_windows_adapters_cim", return_value=live):
+                self.assertEqual(ec.windows_display_adapters(), expected)
+
+    def test_single_discrete_amd_card_skips_cim_even_beside_igpu(self):
+        for adapters in (self.TESTER_A, self.RYZEN_IGPU_AND_CARD, self.RADEON_780M_AND_CARD,
+                         [self.TESTER_A[0], dict(self.TESTER_A[0])]):
+            with mock.patch.object(ec, "_windows_display_adapters_registry", return_value=adapters), \
+                    mock.patch.object(ec, "_windows_adapters_cim") as cim:
+                self.assertEqual(ec.windows_display_adapters(), adapters)
+                cim.assert_not_called()
+
     def test_a_card_beside_an_integrated_radeon_counts_only_the_card(self):
         self.assertEqual(ec._windows_vendor_backend(self.RYZEN_IGPU_AND_CARD), "hip")
         self.assertEqual([c["arch"] for c in ec.windows_amd_cards(self.RYZEN_IGPU_AND_CARD)], ["gfx1100"])

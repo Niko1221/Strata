@@ -841,8 +841,8 @@ def _windows_adapters_cim_query() -> list[dict]:
 
 def windows_display_adapters() -> list[dict]:
     """The display adapters Windows has a driver for: the display-class registry key (readable without admin and without running
-    anything), then Win32_VideoController when the key lists nothing: {"vendor": "10de"|"1002"|"8086"|..., "device": int, "name",
-    "vram_gb"}. Empty off Windows or when neither can be read."""
+    anything). Win32_VideoController checks ambiguous inventories or answers when the key lists nothing. Each entry has
+    "vendor", "device", "name", and "vram_gb". Empty off Windows or when neither source can be read."""
     found = _windows_display_adapters_registry()
     if len({a.get("vendor") for a in found} & {"10de", "1002"}) > 1:
         # The registry keeps the driver entry of a card that was taken out (an NVIDIA card swapped for a Radeon, #3892): when two makes are
@@ -851,6 +851,15 @@ def windows_display_adapters() -> list[dict]:
         now = [a for a in found if (a["vendor"], a["device"]) in present]
         if now:
             return now
+    elif found:
+        amd_ids = {card["device"] for card in windows_amd_cards(found)}
+        if len(amd_ids) > 1:
+            # A removed Radeon can also leave a competing architecture in the registry (#10161). Keep the registry when the
+            # live query cannot confirm any of those devices, and keep unrelated adapters out of this filter.
+            present_amd = {a["device"] for a in _windows_adapters_cim() if a.get("vendor") == "1002"}
+            if amd_ids & present_amd:
+                stale = amd_ids - present_amd
+                return [a for a in found if a.get("vendor") != "1002" or a["device"] not in stale]
     return found or _windows_adapters_cim()
 
 

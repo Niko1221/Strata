@@ -3,10 +3,11 @@ build, 0.1.46.1) then won over the rx9070 one (0.1.46). Selection must follow th
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
-from strata_control import engine_component as ec, feed as feedmod, updater
+from strata_control import engine_component as ec, feed as feedmod, shape_engine, updater
 
 WIN = "windows-x86_64"
 
@@ -96,6 +97,24 @@ class Detection(unittest.TestCase):
                 mock.patch.object(ec, "windows_display_adapters", return_value=adapters):
             self.assertEqual(updater._gfx_names(), ["gfx1201"])
             self.assertEqual(updater._amd_card_names(), ["AMD Radeon RX 9070 XT"])
+
+    def test_a_removed_radeon_does_not_pick_the_wrong_qwen4_shape_engine(self):
+        old = {"vendor": "1002", "device": 0x7480, "name": "AMD Radeon RX 7600", "vram_gb": 8.0}
+        new = {"vendor": "1002", "device": 0x7550, "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0}
+        packages = [replace(pkg("0.1.83", variant, archs), shape="q4_lite") for variant, archs in (
+            ("rdna3", ("gfx1100", "gfx1101", "gfx1102", "gfx1151")), ("rx9070", ("gfx1200", "gfx1201")))]
+        windows = SimpleNamespace(name="nt")
+        with mock.patch.object(updater, "os", windows), mock.patch.object(ec, "os", windows), \
+                mock.patch.object(updater, "Path", return_value=SimpleNamespace(is_dir=lambda: False)), \
+                mock.patch.object(updater, "host_platform", return_value=WIN), mock.patch.object(ec, "host_platform", return_value=WIN), \
+                mock.patch.object(ec, "saved_backend", return_value=None), mock.patch.object(updater.shutil, "which", return_value=None), \
+                mock.patch.object(ec, "_windows_display_adapters_registry", return_value=[old, new]), \
+                mock.patch.object(ec, "_windows_adapters_cim", return_value=[new]):
+            hardware = updater.detect_hardware({})
+        self.assertEqual(hardware["backend_source"], "display adapters")
+        selected, why = shape_engine.choose(SimpleNamespace(shape_engines=packages), "q4_lite", hardware)
+        self.assertIsNotNone(selected, why)
+        self.assertEqual(selected.variant, "rx9070")
 
     def test_the_feed_style_backend_name_is_accepted(self):
         with mock.patch.object(updater, "_gfx_names", return_value=[]), mock.patch.object(updater, "_amd_card_names", return_value=[]):
