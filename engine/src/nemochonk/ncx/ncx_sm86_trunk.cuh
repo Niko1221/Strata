@@ -149,7 +149,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg(const int8_t* __restrict__ q,
         #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int base = c * 512 + lane * 16;
-            qq[c] = __ldcs(reinterpret_cast<const uint4*>(qr + base));
+            qq[c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
             e[c] = sr[base >> 6];
         }
     }
