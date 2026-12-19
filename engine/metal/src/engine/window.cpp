@@ -1651,7 +1651,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             return std::atoi(e) != 0 ? 1 : 0;
         }();
         const bool sx_tiled = sx_tiled_env >= 0 ? (sx_tiled_env != 0) : (strata::core::q4_arch_enabled() && ntok > 1);   // multi-token verify windows group routed experts under STRATA_Q4_ARCH=1 (Q4M_DECODE_TILED=0/1 overrides)
-        if (sx_tiled) {
+        static const bool sx_pair_on = std::getenv("Q4M_DECODE_PAIR") && std::atoi(std::getenv("Q4M_DECODE_PAIR")) != 0;
+        const bool sx_pair = sx_pair_on && ntok > 1;
+        if (sx_pair) {
+            mtl::Dispatch plan;
+            plan.p = P(lsx_, "q4m_pair_plan", {}, "q4m_pair_plan");
+            plan.args = {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)};
+            plan.grid[0] = (P_ + 127) / 128;
+            plan.tg[0] = 128;
+            push(ds, plan);
+        } else if (sx_tiled) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
                 mtl::Dispatch d;
                 d.p = P(lsx_, name, {}, name);
@@ -1664,10 +1673,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             one("q4m_g_scan", {mtl::Arg::B(sxg_)}, 1, 1, 256);
             one("q4m_g_scatter", {mtl::Arg::B(ids_), mtl::Arg::B(sxg_), mtl::Arg::V(sa)}, (P_ + 255) / 256, 1, 256);
             one("q4m_moe_gu_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(xrb), mtl::Arg::B(sgu_), mtl::Arg::V(sa)}, (2 * NFF + 3) / 4, (uint32_t) nexp_, 128);
-        } else {
+        }
+        if (sx_pair || !sx_tiled) {
         mtl::Dispatch gu;
-        gu.p = P(lsx_, "q4m_moe_gu", {}, "q4m_moe_gu");
+        const char* name = sx_pair ? "q4m_moe_gu_pair" : "q4m_moe_gu";
+        gu.p = P(lsx_, name, {}, name);
         gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(xrb), mtl::Arg::B(sgu_), mtl::Arg::V(sa)};
+        if (sx_pair) gu.args.push_back(mtl::Arg::B(sxg_));
         gu.grid[0] = (2 * NFF + 3) / 4;
         gu.grid[1] = P_;
         gu.tg[0] = 128;
@@ -1679,7 +1691,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         ac.grid[0] = P_;
         ac.tg[0] = 32 * (NFF / 128);
         push(ds, ac);
-        if (sx_tiled) {
+        if (sx_tiled && !sx_pair) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
                 mtl::Dispatch d;
                 d.p = P(lsx_, name, {}, name);
@@ -1690,8 +1702,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             one("q4m_moe_dn_t", {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(sxg_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)}, (N + 3) / 4, (uint32_t) nexp_, 128);
         } else {
         mtl::Dispatch dn;
-        dn.p = P(lsx_, "q4m_moe_dn", {}, "q4m_moe_dn");
+        const char* name = sx_pair ? "q4m_moe_dn_pair" : "q4m_moe_dn";
+        dn.p = P(lsx_, name, {}, name);
         dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(ids_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::V(sa)};
+        if (sx_pair) dn.args.push_back(mtl::Arg::B(sxg_));
         dn.grid[0] = (N + 3) / 4;
         dn.grid[1] = P_;
         dn.tg[0] = 128;
