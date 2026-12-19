@@ -16,6 +16,8 @@ Verifies:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import json
@@ -254,6 +256,51 @@ class TestSetupMainPrepare(unittest.TestCase):
             self.assertTrue(F.is_main_converted_config(converted))
             self.assertEqual(converted["vision"]["mmproj"], str(F.main_paths(root, "Compact")["mmproj"]))
             self.assertEqual(converted[F.MTP_CONFIG_KEY], str(F.main_paths(root, "Compact")["mtp_rt"]))
+
+
+class TestMainInstallErrors(unittest.TestCase):
+    def install(self, folder):
+        args = SimpleNamespace(gguf_dir=None, kv="int8")
+        return setup.install_qwen4_main(
+            args, F.FAMILY, {"title": "Qwen4"}, None, False, False, None, 8080, None,
+            model="Balanced", ctx=8192, tag="balanced", folder=folder, own=False,
+            backend="cuda", vram_gib=16, ram_gib=64, unified=False,
+            mtp_mode="off", effort="off", ple_asked="Q4", kv="int8", vision=False,
+        )
+
+    def error(self, folder):
+        events = io.StringIO()
+        transcript = io.StringIO()
+        with contextlib.redirect_stdout(transcript), mock.patch.object(setup, "_JSONL", [events]):
+            with self.assertRaises(SystemExit) as exc:
+                self.install(folder)
+        self.assertEqual(exc.exception.code, 1)
+        errors = [e for line in events.getvalue().splitlines() if (e := json.loads(line))["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn(errors[0]["message"], transcript.getvalue())
+        return errors[0]["message"]
+
+    def test_disk_preflight_preserves_the_reason_in_the_error_event(self):
+        with tempfile.TemporaryDirectory() as loc, mock.patch.object(setup, "free_gb", return_value=2.0), \
+                mock.patch.object(setup, "pip_install") as packages:
+            self.assertIn("Not enough free disk space to prepare Balanced", self.error(Path(loc)))
+        packages.assert_not_called()
+
+    def test_missing_tokenizer_preserves_the_reason_in_the_error_event(self):
+        with tempfile.TemporaryDirectory() as loc, contextlib.ExitStack() as stack:
+            folder = Path(loc)
+            for name, result in {
+                "free_gb": 120.0, "pip_install": None, "qwen4_ensure_zstd": None,
+                "qwen4_engine_result": (None, "/engine", {"component": "missing"}, [], None, None),
+                "qwen4_gguf_engine_gate": None, "qwen4_optional": None,
+                "data_folder_for": (folder, None),
+            }.items():
+                stack.enter_context(mock.patch.object(setup, name, return_value=result))
+            stack.enter_context(mock.patch.object(setup, "qwen4_fetch", side_effect=lambda a, name, dest, own: dest / name))
+            stack.enter_context(mock.patch.object(setup, "qwen4_tokenizer_raw", return_value=None))
+            prepare = stack.enter_context(mock.patch.object(setup, "qwen4_main_prepare"))
+            self.assertIn("tokenizer files were not found", self.error(folder))
+        prepare.assert_not_called()
 
 
 class TestPictureBudgetIsKept(unittest.TestCase):
