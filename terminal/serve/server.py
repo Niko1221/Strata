@@ -373,6 +373,7 @@ from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
+from serve import nemochonk_images  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -6246,6 +6247,8 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "nemochonk", False) and nemochonk_images.expands_in_serve(getattr(self.engine, "info", None)):
+                    ids = nemochonk_images.expand(ids, written)     # ncx: every grid cell's [IMG] with [IMG_BREAK] / [IMG_END], the template writes one per picture
             images = []
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):

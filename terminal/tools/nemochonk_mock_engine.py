@@ -32,6 +32,9 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
 EOS_ID = 2
 #: NEMOCHONK_MOCK_PREDICT=1: the mock is the nc/fastmtp engine: it takes `predict=<ids>` and prints the longer DONE (see the docstring).  Without it unknown keys are ignored, as the PR engine ignores them.
 PREDICT = os.environ.get("NEMOCHONK_MOCK_PREDICT") == "1"
+#: NEMOCHONK_MOCK_NCX_IMAGES=1: the mock is the ncx engine with its picture reader (INFO engine=ncx-serve-0 ... images=1): `image=<path>` keys, and like ncx_serve.inc it answers
+#: `ERR image_token_count N placeholders vs M image tokens` unless the prompt holds one [IMG] (10) per merged-grid cell of the pictures (sizes: serve/nemochonk_images.py, the engine's rule)
+NCX_IMAGES = os.environ.get("NEMOCHONK_MOCK_NCX_IMAGES") == "1"
 VOCAB = 262144
 BLOCKS = 44
 
@@ -85,7 +88,11 @@ def main(argv=None) -> int:
         data = json.loads(open(opts["--script"], encoding="utf-8").read())
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
-    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
+    if NCX_IMAGES:
+        say(f"INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 expert_slots=6468 experts=14336 "
+            f"expert_cache_mib=26000 mtp=0 images=1 prefix_cache=1")
+    else:
+        say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -131,11 +138,13 @@ def main(argv=None) -> int:
             say("ERR invalid_max_new")
             continue
         max_new = max(0, max_new)
-        prefill_only, csv, predict, temp = False, "", None, 0.0
+        prefill_only, csv, predict, temp, images = False, "", None, 0.0, []
         for tok in parts[1:]:
             k, eq, v = tok.partition("=")
             if eq:
-                if k == "prefill" and v not in ("0", ""):
+                if k == "image" and NCX_IMAGES:
+                    images.append(v.replace("%20", " ").replace("%25", "%"))
+                elif k == "prefill" and v not in ("0", ""):
                     prefill_only = True
                 elif k in ("temperature", "temp"):
                     try:
@@ -156,6 +165,17 @@ def main(argv=None) -> int:
         if len(ids) > ctx:
             say("ERR prompt_exceeds_ctx")
             continue
+        if images:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+            from serve import nemochonk_images
+            try:
+                cells = sum(gh * gw for gh, gw in (nemochonk_images.file_grid(p) for p in images))
+            except (OSError, ValueError) as e:
+                say(f"ERR image_failed {e}")
+                continue
+            if ids.count(10) != cells:
+                say(f"ERR image_token_count {ids.count(10)} placeholders vs {cells} image tokens")
+                continue
         if prefill_only:
             max_new = 0
         common = 0
