@@ -2468,11 +2468,21 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
         // Phase 2 — assembly: the verified window bytes re-read per layer, one layer resident.
         // A fresh descriptor, deliberately buffered: the window offsets are not alignment-guaranteed
         // (the random reads do not benefit from O_DIRECT, as the checkpoint probes' rule goes).
+        // The size tripwire: phase 1 verified the digest over ITS file; a phase-2 file of another
+        // size is not that file — refuse.  (A same-size content swap is outside the bound: session
+        // files are engine-private — written by this engine's save handler, read under the serve
+        // loop's exclusive control — the ruling the ledger carries; the whole-image path's
+        // per-attempt re-open shares the same deployment assumption.)
         RawFile rf2;
         uint64_t sz2 = 0;
         if (!rf2.open_session(path, sz2)) {
             st.error = rf2.refused() ? SessionError::invalid : rf2.kind();
             error = "session file: " + path + ": " + rf2.error();
+            return false;
+        }
+        if (sz2 != sz) {
+            st.error = SessionError::io;
+            error = "session file: " + path + ": the file changed size during the read";
             return false;
         }
         rf2.force_buffered();

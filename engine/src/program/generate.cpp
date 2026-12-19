@@ -248,6 +248,25 @@
 // path — the hatch's behavior — and the line says which path this process took; the keeper
 // window reads the pinned MiB there, where the cost is born.
 namespace {
+// The streaming gate: STRATA_SESSION_STREAM, parsed ONCE (an unparseable value's note appears once).
+// The staging ring stays UNALLOCATED on this path: the restore delivers one layer at a time through
+// the reader's heap buffers, and wiring the ring in is the pipelining follow-up the window's
+// measurement prices (the ledger's ruling) — allocating 32 MiB of pinned memory for a mechanism
+// that stages nothing would overstate the log and the keeper window's budget.
+bool session_stream_enabled() {
+    static const bool on = []() {
+        const strata::core::SessionStreamConfig cfg = strata::core::session_stream_config_from_env();
+        if (!cfg.enabled)
+            std::fprintf(stderr, "strata serve: session streaming off (STRATA_SESSION_STREAM); "
+                                 "session files take the whole-image path\n");
+        return cfg.enabled;
+    }();
+    return on;
+}
+
+// The staging ring (spec §1b): allocated on first use, joined against the background park/checkpoint
+// copies before it stages.  DORMANT on the restore path — the singleton stays ready for the
+// pipelining follow-up (the reader delivers heap layers today); session_stream_test pins its API.
 strata::core::SessionStreamStaging* session_stream_staging() {
     static strata::core::SessionStreamStaging* staging = []() -> strata::core::SessionStreamStaging* {
         const strata::core::SessionStreamConfig cfg = strata::core::session_stream_config_from_env();
@@ -24368,9 +24387,9 @@ int main(int argc, char** argv) {
                     size_t bytes = 0;
                     // STRATA_SESSION_STREAM (default on; "0"/"off" = the whole-image parity oracle):
                     // the streaming restore writes the K/V one layer at a time as it lands, under an
-                    // abort-to-watermark mark (spec §2).  The staging ring is the gate: the hatch off,
-                    // or a failed allocation, falls to the whole-image path — the line says which.
-                    const bool streaming = session_stream_staging() != nullptr;
+                    // abort-to-watermark mark (spec §2).  The ring stays unallocated on this path (the
+                    // ledger's ruling): the reader's heap layer delivery is the bound today.
+                    const bool streaming = session_stream_enabled();
                     bool pool_writes = false;   // the mark captured; device writes may have begun
                     strata::core::SessionRestoreMark mark;
                     bool failed = false;
@@ -24443,6 +24462,10 @@ int main(int argc, char** argv) {
                                     }
                                     conversations.take_reuse();   // the retained K/V described the outgoing session
                                     live_ok = false;
+                                    // The switch's own eviction: the outgoing conversation's shared pages
+                                    // leave here (part of the SWITCH, not the restore).  The mark's
+                                    // shared_truncate_cells = 0 IS this contract — the abort re-truncates
+                                    // the bindings to the same zero point.
                                     if (ss.shared_kv && ss.shared_kv->arena && !image.live.ids.empty()) {
                                         strata::core::shared_kv_truncate(ss, 0, nullptr);
                                         for (size_t i = 0; i < stages.size(); ++i)
@@ -24546,8 +24569,18 @@ int main(int argc, char** argv) {
                                 std::fflush(stdout);
                                 return 1;
                             }
-                            aborted = true;   // the pools returned to the switch's boundary; the
-                                              // conversation continues as a cold prefill
+                            aborted = true;   // the pools returned to the switch's boundary
+                            // The watermarks un-trust the pools for SAVES — but the OUTGOING
+                            // conversation's checkpoints would still resume over them (the resume
+                            // path reads `checks` regardless of live_ok, generate.cpp's request loop):
+                            // discard the description, so the next request cold-prefills from token 0
+                            // and overwrites the partial cells (the abort's own contract — the
+                            // conversation was leaving anyway; the #879 nan_flush's drop, same shape).
+                            // The plain-refusal path keeps everything intact: nothing was touched.
+                            checks.clear();
+                            live.clear();
+                            live_imgs.clear();
+                            tail_ckpt_len = -1;
                         }
                         sessop("restore", aborted ? "aborted" : "refused",
                                streaming ? "file-streaming" : "file-whole-image", adm_need, adm_floor, adm_avail);
