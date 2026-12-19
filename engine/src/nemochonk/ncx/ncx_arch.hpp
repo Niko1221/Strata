@@ -125,6 +125,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
             k.expert_i8 = 2;
             k.grouped_prefill = true;  // sp-moe 12-19: TF32 tensor-core experts grouped by expert for prefill chunks, now also in pool mode: 5090 4096-token prefill 1422 -> 2025 (tmax 1024), 2746 (tmax 4096)
+            k.default_tmax = 2048;  // sp-moe 12-19 (5090, Compact, 4096-token prefill / decode, 2 runs each): tmax 512 1905 / 171, 2048 2649 / 166, 4096 2754 / 160 tok/s (bigger chunks take pool slots: hit 0.992 / 0.987 / 0.981)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::BW_SMALL:
