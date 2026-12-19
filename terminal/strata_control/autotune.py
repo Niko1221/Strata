@@ -223,6 +223,7 @@ class Tuner:
         self.storm = False
         self.speeds: list[dict[str, Any]] = []
         self.waited_s = 0.0                # time spent waiting for the box lock, the PC to be quiet or memory: not the user's budget
+        self._last_progress: tuple[str, str, dict[str, Any]] | None = None
 
     # ---- bookkeeping
     def _elapsed(self) -> float:
@@ -233,6 +234,7 @@ class Tuner:
         avg = statistics.mean(self.run_times) if self.run_times else 150.0
         remaining = max(0, self.planned_runs - self.done_runs)
         eta = min(max(0.0, self.o.budget_s - elapsed), remaining * avg) if self.planned_runs else None
+        self._last_progress = (stage, message, extra)
         self.progress({"stage": stage, "message": message, "elapsed_s": round(elapsed), "runs_done": self.done_runs,
                        "runs_planned": self.planned_runs, "eta_s": None if eta is None else round(eta),
                        # what each measurement so far came to, for the live readout (label, decode tok/s as the goal judges it)
@@ -328,11 +330,16 @@ class Tuner:
             # checked again once the box lock is ours: another stream's engine may have come and gone while we waited
             lock_got = self.clock()
             self.waited_s += lock_got - t0
+            previous = self._last_progress
             self._wait_for_quiet()
             why = self._ram_guard(delta_mib, label, wait_s=60.0)
             self.waited_s += self.clock() - lock_got
             if why:
                 raise StartFailed("SKIPPED", why)
+            if previous is not None and previous[0] != "waiting" and self._last_progress is not previous:
+                # The guard's wait message is obsolete once the session can launch the engine.
+                stage, message, extra = previous
+                self._say(stage, message, **extra)
             entered.append(self.clock())
 
         try:
