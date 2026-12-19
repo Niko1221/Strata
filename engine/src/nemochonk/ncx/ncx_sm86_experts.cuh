@@ -20,6 +20,14 @@
 // MXFP4 PRMT decode idea: Copyright (c) 2026 alesha-pro, MIT.
 #pragma once
 
+#define NCX_STR_(x) #x
+#define NCX_STR(x) NCX_STR_(x)
+#ifndef NCX_W1G_UNROLL
+#define NCX_W1G_UNROLL 1  // sp-moe experiment: row groups of the first matrix kept in flight together (1 = one group at a time)
+#endif
+#ifndef NCX_W2S_UNROLL
+#define NCX_W2S_UNROLL 1  // sp-moe experiment: superblock quads of the second matrix
+#endif
 namespace sm86q {
 
 // 4 E2M1 nibbles (low 16 bits of x) -> 4 packed int8 holding 2 * value. Per byte: p = prmt of the positive magnitudes {0,1,2,3,4,6,8,12}
@@ -208,7 +216,7 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         else xlo[it] = make_int2(0, 0);
         xl[it] = xsc[it * 2 + (lane >> 4)];
     }
-    #pragma unroll 1
+    _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
     for (int g = 0; g < 4; ++g) {
         const int r0 = chunk * 128 + warp * 16 + g * 4;
         float acc[4];
@@ -269,7 +277,7 @@ __device__ __forceinline__ void w2_rows(const ExpDesc& d, int r0, int lane, cons
             }
         }
     } else {
-        #pragma unroll 1
+        _Pragma(NCX_STR(unroll NCX_W2S_UNROLL))
         for (int s0 = 0; s0 < 16; s0 += 4) {
             SbRaw rr[RW][4];
             #pragma unroll
