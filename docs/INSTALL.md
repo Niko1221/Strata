@@ -25,6 +25,9 @@ install does not need a source checkout or a startup `.bat` file.
 | AMD Ryzen AI Max / Strix Halo | [Strix Halo guide](STRIX_HALO.md) |
 | NVIDIA DGX Spark (Linux ARM64) | [DGX Spark guide](DGX_SPARK_LINUX.md). Use the Terminal; there is no desktop app for ARM64 Linux. |
 
+Local inference on an Intel or AMD x86-64 PC requires a GPU backend from the table. For development, the
+[`cpu-check` CMake preset](../engine/CMakePresets.json) builds CPU libraries, utilities and standalone tests.
+
 Memory and disk needs depend on the **model, quantization, context and enabled features**. Check
 [which model fits](MODELS.md#pick-by-memory); download size is not the same as RAM use. Unified memory counts once.
 Use an SSD and leave room for helper files and model preparation. The Terminal's `--plan` prints what is missing.
