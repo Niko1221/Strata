@@ -176,6 +176,7 @@ __device__ __forceinline__ void mma_mxf8f6f4_m16n8k64_e4m3_e2m1(
     const Mxf4BlockScaleDesc& desc
 ) noexcept {
 #if __CUDA_ARCH__ >= 1200 && defined(NEMOCHONK_ENABLE_PTX_MXF4)
+#error "NEMOCHONK_ENABLE_PTX_MXF4: this asm is WRONG and has never been compiled or run. Dense kind::mxf8f6f4 is m16n8k32 (PTX ISA), not m16n8k64 (k64 belongs to kind::mxf4 / mxf4nvf4), and e2m1 operands of mxf8f6f4 sit in 8-bit containers (4 padded bits), not packed two per byte. The working, unit-tested form is nc_mma_mxfp8_m16n8k32 in nc_kernels.cu (e4m3 x e4m3, e2m1 weights converted to e4m3 through a LUT). Rewrite this helper and its callers in nemochonk_tier1_accel.cu against that before enabling the macro (sp-trunk 12-19 review item 3)."
     const uint32_t bid_a = desc.byte_id_a, tid_a = desc.thread_id_a;
     const uint32_t bid_b = desc.byte_id_b, tid_b = desc.thread_id_b;
     asm volatile(
