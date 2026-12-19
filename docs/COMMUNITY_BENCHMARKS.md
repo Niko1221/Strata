@@ -20,13 +20,15 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-09: 2x NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 9950X3D, 64 GB RAM, Windows 11](bench-results/2026-12-09-community-2x-rtx-3090-qwen4-35b-a3b-q8-0/README.md):
+  official `strata-q4-lite` `0.1.77` (`v0.2.29`, CUDA 13), `ggml-org` `Qwen4-35B-A3B` `Q8_0` + `--ple-io direct` + `--resident-budget-gib 4` + MTP + CPU vision, `131,072`-token `int8` KV (`tools/strata_bench.py`: 177.0 tok/s short chat, 3,764.4 tok/s 4K / 4,779.6 tok/s 16K prefill, 311.0 tok/s agent decode; follow-up to #8328).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
   `main` (`209be8e`), `Qwen4-35B-A3B` Ultra third-party `.strata` with Loop adapter on, `--kv int8`, `262,144`-token context (`tools/strata_bench.py`, reported in #8382 by `@SiNaPsEr0x`).
 - [2026-12-06: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 9950X3D, 96 GB RAM, Windows 11](bench-results/2026-12-06-standard-rtx-3090-qwen4-ultra/README.md):
   `strata bench run` standard results on `Qwen4-35B-A3B` Ultra (reported in #8403 by `@m-w-marker`).
-- [2026-12-06: LattePanda Sigma 2 — Intel Core Ultra X7 358H / Arc B390 iGPU, 61 GB shared LPDDR5, Linux](bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md):
+- [2026-12-06: LattePanda Sigma 2 â€” Intel Core Ultra X7 358H / Arc B390 iGPU, 61 GB shared LPDDR5, Linux](bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md):
   `Qwen4-35B-A3B` `UD-Q4_K_XL` at `262,144`-token context on integrated graphics with no VRAM carve-out (reported in #8448 by `@r2d2-ricky`).
 - [2026-12-05: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 7800X3D, 96 GB RAM, Linux ROCm 7.2.4](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md):
   release binaries across 4 engine families (`0.1.75.1` Qwen4 GGUF + Ultra `.strata`, `0.1.73` Qwen3.8 IQ3_XXS / UD-IQ4_XS and Inkling 2 Mini SQ-15 / SQv2-20, `0.1.67` Hy4-Flash SQ-64 + Engram Q8), 131,072-token context; `standard-v1` and `tools/strata_bench.py --long` up to 32K + agent sessions (Qwen4 UD-IQ3_XXS 122.3 tok/s short / 154.9 tok/s agent; UD-Q4_K_XL 113.3 tok/s short / 5,838.2 tok/s 16K prefill / 147.1 tok/s agent).
@@ -40,19 +42,19 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-06: RTX 5060 Ti 16 GB (sm_120) + RTX 3080 10 GB (sm_86), Ryzen 5 4500, 48 GiB RAM](bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md):
     Qwen4-35B-A3B-Uncensored Q4_K_M (MouseWurX) on a locally built q4_lite engine (CUDA 13.5, sm_86 + sm_120);
     the PLE n-gram table and the MTP draft block split out of the GGUF (the table memory-mapped from NVMe, the draft
-    block unused) with the 40-layer dense trunk packed no-requant across both cards' VRAM: prefill 1.54 → 1,162.4 tok/s
-    and decode 1.10 → 173.91 tok/s against the full-file mmap baseline (all 10,240 experts resident, zero SSD reads at
+    block unused) with the 40-layer dense trunk packed no-requant across both cards' VRAM: prefill 1.54 â†’ 1,162.4 tok/s
+    and decode 1.10 â†’ 173.91 tok/s against the full-file mmap baseline (all 10,240 experts resident, zero SSD reads at
     decode), plus a 131K-context `--kv-resident 20480` row. Direct single-request timings, not the standard suite.
 - [2026-12-06: AMD RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X at 65 W ECO, 31.6 GB RAM](bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md):
   Qwen4-35B-A3B Unsloth UD-IQ3_XXS through a native-experts pack with a BF16 MTP sidecar, 128K context,
   engine 0.1.74 (Strata 0.2.27), `--vram-reserve-mib 1280`; three runs at each of seven lengths from 3,115 to
-  117,207 tokens — prefill 2,268 t/s median at 30K rising to 2,332 t/s at 94K, decode 142–146 t/s, first token
-  50.4 s at 117K, 21 of 21 requests served. The ~2× prefill over the gfx12 defaults comes from
+  117,207 tokens â€” prefill 2,268 t/s median at 30K rising to 2,332 t/s at 94K, decode 142â€“146 t/s, first token
+  50.4 s at 117K, 21 of 21 requests served. The ~2Ã— prefill over the gfx12 defaults comes from
   `STRATA_ATTN_LANECELL=0`; `STRATA_MMQ_KQ` is inert on this IQ3_XXS pack. The same reserve with
-  `STRATA_PREFILL_CPU_SHARE` armed crashes the first long prompt — filed as #8387.
+  `STRATA_PREFILL_CPU_SHARE` armed crashes the first long prompt â€” filed as #8387.
 - [2026-12-06: same rig, Qwen3.8-Flash-Next "gyro-s"](bench-results/2026-12-06-community-rx9070xt-gyro-s/README.md):
   engine 0.1.73, 25.8 GB of experts streamed from a 240 GB SATA3 SSD at `--vram-reserve-mib 1536`; prefill
-  658.6 t/s at 3K rising to ~981 t/s at 120K, decode 80–133 t/s, first token 119.4 s at 120K, no failed
+  658.6 t/s at 3K rising to ~981 t/s at 120K, decode 80â€“133 t/s, first token 119.4 s at 120K, no failed
   requests. The first rep of a cold start measured 201.5 t/s against 681.9 t/s warm, so the numbers are
   storage-bound rather than engine-bound.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
@@ -80,12 +82,12 @@ and their limits. Report what you actually measured and label estimates separate
   short prompts and 2K-token prompts, plus one run on a single B60. Intel's SYCL engine, no 4,096/32,768/128,000-token sweep.
 - [2026-10-07: 2x NVIDIA Quadro RTX 4000 8 GB, Xeon E5-2620 v3, 96 GB RAM](bench-results/2026-10-07-community-2x-rtx-4000/README.md):
   Strata 0.1.38, Swift-Qwen3.8-Flash-Next IQ2_XS, 131,072-token context, layer split across dual GPUs with RAM-tiered expert cache;
-  measured deep-context prompt ingestion (73k–74k tokens at 100–250 tok/s, 18–23 tok/s decode) and production pipeline comparison against a 12B model.
+  measured deep-context prompt ingestion (73kâ€“74k tokens at 100â€“250 tok/s, 18â€“23 tok/s decode) and production pipeline comparison against a 12B model.
 - [2026-10-08: Tesla V100-SXM2-32GB (sm_70), Threadripper 2990WX without AVX-512, 96 GB RAM](bench-results/2026-10-08-community-v100-sm70-table/README.md):
   Strata `fb58e0d` (v0.1.41) source build for sm_70, Unsloth UD-IQ4_XS with a native-experts pack,
   262,144-token context, `--kv int8`, `--prefill auto`; **confirms the opt-in Volta decode kernels**
   (`STRATA_SM70_TABLE=1`) that [NVIDIA_V100.md](NVIDIA_V100.md) asks a V100 owner to check: decode
-  **+9.8% and +15.0%** in two order-swapped pairs (28.16/28.64 → 30.92/32.94 tok/s), prompt throughput
+  **+9.8% and +15.0%** in two order-swapped pairs (28.16/28.64 â†’ 30.92/32.94 tok/s), prompt throughput
   unchanged, and the generated tokens **bit-identical** in all four runs. Also notes that
   `terminal/tools/ab_engine.py`'s three short chats are below this machine's noise floor (the long-prompt arm
   points the same way, +5%).
@@ -94,8 +96,8 @@ and their limits. Report what you actually measured and label estimates separate
   at three repeats each; separate IQ3_S five-pair and IQ2_XS two-pair short-increment comparisons for #1107.
   Includes per-request data and regressions; no all-workload recommendation or newer-main measurement.
 - [2026-10-09: Radeon 8060S / Ryzen AI Max+ 395 Strix Halo laptop (HP ZBook Ultra G1a, 70 W), 128 GB unified memory](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md):
-  Strata v0.1.41 source build, ROCm 7.14.1, Unsloth UD-IQ4_XS, `docs/STRIX_HALO.md` §5 fast config with `--spec 5 --mtp-window 8192`;
-  4–6 fresh-process runs at 8,192 / 32,768 / 131,072 prompt tokens: prompt 969 / 1,067 / 1,031 tok/s, decode 59.2 / 57.8 / 42.0 tok/s
+  Strata v0.1.41 source build, ROCm 7.14.1, Unsloth UD-IQ4_XS, `docs/STRIX_HALO.md` Â§5 fast config with `--spec 5 --mtp-window 8192`;
+  4â€“6 fresh-process runs at 8,192 / 32,768 / 131,072 prompt tokens: prompt 969 / 1,067 / 1,031 tok/s, decode 59.2 / 57.8 / 42.0 tok/s
   (medians). Prompt is power-limited (70 W package limit); needle 15/15, agentic 5/5.
 - [2026-10-09: RTX 3060 12 GB, Core i7-12700, 64 GB RAM](bench-results/2026-10-09-community-rtx-3060-0141/README.md):
   Strata v0.1.41 official Windows release, original Flash-Next Q2_0, IQ2_XS, IQ3_XXS and IQ3_S; prompt sweep from 128 to 128K tokens (260K for three of the four), plus recall, HumanEval 0-39, cache, MTP and concurrency checks.
@@ -123,7 +125,7 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-04: RTX 3090 24 GB, Ryzen 7 7700X, 93.4 GiB RAM](bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b/README.md):
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
-  Speed only — no correctness checks were run.
+  Speed only â€” no correctness checks were run.
 - [2026-12-05: 3x RTX 2080 Ti 11 GB (PCIe 3.0 x16/x16/x8, 160 W), Core i9-7900X, 92 GB RAM](bench-results/2026-12-05-community-3x-rtx-2080-ti-layer-split/README.md):
   Qwen4-35B-A3B UD-Q4_K_XL (q4-lite engine 0.1.74) and Flash-Next IQ2_XS: `--layer-split auto` (`15,29`) against the hand-timed `16,31`,
   5 interleaved fresh-start pairs at 12K / 30K / 100K prompt tokens: prompt 2115 / 2318 / 2425 -> 2458 / 2647 / 2637 tok/s (+16% / +14% / +9%), decode not slower.
