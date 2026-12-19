@@ -30,7 +30,7 @@ impl Default for Prefs {
     }
 }
 
-pub const LANGUAGES: [&str; 10] = ["en", "zh", "ja", "de", "fr", "es", "ru", "pt", "ko", "he"];
+pub const LANGUAGES: [&str; 11] = ["en", "pl", "zh", "ja", "de", "fr", "es", "ru", "pt", "ko", "he"];
 
 pub fn prefs_path() -> PathBuf {
     crate::desktoplog::data_dir().join("shell-prefs.json")
@@ -168,6 +168,7 @@ pub fn clean_text(text: &str, max: usize) -> String {
 /// The tray menu: (open, quit, tooltip), in the app's language.
 pub fn tray_labels(language: &str) -> (&'static str, &'static str, &'static str) {
     match language {
+        "pl" => ("Otwórz Strata", "Zakończ Strata", "Strata"),
         "zh" => ("打开 Strata", "退出 Strata", "Strata"),
         "ja" => ("Strata を開く", "Strata を終了", "Strata"),
         "de" => ("Strata öffnen", "Strata beenden", "Strata"),
@@ -435,6 +436,12 @@ mod tests {
         assert_eq!(percent_decode("%C3%A4"), "ä");
         assert_eq!(clean_text("a\nb\u{7}c", 10), "abc");
         assert_eq!(clean_text("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn polish_shell_preferences_and_tray_labels() {
+        assert_eq!(parse_prefs(r#"{"language":"pl"}"#).language, "pl");
+        assert_eq!(tray_labels("pl"), ("Otwórz Strata", "Zakończ Strata", "Strata"));
     }
 
     #[test]

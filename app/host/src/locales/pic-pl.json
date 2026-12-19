@@ -1,0 +1,19 @@
+{
+  "pic01": "Pobieranie plików obrazów (0,9 GB, jednorazowo)…",
+  "pic02": "Sprawdzanie plików zdjęć…",
+  "pic03": "Brak połączenia z Internetem: model jest ładowany bez odczytywania zdjęć. Załaduj go ponownie, gdy będziesz online.",
+  "pic04": "Na dysku nie ma wystarczającej ilości wolnego miejsca na pliki obrazów, więc model zostanie załadowany bez odczytu obrazów.",
+  "pic05": "Nie można było pobrać plików obrazów, więc model został załadowany bez odczytu zdjęć. Spróbuj ponownie później.",
+  "pic06": "Brakuje plików graficznych, więc model zostanie załadowany bez odczytu obrazu.",
+  "pic07": "Pobieranie plików obrazów",
+  "pic08": "Pliki zdjęć są gotowe.",
+  "pic09": "Brak połączenia z Internetem, dlatego nie można teraz pobrać plików zdjęć.",
+  "pic10": "Na dysku nie ma wystarczającej ilości wolnego miejsca na pliki obrazów (około 1 GB).",
+  "pic11": "Nie można pobrać plików obrazów. Spróbuj ponownie; kontynuuje tam, gdzie się zatrzymał.",
+  "pic12": "Pobrane pliki zdjęć nie przeszły kontroli bezpieczeństwa, więc zostały usunięte. Spróbuj ponownie.",
+  "pic13": "Nie można pobrać plików obrazów. Spróbuj ponownie.",
+  "pic14": "Pliki zdjęć gotowe",
+  "pic15": "Załaduj model ponownie, aby przeczytać zdjęcia.",
+  "pic16": "Czytanie obrazków jest gotowe.",
+  "pic17": "Model nie zaczął od odczytu obrazu na tym komputerze, więc zaczął bez niego. Zdjęcia pozostają wyłączone, dopóki nie załadujesz ich ponownie z większą ilością wolnej pamięci."
+}
