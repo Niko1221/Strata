@@ -79,6 +79,8 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
 class CpuMxfp4Pool {
 public:
     explicit CpuMxfp4Pool(int num_threads = 0);
+    // STRATA_NC_NUMA_SPLIT: one thread per listed CPU, each pinned to it (thread 0 = the async coordinator).
+    explicit CpuMxfp4Pool(const std::vector<int>& cpus);
     ~CpuMxfp4Pool();
 
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
@@ -97,7 +99,10 @@ public:
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
                             int latent_dim, int inter_dim, float clamp_scale,
-                            volatile uint32_t* signal = nullptr, uint32_t signal_val = 0);
+                            volatile uint32_t* signal = nullptr, uint32_t signal_val = 0,
+                            CpuMxfp4Pool* partner = nullptr, const float* partner_out = nullptr);
+    // partner (STRATA_NC_NUMA_SPLIT): a pool on the other node already started on the rest of the groups; this job
+    // waits for it, adds its partner_out into out_accum, then signals. n_groups may then be 0.
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -151,6 +156,10 @@ private:
     volatile uint32_t* async_signal_ = nullptr;
     uint32_t async_signal_val_ = 0;
     std::vector<CpuExpertGroup> async_groups_copy_;
+    CpuMxfp4Pool* async_partner_ = nullptr;
+    const float* async_partner_out_ = nullptr;
+    std::vector<int> pin_cpus_;
+    void pin_self(int tid);
     std::atomic<int> async_sleeping_{0};
     std::mutex async_mu_;
     std::condition_variable async_cv_;

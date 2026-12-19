@@ -1013,6 +1013,26 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     async_thread_ = std::thread([this]() { async_loop(); });
 }
 
+CpuMxfp4Pool::CpuMxfp4Pool(const std::vector<int>& cpus) : pin_cpus_(cpus) {
+    use_avx2_ = nc_cpu_has_avx2();
+    num_threads_ = std::max(1, (int)cpus.size());
+    workers_.reserve(static_cast<size_t>(num_threads_ - 1));
+    for (int t = 1; t < num_threads_; ++t) {
+        workers_.emplace_back([this, t]() { pin_self(t); worker_loop(t); });
+    }
+    async_thread_ = std::thread([this]() { pin_self(0); async_loop(); });
+}
+
+void CpuMxfp4Pool::pin_self(int tid) {
+#if defined(__linux__)
+    if (pin_cpus_.empty()) return;
+    cpu_set_t set; CPU_ZERO(&set); CPU_SET(pin_cpus_[(size_t)tid % pin_cpus_.size()], &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) std::fprintf(stderr, "[nc] pool thread %d: pin to CPU %d failed\n", tid, pin_cpus_[(size_t)tid % pin_cpus_.size()]);
+#else
+    (void)tid;
+#endif
+}
+
 CpuMxfp4Pool::~CpuMxfp4Pool() {
     wait_groups_async();
     stop_.store(true, std::memory_order_release);
@@ -1072,8 +1092,14 @@ void CpuMxfp4Pool::async_loop() {
         // NC_PROF_HOST: handoff latency (start_groups_async -> here) and run_groups time, averaged per job.
         static const bool prof = std::getenv("NC_PROF_HOST") != nullptr;
         const auto t_run = std::chrono::steady_clock::now();
-        run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
-                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        if (async_n_groups_ > 0)
+            run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
+                       async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        if (async_partner_) {   // STRATA_NC_NUMA_SPLIT: merge the other node's experts
+            async_partner_->wait_groups_async();
+            const size_t n = (size_t)async_n_tokens_ * (size_t)async_latent_dim_;
+            for (size_t i = 0; i < n; ++i) async_out_[i] += async_partner_out_[i];
+        }
         if (prof) {
             static double hand_us = 0, run_us = 0, grp = 0, tok = 0; static long n = 0;
             const auto t_end = std::chrono::steady_clock::now();
@@ -1097,16 +1123,19 @@ void CpuMxfp4Pool::async_loop() {
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
                                       const float* latent_in_all, float* out_accum, int n_tokens,
                                       int latent_dim, int inter_dim, float clamp_scale,
-                                      volatile uint32_t* signal, uint32_t signal_val) {
-    if (signal || async_signal_) wait_groups_async();   // a signalled job may still be finishing its bookkeeping
-    if (n_groups <= 0) {
+                                      volatile uint32_t* signal, uint32_t signal_val,
+                                      CpuMxfp4Pool* partner, const float* partner_out) {
+    if (signal || async_signal_ || async_partner_) wait_groups_async();   // a signalled / merging job may still be finishing
+    async_partner_ = partner;
+    async_partner_out_ = partner_out;
+    if (n_groups <= 0 && !partner) {
         if (signal) { std::atomic_thread_fence(std::memory_order_seq_cst); *signal = signal_val; }
         async_done_.store(true, std::memory_order_release);
         return;
     }
     async_signal_ = signal;
     async_signal_val_ = signal_val;
-    if (signal) {
+    if (signal && n_groups > 0) {
         async_groups_copy_.assign(groups, groups + n_groups);
         groups = async_groups_copy_.data();
     }
