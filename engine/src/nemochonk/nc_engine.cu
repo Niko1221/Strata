@@ -2965,7 +2965,7 @@ struct NcEngine::Impl {
         }
 
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
-        const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
+        const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 32);
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
@@ -3055,9 +3055,9 @@ struct NcEngine::Impl {
             const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
             return (e && *e) ? std::atoi(e) : -1;
         }();
-        // After warp-vectorized k_gdp_recurrence_warp128x8, register-resident recurrence beats chunked WY
-        // on Turing/Ampere/Ada up through 1024-token chunks (+5.0% pp512, +1.0% pp4096 on RTX 3090).
-        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 2048);
+        // With precomputed-scalar 4-row/warp k_gdp_recurrence_warp128x4r_prepped, register-resident recurrence
+        // beats FP32 WY on Turing/Ampere/Ada through 4096-token chunks (+23% pp2K/4K/16K on 2x RTX 3090).
+        const int wy_min_t = (env_wy_min_t >= 0) ? env_wy_min_t : (g.sm_version >= 90 ? 512 : 8192);
         const bool use_wy = (T >= wy_min_t && !rec && g.d_gdp_wy != nullptr &&
                              cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 &&
                              cfg.gdp_num_householder == 3);
@@ -3072,7 +3072,8 @@ struct NcEngine::Impl {
                               w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
                               T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
                               cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
-                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer,
+                              g.d_gdp_wy, g.gdp_wy_bytes);
         }
 
         uint8_t* onorm_q8 = nullptr;
@@ -3165,13 +3166,17 @@ struct NcEngine::Impl {
         nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
                            T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
         nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
-        uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
-        nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
         const bool strata_tc_g = (T >= 32 && nc_tc_ok(g.sm_version) && (L & 127) == 0 &&
                                   (cfg.expert_hidden_dim & 127) == 0 && g.d_latent_in != nullptr &&
                                   g.d_strata_inter_q8 != nullptr);
-        if (m.is_strata_mixed && g.d_strata_lat_q8 != nullptr && !strata_tc_g) {
-            nc_fwht128_quant_q8_1_bf16_gpu(g.d_latent_in, g.d_strata_lat_q8, T, L, g.stream);
+        if (m.is_strata_mixed && g.d_strata_lat_q8 != nullptr && !strata_tc_g && (L & 127) == 0) {
+            nc_strata_bf16_to_f32_and_fwht128_q8_gpu(g.d_latent_in, d_latf, g.d_strata_lat_q8, T, L, g.stream);
+        } else {
+            uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
+            nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
+            if (m.is_strata_mixed && g.d_strata_lat_q8 != nullptr && !strata_tc_g) {
+                nc_fwht128_quant_q8_1_bf16_gpu(g.d_latent_in, g.d_strata_lat_q8, T, L, g.stream);
+            }
         }
 
         if (single_d2h) {
@@ -4967,7 +4972,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
         else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
         else                                                                 Tmax = 256;
-        if ((impl_->is_strata || impl_->has_mtp_strata) && Tmax > 1024) Tmax = 1024;
+        if (impl_->is_strata || impl_->has_mtp_strata) {
+            const int strata_cap = (experts_fit_vram && headroom >= (6ULL << 30)) ? 2048 : 1024;
+            if (Tmax > strata_cap) Tmax = strata_cap;
+        }
         // Host-offloaded MoE: on 12-16 GB cards (!allow_1024) the CPU pool dominates prefill and its intermediate
         // buffers (T*K*I) spill LLC above ~512 tokens while costing scarce VRAM expert slots (512 beats 1024/2048
         // by 5-10% on RTX 3080 Ti). On 24 GB+ / multi-GPU rigs (allow_1024), PCIe cold-expert GPU prefill and

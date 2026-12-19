@@ -37,6 +37,18 @@ __device__ __forceinline__ uint4 strata_ld_cs_u4(const uint4* src) {
 #endif
 }
 
+[[maybe_unused]] __device__ __forceinline__ uint2 strata_ld_cs_u2(const uint2* src) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint2 z;
+    asm("ld.global.cs.v2.u32 {%0,%1},[%2];"
+        : "=r"(z.x), "=r"(z.y)
+        : "l"(src));
+    return z;
+#else
+    return __ldg(src);
+#endif
+}
+
 __device__ __forceinline__ uint16_t strata_ld_cs_u16(const uint16_t* src) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
     uint16_t z;
@@ -114,7 +126,28 @@ __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8_strata(uint32_t packed, ui
 #endif
 }
 
-__device__ __forceinline__ void decode8_mxfp4_scaled_strata(uint32_t p, float sc_half,
+__device__ __forceinline__ void decode4_mxfp4_scaled_strata(uint32_t p16, float sc_half,
+                                                            float& w0, float& w1, float& w2, float& w3) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    const uint32_t k0 = p16 & 0x7777u;
+    const uint32_t lo0 = strata_prmt_u32(0x40008000u, 0x4000c080u, k0);
+    uint32_t hi0 = strata_prmt_u32(0x40403f00u, 0x41414040u, k0);
+    hi0 |= (strata_prmt_u32(0x80808080u, 0x80808080u, p16) << 1) & 0x80808080u;
+    const uint32_t p01 = __byte_perm(lo0, hi0, 0x5140u);
+    const uint32_t p23 = __byte_perm(lo0, hi0, 0x7362u);
+    w0 = __uint_as_float(p01 << 16)         * sc_half;
+    w1 = __uint_as_float(p01 & 0xffff0000u) * sc_half;
+    w2 = __uint_as_float(p23 << 16)         * sc_half;
+    w3 = __uint_as_float(p23 & 0xffff0000u) * sc_half;
+#else
+    w0 = d_e2m1_2x_reg(p16)       * sc_half;
+    w1 = d_e2m1_2x_reg(p16 >> 4)  * sc_half;
+    w2 = d_e2m1_2x_reg(p16 >> 8)  * sc_half;
+    w3 = d_e2m1_2x_reg(p16 >> 12) * sc_half;
+#endif
+}
+
+[[maybe_unused]] __device__ __forceinline__ void decode8_mxfp4_scaled_strata(uint32_t p, float sc_half,
                                                             float& w0, float& w1, float& w2, float& w3,
                                                             float& w4, float& w5, float& w6, float& w7) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
@@ -354,24 +387,85 @@ __global__ void k_fwht128_quant_q8_1(const InT* __restrict__ x,
     if (blk >= n_blocks128) return;
 
     const InT* xb = x + (int64_t)blk * 128;
-    float v0, v1, v2, v3;
     if constexpr (sizeof(InT) == 2) {
-        v0 = __bfloat162float(xb[lane + 0]);
-        v1 = __bfloat162float(xb[lane + 32]);
-        v2 = __bfloat162float(xb[lane + 64]);
-        v3 = __bfloat162float(xb[lane + 96]);
+        const uint2 b4 = reinterpret_cast<const uint2*>(xb)[lane];
+        const float2 v01 = strata_bf162_to_f32x2(b4.x);
+        const float2 v23 = strata_bf162_to_f32x2(b4.y);
+        float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+        if (do_fwht128) warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+        quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, out + (int64_t)blk * 2);
     } else {
-        v0 = xb[lane + 0];
-        v1 = xb[lane + 32];
-        v2 = xb[lane + 64];
-        v3 = xb[lane + 96];
+        const float4 f4 = reinterpret_cast<const float4*>(xb)[lane];
+        float y0 = f4.x, y1 = f4.y, y2 = f4.z, y3 = f4.w;
+        if (do_fwht128) warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+        quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, out + (int64_t)blk * 2);
     }
+}
 
-    if (do_fwht128) {
-        warp_fwht128_4(lane, v0, v1, v2, v3);
+// Skip MXFP4 (code==9) experts that never read inter_q8 (saves 35% work on Compact, 85% on Ultra!).
+__global__ void __launch_bounds__(128, 4)
+k_fwht128_quant_q8_1_tasks(const NcStrataMoeTask* __restrict__ tasks, int n_tasks,
+                           const __nv_bfloat16* __restrict__ inter_bf16,
+                           NcBlockQ8_1_G64* __restrict__ inter_q8,
+                           int blks_per_row) {
+    const int task_i = blockIdx.y;
+    if (task_i >= n_tasks || tasks[task_i].w2_code == 9) return;
+    const int b_local = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (b_local >= blks_per_row) return;
+    const int blk  = task_i * blks_per_row + b_local;
+    const int lane = threadIdx.x & 31;
+    const uint2 b4 = reinterpret_cast<const uint2*>(inter_bf16 + (int64_t)blk * 128)[lane];
+    const float2 v01 = strata_bf162_to_f32x2(b4.x);
+    const float2 v23 = strata_bf162_to_f32x2(b4.y);
+    float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+    warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+    quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, inter_q8 + (int64_t)blk * 2);
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_fwht128_quant_q8_1_groups(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
+                            const __nv_bfloat16* __restrict__ inter_bf16,
+                            NcBlockQ8_1_G64* __restrict__ inter_q8,
+                            int blks_per_row) {
+    const int gi = blockIdx.y;
+    if (gi >= n_groups || groups[gi].w2_code == 9) return;
+    const int b_local = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (b_local >= blks_per_row) return;
+    const int tok_start = groups[gi].tok_start;
+    const int tc        = groups[gi].tok_count;
+    const int lane      = threadIdx.x & 31;
+    for (int m = 0; m < tc; ++m) {
+        const int blk = (tok_start + m) * blks_per_row + b_local;
+        const uint2 b4 = reinterpret_cast<const uint2*>(inter_bf16 + (int64_t)blk * 128)[lane];
+        const float2 v01 = strata_bf162_to_f32x2(b4.x);
+        const float2 v23 = strata_bf162_to_f32x2(b4.y);
+        float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+        warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+        quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, inter_q8 + (int64_t)blk * 2);
     }
-    quantize_half64_to_q8_1(lane, v0, v1, out[blk * 2 + 0]);
-    quantize_half64_to_q8_1(lane, v2, v3, out[blk * 2 + 1]);
+}
+
+// Fused BF16 -> FP32 + FWHT128/Q8_1 (eliminates standalone k_fwht128_quant_q8_1 launch in MoE router prep, bit-exact).
+__global__ void __launch_bounds__(128, 4)
+k_strata_bf16_to_f32_and_fwht128_q8(const __nv_bfloat16* __restrict__ x,
+                                    float* __restrict__ out_f32,
+                                    NcBlockQ8_1_G64* __restrict__ out_q8,
+                                    int n_blocks128,
+                                    bool do_fwht128) {
+    const int blk  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk >= n_blocks128) return;
+
+    const uint2 xb = reinterpret_cast<const uint2*>(x + (int64_t)blk * 128)[lane];
+    const float2 v01 = strata_bf162_to_f32x2(xb.x);
+    const float2 v23 = strata_bf162_to_f32x2(xb.y);
+    reinterpret_cast<float4*>(out_f32 + (int64_t)blk * 128)[lane] = make_float4(v01.x, v01.y, v23.x, v23.y);
+
+    float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+    if (do_fwht128) {
+        warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+    }
+    quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, out_q8 + (int64_t)blk * 2);
 }
 
 // ============================================================================
@@ -384,7 +478,7 @@ k_s8k_gemv_dp4a_m1_r2(const uint8_t* __restrict__ weights,
                       const NcBlockQ8_1_G64* __restrict__ x_q8,
                       OutT* __restrict__ out,
                       int N, int K) {
-    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    const int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 2;
     const int lane = threadIdx.x & 31;
     if (row0 >= N) return;
     const bool has1 = (row0 + 1 < N);
@@ -430,14 +524,14 @@ k_s8k_gemv_dp4a_m1_r2(const uint8_t* __restrict__ weights,
     }
 }
 
-// 2-row/warp exact M=2 or M=3 S8_K GEMV (zero m<M predicate branches, shared x_q8 loads across 2 rows).
+// 2-row/warp exact M=2..5 S8_K GEMV (zero m<M predicate branches, shared x_q8 loads across 2 rows).
 template <typename OutT, int M_EXACT>
 __global__ void __launch_bounds__(128, 4)
 k_s8k_gemv_dp4a_m_r2(const uint8_t* __restrict__ weights,
                      const NcBlockQ8_1_G64* __restrict__ x_q8,
                      OutT* __restrict__ out,
                      int N, int K) {
-    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    const int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 2;
     const int lane = threadIdx.x & 31;
     if (row0 >= N) return;
     const bool has1 = (row0 + 1 < N);
@@ -626,7 +720,7 @@ __device__ __forceinline__ float dot_mxfp4_row_subwarp8_bf16(const uint8_t* __re
     return subwarp8_sum(acc);
 }
 
-// Decode each MXFP4 uint32_t (8 weights) ONCE and dot against TC BF16 activations (zero m<tc branches, 0 spills).
+// Decode 4 MXFP4 weights at a time and dot against TC BF16 activations (halves live weight+act regs -> 0 spills, higher occ!).
 template <int TC>
 __device__ __forceinline__ void dot_mxfp4_grouped_subwarp8_bf16(
     const uint8_t* __restrict__ w_packed,
@@ -644,19 +738,19 @@ __device__ __forceinline__ void dot_mxfp4_grouped_subwarp8_bf16(
         const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            decode8_mxfp4_scaled_strata(ww[u], sc, w0, w1, w2, w3, w4, w5, w6, w7);
-            const int xoff = (b << 2) + u;
+            const int xoff2 = ((b << 2) + u) << 1;
             #pragma unroll
-            for (int m = 0; m < TC; ++m) {
-                const int ti = tok_stride_is_linear ? (tok_start + m) : tok_idx[m];
-                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_base + (int64_t)ti * K) + xoff);
-                const float2 x0 = strata_bf162_to_f32x2(xv.x);
-                const float2 x1 = strata_bf162_to_f32x2(xv.y);
-                const float2 x2 = strata_bf162_to_f32x2(xv.z);
-                const float2 x3 = strata_bf162_to_f32x2(xv.w);
-                out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, out_acc[m]))))))));
+            for (int h = 0; h < 2; ++h) {
+                float w0, w1, w2, w3;
+                decode4_mxfp4_scaled_strata(h ? (ww[u] >> 16) : ww[u], sc, w0, w1, w2, w3);
+                #pragma unroll
+                for (int m = 0; m < TC; ++m) {
+                    const int ti = tok_stride_is_linear ? (tok_start + m) : tok_idx[m];
+                    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x_base + (int64_t)ti * K) + xoff2 + h);
+                    const float2 x0 = strata_bf162_to_f32x2(xv.x);
+                    const float2 x1 = strata_bf162_to_f32x2(xv.y);
+                    out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y, out_acc[m]))));
+                }
             }
         }
     }
@@ -680,20 +774,20 @@ __device__ __forceinline__ void dot_mxfp4_grouped_subwarp8_bf16_chunk4(
         const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            decode8_mxfp4_scaled_strata(ww[u], sc, w0, w1, w2, w3, w4, w5, w6, w7);
-            const int xoff = (b << 2) + u;
+            const int xoff2 = ((b << 2) + u) << 1;
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                if (m < rem) {
-                    const int ti = tok_stride_is_linear ? (tok_start + m0 + m) : tok_idx[m0 + m];
-                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_base + (int64_t)ti * K) + xoff);
-                    const float2 x0 = strata_bf162_to_f32x2(xv.x);
-                    const float2 x1 = strata_bf162_to_f32x2(xv.y);
-                    const float2 x2 = strata_bf162_to_f32x2(xv.z);
-                    const float2 x3 = strata_bf162_to_f32x2(xv.w);
-                    out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                                 fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, out_acc[m]))))))));
+            for (int h = 0; h < 2; ++h) {
+                float w0, w1, w2, w3;
+                decode4_mxfp4_scaled_strata(h ? (ww[u] >> 16) : ww[u], sc, w0, w1, w2, w3);
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < rem) {
+                        const int ti = tok_stride_is_linear ? (tok_start + m0 + m) : tok_idx[m0 + m];
+                        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x_base + (int64_t)ti * K) + xoff2 + h);
+                        const float2 x0 = strata_bf162_to_f32x2(xv.x);
+                        const float2 x1 = strata_bf162_to_f32x2(xv.y);
+                        out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y, out_acc[m]))));
+                    }
                 }
             }
         }
@@ -793,9 +887,10 @@ __device__ __forceinline__ void dot_e8p_2rows_subwarp16_smem(const uint8_t* __re
     out1 = subwarp16_sum(a1);
 }
 
+// 1-row-at-a-time E8P grouped dot (keeps x_q8 in L1, cuts live weight regs in half -> 2x occupancy in DMTP5!).
 template <int TC>
 __device__ __forceinline__ void dot_e8p_grouped_subwarp16_smem(
-    const uint8_t* __restrict__ row_ptr,
+    const uint8_t* __restrict__ rp,
     const NcBlockQ8_1_G64* __restrict__ x_base,
     const int* __restrict__ tok_idx, int tok_stride_is_linear, int tok_start,
     const uint2 s_e8p[256], int K, int sub_lane, float out_acc[TC]) {
@@ -807,7 +902,7 @@ __device__ __forceinline__ void dot_e8p_grouped_subwarp16_smem(
     #pragma unroll
     for (int m = 0; m < TC; ++m) out_acc[m] = 0.0f;
     for (int s = 0; s < n_sb; ++s) {
-        const uint8_t* blk = row_ptr + s * 70;
+        const uint8_t* blk = rp + s * 70;
         const float eff = ld_fp16_u16_aligned(blk) * ((float)__ldg(blk + 2 + g) * (1.0f / 255.0f));
         const uint16_t* p16 = reinterpret_cast<const uint16_t*>(blk + 6) + k0;
         const uint16_t va = strata_ld_cs_u16(p16 + 0);
@@ -834,6 +929,54 @@ __device__ __forceinline__ void dot_e8p_grouped_subwarp16_smem(
     }
     #pragma unroll
     for (int m = 0; m < TC; ++m) out_acc[m] = subwarp16_sum(out_acc[m]);
+}
+
+template <int TC>
+__device__ __forceinline__ void dot_s3k_grouped_warp(
+    const uint8_t* __restrict__ row_ptr,
+    const NcBlockQ8_1_G64* __restrict__ x_base,
+    const int* __restrict__ tok_idx, int tok_stride_is_linear, int tok_start,
+    int K, int lane, float out_acc[TC]) {
+    const int n_sb = K >> 8;
+    const int g64_stride = K >> 6;
+    const int g    = lane >> 3;
+    const int in_g = (lane & 7) << 3;
+    #pragma unroll
+    for (int m = 0; m < TC; ++m) out_acc[m] = 0.0f;
+    for (int s = 0; s < n_sb; ++s) {
+        const uint8_t* blk = row_ptr + s * 102;
+        const float eff = ld_fp16_u16_aligned(blk) * ((float)__ldg(blk + 2 + g) * (1.0f / 255.0f));
+        const uint8_t* pl = blk + 6;
+        const uint16_t lo16 = strata_ld_cs_u16(reinterpret_cast<const uint16_t*>(pl + g * 16 + (in_g >> 2)));
+        const uint32_t b0 = lo16 & 0xFFu, b1 = lo16 >> 8;
+        const uint32_t hb = __ldg(pl + 64 + g * 8 + (in_g >> 3));
+        const int w4_0 = (int)((b0 & 3u)        | (((hb >> 0) & 1u) << 2))
+                       | ((int)(((b0 >> 2) & 3u) | (((hb >> 1) & 1u) << 2)) << 8)
+                       | ((int)(((b0 >> 4) & 3u) | (((hb >> 2) & 1u) << 2)) << 16)
+                       | ((int)((b0 >> 6)        | (((hb >> 3) & 1u) << 2)) << 24);
+        const int w4_1 = (int)((b1 & 3u)        | (((hb >> 4) & 1u) << 2))
+                       | ((int)(((b1 >> 2) & 3u) | (((hb >> 5) & 1u) << 2)) << 8)
+                       | ((int)(((b1 >> 4) & 3u) | (((hb >> 6) & 1u) << 2)) << 16)
+                       | ((int)((b1 >> 6)        | (((hb >> 7) & 1u) << 2)) << 24);
+        const int g64_idx = s * 4 + g;
+        #pragma unroll
+        for (int m = 0; m < TC; ++m) {
+            const int ti = tok_stride_is_linear ? (tok_start + m) : tok_idx[m];
+            const NcBlockQ8_1_G64* xbp = x_base + (int64_t)ti * g64_stride + g64_idx;
+            const int2 x8 = *reinterpret_cast<const int2*>(xbp->qs + in_g);
+            int isum = STRATA_DP4A(w4_0, x8.x, 0);
+            isum     = STRATA_DP4A(w4_1, x8.y, isum);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+            isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+            if ((lane & 7) == 0) out_acc[m] += eff * (xbp->d * (float)isum - 3.5f * xbp->s);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < TC; ++m) {
+        out_acc[m] += __shfl_xor_sync(0xFFFFFFFFu, out_acc[m], 8);
+        out_acc[m] += __shfl_xor_sync(0xFFFFFFFFu, out_acc[m], 16);
+    }
 }
 
 __device__ __forceinline__ void dot_e8p_grouped_subwarp16_smem_chunk4(
@@ -971,18 +1114,18 @@ __device__ __forceinline__ void dot_mxfp4_grouped_subwarp16_bf16(
         const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            decode8_mxfp4_scaled_strata(ww[u], sc, w0, w1, w2, w3, w4, w5, w6, w7);
-            const int xoff = (b << 2) + u;
+            const int xoff2 = ((b << 2) + u) << 1;
             #pragma unroll
-            for (int m = 0; m < TC; ++m) {
-                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_base + (int64_t)(tok_start + m) * K) + xoff);
-                const float2 x0 = strata_bf162_to_f32x2(xv.x);
-                const float2 x1 = strata_bf162_to_f32x2(xv.y);
-                const float2 x2 = strata_bf162_to_f32x2(xv.z);
-                const float2 x3 = strata_bf162_to_f32x2(xv.w);
-                out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, out_acc[m]))))))));
+            for (int h = 0; h < 2; ++h) {
+                float w0, w1, w2, w3;
+                decode4_mxfp4_scaled_strata(h ? (ww[u] >> 16) : ww[u], sc, w0, w1, w2, w3);
+                #pragma unroll
+                for (int m = 0; m < TC; ++m) {
+                    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x_base + (int64_t)(tok_start + m) * K) + xoff2 + h);
+                    const float2 x0 = strata_bf162_to_f32x2(xv.x);
+                    const float2 x1 = strata_bf162_to_f32x2(xv.y);
+                    out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y, out_acc[m]))));
+                }
             }
         }
     }
@@ -1005,19 +1148,19 @@ __device__ __forceinline__ void dot_mxfp4_grouped_subwarp16_bf16_chunk4(
         const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            decode8_mxfp4_scaled_strata(ww[u], sc, w0, w1, w2, w3, w4, w5, w6, w7);
-            const int xoff = (b << 2) + u;
+            const int xoff2 = ((b << 2) + u) << 1;
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                if (m < rem) {
-                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_base + (int64_t)(tok_start + m0 + m) * K) + xoff);
-                    const float2 x0 = strata_bf162_to_f32x2(xv.x);
-                    const float2 x1 = strata_bf162_to_f32x2(xv.y);
-                    const float2 x2 = strata_bf162_to_f32x2(xv.z);
-                    const float2 x3 = strata_bf162_to_f32x2(xv.w);
-                    out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                                 fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, out_acc[m]))))))));
+            for (int h = 0; h < 2; ++h) {
+                float w0, w1, w2, w3;
+                decode4_mxfp4_scaled_strata(h ? (ww[u] >> 16) : ww[u], sc, w0, w1, w2, w3);
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < rem) {
+                        const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x_base + (int64_t)(tok_start + m0 + m) * K) + xoff2 + h);
+                        const float2 x0 = strata_bf162_to_f32x2(xv.x);
+                        const float2 x1 = strata_bf162_to_f32x2(xv.y);
+                        out_acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y, out_acc[m]))));
+                    }
                 }
             }
         }
@@ -1068,37 +1211,53 @@ __device__ __forceinline__ void dot_e8p_2rows_warp32_smem(const uint8_t* __restr
     out1 = warp_sum32(a1);
 }
 
+// 2-row/warp E8P grouped dot for wide-K W2 (K=4096): shares inter_q8 L2 reads across 2 rows while staying <= 80 regs!
 template <int TC>
-__device__ __forceinline__ void dot_e8p_grouped_warp32_smem(
-    const uint8_t* __restrict__ row_ptr,
+__device__ __forceinline__ void dot_e8p_2rows_grouped_warp32_smem(
+    const uint8_t* __restrict__ rp0,
+    const uint8_t* __restrict__ rp1,
     const NcBlockQ8_1_G64* __restrict__ x_base,
-    int tok_start, const uint2 s_e8p[256], int K, int lane, float out_acc[TC]) {
+    int tok_start, const uint2 s_e8p[256], int K, int lane, float out0[TC], float out1[TC]) {
     const int n_sb = K >> 8;
     const int g64_stride = K >> 6;
     const int g    = lane >> 3;
     const int in_g = (lane & 7) << 3;
     #pragma unroll
-    for (int m = 0; m < TC; ++m) out_acc[m] = 0.0f;
+    for (int m = 0; m < TC; ++m) { out0[m] = 0.0f; out1[m] = 0.0f; }
     for (int s = 0; s < n_sb; ++s) {
-        const uint8_t* blk = row_ptr + s * 70;
-        const float eff = ld_fp16_u16_aligned(blk) * ((float)__ldg(blk + 2 + g) * (1.0f / 255.0f));
-        const uint16_t v = strata_ld_cs_u16(reinterpret_cast<const uint16_t*>(blk + 6) + lane);
-        const uint2 mag = s_e8p[v & 0xFFu];
-        const uint32_t sgn = v >> 8;
-        const int w0 = swar_apply_signs4(mag.x, sgn);
-        const int w1 = swar_apply_signs4(mag.y, sgn >> 4);
+        const uint8_t* b0 = rp0 + s * 70;
+        const uint8_t* b1 = rp1 + s * 70;
+        const float eff0 = ld_fp16_u16_aligned(b0) * ((float)__ldg(b0 + 2 + g) * (1.0f / 255.0f));
+        const float eff1 = ld_fp16_u16_aligned(b1) * ((float)__ldg(b1 + 2 + g) * (1.0f / 255.0f));
+        const uint16_t v0 = strata_ld_cs_u16(reinterpret_cast<const uint16_t*>(b0 + 6) + lane);
+        const uint16_t v1 = strata_ld_cs_u16(reinterpret_cast<const uint16_t*>(b1 + 6) + lane);
+        const uint2 m0 = s_e8p[v0 & 0xFFu];
+        const uint2 m1 = s_e8p[v1 & 0xFFu];
+        const uint32_t sgn0 = v0 >> 8;
+        const uint32_t sgn1 = v1 >> 8;
+        const int w0a = swar_apply_signs4(m0.x, sgn0);
+        const int w0b = swar_apply_signs4(m0.y, sgn0 >> 4);
+        const int w1a = swar_apply_signs4(m1.x, sgn1);
+        const int w1b = swar_apply_signs4(m1.y, sgn1 >> 4);
         const int g64_idx = s * 4 + g;
         #pragma unroll
         for (int m = 0; m < TC; ++m) {
             const NcBlockQ8_1_G64* xbp = x_base + (int64_t)(tok_start + m) * g64_stride + g64_idx;
             const int2 x8 = *reinterpret_cast<const int2*>(xbp->qs + in_g);
-            int isum = STRATA_DP4A(w0, x8.x, 0);
-            isum     = STRATA_DP4A(w1, x8.y, isum);
-            out_acc[m] = fmaf((float)isum, eff * xbp->d, out_acc[m]);
+            const float xd = xbp->d;
+            int i0 = STRATA_DP4A(w0a, x8.x, 0);
+            i0     = STRATA_DP4A(w0b, x8.y, i0);
+            int i1 = STRATA_DP4A(w1a, x8.x, 0);
+            i1     = STRATA_DP4A(w1b, x8.y, i1);
+            out0[m] = fmaf((float)i0, eff0 * xd, out0[m]);
+            out1[m] = fmaf((float)i1, eff1 * xd, out1[m]);
         }
     }
     #pragma unroll
-    for (int m = 0; m < TC; ++m) out_acc[m] = warp_sum32(out_acc[m]);
+    for (int m = 0; m < TC; ++m) {
+        out0[m] = warp_sum32(out0[m]);
+        out1[m] = warp_sum32(out1[m]);
+    }
 }
 
 __device__ __forceinline__ void dot_e8p_grouped_warp32_smem_chunk4(
@@ -1264,10 +1423,11 @@ k_strata_moe_w2_tasks(const NcStrataMoeTask* __restrict__ tasks, int n_tasks,
 }
 
 // ============================================================================
-// Mixed-Codec MoE Grouped Verify/Prefill (T <= 8): dedicated tc=1,2,3,4 fast paths
+// Mixed-Codec MoE Grouped Verify/Prefill (T <= 8): MAX_TC-specialized low-reg fast paths
 // Zero acc[8], zero s_acc SMEM, zero __syncwarp(), 0 spills across all 6 CUDA SMs!
 // ============================================================================
-__global__ void __launch_bounds__(128, 4)
+template <int MAX_TC>
+__global__ void __launch_bounds__(128, 6)
 k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                         const int32_t* __restrict__ tok_ids,
                         const __nv_bfloat16* __restrict__ latent_bf16,
@@ -1283,14 +1443,17 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
 
     __shared__ uint2 s_e8p[256];
     __shared__ int   s_tidx[8];
-    if (threadIdx.x < 8) {
-        s_tidx[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_ids[tok_start + threadIdx.x] : 0;
+    const bool need_smem = (w1_code == 7) || (tc > 1);
+    if (need_smem) {
+        if (threadIdx.x < 8) {
+            s_tidx[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_ids[tok_start + threadIdx.x] : 0;
+        }
+        if (w1_code == 7) {
+            s_e8p[threadIdx.x]       = c_nc_e8p_u2[threadIdx.x];
+            s_e8p[threadIdx.x + 128] = c_nc_e8p_u2[threadIdx.x + 128];
+        }
+        __syncthreads();
     }
-    if (w1_code == 7) {
-        s_e8p[threadIdx.x]       = c_nc_e8p_u2[threadIdx.x];
-        s_e8p[threadIdx.x + 128] = c_nc_e8p_u2[threadIdx.x + 128];
-    }
-    __syncthreads();
 
     if (w1_code == 9) {
         const int sub_wid  = threadIdx.x >> 3;
@@ -1301,7 +1464,8 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
         const uint8_t* wp = w1_ptr + (int64_t)row * (latent_dim >> 1);
         const uint8_t* sp = w1_ptr + nib_bytes + (int64_t)row * (latent_dim >> 5);
         if (tc == 1) {
-            const float a = dot_mxfp4_row_subwarp8_bf16(wp, sp, latent_bf16 + (int64_t)s_tidx[0] * latent_dim, latent_dim, sub_lane);
+            const int ti0 = __ldg(tok_ids + tok_start);
+            const float a = dot_mxfp4_row_subwarp8_bf16(wp, sp, latent_bf16 + (int64_t)ti0 * latent_dim, latent_dim, sub_lane);
             if (sub_lane == 0) inter_bf16[(int64_t)tok_start * inter_dim + row] = d_clamped_relu2_strata_bf16(a, clamp_scale, inv_clamp);
         } else if (tc == 2) {
             float a[2];
@@ -1318,22 +1482,24 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
                 for (int m = 0; m < 3; ++m)
                     inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
             }
-        } else if (tc == 4) {
-            float a[4];
-            dot_mxfp4_grouped_subwarp8_bf16<4>(wp, sp, latent_bf16, s_tidx, 0, tok_start, latent_dim, sub_lane, a);
-            if (sub_lane == 0) {
-                #pragma unroll
-                for (int m = 0; m < 4; ++m)
-                    inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
-            }
-        } else {
-            for (int m0 = 0; m0 < tc; m0 += 4) {
-                const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+        } else if constexpr (MAX_TC >= 4) {
+            if (tc == 4) {
                 float a[4];
-                dot_mxfp4_grouped_subwarp8_bf16_chunk4(wp, sp, latent_bf16, s_tidx, 0, tok_start, m0, rem, latent_dim, sub_lane, a);
+                dot_mxfp4_grouped_subwarp8_bf16<4>(wp, sp, latent_bf16, s_tidx, 0, tok_start, latent_dim, sub_lane, a);
                 if (sub_lane == 0) {
-                    for (int m = 0; m < rem; ++m)
-                        inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                    #pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                }
+            } else if constexpr (MAX_TC > 4) {
+                for (int m0 = 0; m0 < tc; m0 += 4) {
+                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                    float a[4];
+                    dot_mxfp4_grouped_subwarp8_bf16_chunk4(wp, sp, latent_bf16, s_tidx, 0, tok_start, m0, rem, latent_dim, sub_lane, a);
+                    if (sub_lane == 0) {
+                        for (int m = 0; m < rem; ++m)
+                            inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                    }
                 }
             }
         }
@@ -1346,8 +1512,8 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
         const int r0 = blockIdx.x * NC_STRATA_W1_ROWS_PER_BLK + sub_wid * 2;
         if (r0 >= inter_dim) return;
         const int row_b = (latent_dim >> 8) * 70;
+        const bool has1 = (r0 + 1 < inter_dim);
         if (tc == 1) {
-            const bool has1 = (r0 + 1 < inter_dim);
             const uint8_t* rp0 = w1_ptr + (int64_t)r0 * row_b;
             const uint8_t* rp1 = has1 ? (rp0 + row_b) : rp0;
             const NcBlockQ8_1_G64* x_row = latent_q8 + (int64_t)s_tidx[0] * (latent_dim >> 6);
@@ -1357,44 +1523,46 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
                 inter_bf16[(int64_t)tok_start * inter_dim + r0] = d_clamped_relu2_strata_bf16(a0, clamp_scale, inv_clamp);
                 if (has1) inter_bf16[(int64_t)tok_start * inter_dim + r0 + 1] = d_clamped_relu2_strata_bf16(a1, clamp_scale, inv_clamp);
             }
-            return;
-        }
-        #pragma unroll 1
-        for (int r = 0; r < 2; ++r) {
-            const int row = r0 + r;
-            if (row >= inter_dim) break;
-            const uint8_t* rp = w1_ptr + (int64_t)row * row_b;
-            if (tc == 2) {
-                float a[2];
-                dot_e8p_grouped_subwarp16_smem<2>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
-                if (sub_lane == 0) {
-                    inter_bf16[(int64_t)(tok_start + 0) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[0], clamp_scale, inv_clamp);
-                    inter_bf16[(int64_t)(tok_start + 1) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[1], clamp_scale, inv_clamp);
-                }
-            } else if (tc == 3) {
-                float a[3];
-                dot_e8p_grouped_subwarp16_smem<3>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
-                if (sub_lane == 0) {
-                    #pragma unroll
-                    for (int m = 0; m < 3; ++m)
-                        inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
-                }
-            } else if (tc == 4) {
-                float a[4];
-                dot_e8p_grouped_subwarp16_smem<4>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
-                if (sub_lane == 0) {
-                    #pragma unroll
-                    for (int m = 0; m < 4; ++m)
-                        inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
-                }
-            } else {
-                for (int m0 = 0; m0 < tc; m0 += 4) {
-                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
-                    float a[4];
-                    dot_e8p_grouped_subwarp16_smem_chunk4(rp, latent_q8, s_tidx, 0, tok_start, m0, rem, s_e8p, latent_dim, sub_lane, a);
+        } else {
+            #pragma unroll 1
+            for (int r = 0; r < 2; ++r) {
+                const int row = r0 + r;
+                if (row >= inter_dim) break;
+                const uint8_t* rp = w1_ptr + (int64_t)row * row_b;
+                if (tc == 2) {
+                    float a[2];
+                    dot_e8p_grouped_subwarp16_smem<2>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
                     if (sub_lane == 0) {
-                        for (int m = 0; m < rem; ++m)
-                            inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                        inter_bf16[(int64_t)(tok_start + 0) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[0], clamp_scale, inv_clamp);
+                        inter_bf16[(int64_t)(tok_start + 1) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[1], clamp_scale, inv_clamp);
+                    }
+                } else if (tc == 3) {
+                    float a[3];
+                    dot_e8p_grouped_subwarp16_smem<3>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
+                    if (sub_lane == 0) {
+                        #pragma unroll
+                        for (int m = 0; m < 3; ++m)
+                            inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                    }
+                } else if constexpr (MAX_TC >= 4) {
+                    if (tc == 4) {
+                        float a[4];
+                        dot_e8p_grouped_subwarp16_smem<4>(rp, latent_q8, s_tidx, 0, tok_start, s_e8p, latent_dim, sub_lane, a);
+                        if (sub_lane == 0) {
+                            #pragma unroll
+                            for (int m = 0; m < 4; ++m)
+                                inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                        }
+                    } else if constexpr (MAX_TC > 4) {
+                        for (int m0 = 0; m0 < tc; m0 += 4) {
+                            const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                            float a[4];
+                            dot_e8p_grouped_subwarp16_smem_chunk4(rp, latent_q8, s_tidx, 0, tok_start, m0, rem, s_e8p, latent_dim, sub_lane, a);
+                            if (sub_lane == 0) {
+                                for (int m = 0; m < rem; ++m)
+                                    inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                            }
+                        }
                     }
                 }
             }
@@ -1406,29 +1574,56 @@ k_strata_moe_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
     const int row0 = blockIdx.x * NC_STRATA_W1_ROWS_PER_BLK + (threadIdx.x >> 5) * 4;
     const int lane = threadIdx.x & 31;
     const int row_b = (latent_dim >> 8) * 102;
+    const int ti0 = (tc == 1) ? __ldg(tok_ids + tok_start) : 0;
     #pragma unroll 1
     for (int r = 0; r < 4; ++r) {
         const int row = row0 + r;
         if (row >= inter_dim) break;
         const uint8_t* rp = w1_ptr + (int64_t)row * row_b;
         if (tc == 1) {
-            const float acc = dot_s3k_row_warp(rp, latent_q8 + (int64_t)s_tidx[0] * (latent_dim >> 6), latent_dim, lane);
+            const float acc = dot_s3k_row_warp(rp, latent_q8 + (int64_t)ti0 * (latent_dim >> 6), latent_dim, lane);
             if (lane == 0) inter_bf16[(int64_t)tok_start * inter_dim + row] = d_clamped_relu2_strata_bf16(acc, clamp_scale, inv_clamp);
-        } else {
-            for (int m0 = 0; m0 < tc; m0 += 4) {
-                const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+        } else if (tc == 2) {
+            float a[2];
+            dot_s3k_grouped_warp<2>(rp, latent_q8, s_tidx, 0, tok_start, latent_dim, lane, a);
+            if (lane == 0) {
+                inter_bf16[(int64_t)(tok_start + 0) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[0], clamp_scale, inv_clamp);
+                inter_bf16[(int64_t)(tok_start + 1) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[1], clamp_scale, inv_clamp);
+            }
+        } else if (tc == 3) {
+            float a[3];
+            dot_s3k_grouped_warp<3>(rp, latent_q8, s_tidx, 0, tok_start, latent_dim, lane, a);
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < 3; ++m)
+                    inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+            }
+        } else if constexpr (MAX_TC >= 4) {
+            if (tc == 4) {
                 float a[4];
-                dot_s3k_grouped_warp_chunk4(rp, latent_q8, s_tidx, 0, tok_start, m0, rem, latent_dim, lane, a);
+                dot_s3k_grouped_warp<4>(rp, latent_q8, s_tidx, 0, tok_start, latent_dim, lane, a);
                 if (lane == 0) {
-                    for (int m = 0; m < rem; ++m)
-                        inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                    #pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        inter_bf16[(int64_t)(tok_start + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                }
+            } else if constexpr (MAX_TC > 4) {
+                for (int m0 = 0; m0 < tc; m0 += 4) {
+                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                    float a[4];
+                    dot_s3k_grouped_warp_chunk4(rp, latent_q8, s_tidx, 0, tok_start, m0, rem, latent_dim, lane, a);
+                    if (lane == 0) {
+                        for (int m = 0; m < rem; ++m)
+                            inter_bf16[(int64_t)(tok_start + m0 + m) * inter_dim + row] = d_clamped_relu2_strata_bf16(a[m], clamp_scale, inv_clamp);
+                    }
                 }
             }
         }
     }
 }
 
-__global__ void __launch_bounds__(128, 4)
+template <int MAX_TC>
+__global__ void __launch_bounds__(128, 6)
 k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                         const int32_t* __restrict__ tok_ids,
                         const float* __restrict__ tok_wts,
@@ -1446,15 +1641,18 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
     __shared__ uint2 s_e8p[256];
     __shared__ int   s_tidx[8];
     __shared__ float s_twts[8];
-    if (threadIdx.x < 8) {
-        s_tidx[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_ids[tok_start + threadIdx.x] : 0;
-        s_twts[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_wts[tok_start + threadIdx.x] : 0.0f;
+    const bool need_smem = (w2_code == 7) || (tc > 1);
+    if (need_smem) {
+        if (threadIdx.x < 8) {
+            s_tidx[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_ids[tok_start + threadIdx.x] : 0;
+            s_twts[threadIdx.x] = ((int)threadIdx.x < tc) ? tok_wts[tok_start + threadIdx.x] : 0.0f;
+        }
+        if (w2_code == 7) {
+            s_e8p[threadIdx.x]       = c_nc_e8p_u2[threadIdx.x];
+            s_e8p[threadIdx.x + 128] = c_nc_e8p_u2[threadIdx.x + 128];
+        }
+        __syncthreads();
     }
-    if (w2_code == 7) {
-        s_e8p[threadIdx.x]       = c_nc_e8p_u2[threadIdx.x];
-        s_e8p[threadIdx.x + 128] = c_nc_e8p_u2[threadIdx.x + 128];
-    }
-    __syncthreads();
 
     if (w2_code == 9) {
         const int sub_wid  = threadIdx.x >> 4;
@@ -1466,7 +1664,11 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
         const uint8_t* sp = w2_ptr + nib_bytes + (int64_t)row * (inter_dim >> 5);
         if (tc == 1) {
             const float a = dot_mxfp4_row_subwarp16_bf16(wp, sp, inter_bf16 + (int64_t)tok_start * inter_dim, inter_dim, sub_lane);
-            if (sub_lane == 0) atomicAdd(&latent_accum[(int64_t)s_tidx[0] * latent_dim + row], a * s_twts[0]);
+            if (sub_lane == 0) {
+                const int ti0 = __ldg(tok_ids + tok_start);
+                const float wt0 = __ldg(tok_wts + tok_start);
+                atomicAdd(&latent_accum[(int64_t)ti0 * latent_dim + row], a * wt0);
+            }
         } else if (tc == 2) {
             float a[2];
             dot_mxfp4_grouped_subwarp16_bf16<2>(wp, sp, inter_bf16, tok_start, inter_dim, sub_lane, a);
@@ -1482,22 +1684,24 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
                 for (int m = 0; m < 3; ++m)
                     atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
             }
-        } else if (tc == 4) {
-            float a[4];
-            dot_mxfp4_grouped_subwarp16_bf16<4>(wp, sp, inter_bf16, tok_start, inter_dim, sub_lane, a);
-            if (sub_lane == 0) {
-                #pragma unroll
-                for (int m = 0; m < 4; ++m)
-                    atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
-            }
-        } else {
-            for (int m0 = 0; m0 < tc; m0 += 4) {
-                const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+        } else if constexpr (MAX_TC >= 4) {
+            if (tc == 4) {
                 float a[4];
-                dot_mxfp4_grouped_subwarp16_bf16_chunk4(wp, sp, inter_bf16, tok_start, m0, rem, inter_dim, sub_lane, a);
+                dot_mxfp4_grouped_subwarp16_bf16<4>(wp, sp, inter_bf16, tok_start, inter_dim, sub_lane, a);
                 if (sub_lane == 0) {
-                    for (int m = 0; m < rem; ++m)
-                        atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+                    #pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
+                }
+            } else if constexpr (MAX_TC > 4) {
+                for (int m0 = 0; m0 < tc; m0 += 4) {
+                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                    float a[4];
+                    dot_mxfp4_grouped_subwarp16_bf16_chunk4(wp, sp, inter_bf16, tok_start, m0, rem, inter_dim, sub_lane, a);
+                    if (sub_lane == 0) {
+                        for (int m = 0; m < rem; ++m)
+                            atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+                    }
                 }
             }
         }
@@ -1510,10 +1714,10 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
         const int r0 = blockIdx.x * NC_STRATA_W2_ROWS_PER_BLK + wid * 2;
         if (r0 >= latent_dim) return;
         const int row_b = (inter_dim >> 8) * 70;
+        const bool has1 = (r0 + 1 < latent_dim);
+        const uint8_t* rp0 = w2_ptr + (int64_t)r0 * row_b;
+        const uint8_t* rp1 = has1 ? (rp0 + row_b) : rp0;
         if (tc == 1) {
-            const bool has1 = (r0 + 1 < latent_dim);
-            const uint8_t* rp0 = w2_ptr + (int64_t)r0 * row_b;
-            const uint8_t* rp1 = has1 ? (rp0 + row_b) : rp0;
             const NcBlockQ8_1_G64* x_row = inter_q8 + (int64_t)tok_start * (inter_dim >> 6);
             float a0, a1;
             dot_e8p_2rows_warp32_smem(rp0, rp1, x_row, s_e8p, inter_dim, lane, a0, a1);
@@ -1522,44 +1726,54 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
                 atomicAdd(acc_base + r0, a0 * s_twts[0]);
                 if (has1) atomicAdd(acc_base + r0 + 1, a1 * s_twts[0]);
             }
-            return;
-        }
-        #pragma unroll 1
-        for (int r = 0; r < 2; ++r) {
-            const int row = r0 + r;
-            if (row >= latent_dim) break;
-            const uint8_t* rp = w2_ptr + (int64_t)row * row_b;
-            if (tc == 2) {
-                float a[2];
-                dot_e8p_grouped_warp32_smem<2>(rp, inter_q8, tok_start, s_e8p, inter_dim, lane, a);
-                if (lane == 0) {
-                    atomicAdd(&latent_accum[(int64_t)s_tidx[0] * latent_dim + row], a[0] * s_twts[0]);
-                    atomicAdd(&latent_accum[(int64_t)s_tidx[1] * latent_dim + row], a[1] * s_twts[1]);
+        } else if (tc == 2) {
+            float a0[2], a1[2];
+            dot_e8p_2rows_grouped_warp32_smem<2>(rp0, rp1, inter_q8, tok_start, s_e8p, inter_dim, lane, a0, a1);
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    float* acc_base = latent_accum + (int64_t)s_tidx[m] * latent_dim;
+                    atomicAdd(acc_base + r0, a0[m] * s_twts[m]);
+                    if (has1) atomicAdd(acc_base + r0 + 1, a1[m] * s_twts[m]);
                 }
-            } else if (tc == 3) {
-                float a[3];
-                dot_e8p_grouped_warp32_smem<3>(rp, inter_q8, tok_start, s_e8p, inter_dim, lane, a);
+            }
+        } else if (tc == 3) {
+            float a0[3], a1[3];
+            dot_e8p_2rows_grouped_warp32_smem<3>(rp0, rp1, inter_q8, tok_start, s_e8p, inter_dim, lane, a0, a1);
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < 3; ++m) {
+                    float* acc_base = latent_accum + (int64_t)s_tidx[m] * latent_dim;
+                    atomicAdd(acc_base + r0, a0[m] * s_twts[m]);
+                    if (has1) atomicAdd(acc_base + r0 + 1, a1[m] * s_twts[m]);
+                }
+            }
+        } else if constexpr (MAX_TC >= 4) {
+            if (tc == 4) {
+                float a0[4], a1[4];
+                dot_e8p_2rows_grouped_warp32_smem<4>(rp0, rp1, inter_q8, tok_start, s_e8p, inter_dim, lane, a0, a1);
                 if (lane == 0) {
                     #pragma unroll
-                    for (int m = 0; m < 3; ++m)
-                        atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
+                    for (int m = 0; m < 4; ++m) {
+                        float* acc_base = latent_accum + (int64_t)s_tidx[m] * latent_dim;
+                        atomicAdd(acc_base + r0, a0[m] * s_twts[m]);
+                        if (has1) atomicAdd(acc_base + r0 + 1, a1[m] * s_twts[m]);
+                    }
                 }
-            } else if (tc == 4) {
-                float a[4];
-                dot_e8p_grouped_warp32_smem<4>(rp, inter_q8, tok_start, s_e8p, inter_dim, lane, a);
-                if (lane == 0) {
-                    #pragma unroll
-                    for (int m = 0; m < 4; ++m)
-                        atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
-                }
-            } else {
-                for (int m0 = 0; m0 < tc; m0 += 4) {
-                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
-                    float a[4];
-                    dot_e8p_grouped_warp32_smem_chunk4(rp, inter_q8, tok_start, m0, rem, s_e8p, inter_dim, lane, a);
-                    if (lane == 0) {
-                        for (int m = 0; m < rem; ++m)
-                            atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+            } else if constexpr (MAX_TC > 4) {
+                #pragma unroll 1
+                for (int r = 0; r < 2; ++r) {
+                    const int row = r0 + r;
+                    if (row >= latent_dim) break;
+                    const uint8_t* rp = w2_ptr + (int64_t)row * row_b;
+                    for (int m0 = 0; m0 < tc; m0 += 4) {
+                        const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                        float a[4];
+                        dot_e8p_grouped_warp32_smem_chunk4(rp, inter_q8, tok_start, m0, rem, s_e8p, inter_dim, lane, a);
+                        if (lane == 0) {
+                            for (int m = 0; m < rem; ++m)
+                                atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+                        }
                     }
                 }
             }
@@ -1578,15 +1792,44 @@ k_strata_moe_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_group
         const uint8_t* rp = w2_ptr + (int64_t)row * row_b;
         if (tc == 1) {
             const float acc = dot_s3k_row_warp(rp, inter_q8 + (int64_t)tok_start * (inter_dim >> 6), inter_dim, lane);
-            if (lane == 0) atomicAdd(&latent_accum[(int64_t)s_tidx[0] * latent_dim + row], acc * s_twts[0]);
-        } else {
-            for (int m0 = 0; m0 < tc; m0 += 4) {
-                const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+            if (lane == 0) {
+                const int ti0 = __ldg(tok_ids + tok_start);
+                const float wt0 = __ldg(tok_wts + tok_start);
+                atomicAdd(&latent_accum[(int64_t)ti0 * latent_dim + row], acc * wt0);
+            }
+        } else if (tc == 2) {
+            float a[2];
+            dot_s3k_grouped_warp<2>(rp, inter_q8, s_tidx, 1, tok_start, inter_dim, lane, a);
+            if (lane == 0) {
+                atomicAdd(&latent_accum[(int64_t)s_tidx[0] * latent_dim + row], a[0] * s_twts[0]);
+                atomicAdd(&latent_accum[(int64_t)s_tidx[1] * latent_dim + row], a[1] * s_twts[1]);
+            }
+        } else if (tc == 3) {
+            float a[3];
+            dot_s3k_grouped_warp<3>(rp, inter_q8, s_tidx, 1, tok_start, inter_dim, lane, a);
+            if (lane == 0) {
+                #pragma unroll
+                for (int m = 0; m < 3; ++m)
+                    atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
+            }
+        } else if constexpr (MAX_TC >= 4) {
+            if (tc == 4) {
                 float a[4];
-                dot_s3k_grouped_warp_chunk4(rp, inter_q8, s_tidx, 1, tok_start, m0, rem, inter_dim, lane, a);
+                dot_s3k_grouped_warp<4>(rp, inter_q8, s_tidx, 1, tok_start, inter_dim, lane, a);
                 if (lane == 0) {
-                    for (int m = 0; m < rem; ++m)
-                        atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+                    #pragma unroll
+                    for (int m = 0; m < 4; ++m)
+                        atomicAdd(&latent_accum[(int64_t)s_tidx[m] * latent_dim + row], a[m] * s_twts[m]);
+                }
+            } else if constexpr (MAX_TC > 4) {
+                for (int m0 = 0; m0 < tc; m0 += 4) {
+                    const int rem = (tc - m0 < 4) ? (tc - m0) : 4;
+                    float a[4];
+                    dot_s3k_grouped_warp_chunk4(rp, inter_q8, s_tidx, 1, tok_start, m0, rem, inter_dim, lane, a);
+                    if (lane == 0) {
+                        for (int m = 0; m < rem; ++m)
+                            atomicAdd(&latent_accum[(int64_t)s_tidx[m0 + m] * latent_dim + row], a[m] * s_twts[m0 + m]);
+                    }
                 }
             }
         }
@@ -2081,87 +2324,137 @@ k_strata_bf16_fwht128(const __nv_bfloat16* __restrict__ in_bf16,
     const int blk = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (blk >= n_blk128) return;
     const int lane = threadIdx.x & 31;
-    const __nv_bfloat16* src = in_bf16 + (int64_t)blk * 128;
-    float v0 = __bfloat162float(*(src + lane + 0));
-    float v1 = __bfloat162float(*(src + lane + 32));
-    float v2 = __bfloat162float(*(src + lane + 64));
-    float v3 = __bfloat162float(*(src + lane + 96));
-    warp_fwht128_4(lane, v0, v1, v2, v3);
-    __nv_bfloat16* df = out_fwht + (int64_t)blk * 128;
-    df[lane + 0]  = __float2bfloat16(v0);
-    df[lane + 32] = __float2bfloat16(v1);
-    df[lane + 64] = __float2bfloat16(v2);
-    df[lane + 96] = __float2bfloat16(v3);
+    const uint2 b4 = reinterpret_cast<const uint2*>(in_bf16 + (int64_t)blk * 128)[lane];
+    const float2 v01 = strata_bf162_to_f32x2(b4.x);
+    const float2 v23 = strata_bf162_to_f32x2(b4.y);
+    float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+    warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+    uint2 ob;
+    ob.x = strata_f32x2_to_bf162_bits(y0, y1);
+    ob.y = strata_f32x2_to_bf162_bits(y2, y3);
+    reinterpret_cast<uint2*>(out_fwht + (int64_t)blk * 128)[lane] = ob;
+}
+
+// Skip MXFP4 (w2_code==9) groups in TC prefill intermediate FWHT (saves 35% on Compact, 85% on Ultra!).
+__global__ void __launch_bounds__(128)
+k_strata_bf16_fwht128_groups(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
+                             const __nv_bfloat16* __restrict__ inter_bf16,
+                             __nv_bfloat16* __restrict__ inter_fwht_bf16,
+                             int blks_per_row) {
+    const int gi = blockIdx.y;
+    if (gi >= n_groups || groups[gi].w2_code == 9) return;
+    const int b_local = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (b_local >= blks_per_row) return;
+    const int tok_start = groups[gi].tok_start;
+    const int tc        = groups[gi].tok_count;
+    const int lane      = threadIdx.x & 31;
+    for (int m = 0; m < tc; ++m) {
+        const int blk = (tok_start + m) * blks_per_row + b_local;
+        const uint2 b4 = reinterpret_cast<const uint2*>(inter_bf16 + (int64_t)blk * 128)[lane];
+        const float2 v01 = strata_bf162_to_f32x2(b4.x);
+        const float2 v23 = strata_bf162_to_f32x2(b4.y);
+        float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
+        warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+        uint2 ob;
+        ob.x = strata_f32x2_to_bf162_bits(y0, y1);
+        ob.y = strata_f32x2_to_bf162_bits(y2, y3);
+        reinterpret_cast<uint2*>(inter_fwht_bf16 + (int64_t)blk * 128)[lane] = ob;
+    }
 }
 
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-__device__ __forceinline__ void d_load_strata_w_tile32(
+__device__ __forceinline__ uint4 pack_bf16x8_u4(
+    float f0, float f1, float f2, float f3,
+    float f4, float f5, float f6, float f7) {
+    const __nv_bfloat162 p0 = __float22bfloat162_rn(make_float2(f0, f1));
+    const __nv_bfloat162 p1 = __float22bfloat162_rn(make_float2(f2, f3));
+    const __nv_bfloat162 p2 = __float22bfloat162_rn(make_float2(f4, f5));
+    const __nv_bfloat162 p3 = __float22bfloat162_rn(make_float2(f6, f7));
+    uint4 out;
+    memcpy(&out.x, &p0, 4);
+    memcpy(&out.y, &p1, 4);
+    memcpy(&out.z, &p2, 4);
+    memcpy(&out.w, &p3, 4);
+    return out;
+}
+
+// Coalesced K_TILE=64 weight-tile loader (64 rows x 64 cols, 4 contiguous threads/row x 32 rows x 2 passes):
+// MXFP4 reads 32B/row = 1 exact DRAM sector; E8P & S3_K match 1 exact 64-weight sub-group (2x fewer header loads!).
+__device__ __forceinline__ void d_load_strata_w_tile64_k64(
     uint8_t code, const uint8_t* __restrict__ w_ptr,
-    const uint2 s_e8p[256], __nv_bfloat16 s_W[32][32],
-    int row0, int out_dim, int in_dim, int blk, int tid) {
-    const int rr   = tid >> 1;  // 0..31
-    const int half = tid & 1;   // 0..1 (16 weights/thread)
-    const int gr   = row0 + rr;
-    if (gr >= out_dim) {
-        *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 0]) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 8]) = make_uint4(0, 0, 0, 0);
-        return;
-    }
-    if (code == 9) {
-        const int n_blocks = in_dim >> 5;
-        const size_t nib_bytes = (size_t)out_dim * (size_t)(in_dim >> 1);
-        const uint8_t* wp = w_ptr + (int64_t)gr * (in_dim >> 1) + blk * 16 + half * 8;
-        const float sc_half = 0.5f * ue8m0_to_f32_dev(__ldg(w_ptr + nib_bytes + (int64_t)gr * n_blocks + blk));
-        const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(wp));
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            s_W[rr][half * 16 + 0 + b] = __float2bfloat16(d_e2m1_2x_reg(w2.x >> (b * 4)) * sc_half);
-            s_W[rr][half * 16 + 8 + b] = __float2bfloat16(d_e2m1_2x_reg(w2.y >> (b * 4)) * sc_half);
+    const uint2 s_e8p[256], __nv_bfloat16 s_W[64][72],
+    int row0, int out_dim, int in_dim, int blk64, int tid) {
+    const int rr_base = tid >> 2;  // 0..31 (32 rows/pass)
+    const int q       = tid & 3;   // 0..3  (16 weights/thread -> 64 contiguous weights/row)
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int rr = pass * 32 + rr_base;
+        const int gr = row0 + rr;
+        uint4* dst0 = reinterpret_cast<uint4*>(&s_W[rr][q * 16 + 0]);
+        uint4* dst1 = reinterpret_cast<uint4*>(&s_W[rr][q * 16 + 8]);
+        if (gr >= out_dim) {
+            *dst0 = make_uint4(0, 0, 0, 0);
+            *dst1 = make_uint4(0, 0, 0, 0);
+            continue;
         }
-    } else if (code == 3) {
-        const int n_sb = in_dim >> 8;
-        const int sb   = blk >> 3;
-        const int sub  = (blk >> 1) & 3;
-        const int in_g = ((blk & 1) << 5) + (half << 4);
-        const uint8_t* sblk = w_ptr + ((int64_t)gr * n_sb + sb) * 102;
-        const float eff = ld_fp16_u16_aligned(sblk) * ((float)__ldg(sblk + 2 + sub) * (1.0f / 255.0f));
-        const uint8_t* pl = sblk + 6;
-        const uint16_t* p16_lo = reinterpret_cast<const uint16_t*>(pl + sub * 16 + (in_g >> 2));
-        const uint32_t lo32 = (uint32_t)__ldg(p16_lo) | ((uint32_t)__ldg(p16_lo + 1) << 16);
-        const uint32_t hi16 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(pl + 64 + sub * 8 + (in_g >> 3)));
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t q = ((lo32 >> (j * 2)) & 3u) | (((hi16 >> j) & 1u) << 2);
-            s_W[rr][half * 16 + j] = __float2bfloat16(((float)q - 3.5f) * eff);
-        }
-    } else {
-        const int n_sb = in_dim >> 8;
-        const int sb   = blk >> 3;
-        const int sub  = (blk >> 1) & 3;
-        const int l0   = ((blk & 1) << 2) + (half << 1);
-        const uint8_t* sblk = w_ptr + ((int64_t)gr * n_sb + sb) * 70;
-        const float eff = ld_fp16_u16_aligned(sblk) * ((float)__ldg(sblk + 2 + sub) * (1.0f / 255.0f));
-        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(sblk + 6) + sub * 8 + l0;
-        const uint32_t v0 = __ldg(p16);
-        const uint32_t v1 = __ldg(p16 + 1);
-        const uint2 m0 = s_e8p[v0 & 0xFFu];
-        const uint2 m1 = s_e8p[v1 & 0xFFu];
-        const int w0a = swar_apply_signs4(m0.x, v0 >> 8);
-        const int w0b = swar_apply_signs4(m0.y, v0 >> 12);
-        const int w1a = swar_apply_signs4(m1.x, v1 >> 8);
-        const int w1b = swar_apply_signs4(m1.y, v1 >> 12);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            s_W[rr][half * 16 + 0  + j] = __float2bfloat16((float)(int8_t)((w0a >> (j * 8)) & 0xFF) * eff);
-            s_W[rr][half * 16 + 4  + j] = __float2bfloat16((float)(int8_t)((w0b >> (j * 8)) & 0xFF) * eff);
-            s_W[rr][half * 16 + 8  + j] = __float2bfloat16((float)(int8_t)((w1a >> (j * 8)) & 0xFF) * eff);
-            s_W[rr][half * 16 + 12 + j] = __float2bfloat16((float)(int8_t)((w1b >> (j * 8)) & 0xFF) * eff);
+        if (code == 9) {
+            const int n_blocks = in_dim >> 5;
+            const int blk32 = (blk64 << 1) + (q >> 1);
+            const size_t nib_bytes = (size_t)out_dim * (size_t)(in_dim >> 1);
+            const uint8_t* wp = w_ptr + (int64_t)gr * (in_dim >> 1) + blk64 * 32 + q * 8;
+            const float sc_half = 0.5f * ue8m0_to_f32_dev(__ldg(w_ptr + nib_bytes + (int64_t)gr * n_blocks + blk32));
+            const uint2 w2 = strata_ld_cs_u2(reinterpret_cast<const uint2*>(wp));
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            decode8_mxfp4_scaled_strata(w2.x, sc_half, a0, a1, a2, a3, a4, a5, a6, a7);
+            *dst0 = pack_bf16x8_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+            decode8_mxfp4_scaled_strata(w2.y, sc_half, a0, a1, a2, a3, a4, a5, a6, a7);
+            *dst1 = pack_bf16x8_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+        } else if (code == 3) {
+            const int n_sb = in_dim >> 8;
+            const int sb   = blk64 >> 2;
+            const int sub  = blk64 & 3;
+            const int in_g = q << 4;
+            const uint8_t* sblk = w_ptr + ((int64_t)gr * n_sb + sb) * 102;
+            const float eff = ld_fp16_u16_aligned(sblk) * ((float)__ldg(sblk + 2 + sub) * (1.0f / 255.0f));
+            const uint8_t* pl = sblk + 6;
+            const uint16_t* p16_lo = reinterpret_cast<const uint16_t*>(pl + sub * 16 + (in_g >> 2));
+            const uint32_t lo32 = (uint32_t)strata_ld_cs_u16(p16_lo) | ((uint32_t)strata_ld_cs_u16(p16_lo + 1) << 16);
+            const uint32_t hi16 = (uint32_t)strata_ld_cs_u16(reinterpret_cast<const uint16_t*>(pl + 64 + sub * 8 + (in_g >> 3)));
+            auto dec3 = [&](int j) -> float {
+                const uint32_t val = ((lo32 >> (j * 2)) & 3u) | (((hi16 >> j) & 1u) << 2);
+                return ((float)val - 3.5f) * eff;
+            };
+            *dst0 = pack_bf16x8_u4(dec3(0), dec3(1), dec3(2), dec3(3), dec3(4), dec3(5), dec3(6), dec3(7));
+            *dst1 = pack_bf16x8_u4(dec3(8), dec3(9), dec3(10), dec3(11), dec3(12), dec3(13), dec3(14), dec3(15));
+        } else {
+            const int n_sb = in_dim >> 8;
+            const int sb   = blk64 >> 2;
+            const int sub  = blk64 & 3;
+            const int l0   = q << 1;
+            const uint8_t* sblk = w_ptr + ((int64_t)gr * n_sb + sb) * 70;
+            const float eff = ld_fp16_u16_aligned(sblk) * ((float)__ldg(sblk + 2 + sub) * (1.0f / 255.0f));
+            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(sblk + 6) + sub * 8 + l0;
+            const uint32_t v0 = strata_ld_cs_u16(p16);
+            const uint32_t v1 = strata_ld_cs_u16(p16 + 1);
+            const uint2 m0 = s_e8p[v0 & 0xFFu];
+            const uint2 m1 = s_e8p[v1 & 0xFFu];
+            const int w0a = swar_apply_signs4(m0.x, v0 >> 8);
+            const int w0b = swar_apply_signs4(m0.y, v0 >> 12);
+            const int w1a = swar_apply_signs4(m1.x, v1 >> 8);
+            const int w1b = swar_apply_signs4(m1.y, v1 >> 12);
+            auto b8 = [&](int w, int j) -> float { return (float)(int8_t)((w >> (j * 8)) & 0xFF) * eff; };
+            *dst0 = pack_bf16x8_u4(b8(w0a, 0), b8(w0a, 1), b8(w0a, 2), b8(w0a, 3),
+                                   b8(w0b, 0), b8(w0b, 1), b8(w0b, 2), b8(w0b, 3));
+            *dst1 = pack_bf16x8_u4(b8(w1a, 0), b8(w1a, 1), b8(w1a, 2), b8(w1a, 3),
+                                   b8(w1b, 0), b8(w1b, 1), b8(w1b, 2), b8(w1b, 3));
         }
     }
 }
 #endif
 
-__global__ void __launch_bounds__(64)
+// Super-Hybrid BF16 WMMA TC prefill: 128 thr (64 rows/blk) + coalesced K_TILE=64 (half barriers, full DRAM sectors)
+// + full 4-tile weight reuse across up to 64 tokens (scalar c0..c3 register accumulators -> 0 local spills across all 6 SMs!).
+__global__ void __launch_bounds__(128, 4)
 k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                        const int32_t* __restrict__ tok_ids,
                        const __nv_bfloat16* __restrict__ latent_bf16,
@@ -2175,58 +2468,72 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     const uint8_t* w1_ptr    = groups[gi].w1_ptr;
     const int      tok_start = groups[gi].tok_start;
     const int      cnt       = groups[gi].tok_count;
-    const int      row0      = blockIdx.x * 32;
+    const int      row0      = blockIdx.x * 64;
     const int      tid       = threadIdx.x;
     const int      wid       = tid >> 5;
     if (row0 >= inter_dim || cnt <= 0) return;
 
-    __shared__ uint2 s_e8p[256];
-    __shared__ int32_t  s_toks[64];
+    __shared__ uint2   s_e8p[256];
+    __shared__ int32_t s_toks[64];
     if (tid < cnt) s_toks[tid] = tok_ids[tok_start + tid];
     if (w1_code == 7) {
-        #pragma unroll
-        for (int i = tid; i < 256; i += 64) s_e8p[i] = c_nc_e8p_u2[i];
+        s_e8p[tid]       = c_nc_e8p_u2[tid];
+        s_e8p[tid + 128] = c_nc_e8p_u2[tid + 128];
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[4][16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float         s_C[16][32];
+    __shared__ alignas(16) union {
+        struct {
+            __nv_bfloat16 A[64][72];
+            __nv_bfloat16 W[64][72];
+        } ab;
+        float C[16][64];
+    } smem;
 
     const __nv_bfloat16* x_src = (w1_code == 9) ? latent_bf16 : latent_fwht_bf16;
-    const int n_blocks = latent_dim >> 5;
-    const int n_tiles  = (cnt + 15) >> 4; // 1..4
+    const int n_blocks64 = latent_dim >> 6;
+    const int n_tiles    = (cnt + 15) >> 4; // 1..4
+    const int ar = tid >> 3;                // 0..15 (16 rows)
+    const int ac = (tid & 7) << 3;          // 0,8,..,56 (8 threads = 128B full cache line per row!)
 
-    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag[4];
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        nvcuda::wmma::fill_fragment(c_frag[s], 0.0f);
-    }
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c0, c1, c2, c3;
+    nvcuda::wmma::fill_fragment(c0, 0.0f);
+    if (n_tiles > 1) nvcuda::wmma::fill_fragment(c1, 0.0f);
+    if (n_tiles > 2) nvcuda::wmma::fill_fragment(c2, 0.0f);
+    if (n_tiles > 3) nvcuda::wmma::fill_fragment(c3, 0.0f);
 
-    const int a_r = tid >> 2;
-    const int a_c = (tid & 3) << 3;
-    for (int blk = 0; blk < n_blocks; ++blk) {
-        d_load_strata_w_tile32(w1_code, w1_ptr, s_e8p, s_W, row0, inter_dim, latent_dim, blk, tid);
+    for (int blk64 = 0; blk64 < n_blocks64; ++blk64) {
+        d_load_strata_w_tile64_k64(w1_code, w1_ptr, s_e8p, smem.ab.W, row0, inter_dim, latent_dim, blk64, tid);
         for (int s = 0; s < n_tiles; ++s) {
-            const int t_idx = s * 16 + a_r;
-            if (t_idx < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
-                    x_src + (int64_t)s_toks[t_idx] * latent_dim + blk * 32 + a_c));
+            const int ti = s * 16 + ar;
+            if (ti < cnt) {
+                *reinterpret_cast<uint4*>(&smem.ab.A[ti][ac]) = __ldg(reinterpret_cast<const uint4*>(
+                    x_src + (int64_t)s_toks[ti] * latent_dim + blk64 * 64 + ac));
             } else {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&smem.ab.A[ti][ac]) = make_uint4(0, 0, 0, 0);
             }
         }
         __syncthreads();
 
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
-        nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
-        nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
-        for (int s = 0; s < n_tiles; ++s) {
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::load_matrix_sync(a0, &s_A[s][0][0], 32);
-            nvcuda::wmma::load_matrix_sync(a1, &s_A[s][0][16], 32);
-            nvcuda::wmma::mma_sync(c_frag[s], a0, b0, c_frag[s]);
-            nvcuda::wmma::mma_sync(c_frag[s], a1, b1, c_frag[s]);
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a;
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b;
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            nvcuda::wmma::load_matrix_sync(b, &smem.ab.W[wid * 16][kk], 72);
+            nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[0][kk], 72);
+            nvcuda::wmma::mma_sync(c0, a, b, c0);
+            if (n_tiles > 1) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[16][kk], 72);
+                nvcuda::wmma::mma_sync(c1, a, b, c1);
+            }
+            if (n_tiles > 2) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[32][kk], 72);
+                nvcuda::wmma::mma_sync(c2, a, b, c2);
+            }
+            if (n_tiles > 3) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[48][kk], 72);
+                nvcuda::wmma::mma_sync(c3, a, b, c3);
+            }
         }
         __syncthreads();
     }
@@ -2234,15 +2541,18 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     for (int s = 0; s < n_tiles; ++s) {
         const int t0 = s * 16;
         const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
+        if (s == 0)      nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c0, 64, nvcuda::wmma::mem_row_major);
+        else if (s == 1) nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c1, 64, nvcuda::wmma::mem_row_major);
+        else if (s == 2) nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c2, 64, nvcuda::wmma::mem_row_major);
+        else             nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c3, 64, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
-        for (int idx = tid; idx < tc * 32; idx += 64) {
-            const int r = idx >> 5;
-            const int c = idx & 31;
+        for (int idx = tid; idx < tc * 64; idx += 128) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
             if (row0 + c < inter_dim) {
                 inter_bf16[(int64_t)(tok_start + t0 + r) * inter_dim + row0 + c] =
-                    __float2bfloat16(d_clamped_relu2_strata(s_C[r][c], clamp_scale, inv_clamp));
+                    d_clamped_relu2_strata_bf16(smem.C[r][c], clamp_scale, inv_clamp);
             }
         }
         __syncthreads();
@@ -2253,7 +2563,7 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
 #endif
 }
 
-__global__ void __launch_bounds__(64)
+__global__ void __launch_bounds__(128, 4)
 k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups,
                        const int32_t* __restrict__ tok_ids,
                        const float* __restrict__ tok_wts,
@@ -2268,62 +2578,76 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     const uint8_t* w2_ptr    = groups[gi].w2_ptr;
     const int      tok_start = groups[gi].tok_start;
     const int      cnt       = groups[gi].tok_count;
-    const int      row0      = blockIdx.x * 32;
+    const int      row0      = blockIdx.x * 64;
     const int      tid       = threadIdx.x;
     const int      wid       = tid >> 5;
     if (row0 >= latent_dim || cnt <= 0) return;
 
-    __shared__ uint2 s_e8p[256];
-    __shared__ int32_t  s_toks[64];
-    __shared__ float    s_wts[64];
+    __shared__ uint2   s_e8p[256];
+    __shared__ int32_t s_toks[64];
+    __shared__ float   s_wts[64];
     if (tid < cnt) {
         s_toks[tid] = tok_ids[tok_start + tid];
         s_wts[tid]  = tok_wts[tok_start + tid];
     }
     if (w2_code == 7) {
-        #pragma unroll
-        for (int i = tid; i < 256; i += 64) s_e8p[i] = c_nc_e8p_u2[i];
+        s_e8p[tid]       = c_nc_e8p_u2[tid];
+        s_e8p[tid + 128] = c_nc_e8p_u2[tid + 128];
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[4][16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
-    __shared__ float         s_C[16][32];
+    __shared__ alignas(16) union {
+        struct {
+            __nv_bfloat16 A[64][72];
+            __nv_bfloat16 W[64][72];
+        } ab;
+        float C[16][64];
+    } smem;
 
     const __nv_bfloat16* x_src = (w2_code == 9) ? inter_bf16 : inter_fwht_bf16;
-    const int n_blocks = inter_dim >> 5;
-    const int n_tiles  = (cnt + 15) >> 4; // 1..4
+    const int n_blocks64 = inter_dim >> 6;
+    const int n_tiles    = (cnt + 15) >> 4; // 1..4
+    const int ar = tid >> 3;
+    const int ac = (tid & 7) << 3;
 
-    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag[4];
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        nvcuda::wmma::fill_fragment(c_frag[s], 0.0f);
-    }
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c0, c1, c2, c3;
+    nvcuda::wmma::fill_fragment(c0, 0.0f);
+    if (n_tiles > 1) nvcuda::wmma::fill_fragment(c1, 0.0f);
+    if (n_tiles > 2) nvcuda::wmma::fill_fragment(c2, 0.0f);
+    if (n_tiles > 3) nvcuda::wmma::fill_fragment(c3, 0.0f);
 
-    const int a_r = tid >> 2;
-    const int a_c = (tid & 3) << 3;
-    for (int blk = 0; blk < n_blocks; ++blk) {
-        d_load_strata_w_tile32(w2_code, w2_ptr, s_e8p, s_W, row0, latent_dim, inter_dim, blk, tid);
+    for (int blk64 = 0; blk64 < n_blocks64; ++blk64) {
+        d_load_strata_w_tile64_k64(w2_code, w2_ptr, s_e8p, smem.ab.W, row0, latent_dim, inter_dim, blk64, tid);
         for (int s = 0; s < n_tiles; ++s) {
-            const int t_idx = s * 16 + a_r;
-            if (t_idx < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
-                    x_src + (int64_t)(tok_start + t_idx) * inter_dim + blk * 32 + a_c));
+            const int ti = s * 16 + ar;
+            if (ti < cnt) {
+                *reinterpret_cast<uint4*>(&smem.ab.A[ti][ac]) = __ldg(reinterpret_cast<const uint4*>(
+                    x_src + (int64_t)(tok_start + ti) * inter_dim + blk64 * 64 + ac));
             } else {
-                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&smem.ab.A[ti][ac]) = make_uint4(0, 0, 0, 0);
             }
         }
         __syncthreads();
 
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
-        nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
-        nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
-        for (int s = 0; s < n_tiles; ++s) {
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::load_matrix_sync(a0, &s_A[s][0][0], 32);
-            nvcuda::wmma::load_matrix_sync(a1, &s_A[s][0][16], 32);
-            nvcuda::wmma::mma_sync(c_frag[s], a0, b0, c_frag[s]);
-            nvcuda::wmma::mma_sync(c_frag[s], a1, b1, c_frag[s]);
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a;
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b;
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            nvcuda::wmma::load_matrix_sync(b, &smem.ab.W[wid * 16][kk], 72);
+            nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[0][kk], 72);
+            nvcuda::wmma::mma_sync(c0, a, b, c0);
+            if (n_tiles > 1) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[16][kk], 72);
+                nvcuda::wmma::mma_sync(c1, a, b, c1);
+            }
+            if (n_tiles > 2) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[32][kk], 72);
+                nvcuda::wmma::mma_sync(c2, a, b, c2);
+            }
+            if (n_tiles > 3) {
+                nvcuda::wmma::load_matrix_sync(a, &smem.ab.A[48][kk], 72);
+                nvcuda::wmma::mma_sync(c3, a, b, c3);
+            }
         }
         __syncthreads();
     }
@@ -2331,14 +2655,17 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     for (int s = 0; s < n_tiles; ++s) {
         const int t0 = s * 16;
         const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
+        if (s == 0)      nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c0, 64, nvcuda::wmma::mem_row_major);
+        else if (s == 1) nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c1, 64, nvcuda::wmma::mem_row_major);
+        else if (s == 2) nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c2, 64, nvcuda::wmma::mem_row_major);
+        else             nvcuda::wmma::store_matrix_sync(&smem.C[0][wid * 16], c3, 64, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
-        for (int idx = tid; idx < tc * 32; idx += 64) {
-            const int r = idx >> 5;
-            const int c = idx & 31;
+        for (int idx = tid; idx < tc * 64; idx += 128) {
+            const int r = idx >> 6;
+            const int c = idx & 63;
             if (row0 + c < latent_dim) {
-                atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
+                atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * smem.C[r][c]);
             }
         }
         __syncthreads();
@@ -2365,6 +2692,13 @@ void nc_fwht128_quant_q8_1_bf16_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out
     const int n_blk128 = T * (K >> 7);
     const int grid = (n_blk128 + 3) / 4;
     k_fwht128_quant_q8_1<__nv_bfloat16><<<grid, 128, 0, stream>>>(x, out, n_blk128, do_fwht128);
+}
+
+void nc_strata_bf16_to_f32_and_fwht128_q8_gpu(const __nv_bfloat16* x, float* out_f32, NcBlockQ8_1_G64* out_q8,
+                                              int T, int K, cudaStream_t stream, bool do_fwht128) {
+    const int n_blk128 = T * (K >> 7);
+    const int grid = (n_blk128 + 3) / 4;
+    k_strata_bf16_to_f32_and_fwht128_q8<<<grid, 128, 0, stream>>>(x, out_f32, out_q8, n_blk128, do_fwht128);
 }
 
 void nc_fwht128_quant_q8_1_f32_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K,
@@ -2396,16 +2730,20 @@ void nc_s8k_linear_gpu(cublasHandle_t handle,
             nc_fwht128_quant_q8_1_bf16_gpu(A, dst_q8, M, W.K, stream, W.fwht128);
             x_q8 = dst_q8;
         }
+        const int r2_warps = (W.N <= 4096) ? 2 : 4;
+        const int r2_rows  = r2_warps * 2;
+        const int r2_blks  = (W.N + r2_rows - 1) / r2_rows;
+        const int r2_thrs  = r2_warps * 32;
         if (M == 1 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m1_r2<__nv_bfloat16><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m1_r2<__nv_bfloat16><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 2 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 2><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 2><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 3 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 3><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 3><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 4 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 4><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 4><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 5 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 5><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<__nv_bfloat16, 5><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else {
             const int blocks = (W.N + 3) / 4;
             if (M == 1)      k_s8k_gemv_dp4a_multi<__nv_bfloat16, 1><<<blocks, 128, 0, stream>>>(W.raw, x_q8, C, 1, W.N, W.K);
@@ -2444,16 +2782,20 @@ void nc_s8k_linear_f32_gpu(cublasHandle_t handle,
             nc_fwht128_quant_q8_1_bf16_gpu(A, dst_q8, M, W.K, stream, W.fwht128);
             x_q8 = dst_q8;
         }
+        const int r2_warps = (W.N <= 4096) ? 2 : 4;
+        const int r2_rows  = r2_warps * 2;
+        const int r2_blks  = (W.N + r2_rows - 1) / r2_rows;
+        const int r2_thrs  = r2_warps * 32;
         if (M == 1 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m1_r2<float><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m1_r2<float><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 2 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<float, 2><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<float, 2><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 3 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<float, 3><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<float, 3><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 4 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<float, 4><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<float, 4><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else if (M == 5 && W.N >= 64) {
-            k_s8k_gemv_dp4a_m_r2<float, 5><<<(W.N + 7) / 8, 128, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
+            k_s8k_gemv_dp4a_m_r2<float, 5><<<r2_blks, r2_thrs, 0, stream>>>(W.raw, x_q8, C, W.N, W.K);
         } else {
             const int blocks = (W.N + 3) / 4;
             if (M == 1)      k_s8k_gemv_dp4a_multi<float, 1><<<blocks, 128, 0, stream>>>(W.raw, x_q8, C, 1, W.N, W.K);
@@ -2492,7 +2834,9 @@ void nc_strata_moe_tasks_gpu(const NcStrataMoeTask* d_tasks, int n_tasks,
     k_strata_moe_w1_tasks<<<g1, 128, 0, stream>>>(
         d_tasks, n_tasks, latent_bf16, latent_q8, inter_bf16, latent_dim, inter_dim, clamp_scale, inv_clamp);
     if (any_w2_fwht) {
-        nc_fwht128_quant_q8_1_bf16_gpu(inter_bf16, inter_q8, n_tasks, inter_dim, stream);
+        const int blks_per_row = inter_dim >> 7;
+        dim3 gq((blks_per_row + 3) / 4, n_tasks);
+        k_fwht128_quant_q8_1_tasks<<<gq, 128, 0, stream>>>(d_tasks, n_tasks, inter_bf16, inter_q8, blks_per_row);
     }
     dim3 g2((latent_dim + NC_STRATA_W2_ROWS_PER_BLK - 1) / NC_STRATA_W2_ROWS_PER_BLK, n_tasks);
     k_strata_moe_w2_tasks<<<g2, 128, 0, stream>>>(
@@ -2529,17 +2873,18 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
 
         auto* inter_bf16      = reinterpret_cast<__nv_bfloat16*>(inter_f32);
         auto* inter_fwht_bf16 = inter_bf16 + (size_t)total_tasks * (size_t)inter_dim;
-        dim3 g1((inter_dim + 31) / 32, n_groups);
-        k_strata_tc_w1_grouped<<<g1, 64, 0, stream>>>(
+        dim3 g1((inter_dim + 63) / 64, n_groups);
+        k_strata_tc_w1_grouped<<<g1, 128, 0, stream>>>(
             d_groups, n_groups, d_tok_ids, latent_bf16, lat_fwht_bf16, inter_bf16,
             latent_dim, inter_dim, clamp_scale, inv_clamp);
         if (any_w2_fwht) {
-            const int n_int_blk = total_tasks * (inter_dim >> 7);
-            k_strata_bf16_fwht128<<<(n_int_blk + 3) / 4, 128, 0, stream>>>(
-                inter_bf16, inter_fwht_bf16, n_int_blk);
+            const int blks_per_row = inter_dim >> 7;
+            dim3 gq((blks_per_row + 3) / 4, n_groups);
+            k_strata_bf16_fwht128_groups<<<gq, 128, 0, stream>>>(
+                d_groups, n_groups, inter_bf16, inter_fwht_bf16, blks_per_row);
         }
-        dim3 g2((latent_dim + 31) / 32, n_groups);
-        k_strata_tc_w2_grouped<<<g2, 64, 0, stream>>>(
+        dim3 g2((latent_dim + 63) / 64, n_groups);
+        k_strata_tc_w2_grouped<<<g2, 128, 0, stream>>>(
             d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_fwht_bf16,
             latent_accum, latent_dim, inter_dim);
         return;
@@ -2552,14 +2897,28 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
     }
     auto* inter_bf16 = reinterpret_cast<__nv_bfloat16*>(inter_f32);
     dim3 g1((inter_dim + NC_STRATA_W1_ROWS_PER_BLK - 1) / NC_STRATA_W1_ROWS_PER_BLK, n_groups);
-    k_strata_moe_w1_grouped<<<g1, 128, 0, stream>>>(
-        d_groups, n_groups, d_tok_ids, latent_bf16, latent_q8, inter_bf16, latent_dim, inter_dim, clamp_scale, inv_clamp);
-    if (any_w2_fwht) {
-        nc_fwht128_quant_q8_1_bf16_gpu(inter_bf16, inter_q8, total_tasks, inter_dim, stream);
-    }
     dim3 g2((latent_dim + NC_STRATA_W2_ROWS_PER_BLK - 1) / NC_STRATA_W2_ROWS_PER_BLK, n_groups);
-    k_strata_moe_w2_grouped<<<g2, 128, 0, stream>>>(
-        d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_q8, latent_accum, latent_dim, inter_dim);
+    const int blks_per_row = inter_dim >> 7;
+    dim3 gq((blks_per_row + 3) / 4, n_groups);
+    if (T > 0 && T <= 3) {
+        k_strata_moe_w1_grouped<3><<<g1, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, latent_bf16, latent_q8, inter_bf16, latent_dim, inter_dim, clamp_scale, inv_clamp);
+        if (any_w2_fwht) k_fwht128_quant_q8_1_groups<<<gq, 128, 0, stream>>>(d_groups, n_groups, inter_bf16, inter_q8, blks_per_row);
+        k_strata_moe_w2_grouped<3><<<g2, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_q8, latent_accum, latent_dim, inter_dim);
+    } else if (T == 4) {
+        k_strata_moe_w1_grouped<4><<<g1, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, latent_bf16, latent_q8, inter_bf16, latent_dim, inter_dim, clamp_scale, inv_clamp);
+        if (any_w2_fwht) k_fwht128_quant_q8_1_groups<<<gq, 128, 0, stream>>>(d_groups, n_groups, inter_bf16, inter_q8, blks_per_row);
+        k_strata_moe_w2_grouped<4><<<g2, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_q8, latent_accum, latent_dim, inter_dim);
+    } else {
+        k_strata_moe_w1_grouped<8><<<g1, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, latent_bf16, latent_q8, inter_bf16, latent_dim, inter_dim, clamp_scale, inv_clamp);
+        if (any_w2_fwht) k_fwht128_quant_q8_1_groups<<<gq, 128, 0, stream>>>(d_groups, n_groups, inter_bf16, inter_q8, blks_per_row);
+        k_strata_moe_w2_grouped<8><<<g2, 128, 0, stream>>>(
+            d_groups, n_groups, d_tok_ids, d_tok_wts, inter_bf16, inter_q8, latent_accum, latent_dim, inter_dim);
+    }
 }
 
 void nc_strata_wait_add_rmsnorm_q8_gpu(

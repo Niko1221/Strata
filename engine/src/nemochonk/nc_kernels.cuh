@@ -194,7 +194,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       void* prep_ws = nullptr, size_t prep_ws_bytes = 0);
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
@@ -375,6 +376,8 @@ struct alignas(8) NcStrataMoeGroup {
 void nc_strata_upload_e8p_table(const uint8_t* h_table, int dev_id);
 void nc_fwht128_quant_q8_1_bf16_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K,
                                     cudaStream_t stream, bool do_fwht128 = true);
+void nc_strata_bf16_to_f32_and_fwht128_q8_gpu(const __nv_bfloat16* x, float* out_f32, NcBlockQ8_1_G64* out_q8,
+                                              int T, int K, cudaStream_t stream, bool do_fwht128 = true);
 void nc_fwht128_quant_q8_1_f32_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K,
                                    cudaStream_t stream, bool do_fwht128 = true);
 void nc_s8k_dequant_fwht128_bf16_gpu(const uint8_t* src, __nv_bfloat16* dst, int N, int K,
