@@ -189,9 +189,24 @@ const Api& api() {
     static Api& a = *new Api;   // never destroyed: the K/V pools and the cache release their chunks from static destructors
     static std::once_flag once;
     std::call_once(once, [] {
-        const char* off = std::getenv("STRATA_HIP_VMM");
-        if (off != nullptr && off[0] == '0') return;
+        const char* env = std::getenv("STRATA_HIP_VMM");
+        if (env != nullptr && env[0] == '0') return;
         if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
+        hipDeviceProp_t dev_prop{};
+        const char* arch = nullptr;
+        if (hipGetDeviceProperties(&dev_prop, a.dev) == hipSuccess) arch = dev_prop.gcnArchName;
+        else (void) hipGetLastError();
+#if defined(__linux__)
+        constexpr bool kLinuxHost = true;
+#else
+        constexpr bool kLinuxHost = false;
+#endif
+        if (!hip_vmm_enabled_for_arch(arch, kLinuxHost, env)) {
+            std::fprintf(stderr, "strata: HIP virtual memory: off by default on Linux %s "
+                                 "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884; set STRATA_HIP_VMM=1 to opt in)\n",
+                         arch != nullptr ? arch : "gfx103x");
+            return;
+        }
         int vmm = 0;
         if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, a.dev) != hipSuccess || !vmm) {
             (void) hipGetLastError();

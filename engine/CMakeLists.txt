@@ -576,6 +576,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(dot_x4_policy_test PRIVATE include)
   add_test(NAME dot_x4_policy_test COMMAND dot_x4_policy_test)
 
+  # HIP VMM default guard on Linux gfx103x (ROCm #7884, STRATA_HIP_VMM=1 opts in): header-only rule, no GPU
+  add_executable(vmm_policy_test src/core/vmm_policy_test.cpp)
+  target_include_directories(vmm_policy_test PRIVATE include)
+  add_test(NAME vmm_policy_test COMMAND vmm_policy_test)
+
   # the serve watchdog's limits (STRATA_WATCHDOG_S / _IO_S) parse without undefined behaviour (#6861: negative seconds in the log)
   add_executable(watchdog_limits_test src/core/watchdog_limits_test.cpp)
   target_include_directories(watchdog_limits_test PRIVATE include)
