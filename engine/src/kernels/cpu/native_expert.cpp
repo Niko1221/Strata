@@ -804,6 +804,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 iq512_reference_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
+            if (avx2 && flavour_avx2() && !flavour_avx512() && f.tail_off == 0 && iq256x_supported(f.gu_type)) {
+                iq256x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                return;
+            }
 #endif
             // Otherwise use the singleton dot below, keeping its row-major weight reuse across tokens.
         } else {
@@ -1004,6 +1008,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             mt->fn(n, blob + f.down_off, f.d_row, hq, nt, out, r0, r1, sd);
             return;
         }
+    }
+    static const bool avx2_iq_down = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+    if (avx2_iq_down && nt >= 2 && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2() && !flavour_avx512())) &&
+        iq256x_supported(f.d_type)) {
+        iq256x_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
     }
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
     const strata::quant::DotX4Kernel* x4 =
