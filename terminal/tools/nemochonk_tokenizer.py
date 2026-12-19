@@ -19,10 +19,14 @@ The chat template (checked against mistral_common 1.13's v15 rendering, serve/te
   None leaves the block out).  There is no generation-prompt marker: the reply starts right after the last `[/INST]` or `[/TOOL_RESULTS]`.
 """
 from __future__ import annotations
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
 
 import json
 import re
-import sys
 from pathlib import Path
 
 PRE = "nemochonk"
