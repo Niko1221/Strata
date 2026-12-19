@@ -21,6 +21,8 @@
 
 #include <cuda_runtime.h>
 
+#include "strata/kernels/iq_kernels.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +52,15 @@ struct DevFree {
 using DevPtr = std::unique_ptr<void, DevFree>;
 
 int blocks_of(int64_t n) { return (int) ((n + kThreads - 1) / kThreads); }
+
+/// One weight matrix on the card: F32 values (the reference dot), or the GGUF blocks as stored (the engine's
+/// quantized matvec reads them).
+struct GpuMat {
+    float* f32 = nullptr;
+    const void* raw = nullptr;
+    int type = -1;
+    int64_t rows = 0, cols = 0;
+};
 
 // ---- kernels ---------------------------------------------------------------------------------------
 
@@ -199,7 +210,7 @@ public:
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
-        emb_ = upload_mat(w, "token_embd.weight", V, N);
+        upload_embedding(w, V, N);
         out_ = upload_mat(w, "output.weight", V, N);
         out_norm_ = upload_vec(w, "output_norm.weight", N);
         layers_.resize((size_t) g.n_layers);
@@ -230,6 +241,7 @@ public:
         cap_ = kInitialContext;
         x_ = alloc(N); h_ = alloc(N); q_ = alloc(QW); k_ = alloc(KVW); v_ = alloc(KVW); z_ = alloc(QW);
         o_ = alloc(QW); aout_ = alloc(N); fg_ = alloc(FF); fu_ = alloc(FF); fd_ = alloc(N); logits_ = alloc(V);
+        if (xq_cols_ > 0) xq_ = alloc((size_t) (xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
         cuda_check(cudaGetLastError(), "the setup");
     }
 
@@ -253,15 +265,21 @@ public:
             reserve(pos_ + 1);
             const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
             const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff;
-            cuda_check(cudaMemcpy(x_, emb_ + token * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the embedding row");
+            if (emb_.raw != nullptr) {
+                const int32_t t32 = (int32_t) token;
+                cuda_check(cudaMemcpy(tok_dev_, &t32, sizeof t32, cudaMemcpyHostToDevice), "the token id");
+                kernels::iq_embed_rows(emb_.type, emb_.raw, emb_row_bytes_, tok_dev_, 1, N, x_, nullptr);
+            } else {
+                cuda_check(cudaMemcpy(x_, emb_.f32 + token * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the embedding row");
+            }
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 const Layer& L = layers_[(size_t) l];
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.an, N, 1);
-                launch_gemv(L.wq, h_, q_, QW, N);
-                launch_gemv(L.wk, h_, k_, KVW, N);
-                launch_gemv(L.wv, h_, v_, KVW, N);
-                launch_gemv(L.wg, h_, z_, QW, N);
+                gemv(L.wq, h_, q_);
+                gemv(L.wk, h_, k_);
+                gemv(L.wv, h_, v_);
+                gemv(L.wg, h_, z_);
                 launch_rms_norm(q_, L.qn, D, H);
                 launch_rms_norm(k_, L.kn, D, KVH);
                 k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
@@ -272,20 +290,20 @@ public:
                 const int lo = full_attention_layer(g, l) ? 0 : (int) std::max<int64_t>(0, pos_ - cfg_.sliding_window + 1);
                 k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW);
                 k_gate_sigmoid_mul<<<blocks_of(QW), kThreads>>>(o_, z_, (int) QW);
-                launch_gemv(L.wo, o_, aout_, N, QW);
+                gemv(L.wo, o_, aout_);
                 launch_rms_norm(aout_, L.pa, N, 1);
                 k_add<<<blocks_of(N), kThreads>>>(x_, aout_, (int) N);
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.fn, N, 1);
-                launch_gemv(L.fg, h_, fg_, FF, N);
-                launch_gemv(L.fu, h_, fu_, FF, N);
+                gemv(L.fg, h_, fg_);
+                gemv(L.fu, h_, fu_);
                 k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
-                launch_gemv(L.fd, fg_, fd_, N, FF);
+                gemv(L.fd, fg_, fd_);
                 launch_rms_norm(fd_, L.pf, N, 1);
                 k_add<<<blocks_of(N), kThreads>>>(x_, fd_, (int) N);
             }
             launch_rms_norm(x_, out_norm_, N, 1);
-            launch_gemv(out_, x_, logits_, V, N);
+            gemv(out_, x_, logits_);
             k_head_finalize<<<blocks_of(V), kThreads>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
             cuda_check(cudaGetLastError(), "a kernel launch");
             cuda_check(cudaDeviceSynchronize(), "the forward");
@@ -302,18 +320,13 @@ public:
 private:
     struct Layer {
         float* an = nullptr;
-        float* wq = nullptr;
-        float* wk = nullptr;
-        float* wv = nullptr;
-        float* wg = nullptr;
+        GpuMat wq, wk, wv, wg;
         float* qn = nullptr;
         float* kn = nullptr;
-        float* wo = nullptr;
+        GpuMat wo;
         float* pa = nullptr;
         float* fn = nullptr;
-        float* fg = nullptr;
-        float* fu = nullptr;
-        float* fd = nullptr;
+        GpuMat fg, fu, fd;
         float* pf = nullptr;
     };
 
@@ -346,22 +359,83 @@ private:
     void launch_rms_norm(float* x, const float* w, int n, int rows) {
         k_rms_norm<<<rows, kThreads, (size_t) kThreads * sizeof(float)>>>(x, w, x, n, cfg_.rms_eps);
     }
-    void launch_gemv(const float* W, const float* x, float* y, int64_t rows, int64_t cols) {
-        k_gemv<<<(int) rows, kThreads, (size_t) kThreads * sizeof(float)>>>(W, x, y, (int) cols);
+    /// y = W x: the F32 reference kernel for F32 weights, the engine's quantized matvec (iq_mmvq) for the
+    /// GGUF blocks, its activation quantized to q8_1 on the device first.
+    void gemv(const GpuMat& W, const float* x, float* y) {
+        if (W.f32 != nullptr) {
+            k_gemv<<<(int) W.rows, kThreads, (size_t) kThreads * sizeof(float)>>>(W.f32, x, y, (int) W.cols);
+            return;
+        }
+        kernels::quantize_q8_1_rows(x, 1, W.cols, xq_, nullptr);
+        kernels::iq_mmvq(W.type, W.raw, xq_, y, (int) W.cols, (int) W.rows, 1, nullptr);
     }
 
-    float* upload_mat(const WeightSource& w, const std::string& name, int64_t rows, int64_t cols) {
+    const void* upload_bytes(const void* src, size_t bytes, const std::string& what) {
+        void* p = nullptr;
+        cuda_check(cudaMalloc(&p, bytes), ("cudaMalloc for " + what).c_str());
+        owned_.emplace_back(p);
+        cuda_check(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice), ("the upload of " + what).c_str());
+        return p;
+    }
+    /// A weight matrix: its GGUF blocks kept as they are when the file has a raw view and iq_mmvq takes the
+    /// type (refused by name otherwise), else its rows widened to F32 for the reference kernel.
+    GpuMat upload_mat(const WeightSource& w, const std::string& name, int64_t rows, int64_t cols) {
         Mat m = w.mat(name);
         if (!m) throw std::runtime_error("Muse-Glimmer CUDA: the model has no tensor " + name);
         if (m.rows != rows || m.cols != cols)
             throw std::runtime_error("Muse-Glimmer CUDA: " + name + " is [" + std::to_string(m.cols) + ", " +
                                      std::to_string(m.rows) + "], the forward needs [" + std::to_string(cols) + ", " +
                                      std::to_string(rows) + "]");
-        float* p = alloc((size_t) (rows * cols));
+        GpuMat g;
+        g.rows = rows;
+        g.cols = cols;
+        if (m.raw != nullptr && m.raw_type != 0) {
+            if (!kernels::iq_mmvq_supported((int) m.raw_type))
+                throw std::runtime_error("Muse-Glimmer CUDA: " + name + " is ggml type " + std::to_string(m.raw_type) +
+                                         ", which iq_mmvq does not support; the CPU reference runs it");
+            if (cols % 32 != 0)
+                throw std::runtime_error("Muse-Glimmer CUDA: " + name + "'s row width " + std::to_string(cols) +
+                                         " is not a multiple of 32 (the q8_1 activation)");
+            g.raw = upload_bytes(m.raw, (size_t) rows * m.raw_row_bytes, name);
+            g.type = (int) m.raw_type;
+            xq_cols_ = std::max<int64_t>(xq_cols_, cols);
+            return g;
+        }
+        g.f32 = alloc((size_t) (rows * cols));
         std::vector<float> host((size_t) (rows * cols));
         for (int64_t r = 0; r < rows; ++r) std::memcpy(host.data() + (size_t) (r * cols), m.row(r), (size_t) cols * sizeof(float));
-        cuda_check(cudaMemcpy(p, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), ("the upload of " + name).c_str());
-        return p;
+        cuda_check(cudaMemcpy(g.f32, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), ("the upload of " + name).c_str());
+        return g;
+    }
+    /// The embedding table: kept quantized on the card with iq_embed_rows reading one row a step when the
+    /// type is one it takes and the width is a whole number of its 256-value tiles; else F32.
+    void upload_embedding(const WeightSource& w, int64_t vocab, int64_t n) {
+        Mat m = w.mat("token_embd.weight");
+        if (!m) throw std::runtime_error("Muse-Glimmer CUDA: the model has no tensor token_embd.weight");
+        if (m.rows != vocab || m.cols != n)
+            throw std::runtime_error("Muse-Glimmer CUDA: token_embd.weight is [" + std::to_string(m.cols) + ", " +
+                                     std::to_string(m.rows) + "], the forward needs [" + std::to_string(n) + ", " +
+                                     std::to_string(vocab) + "]");
+        emb_.rows = vocab;
+        emb_.cols = n;
+        if (m.raw != nullptr && m.raw_type != 0) {
+            if (!kernels::embed_type_supported((int) m.raw_type) || n % 256 != 0)
+                throw std::runtime_error("Muse-Glimmer CUDA: token_embd.weight is ggml type " +
+                                         std::to_string(m.raw_type) + ", which iq_embed_rows does not take");
+            emb_.raw = upload_bytes(m.raw, (size_t) vocab * m.raw_row_bytes, "token_embd.weight");
+            emb_.type = (int) m.raw_type;
+            emb_row_bytes_ = m.raw_row_bytes;
+            void* tok = nullptr;
+            cuda_check(cudaMalloc(&tok, sizeof(int32_t)), "cudaMalloc for the token id");
+            owned_.emplace_back(tok);
+            tok_dev_ = (int32_t*) tok;
+            return;
+        }
+        emb_.f32 = alloc((size_t) (vocab * n));
+        std::vector<float> host((size_t) (vocab * n));
+        for (int64_t r = 0; r < vocab; ++r) std::memcpy(host.data() + (size_t) (r * n), m.row(r), (size_t) n * sizeof(float));
+        cuda_check(cudaMemcpy(emb_.f32, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice),
+                   "the upload of token_embd.weight");
     }
     float* upload_vec(const WeightSource& w, const std::string& name, int64_t n) {
         const float* v = w.vec(name, n);
@@ -379,9 +453,13 @@ private:
     std::vector<DevPtr> kv_own_;         // the KV cache, reallocated when the context grows
     std::vector<float*> kv_;
     std::vector<Layer> layers_;
-    float* emb_ = nullptr;
-    float* out_ = nullptr;
+    GpuMat emb_;
+    GpuMat out_;
     float* out_norm_ = nullptr;
+    int32_t* tok_dev_ = nullptr;
+    size_t emb_row_bytes_ = 0;
+    float* xq_ = nullptr;        // the q8_1 activation of the widest quantized gemv
+    int64_t xq_cols_ = 0;
     float* x_ = nullptr;
     float* h_ = nullptr;
     float* q_ = nullptr;

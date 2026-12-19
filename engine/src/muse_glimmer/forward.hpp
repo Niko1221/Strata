@@ -55,6 +55,12 @@ struct Mat {
     int64_t cols = 0;
     /// Row `r`, `cols` values.  Valid until the next call: a quantized source dequantizes into scratch.
     std::function<const float*(int64_t r)> row;
+    /// Optional raw view for a GPU backend: the tensor's bytes as stored (GGUF row-major, `rows` rows of
+    /// `raw_row_bytes`), `raw_type` a ggml type id.  nullptr: no raw view, so a GPU backend widens row() instead.
+    /// The bytes outlive the Mat (they belong to the file).
+    const uint8_t* raw = nullptr;
+    uint32_t raw_type = 0;
+    size_t raw_row_bytes = 0;
 
     explicit operator bool() const { return rows > 0 && cols > 0 && static_cast<bool>(row); }
 };

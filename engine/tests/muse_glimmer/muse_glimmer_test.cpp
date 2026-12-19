@@ -16,6 +16,8 @@
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
 
+#include "strata/quant/dequant.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -89,7 +91,9 @@ Kv strs(const std::string& k, std::vector<std::string> v) { Kv r; r.key = k; r.t
 struct Tensor {
     std::string name;
     std::vector<uint64_t> shape;
-    std::vector<float> values;
+    std::vector<float> values;       // an F32 tensor's values
+    uint32_t type = 0;              // 0 F32, else a ggml type id (the raw blocks below)
+    std::vector<uint8_t> raw;       // a non-F32 tensor's blocks as stored
 };
 
 void write_gguf(const fs::path& path, const std::vector<Kv>& kv, const std::vector<Tensor>& ts) {
@@ -131,30 +135,100 @@ void write_gguf(const fs::path& path, const std::vector<Kv>& kv, const std::vect
             throw std::runtime_error("test fixture: unsupported metadata type");
         }
     }
-    std::vector<uint64_t> offsets;
+    std::vector<uint64_t> offsets, sizes;
     uint64_t at = 0;
     for (const auto& t : ts) {
         uint64_t n = 1;
         for (uint64_t d : t.shape) n *= d;
-        if (n != t.values.size()) throw std::runtime_error("test fixture: " + t.name + "'s values are not its shape");
-        const uint64_t bytes = n * 4;
+        const uint64_t bytes = t.type == 0 ? n * 4 : (uint64_t) t.raw.size();
+        if (t.type == 0 && n != t.values.size()) throw std::runtime_error("test fixture: " + t.name + "'s values are not its shape");
+        if (t.type != 0 && t.raw.empty()) throw std::runtime_error("test fixture: " + t.name + " has no blocks");
         puts(t.name);
         put32((uint32_t) t.shape.size());
         for (uint64_t d : t.shape) put64(d);
-        put32(0);   // F32
+        put32(t.type);
         put64(at);
         offsets.push_back(at);
+        sizes.push_back(bytes);
         at = (at + bytes + 31) / 32 * 32;
     }
     const uint64_t data_start = (b.size() + 31) / 32 * 32;
     b.resize((size_t) data_start, 0);
     for (size_t i = 0; i < ts.size(); ++i) {
         b.resize((size_t) (data_start + offsets[i]), 0);
-        put(ts[i].values.data(), ts[i].values.size() * sizeof(float));
+        if (ts[i].type == 0) put(ts[i].values.data(), ts[i].values.size() * sizeof(float));
+        else put(ts[i].raw.data(), ts[i].raw.size());
     }
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f.write((const char*) b.data(), (std::streamsize) b.size());
     if (!f) throw std::runtime_error("test fixture: cannot write " + path.string());
+}
+
+// ---- quantized blocks for the fixture: Q8_0 and Q5_K -------------------------------------------------
+uint16_t f16_bits(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (e <= 0) {                                   // subnormal or zero
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - e);
+        uint32_t h = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return (uint16_t) (sign | h);
+    }
+    if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+    uint32_t h = ((uint32_t) e << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+/// Q8_0 blocks ({half d; int8 qs[32]}): d = amax / 127, q = round(x / d).
+std::vector<uint8_t> q8_0_blocks(const std::vector<float>& v) {
+    std::vector<uint8_t> out;
+    for (size_t b = 0; b + 32 <= v.size(); b += 32) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(v[b + (size_t) j]));
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t h = f16_bits(d);
+        out.insert(out.end(), (const uint8_t*) &h, (const uint8_t*) &h + 2);
+        for (int j = 0; j < 32; ++j) out.push_back((uint8_t) (int8_t) std::lround(v[b + (size_t) j] * id));
+    }
+    return out;
+}
+
+/// Q5_K blocks (176 bytes a 256 values): d = dmin = 1/16, every 6-bit scale 1 and every 6-bit min 8, so a value
+/// is (q - 8) / 16 with q its 5-bit code: q = clamp(round(16 v + 8), 0, 31).  The layout is ggml's
+/// (strata-quant-common.h block_q5_K: dm, scales[12], qh[32], qs[128]), as dequant_q5_K reads it.
+std::vector<uint8_t> q5_K_blocks(const std::vector<float>& v) {
+    std::vector<uint8_t> out;
+    for (size_t b = 0; b + 256 <= v.size(); b += 256) {
+        uint8_t q[256];
+        for (int i = 0; i < 256; ++i) {
+            const long r = std::lround(v[b + (size_t) i] * 16.0f + 8.0f);
+            q[i] = (uint8_t) std::min(31L, std::max(0L, r));
+        }
+        const uint8_t scales[12] = {1, 1, 1, 1, 8, 8, 8, 8, 0x81, 0x81, 0x81, 0x81};
+        uint8_t qh[32] = {}, qs[128] = {};
+        for (int j = 0; j < 4; ++j)
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t lo = q[64 * j + l], hi = q[64 * j + 32 + l];
+                qs[32 * j + l] = (uint8_t) ((lo & 0xF) | (hi << 4));
+                if (lo & 0x10) qh[l] |= (uint8_t) (1u << (2 * j));
+                if (hi & 0x10) qh[l] |= (uint8_t) (1u << (2 * j + 1));
+            }
+        const uint16_t d = f16_bits(1.0f / 16.0f);
+        out.insert(out.end(), (const uint8_t*) &d, (const uint8_t*) &d + 2);
+        out.insert(out.end(), (const uint8_t*) &d, (const uint8_t*) &d + 2);
+        out.insert(out.end(), scales, scales + 12);
+        out.insert(out.end(), qh, qh + 32);
+        out.insert(out.end(), qs, qs + 128);
+    }
+    return out;
 }
 
 // ---- Muse-Glimmer metadata: the published values, or a tiny model's ---------------------------------
@@ -289,10 +363,28 @@ public:
     Mat mat(const std::string& name) const override {
         const auto it = mats.find(name);
         if (it == mats.end()) return {};
+        const Tensor& t = it->second;
         Mat m;
-        m.rows = (int64_t) it->second.shape[1];
-        m.cols = (int64_t) it->second.shape[0];
-        const float* p = it->second.values.data();
+        m.rows = (int64_t) t.shape[1];
+        m.cols = (int64_t) t.shape[0];
+        if (t.type != 0) {
+            // the raw blocks (the GPU path) and rows dequantized on demand (the CPU reference's view)
+            m.raw = t.raw.data();
+            m.raw_type = t.type;
+            m.raw_row_bytes = t.raw.size() / (size_t) std::max<int64_t>(m.rows, 1);
+            const uint8_t* base = t.raw.data();
+            const size_t rb = m.raw_row_bytes;
+            const int64_t cols = m.cols;
+            const uint32_t type = t.type;
+            auto scratch = std::make_shared<std::vector<float>>((size_t) cols);
+            m.row = [base, rb, cols, type, scratch](int64_t r) -> const float* {
+                if (!strata::quant::dequant_row((strata::quant::Type) type, base + (size_t) r * rb, scratch->data(), cols))
+                    throw std::runtime_error("test fixture: a block row did not dequantize");
+                return scratch->data();
+            };
+            return m;
+        }
+        const float* p = t.values.data();
         const int64_t cols = m.cols;
         m.row = [p, cols](int64_t r) { return p + r * cols; };
         return m;
@@ -318,6 +410,7 @@ public:
             vecs[name] = std::move(v);
         } else {
             Tensor t;
+            t.name = name;
             t.shape = {(uint64_t) shape[0], (uint64_t) (n / shape[0])};
             t.values = std::move(v);
             mats[name] = std::move(t);
@@ -325,6 +418,7 @@ public:
     }
     void set(const std::string& name, int64_t rows, int64_t cols, const std::vector<float>& v) {
         Tensor t;
+        t.name = name;
         t.shape = {(uint64_t) cols, (uint64_t) rows};
         t.values = v;
         mats[name] = std::move(t);
@@ -337,6 +431,39 @@ void fill_from_layout(MapWeights& W, const strata::core::ModelGeometry& g) {
     for (const auto& w : strata::core::global_tensors(g)) W.add(w.name, w.shape, seed++);
     for (int64_t l = 0; l < g.n_layers; ++l)
         for (const auto& w : strata::core::layer_tensors(g, l)) W.add("blk." + std::to_string(l) + "." + w.name, w.shape, seed++);
+}
+
+/// Turns a fixture matrix into blocks: Q8_0 (type 8) or Q5_K (type 13).
+void quantize(MapWeights& W, const std::string& name, uint32_t type) {
+    Tensor& t = W.mats.at(name);
+    t.raw = type == 8 ? q8_0_blocks(t.values) : q5_K_blocks(t.values);
+    if (t.raw.empty()) throw std::runtime_error("test fixture: " + name + " did not quantize");
+    t.type = type;
+    t.values.clear();
+}
+
+const Dims kTinyQ = {8, 256, 8, 2, 32, 256, 2};   // 256-wide rows: a multiple of both types' blocks
+const uint64_t kTinyQVocab = 256;
+
+/// The quantized tiny model: Q8_0 attn_q / ffn_down / embedding, Q5_K ffn_gate / ffn_up / output, the rest F32.
+Config quantized_tiny(const fs::path& dir, MapWeights& W) {
+    const fs::path meta = dir / "muse-glimmer-tinyq-meta.gguf";
+    write_gguf(meta, metadata(kTinyQ, kTinyQVocab), {});
+    const strata::GgufFile f(meta.string());
+    Config cfg;
+    std::string err;
+    if (!strata::muse_glimmer::config_from_gguf(f, cfg, err)) throw std::runtime_error("config: " + err);
+    fill_from_layout(W, cfg.g);
+    auto name = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
+    for (int64_t l = 0; l < cfg.g.n_layers; ++l) {
+        quantize(W, name(l, "attn_q.weight"), 8);      // Q8_0
+        quantize(W, name(l, "ffn_gate.weight"), 13);   // Q5_K
+        quantize(W, name(l, "ffn_up.weight"), 13);
+        quantize(W, name(l, "ffn_down.weight"), 8);
+    }
+    quantize(W, "token_embd.weight", 8);             // the embedding kernel's types
+    quantize(W, "output.weight", 13);
+    return cfg;
 }
 
 Config tiny_config(const fs::path& dir) {
@@ -373,8 +500,8 @@ void rms_inplace(std::vector<float>& x, const std::vector<float>& w, float eps) 
 /// The weights as GGUF tensors of F32 payloads (for --emit-model: a tiny file the runner can load).
 std::vector<Tensor> fixture_tensors(const MapWeights& W) {
     std::vector<Tensor> ts;
-    for (const auto& kv : W.mats) ts.push_back({kv.first, kv.second.shape, kv.second.values});
-    for (const auto& kv : W.vecs) ts.push_back({kv.first, {(uint64_t) kv.second.size()}, kv.second});
+    for (const auto& kv : W.mats) ts.push_back(kv.second);
+    for (const auto& kv : W.vecs) ts.push_back({kv.first, {(uint64_t) kv.second.size()}, kv.second, 0, {}});
     return ts;
 }
 
@@ -396,6 +523,15 @@ int main(int argc, char** argv) {
         MapWeights W;
         fill_from_layout(W, cfg.g);
         write_gguf(argv[2], metadata(kTiny, kTinyVocab), fixture_tensors(W));
+        std::printf("wrote %s\n", argv[2]);
+        return 0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--emit-model-q") {
+        // the quantized tiny model (Q8_0 / Q5_K), for the runner: strata-muse-glimmer --model FILE --device N
+        TempDir tmp;
+        MapWeights W;
+        (void) quantized_tiny(tmp.path, W);
+        write_gguf(argv[2], metadata(kTinyQ, kTinyQVocab), fixture_tensors(W));
         std::printf("wrote %s\n", argv[2]);
         return 0;
     }
@@ -662,6 +798,58 @@ int main(int argc, char** argv) {
                 strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err);
             std::vector<float> again;
             check(gpu2 && run_tokens(*gpu2, toks, again, err) && again == got, label + ": deterministic");
+        }
+    }
+    {
+        // ---- the quantized path: Q8_0 and Q5_K blocks in the file, the GPU's iq_mmvq against the CPU's
+        // dequantized reference, per card ----
+        MapWeights W;
+        std::string err;
+        Config cfg = quantized_tiny(d.path, W);
+        {
+            // the same set as a file passes the layout (the block sizes against the reader's)
+            std::vector<Tensor> ts;
+            for (const auto& kv : W.mats) ts.push_back(kv.second);
+            for (const auto& kv : W.vecs) ts.push_back({kv.first, {(uint64_t) kv.second.size()}, kv.second, 0, {}});
+            const fs::path model = d.path / "muse-glimmer-tinyq.gguf";
+            write_gguf(model, metadata(kTinyQ, kTinyQVocab), ts);
+            const strata::GgufModel m({model.string()});
+            std::string lerr;
+            check(strata::core::check_gguf_layout(m, cfg.g, lerr), "the quantized tiny file passes its layout" +
+                                                                      (lerr.empty() ? std::string() : ": " + lerr));
+        }
+        Model cpu(cfg, W);
+        std::vector<float> want;
+        const std::vector<int64_t> toks = {3, 1, 4, 2, 5};
+        const bool ran_cpu = run_tokens(cpu, toks, want, err);
+        check(ran_cpu, "the quantized tiny model runs on the CPU reference" + (ran_cpu ? std::string() : ": " + err));
+        const std::vector<strata::muse_glimmer::CudaDevice> devices = strata::muse_glimmer::cuda_devices();
+        int only = -1;
+        if (const char* e = std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) only = std::atoi(e);
+        for (const strata::muse_glimmer::CudaDevice& dev : devices) {
+            if (only >= 0 && dev.index != only) continue;
+            const std::string label = "CUDA device " + std::to_string(dev.index) + " (" + dev.name + ", sm_" +
+                                      std::to_string(dev.compute_major) + std::to_string(dev.compute_minor) + ")";
+            std::unique_ptr<strata::muse_glimmer::Runner> gpu = strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err);
+            if (!gpu) {
+                check(false, label + " quantized: " + err);
+                continue;
+            }
+            std::vector<float> got;
+            const bool ran = run_tokens(*gpu, toks, got, err);
+            const bool same_size = ran && want.size() == got.size();
+            double worst = 0.0;
+            if (same_size)
+                for (size_t i = 0; i < want.size(); ++i) {
+                    const double scale = std::max(1.0, std::max(std::fabs((double) want[i]), std::fabs((double) got[i])));
+                    worst = std::max(worst, std::fabs((double) want[i] - (double) got[i]) / scale);
+                }
+            char num[32];
+            std::snprintf(num, sizeof num, "%.3g", worst);
+            // the q8_1 activation is 8-bit, so the tolerance is looser than the F32 path's 5e-4
+            check(same_size && worst < 5e-2,
+                  label + " quantized (Q8_0 / Q5_K): worst relative logit difference against the CPU reference " + num +
+                      " (tolerance 5e-2: the q8_1 activation)" + (same_size ? std::string() : ": " + err));
         }
     }
 #endif

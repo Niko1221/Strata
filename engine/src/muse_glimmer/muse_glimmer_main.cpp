@@ -53,6 +53,10 @@ public:
         Mat m;
         m.rows = rows;
         m.cols = cols;
+        // the raw view: a GPU backend reads the row blocks in their GGUF form
+        m.raw = base;
+        m.raw_type = type;
+        m.raw_row_bytes = row_bytes;
         m.row = [base, row_bytes, cols, type, scratch](int64_t r) -> const float* {
             return decode_row(type, base + (size_t) r * row_bytes, cols, scratch->data());
         };
