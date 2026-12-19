@@ -271,6 +271,17 @@ int main() {
                     fewer_cards(27.0, {17.5}, kFewerCardsPct), fewer_cards(30.0, {24.0, 21.0, 26.0}, kFewerCardsPct),
                     fewer_cards(45.0, {41.0, 38.0, 35.0, 33.0, 31.0, 30.0, 29.5, 31.0, 36.0}, kFewerCardsPct));
     }
+    // the GpuStage a split stage uses: a same-GPU split (`--layer-split 24` on one card) has two stages and no GpuStage, so PcieAuto's
+    // per-stage refinement read stages[0] of an empty list (SIGSEGV on the first long prompt, RTX 2080 Ti); it must fall back to CUDA0
+    {
+        CHECK(stage_gpu_index(0, false, 1) == -1);   // stage 0 is CUDA0's own
+        CHECK(stage_gpu_index(1, false, 1) == 0);    // two cards: stage 1 -> stages[0]
+        CHECK(stage_gpu_index(2, false, 2) == 1);
+        CHECK(stage_gpu_index(1, true, 0) == -1);    // one card, --layer-split 24: n_stages 2, stages empty
+        CHECK(stage_gpu_index(1, true, 1) == -1);    // split_same never uses a GpuStage, even if one were listed
+        CHECK(stage_gpu_index(2, false, 1) == -1);   // an index past the list
+        CHECK(stage_gpu_index(1, false, 0) == -1);
+    }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
 }
