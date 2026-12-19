@@ -67,12 +67,12 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const families = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);
     // #7014: opened from a picker row (#/models/<id>): that version is selected once per link, never again over what the person picks afterwards.
     const location = useLocation(), openedFor = useRef('');
+    const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
     useEffect(() => {
-        const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
         if (!wanted || openedFor.current === wanted.id) return;
         openedFor.current = wanted.id;
         setFamily(wanted.family); setSize(wanted.id);
-    }, [location.route, location.param, families.length]);
+    }, [wanted?.family, wanted?.id]);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);        // Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air: a native program, none of the Flash-Next options
     const isNemoSelected = selectedFamily?.family === NEMOCHONK_FAMILY, isLingSelected = selectedFamily?.family === LING_FAMILY || isNemoSelected, ling = isLingSelected ? selectedSize?.ling32 ?? selectedSize?.nemochonk ?? null : null;        // NemoChonk-Nano-95B-A7B reads like Ling here (engine places the experts, one DMTP5 draft shard); its catalog row is size.nemochonk
@@ -190,14 +190,25 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const draftingWords: Record<string, string> = { auto: 'Auto (recommended)', mtp: 'MTP', dflash2: 'DFlash2', off: 'Off' };
     const values = useMemo(() => ({ family: selectedSize?.sourceFamily, model: selectedSize?.model, context, vision: selectedSize?.images ? vision : 'no', kv, low_ram: lowRam, resourceProfile, ...(cardsGpus.length > 1 ? { gpus: cardsGpus.join(',') } : cardsGpus.length === 1 ? { gpu: cardsGpus[0] } : {}), ...(roleCards.length > 1 && roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles } : {}), loadAfter: true, multiple: expert && multiple, ...(q4Own ? { kv: q4Kv } : {}) }), [selectedSize?.sourceFamily, selectedSize?.model, context, vision, kv, q4Own, q4Kv, lowRam, resourceProfile, cardsGpus.join(','), roles, customRoles, savedDiffers, expert, multiple]);
     const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}) };
-    useEffect(() => { if (!native?.catalog || family)
-        return; const current = native.instances.find(i => i.id === native.defaultId); const rec = native.catalog.recommendation ?? { family: null, model: null }; const loadedFamily = families.find(f => f.sizes.some(s => s.id === current?.model)); const have = new Set((native.installed?.models ?? []).filter(m => m.ready).map(m => m.model)); const installedFamily = families.find(f => f.sizes.some(s => have.has(s.id))); const diskFamily = families.find(f => f.sizes.some(s => s.files_on_disk)); const f = loadedFamily ?? installedFamily ?? diskFamily ?? families.find(f => f.family === rec.family || f.sizes.some(s => s.sourceFamily === rec.family)) ?? families[0]; if (f) {
-        setFamily(f.family);
-        const first = f.sizes.find(s => s.id === current?.model) ?? f.sizes.find(s => have.has(s.id)) ?? f.sizes.find(s => s.files_on_disk) ?? f.sizes.find(s => s.model === rec.model) ?? f.sizes[0];
-        setSize(first?.id ?? '');
+    useEffect(() => {
+        if (!native?.catalog || family) return;
+        // Both effects run on a cold picker link. Keep its explicit version and still set the initial context.
+        if (!wanted) {
+            const current = native.instances.find(i => i.id === native.defaultId);
+            const rec = native.catalog.recommendation ?? { family: null, model: null };
+            const loadedFamily = families.find(f => f.sizes.some(s => s.id === current?.model));
+            const have = new Set((native.installed?.models ?? []).filter(m => m.ready).map(m => m.model));
+            const installedFamily = families.find(f => f.sizes.some(s => have.has(s.id)));
+            const diskFamily = families.find(f => f.sizes.some(s => s.files_on_disk));
+            const f = loadedFamily ?? installedFamily ?? diskFamily ?? families.find(f => f.family === rec.family || f.sizes.some(s => s.sourceFamily === rec.family)) ?? families[0];
+            if (!f) return;
+            setFamily(f.family);
+            const first = f.sizes.find(s => s.id === current?.model) ?? f.sizes.find(s => have.has(s.id)) ?? f.sizes.find(s => s.files_on_disk) ?? f.sizes.find(s => s.model === rec.model) ?? f.sizes[0];
+            setSize(first?.id ?? '');
+        }
         // 128K for every configuration (the engine's own recommendation is not what the app opens with).
         setContext(defaultContext(native.catalog.contexts));
-    } }, [native?.catalog]);
+    }, [native?.catalog, wanted?.id]);
     // The version that is selected: a model already on this PC shows the settings it was prepared with (so loading it never asks to download);
     // a model that is not yet downloaded starts with Read pictures ON (owner rule: pictures on by default). This runs when the SELECTION or the
     // installed settings change, not when the page opens again: coming back from another tab keeps what was chosen.

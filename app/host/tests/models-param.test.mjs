@@ -4,6 +4,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { createServer as createViteServer } from 'vite';
+import { chromium } from 'playwright-core';
 
 const here = p => fileURLToPath(new URL(p, import.meta.url));
 const built = await build({ entryPoints: [here('../src/lib/models-param.ts')], bundle: true, write: false, platform: 'node', format: 'esm' });
@@ -35,4 +39,51 @@ test('the picker row passes the model, and the Models page applies it once per l
   assert.match(page, /const wanted = location\.route === 'models' \? versionForParam\(families, location\.param\) : null;/);
   assert.match(page, /if \(!wanted \|\| openedFor\.current === wanted\.id\) return;/);
   assert.match(page, /setFamily\(wanted\.family\); setSize\(wanted\.id\);/);
+});
+
+
+test('a cold Models link wins over the default and preserves a later manual version', {skip: !process.env.STRATA_TEST_CHROME}, async t => {
+  const vite = await createViteServer({root: here('..'), server: {middlewareMode: true, hmr: false, proxy: {}}, logLevel: 'error'});
+  t.after(() => vite.close());
+  const server = createServer(vite.middlewares).listen(0, '127.0.0.1');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server, 'listening');
+  const browser = await chromium.launch({executablePath: process.env.STRATA_TEST_CHROME, headless: true});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  page.setDefaultNavigationTimeout(45000);
+  const family = 'qwen4-35b-a3b';
+  const sizes = ['Compact', 'Balanced'].map(model => ({id: `${family}-${model.toLowerCase()}`, model, about: '', download_gb: 10, installed: true}));
+  const native = {
+    available: true, jobs: [], instances: [],
+    catalog: {families: [{family, title: 'Qwen4-35B-A3B', sizes}], contexts: [131072], recommendation: {family, model: 'Compact'}},
+    installed: {models: sizes.map(size => ({model: size.id, model_name: size.id, ready: true}))},
+  };
+  let catalogComplete = true;
+  await page.route('**/api/**', route => {
+    if (new URL(route.request().url()).pathname !== '/api/native') return route.fulfill({json: {}});
+    const families = catalogComplete ? native.catalog.families : [{...native.catalog.families[0], sizes: sizes.slice(0, 1)}];
+    return route.fulfill({json: {...native, catalog: {...native.catalog, families}}});
+  });
+  const link = `http://127.0.0.1:${server.address().port}/tests/fixtures/models-param.html#/models/${sizes[1].id}`;
+  await page.goto(link);
+  const version = page.getByRole('button', {name: 'Model version', exact: true});
+  const current = name => version.filter({hasText: name}).waitFor();
+  await current('Balanced');
+  await version.click();
+  await page.getByRole('menuitemradio', {name: /^Compact/}).click();
+  await current('Compact');
+  const refresh = page.waitForResponse(response => response.url().endsWith('/api/native?refresh=1'));
+  await page.getByRole('button', {name: 'Refresh models'}).click();
+  await refresh;
+  await current('Compact');
+
+  // The target may arrive as a new version of an existing family after the first catalog response.
+  catalogComplete = false;
+  await page.reload();
+  await current('Compact');
+  catalogComplete = true;
+  await page.getByRole('button', {name: 'Refresh models'}).click();
+  await current('Balanced');
 });
