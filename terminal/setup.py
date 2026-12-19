@@ -278,16 +278,20 @@ def ms_url(repo: str, path: str) -> str:
     return f"{ms_endpoint()}/models/{repo}/resolve/master/{path}"
 
 
-def ms_meta(repo: str, path: str):
+def ms_meta(repo: str, path: str, *, timeout: float = 60):
     """(size, sha256) ModelScope publishes for a file, or None when it cannot be asked."""
     if repo not in _ms_files:
         try:
             api = f"{ms_endpoint()}/api/v1/models/{repo}/repo/files?Recursive=true"
-            with _urlopen(urllib.request.Request(api, headers={"User-Agent": "strata-setup"}),
-                                        timeout=60) as r:
-                files = json.loads(r.read())["Data"]["Files"]
-            _ms_files[repo] = {f["Path"]: (int(f.get("Size") or 0), (f.get("Sha256") or "").lower()) for f in files}
-        except (OSError, ValueError, KeyError, TypeError):
+            request = urllib.request.Request(api, headers={"User-Agent": "strata-setup"})
+            short_read = {"stall": timeout} if timeout < netpolicy.STALL_S else {}
+            with _urlopen(request, timeout=timeout, **short_read) as response:
+                files = json.loads(response.read())["Data"]["Files"]
+            _ms_files[repo] = {f["Path"]: (int(f.get("Size") or 0), str(f.get("Sha256") or "").lower()) for f in files}
+        except urllib.error.HTTPError as error:
+            error.close()
+            return None
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
             return None
     return _ms_files[repo].get(path)
 
@@ -1227,7 +1231,7 @@ def ask(question, choices, default, yes, shown=None):
         say(f"  please answer one of: {', '.join(choices)}")
 
 
-def _urlopen(req, timeout=None):
+def _urlopen(req, timeout=None, *, stall=None):
     """Every network request of this file goes through here: starting and serving never reach the network
     (strata_control/acquisition.py), only an explicit setup, update or install does."""
     acquisition.require("a download")
@@ -1240,8 +1244,9 @@ def _urlopen(req, timeout=None):
     except Exception:                                  # noqa: BLE001 - optional HF_TOKEN helper never breaks a public download
         pass
     try:
-        # strata_control/netpolicy.py: `timeout` bounds the connection phase (lookup, connect, TLS, the answer's headers); a read after
-        # the answer that gets no byte for netpolicy.STALL_S ends the connection
+        # Timeout bounds the connection phase. A short metadata probe also bounds stalled reads.
+        if stall is not None:
+            return netpolicy.build_opener(stall=stall).open(req, timeout=timeout)
         return netpolicy.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
         if tls.is_certificate_error(e):               # not the raw urlopen text, and never a way to skip the check
@@ -12022,14 +12027,45 @@ def qwen4_ms_url(role: str, build: str | None = None) -> str:
     return ms_url(qwen4_family.gguf_source(build, role)[0], qwen4_family.gguf_remote(build).get(role, name))
 
 
-def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) -> tuple[list, tuple, float | None]:
+_QWEN4_MS_META_UNAVAILABLE: set[str] = set()
+
+
+def qwen4_ms_mismatch(role: str, build: str | None, sha: str) -> str | None:
+    """A rolling ModelScope digest that differs from every pin, if its metadata is available."""
+    repo, _ = qwen4_family.gguf_source(build, role)
+    if repo in _QWEN4_MS_META_UNAVAILABLE:
+        return None
+    remote = qwen4_family.gguf_remote(build)[role]
+    meta = ms_meta(repo, remote, timeout=4)
+    if meta is None:
+        if repo not in _ms_files:  # an unavailable listing, as opposed to a missing path in a listing
+            _QWEN4_MS_META_UNAVAILABLE.add(repo)
+        return None
+    digest = meta[1]
+    if re.fullmatch(r"[0-9a-f]{64}", digest) and digest not in (sha, *qwen4_family.gguf_earlier_shas(build, role)):
+        return digest
+    return None
+
+
+def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None, *, sha: str | None = None) -> tuple[list, tuple, float | None]:
     """(urls in the order to try, the addresses that hold the same bytes, the pace under which a download switches to the next one or None) for a
-    Qwen4 GGUF file.  Only under Automatic with no HF_ENDPOINT mirror chosen on purpose (#495); any other setting is what qwen4_gguf_urls already says."""
+    Qwen4 GGUF file. Checking the published hash can rule out ModelScope in Automatic and explicit ModelScope mode.
+    Only Automatic measures host speed, and only without a Hugging Face endpoint chosen on purpose (#495)."""
     choice, _where = source_setting()
     hf = urls[-1]
-    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/") or not qwen4_gguf_on_modelscope(build, role):
-        return urls, (), None                                    # (a file that is not on ModelScope, ISTA-DASLab's, has no second source to measure)
+    automatic = choice == "auto" and not (os.environ.get("HF_ENDPOINT") or "").strip() and hf.startswith("https://huggingface.co/")
+    if not qwen4_gguf_on_modelscope(build, role) or (not automatic and choice != "modelscope"):
+        return urls, (), None
     ms = qwen4_ms_url(role, build)
+    if size and sha and (automatic or ms in urls):
+        mismatch = qwen4_ms_mismatch(role, build, sha)
+        if mismatch:
+            name = qwen4_family.gguf_files(build)[role][0]
+            warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}…) differs from the pinned file. "
+                 "Skipping that source. Update Strata if you need to download from ModelScope.")
+            return [url for url in urls if url != ms], (), None
+    if not automatic:
+        return urls, (), None
     pick = qwen4_pick_source(hf, ms, size)
     head = urls[:-1]
     if pick["choice"] == "modelscope":
@@ -12236,7 +12272,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
         urls = qwen4_gguf_urls(role, build)
-        urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size)
+        urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size, sha=sha)
         if not mirrors and any("modelscope" in u for u in urls) and not earlier:
             mirrors = (urls[-1], next(u for u in urls if "modelscope" in u))          # an explicit ModelScope choice: a download that fell back to Hugging Face keeps what came
         elif not mirrors and source_setting()[0] == "huggingface":

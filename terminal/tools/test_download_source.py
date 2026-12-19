@@ -309,7 +309,8 @@ class Fetch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, clean_env(**({"STRATA_SOURCE": setting} if setting else {})), fresh_choice(), \
                 mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates[0] if "huggingface" in url else rates[1]), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
-                mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []):
+                mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []), \
+                mock.patch.object(setup, "ms_meta", return_value=None), mock.patch.object(setup, "_QWEN4_MS_META_UNAVAILABLE", set()):
             setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), role, Path(d), False, "UD-Q4_K_XL")
         return calls, warned
 
