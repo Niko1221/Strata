@@ -267,7 +267,8 @@ bool session_stream_enabled() {
 // The staging ring (spec §1b): allocated on first use, joined against the background park/checkpoint
 // copies before it stages.  DORMANT on the restore path — the singleton stays ready for the
 // pipelining follow-up (the reader delivers heap layers today); session_stream_test pins its API.
-strata::core::SessionStreamStaging* session_stream_staging() {
+// maybe_unused: no caller yet by design (the restore gate is session_stream_enabled).
+[[maybe_unused]] strata::core::SessionStreamStaging* session_stream_staging() {
     static strata::core::SessionStreamStaging* staging = []() -> strata::core::SessionStreamStaging* {
         const strata::core::SessionStreamConfig cfg = strata::core::session_stream_config_from_env();
         if (!cfg.enabled) {
