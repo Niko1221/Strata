@@ -999,6 +999,26 @@ public:
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the
     /// GPU cache's fill from the profile) - one batch of reads instead of one blob at a time.  At most 64 pairs.
     void prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n);
+    /// #286 follow-up (2026-12-14), unbuffered: read one layer's three role regions whole (gate, up,
+    /// down - n_expert_ experts each, contiguous per role in the file) with three overlapped reads.
+    /// The profile fill's per-blob reads (1.4 MB) run at the drive's small-request rate (~0.5 GiB/s on
+    /// this box's NVMe path, measured flat from 1 to 16 threads); whole regions are >=98 MiB requests
+    /// that reach the drive's ~3 GiB/s.  Contract: dst[r] is sector-aligned and holds at least
+    /// max_role_region_bytes() + 2 sectors; the region's bytes land at dst[r] + skip_out[r] (region
+    /// starts are usually not sector-aligned), so expert e's role r bytes are at
+    /// dst[r] + skip_out[r] + e * role_bytes.  False when not unbuffered, the layer is invalid, or a
+    /// read fails (a short read past the file's end is fine: only the region's own bytes have to land).
+    bool read_layer_regions(int64_t layer, uint8_t* const* dst, uint64_t* skip_out) const;
+    /// The largest single role region of any layer for one role (0 = gate, 1 = up, 2 = down), in bytes
+    /// (what read_layer_regions' dst[r] needs, plus its sector rounding at the start).
+    uint64_t max_role_region_bytes(int role) const;
+    /// Whether read_layer_regions can serve this source's format (unbuffered, GGUF in place: three
+    /// role tensors per layer; experts.bin's one-contiguous-blob layout is not a region layout).
+    bool layer_regions_supported() const { return !direct_.empty() && !role_ptr_.empty(); }
+    /// One role's per-expert byte count (read_layer_regions' regions are n_expert_ of these).
+    uint64_t role_stride(int64_t layer, int role) const {
+        return role_bytes_[(size_t) (3 * layer + (size_t) role)];
+    }
     /// Mapped reads: asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when unbuffered,
     /// when read-ahead is off, or before `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;

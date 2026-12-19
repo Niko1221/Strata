@@ -11906,7 +11906,170 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        for (int64_t i = 0; i < want; ++i) {
+        // #286 follow-up (2026-12-14): the unbuffered profile fill in layer waves.  The rank-order loop
+        // below reads 1.4 MB blobs one at a time; on this box's NVMe path every request under ~2 MiB
+        // runs at ~0.5 GiB/s no matter how many threads ask (measured flat from 1 to 16), and the
+        // profile is scattered enough that read_direct's merging never lifts a request over that.  A
+        // whole-layer region read is the same bytes at the drive's ~3 GiB/s: per layer, three >=98 MiB
+        // overlapped requests (gate, up, down regions), then the layer's slots fill from the regions.
+        // Slots are independent - layer-major fill order (rank order within a layer) changes nothing
+        // but the read shape.  Two staging buffers: wave l+1's read overlaps wave l's H2D fills.  A
+        // staging-allocation failure or a failed first region read falls back to the rank-order loop
+        // below (today's behavior); a failure after the first wave is fatal, by then some slots hold
+        // bytes and the rank-order loop's admit+fill is not known to be idempotent over them.
+        bool wave_fill = srcp == &src && src.unbuffered() && src.layer_regions_supported() &&
+                         !per_layer && !nib::any_on();
+        uint8_t* wave_bufs[2][3] = {};
+        if (wave_fill) {
+            // per-role sizing: each buffer holds its own role's largest region (gate ~98, up ~98, down
+            // ~220 MiB here), not the largest region of any role - six buffers, ~830 MiB total
+            size_t wave_bytes[3] = {};
+            for (int r = 0; r < 3; ++r) wave_bytes[r] = (size_t) src.max_role_region_bytes(r) + 2 * 4096;
+            for (int p = 0; p < 2; ++p)
+                for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                    wave_bufs[p][r] = (uint8_t*) VirtualAlloc(nullptr, wave_bytes[r], MEM_COMMIT | MEM_RESERVE,
+                                                               PAGE_READWRITE);
+#else
+                    void* pbuf = nullptr;
+                    wave_bufs[p][r] = posix_memalign(&pbuf, 4096, wave_bytes[r]) == 0 ? (uint8_t*) pbuf : nullptr;
+#endif
+                }
+            bool oom = false;
+            for (int p = 0; p < 2 && !oom; ++p)
+                for (int r = 0; r < 3; ++r) oom = oom || wave_bufs[p][r] == nullptr;
+            if (oom) {
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+                wave_fill = false;
+                size_t wave_total = 0;
+                for (int r = 0; r < 3; ++r) wave_total += wave_bytes[r];
+                std::fprintf(stderr, "strata generate: the layer-wave fill could not stage %zu MiB; "
+                                     "falling back to per-blob reads\n",
+                             wave_total >> 20);
+            }
+        }
+        if (wave_fill) {
+            std::vector<size_t> by_layer(profile.size());
+            for (size_t i = 0; i < profile.size(); ++i) by_layer[i] = i;
+            std::stable_sort(by_layer.begin(), by_layer.end(),
+                             [&](size_t a, size_t b) { return profile[a].first < profile[b].first; });
+            std::vector<size_t> cnt_by_layer((size_t) g.n_layers, 0);
+            for (const size_t pi : by_layer) cnt_by_layer[(size_t) profile[pi].first]++;
+            uint64_t skips[2][3] = {};
+            std::string werr;
+            bool wave_fail = false;
+            auto read_wave = [&](int64_t l) {
+                uint8_t* d[3] = { wave_bufs[l & 1][0], wave_bufs[l & 1][1], wave_bufs[l & 1][2] };
+                if (!src.read_layer_regions(l, d, skips[l & 1])) {
+                    wave_fail = true;
+                    if (werr.empty()) werr = "the layer " + std::to_string(l) + "'s region read failed";
+                }
+            };
+            auto free_wave_bufs = [&]() {
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+            };
+            // Probe: read the first layer the profile touches before admitting a single slot.  A drive
+            // that cannot serve the whole-region shape fails here; wave_fill then drops back to the
+            // rank-order loop below with nothing admitted and nothing filled - the pre-wave behavior
+            // from the first byte, like the staging-OOM path above.
+            int64_t wave_first = -1;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (cnt_by_layer[(size_t) l] > 0) { wave_first = l; break; }
+            if (wave_first >= 0) read_wave(wave_first);
+            if (wave_fail) {
+                std::fprintf(stderr, "strata generate: the layer-wave fill's first region read failed "
+                                     "(%s); falling back to per-blob reads\n", werr.c_str());
+                free_wave_bufs();
+                wave_fill = false;
+            }
+            if (wave_fill) {
+                // Slots are sized positionally: open_sized's sized_slots walk the profile in rank order, so
+                // the k-th admitted pair must be the k-th profile pair (a layer's blob in a slot sized for
+                // another layer's is what fill_slot_queued_parts' size check is for).  Admit in rank order
+                // first, then fill in layer waves - each pair's bytes come from its layer's wave buffers,
+                // whatever rank its slot has.
+                for (int64_t i = 0; i < want; ++i) {
+                    if (xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second) ==
+                        strata::core::kNotResident)
+                        break;   // cache full: the rank-order loop below stops at the same point
+                }
+            }
+            std::future<void> wave_read;
+            size_t at = 0;
+            for (int64_t l = 0; l < g.n_layers && !wave_fail; ++l) {
+                const size_t cnt = cnt_by_layer[(size_t) l];
+                if (l + 1 < g.n_layers && cnt_by_layer[(size_t) (l + 1)] > 0 && l + 1 != wave_first)
+                    wave_read = std::async(std::launch::async,
+                                           [l1 = l + 1, &read_wave] {
+                                               strata::aux_cpus::pin_current_thread();
+                                               read_wave(l1);
+                                           });
+                for (size_t j = at; j < at + cnt; ++j) {
+                    const size_t pi = by_layer[j];
+                    const int32_t fl = profile[pi].first, fe = profile[pi].second;
+                    const int32_t slot = xcache.slot_of(fl, fe);
+                    if (slot == strata::core::kNotResident) continue;
+                    strata::core::BlobPart parts[3];
+                    uint64_t a3 = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        const uint64_t per = src.role_stride(fl, r);
+                        parts[r] = { wave_bufs[l & 1][r] + skips[l & 1][r] + (uint64_t) fe * per, per, a3 };
+                        a3 += per;
+                    }
+                    if (!xcache.fill_slot_queued_parts(slot, parts, 3, werr)) {
+                        wave_fail = true;
+                        break;
+                    }
+                    fill_bytes += a3;
+                    ++prefilled;
+                }
+                at += cnt;
+                if (wave_fail) break;
+                if (!xcache.sync_queued(werr)) {
+                    wave_fail = true;
+                    break;
+                }
+                if (wave_read.valid()) {
+                    wave_read.get();
+                    wave_read = {};
+                    if (wave_fail) break;
+                }
+            }
+            if (wave_fail) {
+                if (wave_read.valid()) wave_read.get();   // a failed wave's next read may still be in flight
+                if (wave_fill) {
+                    // after the first wave: some slots hold bytes, and the rank-order loop's admit+fill
+                    // is not known to be idempotent over them - exit and let the supervisor decide.
+                    std::fprintf(stderr, "strata generate: the profile fill failed (layer waves): %s\n", werr.c_str());
+                    free_wave_bufs();
+                    return 1;
+                }
+                // the probe failed: wave_fill is false, the buffers are freed and the fallback printed
+                // above - the rank-order loop below starts from nothing, as before.
+            } else {
+                // The shared tail verifies profile[0] through blob_stable; stage that one blob (the waves
+                // fill slots from the regions, they do not stage per-blob).
+                src.prefetch_pairs(profile.data(), 1);
+                free_wave_bufs();
+            }
+        }
+        for (int64_t i = 0; i < want && !wave_fill; ++i) {
             if (!per_layer && srcp == &src && src.unbuffered() && i % 64 == 0) {
                 if (ahead.valid()) ahead.get();
                 else read_batch(i);
