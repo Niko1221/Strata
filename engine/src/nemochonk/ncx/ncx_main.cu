@@ -66,6 +66,12 @@ static double now_s() {
 // available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
 // (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX  // std::min / std::max are used all over this file
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 static double ncx_host_avail_bytes() {
     MEMORYSTATUSEX ms;
@@ -1331,6 +1337,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    ncx::set_expert_rows(T);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
 
