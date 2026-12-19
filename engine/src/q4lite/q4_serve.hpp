@@ -86,6 +86,28 @@ inline void proto(const char* fmt, ...) {
     fflush(o);
 }
 
+inline void proto_raw_line(const std::string& s) {
+    FILE* o = g_out ? g_out : stdout;
+    fputs(s.c_str(), o);
+    fputc('\n', o);
+    fflush(o);
+}
+
+inline bool parse_csv_ints(const std::string& s, std::vector<int>& out, int V) {
+    out.clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\t')) ++i;
+        if (i >= s.size()) break;
+        char* ee = nullptr;
+        const long v = std::strtol(s.c_str() + i, &ee, 10);
+        if (ee == s.c_str() + i || v < 0 || v >= V) return false;
+        out.push_back(static_cast<int>(v));
+        i = static_cast<size_t>(ee - s.c_str());
+    }
+    return !out.empty();
+}
+
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // stdin on its own thread: STOP is seen while a request runs
@@ -388,6 +410,220 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (E.sgf_enabled() && line.rfind("SGF_", 0) == 0) {
+            in.stop.store(false);
+            if (line == "SGF_RESET") {
+                E.select_slot(0);
+                E.reset();
+                tok.clear();
+                fed = 0;
+                proto("OK SGF_RESET");
+                continue;
+            }
+            if (line == "SGF_CLEAR_RECALL") {
+                E.sgf_clear_recall();
+                proto("OK SGF_CLEAR_RECALL");
+                continue;
+            }
+            if (line == "SGF_STATS") {
+                const SgfStats st = E.sgf_stats();
+                proto("SGF_STAT true_len=%lld anchor=%d gist=%d recall=%d bridge=%d win=%d merges=%lld sinks=%lld resident_mib=%.2f",
+                      (long long)st.true_len, st.n_anchor, st.n_gist, st.n_recall, st.n_bridge, st.n_window,
+                      (long long)st.total_merges, (long long)st.sinks_filtered, st.resident_bytes / 1048576.0);
+                continue;
+            }
+            if (line.rfind("SGF_REHYDRATE ", 0) == 0) {
+                int rec_off = 0, rec_len = 0, orig_pos = 0;
+                int consumed = 0;
+                if (std::sscanf(line.c_str() + 14, "%d %d %d %n", &rec_off, &rec_len, &orig_pos, &consumed) < 3 || consumed <= 0) {
+                    proto("ERR SGF_REHYDRATE usage: SGF_REHYDRATE <rec_off> <rec_len> <orig_pos> <csv_ids>");
+                    continue;
+                }
+                std::vector<int> rids;
+                if (!parse_csv_ints(line.substr(14 + consumed), rids, V)) {
+                    proto("ERR SGF_REHYDRATE invalid token ids");
+                    continue;
+                }
+                const double tr0 = now_s();
+                if (!E.sgf_rehydrate(rids.data(), static_cast<int>(rids.size()), rec_off, rec_len, static_cast<float>(orig_pos), err)) {
+                    proto("ERR SGF_REHYDRATE: %s", err.c_str());
+                    continue;
+                }
+                const double rms = (now_s() - tr0) * 1000.0;
+                proto("OK SGF_REHYDRATE recall=%d ms=%.2f", E.sgf_stats().n_recall, rms);
+                continue;
+            }
+            if (line.rfind("SGF_FEED ", 0) == 0) {
+                int surp_mode = 0;
+                std::string sink_str;
+                size_t p = 9;
+                while (p < line.size()) {
+                    while (p < line.size() && line[p] == ' ') ++p;
+                    size_t sp = line.find(' ', p);
+                    std::string word = (sp == std::string::npos) ? line.substr(p) : line.substr(p, sp - p);
+                    if (word.find('=') != std::string::npos) {
+                        if (word == "surprisal=1" || word == "surprisal=fast") surp_mode = 1;
+                        else if (word == "surprisal=exact") surp_mode = 2;
+                        else if (word.rfind("sinks=", 0) == 0) sink_str = word.substr(6);
+                        p = (sp == std::string::npos) ? line.size() : sp + 1;
+                    } else {
+                        break;
+                    }
+                }
+                std::vector<int> fids;
+                if (p >= line.size() || !parse_csv_ints(line.substr(p), fids, V)) {
+                    proto("ERR SGF_FEED invalid token ids");
+                    continue;
+                }
+                const int NF = static_cast<int>(fids.size());
+                std::vector<uint8_t> sink_vec;
+                if (!sink_str.empty()) {
+                    sink_vec.resize(NF, 0);
+                    for (int i = 0; i < NF && i < static_cast<int>(sink_str.size()); ++i)
+                        sink_vec[i] = (sink_str[i] == '1') ? 1 : 0;
+                }
+                std::vector<float> nlls(surp_mode > 0 ? NF : 0, 0.0f);
+                std::vector<int> targets;
+                E.select_slot(0);
+                const double tf0 = now_s();
+                int done = 0;
+                bool fok = true;
+                while (done < NF) {
+                    const int n = std::min(cfg.chunk, NF - done);
+                    if (done + n < NF) E.hint_next(fids.data() + done + n, std::min(cfg.chunk, NF - done - n));
+                    E.sgf_set_sink_flags(sink_vec.empty() ? nullptr : (sink_vec.data() + done));
+                    if (!E.forward(fids.data() + done, n, 0, nullptr, err, nullptr)) { fok = false; break; }
+                    E.sgf_set_sink_flags(nullptr);
+                    if (surp_mode == 1) {
+                        if (!E.compute_fast_surprisal(n, nlls.data() + done, err)) { fok = false; break; }
+                    } else if (surp_mode == 2) {
+                        targets.resize(n);
+                        for (int i = 0; i < n; ++i) targets[i] = (done + i + 1 < NF) ? fids[done + i + 1] : -1;
+                        if (!E.compute_last_surprisal(targets.data(), n, nlls.data() + done, err)) { fok = false; break; }
+                    }
+                    done += n;
+                }
+                E.sgf_set_sink_flags(nullptr);
+                if (!fok) { proto("ERR SGF_FEED: %s", err.c_str()); return 1; }
+                tok.insert(tok.end(), fids.begin(), fids.end());
+                fed = E.pos();
+                const double fms = (now_s() - tf0) * 1000.0;
+                const SgfStats st = E.sgf_stats();
+                char hdr[256];
+                std::snprintf(hdr, sizeof hdr, "SGF_FED tok=%d true_len=%lld ms=%.2f prefill_tps=%.1f",
+                              NF, (long long)st.true_len, fms, NF / std::max(1e-9, fms / 1000.0));
+                std::string out_line = hdr;
+                if (surp_mode > 0) {
+                    out_line += " nll=";
+                    char nb[32];
+                    for (int i = 0; i < NF; ++i) {
+                        if (i > 0) out_line.push_back(',');
+                        std::snprintf(nb, sizeof nb, "%.4f", nlls[i]);
+                        out_line += nb;
+                    }
+                }
+                proto_raw_line(out_line);
+                continue;
+            }
+            if (line.rfind("SGF_GEN ", 0) == 0) {
+                size_t p = 8;
+                while (p < line.size() && line[p] == ' ') ++p;
+                char* ee = nullptr;
+                const int max_new = static_cast<int>(std::strtol(line.c_str() + p, &ee, 10));
+                if (ee == line.c_str() + p || max_new <= 0) { proto("ERR SGF_GEN bad max_new"); continue; }
+                p = static_cast<size_t>(ee - line.c_str());
+                GenReq sq;
+                sq.max_new = max_new;
+                std::string sink_str;
+                while (p < line.size()) {
+                    while (p < line.size() && line[p] == ' ') ++p;
+                    size_t sp = line.find(' ', p);
+                    std::string word = (sp == std::string::npos) ? line.substr(p) : line.substr(p, sp - p);
+                    if (word.find('=') != std::string::npos) {
+                        if (word.rfind("temperature=", 0) == 0) sq.temperature = static_cast<float>(std::atof(word.c_str() + 12));
+                        else if (word.rfind("sinks=", 0) == 0) sink_str = word.substr(6);
+                        p = (sp == std::string::npos) ? line.size() : sp + 1;
+                    } else {
+                        break;
+                    }
+                }
+                std::vector<int> gids;
+                if (p >= line.size() || !parse_csv_ints(line.substr(p), gids, V)) {
+                    proto("ERR SGF_GEN invalid token ids");
+                    continue;
+                }
+                const int NG = static_cast<int>(gids.size());
+                std::vector<uint8_t> sink_vec;
+                if (!sink_str.empty()) {
+                    sink_vec.resize(NG, 0);
+                    for (int i = 0; i < NG && i < static_cast<int>(sink_str.size()); ++i)
+                        sink_vec[i] = (sink_str[i] == '1') ? 1 : 0;
+                }
+                E.select_slot(0);
+                std::mt19937_64 srng(42);
+                const double t0 = now_s();
+                int done = 0;
+                lg.clear();
+                while (done < NG) {
+                    const int n = std::min(cfg.chunk, NG - done);
+                    const bool last = (done + n >= NG);
+                    if (!last) E.hint_next(gids.data() + done + n, std::min(cfg.chunk, NG - done - n));
+                    E.sgf_set_sink_flags(sink_vec.empty() ? nullptr : (sink_vec.data() + done));
+                    if (!E.forward(gids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err, nullptr)) {
+                        E.sgf_set_sink_flags(nullptr);
+                        proto("ERR forward: %s", err.c_str());
+                        return 1;
+                    }
+                    E.sgf_set_sink_flags(nullptr);
+                    done += n;
+                }
+                const double prompt_ms = (now_s() - t0) * 1000.0;
+                tok.insert(tok.end(), gids.begin(), gids.end());
+                fed = E.pos();
+
+                int made = 0;
+                const char* finish = "length";
+                const double t1 = now_s();
+                while (made < max_new) {
+                    if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+                    const int next = pick(lg.data(), V, sq, srng);
+                    tok.push_back(next);
+                    ++made;
+                    proto("T %d", next);
+                    if (is_eos(next)) { finish = "stop"; break; }
+                    if (in.stop.load()) { finish = "cancel"; break; }
+                    if (made >= max_new) break;
+                    if (!E.forward(&next, 1, 1, &lg, err, nullptr)) {
+                        proto("ERR forward: %s", err.c_str());
+                        return 1;
+                    }
+                    fed = E.pos();
+                }
+                const double decode_ms = (now_s() - t1) * 1000.0;
+                if (std::string(finish) == "stop" && !tok.empty()) {
+                    const int eos_t = tok.back();
+                    if (!E.forward(&eos_t, 1, 0, nullptr, err, nullptr)) {
+                        proto("ERR forward eos: %s", err.c_str());
+                        return 1;
+                    }
+                    fed = E.pos();
+                }
+                size_t s_free_b = 0, s_tot_b = 0;
+                (void)cudaMemGetInfo(&s_free_b, &s_tot_b);
+                const double s_vram_mib = (s_tot_b > s_free_b) ? (s_tot_b - s_free_b) / 1048576.0 : 0.0;
+                const SgfStats sst = E.sgf_stats();
+                proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f vram_used_mib=%.1f sgf_true_len=%lld sgf_resident_mib=%.2f sgf_gist=%d sgf_recall=%d sgf_merges=%lld",
+                      cfg.h2d_mb_per_tok,
+                      made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
+                      NG / std::max(1e-9, prompt_ms / 1000.0),
+                      s_vram_mib,
+                      (long long)sst.true_len, sst.resident_bytes / 1048576.0, sst.n_gist, sst.n_recall, (long long)sst.total_merges);
+                proto("DONE %d %d %.1f %.1f %s 0 0 0 0 0", made, NG, prompt_ms, decode_ms, finish);
+                continue;
+            }
+            proto("ERR unknown SGF command");
+            continue;
+        }
         GenReq q;
         std::string perr;
         if (!parse_gen(line, q, perr)) {
@@ -411,13 +647,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); continue; }
-        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
+        if (!E.sgf_enabled() && T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
-        const int limit = std::min(q.max_new, std::max(0, room));
+        const int limit = E.sgf_enabled() ? q.max_new : std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
         // ---- the M-RoPE table: a picture request has its own; the first text request after one puts the identity back and starts from an empty context (the resident cells were rotated by the picture's positions)
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { tok.clear(); fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }

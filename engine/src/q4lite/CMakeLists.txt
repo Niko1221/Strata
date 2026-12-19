@@ -151,7 +151,8 @@ add_library(q4lite_gpu STATIC
   q4_verify_bw.cu q4_dflash2_bw.cu
   q4_verify_r9700.cu q4_vhead_r9700.cu q4_qsa_r9700.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
-  q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
+  q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp
+  q4_sgf.cu)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
@@ -260,6 +261,13 @@ if(NOT Q4LITE_HIP)
   set_target_properties(q4_specmoeoff_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 add_test(NAME q4_specmoeoff_test COMMAND q4_specmoeoff_test)
+
+add_executable(q4_sgf_test ${engine_root}/tests/q4lite/q4_sgf_test.cpp)
+target_link_libraries(q4_sgf_test PRIVATE q4lite_gpu)
+if(NOT Q4LITE_HIP)
+  set_target_properties(q4_sgf_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+endif()
+add_test(NAME q4_sgf_test COMMAND q4_sgf_test)
 
 if(NOT Q4LITE_HIP)
   add_executable(test_monomoe_swapab ${engine_root}/tests/q4lite/test_monomoe_swapab.cu)

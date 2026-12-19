@@ -96,6 +96,14 @@ public:
     virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
     virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
     virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
+    virtual SgfStats sgf_stats() const { return {}; }
+    virtual void sgf_clear_recall() {}
+    virtual void sgf_set_sink_flags(const uint8_t* f) { (void)f; }
+    virtual void sgf_set_rehydrate_capture(bool on, int rec_off, int rec_len, float orig_pos) {
+        (void)on; (void)rec_off; (void)rec_len; (void)orig_pos;
+    }
+    virtual void sgf_rehydrate_begin(cudaStream_t s) { (void)s; }
+    virtual void sgf_rehydrate_end(cudaStream_t s) { (void)s; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

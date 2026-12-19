@@ -7,6 +7,7 @@
 #pragma once
 
 #include "q4_model.hpp"
+#include "q4_sgf.hpp"
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <cuda_runtime.h>
@@ -49,6 +50,7 @@ struct EngineOptions {
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
     bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
     bool warm_df2_windows = false; // warm N=8..16 verify window kernels when DFlash2 is explicitly selected (off when DFlash2 is not selected)
+    SgfConfig sgf;
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -155,6 +157,14 @@ public:
     int halo_mode() const;
     // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)
     bool last_argmax_finite() const;
+
+    bool sgf_enabled() const { return opt.sgf.enabled; }
+    SgfStats sgf_stats() const;
+    void sgf_clear_recall();
+    void sgf_set_sink_flags(const uint8_t* flags);
+    bool sgf_rehydrate(const int* ids, int N, int rec_offset, int rec_len, float orig_true_pos, std::string& err);
+    bool compute_last_surprisal(const int* target_ids, int N, float* out_nll, std::string& err);
+    bool compute_fast_surprisal(int N, float* out_surp, std::string& err);
 
     // test hook: named intermediates "L<il>.<tag>" of the last forward() when opt.capture: [N][width] floats
     const std::map<std::string, std::vector<float>>& captures() const { return cap_; }
