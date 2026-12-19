@@ -1,0 +1,67 @@
+[
+ {
+  "round": 0,
+  "code": "XK-4291-Q",
+  "needle_line": 1507,
+  "lines": 6029,
+  "prompt_tokens": 120628,
+  "ttft_s": 39.159,
+  "prefill_tok_s": 2698.5,
+  "decode_tok_s": 85.5,
+  "retrieved": true,
+  "answer": "The record 0001507 contains: \"NOTE the dispatch code is XK-4291-Q.\"XK-42",
+  "wall_s": 39.5
+ },
+ {
+  "round": 1,
+  "code": "MR-7734-D",
+  "needle_line": 3014,
+  "lines": 6029,
+  "prompt_tokens": 120628,
+  "ttft_s": 38.275,
+  "prefill_tok_s": 2734.7,
+  "decode_tok_s": 77.7,
+  "retrieved": true,
+  "answer": "The record 0003014 says: \"NOTE the dispatch code is MR-7734-D.\"MR-773",
+  "wall_s": 38.7
+ },
+ {
+  "round": 2,
+  "code": "PL-1028-V",
+  "needle_line": 4521,
+  "lines": 6029,
+  "prompt_tokens": 120628,
+  "ttft_s": 28.697,
+  "prefill_tok_s": 2504.3,
+  "decode_tok_s": 95.4,
+  "retrieved": true,
+  "answer": "The record 0004521 says: \"NOTE the dispatch code is PL-1028-V. alpha beta gamma.",
+  "wall_s": 29.0
+ },
+ {
+  "round": 3,
+  "code": "ZT-6641-K",
+  "needle_line": 2411,
+  "lines": 6029,
+  "prompt_tokens": 120629,
+  "ttft_s": 43.905,
+  "prefill_tok_s": 2383.3,
+  "decode_tok_s": 52.1,
+  "retrieved": true,
+  "answer": "The record 0002411 says: \"NOTE the dispatch code is ZT-6641-K.\"ZT-6",
+  "wall_s": 44.5
+ },
+ {
+  "round": 4,
+  "code": "HW-5512-B",
+  "needle_line": 3617,
+  "lines": 6029,
+  "prompt_tokens": 120628,
+  "ttft_s": 28.262,
+  "prefill_tok_s": 2547.6,
+  "decode_tok_s": 89.0,
+  "retrieved": true,
+  "answer": "The record 0003617 says: \"NOTE the dispatch code is HW-5512-B. alpha beta gamma.",
+  "wall_s": 28.6
+ }
+]

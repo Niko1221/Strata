@@ -19,6 +19,13 @@ includes hardware, settings, and per-run JSON. The
 and their limits. Report what you actually measured and label estimates separately.
 
 ## Community reports
+- [2026-12-09: RTX 5060 Ti 16 GB (sm_120) + RTX 3080 10 GB (sm_86), Ryzen 5 4500, 48 GiB RAM](bench-results/2026-12-09-community-rtx5060ti-rtx3080-qwen4-35b-v2ad/README.md):
+    engine 0.1.77 (0.2.29-intake integration, q4_lite shape component), Qwen4-35B-A3B-Uncensored-v2-AD
+    Q4_K_M trunk40 with the n-gram PLE shard; standard suite at 131,072 tokens (4K prompt 997.5,
+    16K prompt 1,933.6 tok/s, decode 61.6-78.4 tok/s), needle-in-a-haystack 5/5 at both 131K and
+    262,144 tokens (prefill 2,678-2,739 tok/s sustained at 262K), and a Windows commit-limit
+    deployment note for long-context starts.
+
 
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).

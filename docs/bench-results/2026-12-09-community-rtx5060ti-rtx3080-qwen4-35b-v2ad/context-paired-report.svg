@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="640" viewBox="0 0 920 640" font-family="Georgia, 'Times New Roman', serif">
+  <rect width="920" height="640" fill="#fafaf7"/>
+  <text x="40" y="38" font-size="20" font-weight="bold" fill="#1a1a1a">Qwen4-35B-A3B v2-AD Q4_K_M serving at 131,072 and 262,144 tokens</text>
+  <text x="40" y="60" font-size="13" fill="#555">Paired five-round comparison, engine 0.1.77, RTX 5060 Ti 16 GB + RTX 3080 10 GB, KV q4_0 streamed, 2026-12-09</text>
+
+  <text x="40" y="100" font-size="15" font-weight="bold" fill="#1a1a1a">I. Decoded tokens per second, five rounds each</text>
+  <line x1="110" y1="270" x2="110" y2="120" stroke="#999" stroke-width="1"/>
+  <line x1="110" y1="270" x2="560" y2="270" stroke="#999" stroke-width="1"/>
+  <text x="98" y="274" text-anchor="end" font-size="11" fill="#666">0</text>
+  <text x="98" y="129" text-anchor="end" font-size="11" fill="#666">80</text>
+  <rect x="120" y="149.625" width="56" height="120.375" fill="#2f6f4f" rx="3"/><text x="148.0" y="143.625" text-anchor="middle" font-size="11" fill="#333">64.2</text><rect x="190" y="132.9375" width="56" height="137.0625" fill="#2f6f4f" rx="3"/><text x="218.0" y="126.9375" text-anchor="middle" font-size="11" fill="#333">73.1</text><rect x="260" y="129.9375" width="56" height="140.0625" fill="#2f6f4f" rx="3"/><text x="288.0" y="123.9375" text-anchor="middle" font-size="11" fill="#333">74.7</text><rect x="330" y="137.4375" width="56" height="132.5625" fill="#2f6f4f" rx="3"/><text x="358.0" y="131.4375" text-anchor="middle" font-size="11" fill="#333">70.7</text><rect x="400" y="129.1875" width="56" height="140.8125" fill="#2f6f4f" rx="3"/><text x="428.0" y="123.1875" text-anchor="middle" font-size="11" fill="#333">75.1</text>
+  <rect x="120" y="229.5" width="56" height="40.5" fill="#8a5a2a" rx="3"/><text x="148.0" y="223.5" text-anchor="middle" font-size="11" fill="#333">21.6</text><rect x="190" y="216.375" width="56" height="53.62500000000001" fill="#8a5a2a" rx="3"/><text x="218.0" y="210.375" text-anchor="middle" font-size="11" fill="#333">28.6</text><rect x="260" y="238.5" width="56" height="31.500000000000004" fill="#8a5a2a" rx="3"/><text x="288.0" y="232.5" text-anchor="middle" font-size="11" fill="#333">16.8</text><rect x="330" y="221.25" width="56" height="48.75" fill="#8a5a2a" rx="3"/><text x="358.0" y="215.25" text-anchor="middle" font-size="11" fill="#333">26.0</text><rect x="400" y="210.1875" width="56" height="59.8125" fill="#8a5a2a" rx="3"/><text x="428.0" y="204.1875" text-anchor="middle" font-size="11" fill="#333">31.9</text>
+  <text x="148" y="288" text-anchor="middle" font-size="12" fill="#2f6f4f">131,072 tokens</text>
+  <text x="420" y="288" text-anchor="middle" font-size="12" fill="#8a5a2a">262,144 tokens</text>
+
+  <text x="600" y="120" font-size="13" fill="#1a1a1a">Paired difference: +46.6 tok/s</text>
+  <text x="600" y="140" font-size="13" fill="#1a1a1a">95% CI [38.7, 54.5] — excludes nought</text>
+  <text x="600" y="160" font-size="13" fill="#1a1a1a">t(4) = 16.3, p = 8.3 × 10⁻⁵</text>
+  <text x="600" y="180" font-size="13" fill="#1a1a1a">Cohen's d<sub>z</sub> = 7.3 (a very large effect)</text>
+  <text x="600" y="200" font-size="13" fill="#1a1a1a">Wilcoxon W = 0, p = 0.0625 (the n = 5</text>
+  <text x="600" y="218" font-size="13" fill="#1a1a1a">two-sided minimum)</text>
+
+  <text x="40" y="330" font-size="15" font-weight="bold" fill="#1a1a1a">II. Prompt throughput upon fresh ~120K and ~240K-token prompts (the needle runs)</text>
+  <text x="40" y="354" font-size="13" fill="#1a1a1a">131K: 2,383–2,735 tok/s &nbsp;·&nbsp; 262K: 2,678–2,739 tok/s sustained</text>
+  <text x="40" y="374" font-size="13" fill="#1a1a1a">Paired difference −30.3 tok/s, 95% CI [−451, 391] — the throughput is unchanged at twice the context.</text>
+
+  <text x="40" y="410" font-size="13" fill="#1a1a1a">III. Time to the first token upon the needle prompts: 28–44 s at 131K versus 82–112 s at 262K;</text>
+  <text x="40" y="430" font-size="13" fill="#1a1a1a">paired difference −53.4 s, 95% CI [−69.8, −36.9], p = 8.5 × 10⁻⁴, d<sub>z</sub> = −4.0 — precisely the doubled prefill volume.</text>
+
+  <text x="40" y="466" font-size="15" font-weight="bold" fill="#1a1a1a">IV. Retrieval: five of five needles recovered at both context lengths</text>
+
+  <text x="40" y="500" font-size="13" fill="#1a1a1a">The engine serves 262,144 tokens within 25.9 GiB of mixed-architecture VRAM (RTX 5060 Ti 16 GB + RTX 3080 10 GB),</text>
+  <text x="40" y="518" font-size="13" fill="#1a1a1a">the K/V streamed in q4_0 with 32,768 cells resident. The doubled streamed-KV footprint halves the decode rate whilst</text>
+  <text x="40" y="536" font-size="13" fill="#1a1a1a">the prompt throughput is preserved. A Windows commit limit of 71.9 GiB defeated five starts until the page file was enlarged.</text>
+
+  <text x="40" y="574" font-size="12" fill="#777">Engine 0.1.77 (0.2.29-intake integration, q4_lite shape component) · model Qwen4-35B-A3B-Uncensored-v2-AD Q4_K_M trunk40 (21.96 GB)</text>
+  <text x="40" y="592" font-size="12" fill="#777">Community benchmark for Niko1221/Strata, measured 2026-12-09 · the paired t test, the Wilcoxon signed-rank test, 95% confidence intervals and Cohen's d<sub>z</sub> are reported throughout</text>
+</svg>
