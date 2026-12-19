@@ -5,6 +5,7 @@ Built from the result the tuner already holds (``autotune.TuneResult.to_dict()``
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,18 @@ def _rate(value: Any) -> str | None:
         return None
 
 
-def _runs_text(runs: Any) -> str:
-    vals = [f"{float(x):g}" for x in (runs or []) if isinstance(x, (int, float))]
+def _runs_text(runs: list[float]) -> str:
+    vals = [f"{x:g}" for x in runs]
     return f" (measured {len(vals)} times: {', '.join(vals)})" if len(vals) >= 2 else ""
+
+
+def _variation(runs: list[float], gap: float | None) -> str:
+    # The tuner also stores a zero gap when it has only one baseline (#9469).
+    if len(runs) == 1:
+        return "This tune ran the baseline once, so it could not measure variation between runs."
+    if not runs or gap is None:
+        return "Variation between runs was not recorded for this tune."
+    return f"The first two baseline runs in this tune differed by {float(gap) * 100:.1f}%."
 
 
 def _verdict(arm: dict[str, Any]) -> str:
@@ -63,13 +73,14 @@ def build(result: dict[str, Any], preset_name: str | None = None) -> str:
     decode, prompt = _rate(base.get("decode_tok_s")), _rate(base.get("pp_tok_s"))
     if decode:
         loaded = (result.get("concurrency") or 1) > 1 and _rate(base.get("load_tok_s"))
+        runs = [x for x in noise.get("base_runs") or [] if type(x) in (int, float) and math.isfinite(x) and x > 0]
         # with --concurrency the tune's repeated measurements (noise.base_runs) are of the loaded rate, so they belong on the loaded line
-        lines.append(f"Your settings: answers at {decode} tok/s" + (f", prompts read at {prompt} tok/s" if prompt else "") + ("" if loaded else _runs_text(noise.get("base_runs"))))
+        lines.append(f"Your settings: answers at {decode} tok/s" + (f", prompts read at {prompt} tok/s" if prompt else "") + ("" if loaded else _runs_text(runs)))
         if loaded:
-            lines.append(f"With {result['concurrency']} requests at once: {_rate(base.get('load_tok_s'))} tok/s in all" + _runs_text(noise.get("base_runs")))
+            lines.append(f"With {result['concurrency']} requests at once: {_rate(base.get('load_tok_s'))} tok/s in all" + _runs_text(runs))
         if noise.get("threshold_pct") is not None:
-            lines.append(f"To count, a setting had to be at least +{float(noise['threshold_pct']):.1f}% faster; identical runs on this PC differed by "
-                         f"{float(noise.get('aa_gap') or 0.0) * 100:.1f}%.")
+            lines.append(f"To count, a setting had to be at least +{float(noise['threshold_pct']):.1f}% faster. "
+                         + _variation(runs, noise.get("aa_gap")))
     elif result.get("message"):
         lines.append(str(result["message"]))
     arms = [a for a in result.get("arms") or [] if a.get("status") != "skipped"]
