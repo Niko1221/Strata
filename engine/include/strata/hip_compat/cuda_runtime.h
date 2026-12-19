@@ -45,6 +45,11 @@
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaEventQuery hipEventQuery
 #define cudaEventRecord hipEventRecord
+#if (HIP_VERSION_MAJOR > 6) || (HIP_VERSION_MAJOR == 6 && HIP_VERSION_MINOR >= 2)
+#define cudaEventRecordWithFlags hipEventRecordWithFlags
+#define cudaEventRecordDefault hipEventRecordDefault
+#define cudaEventRecordExternal hipEventRecordExternal
+#endif
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEvent_t hipEvent_t
 #define cudaFree hipFree
@@ -57,6 +62,11 @@
 #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
+#define cudaSetDeviceFlags hipSetDeviceFlags
+#define cudaDeviceScheduleAuto hipDeviceScheduleAuto
+#define cudaDeviceScheduleSpin hipDeviceScheduleSpin
+#define cudaDeviceScheduleYield hipDeviceScheduleYield
+#define cudaDeviceScheduleBlockingSync hipDeviceScheduleBlockingSync
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetLastError hipGetLastError
@@ -64,6 +74,7 @@
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaGraphExec_t hipGraphExec_t
 #define cudaGraphGetNodes hipGraphGetNodes
+#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
 #define cudaGraphLaunch hipGraphLaunch
 #define cudaGraphUpload hipGraphUpload
 #define cudaGraph_t hipGraph_t
@@ -77,7 +88,7 @@
 #define cudaHostAllocMapped hipHostAllocMapped
 #define cudaHostAllocPortable hipHostAllocPortable
 #endif
-#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaHostGetDevicePointer(...) (::strata::hip_compat::host_get_device_pointer(__VA_ARGS__))
 #define cudaHostRegister hipHostRegister
 #define cudaHostRegisterMapped hipHostRegisterMapped
 #define cudaHostRegisterPortable hipHostRegisterPortable
@@ -117,6 +128,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 #define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
 #define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #ifndef CUDART_CB
 #define CUDART_CB
 #endif
@@ -153,6 +165,11 @@ inline hipError_t host_alloc(T** pointer, size_t bytes, unsigned int flags = cud
     }
 #endif
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, flags);
+}
+// CUDA's runtime API takes any T** here; HIP's C signature takes void** only.
+template <typename T>
+inline hipError_t host_get_device_pointer(T** device_pointer, void* host_pointer, unsigned int flags) {
+    return hipHostGetDevicePointer(reinterpret_cast<void**>(device_pointer), host_pointer, flags);
 }
 template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
