@@ -124,7 +124,17 @@ class Build(unittest.TestCase):
         self.assertAlmostEqual(m["gpu"]["vram_used"], 11.2)
         self.assertEqual(m["gpu"]["vram_total"], 12.0)
         self.assertAlmostEqual(m["ram"][0], 58.5)
-        self.assertEqual(m["experts"], {"slots": 1644.0, "total": 5120.0, "gb": 3280 / 1024.0})
+        self.assertEqual(m["experts"], {"slots": 1644.0, "total": 5120.0, "gb": 3280 / 1024.0, "vram": None, "host": None})
+
+    def test_qwen4_expert_residency_is_shown_without_cache_slots(self):
+        engine = {"model": "Qwen4-35B-A3B-Compact.strata", "vram_experts": 10066, "host_experts": 174}
+        model = overview.build(metrics("idle", engine=engine))
+        self.assertIn("10,066 · 174 RAM", draw(model))
+        self.assertIn("10,066/10,240", draw(model, width=80, glyphs="ascii"))
+        with_legacy_slots = {**engine, "expert_slots": 1644, "experts": 5120, "expert_cache_mib": 3280}
+        self.assertIn("1,644 · 3.2 GB", draw(overview.build(metrics("idle", engine=with_legacy_slots))))
+        without_host = {**engine, "host_experts": None, "vram_experts": 0}
+        self.assertIn("Experts in VRAM   0", draw(overview.build(metrics("idle", engine=without_host))))
 
     def test_missing_numbers_stay_missing(self):
         m = overview.build({"live": {"state": "idle"}, "engine": {}, "hardware": {}, "requests": []})
