@@ -216,11 +216,24 @@ class Integrity(unittest.TestCase):
         broken = self.root / "engine" / "0.9-broken"
         broken.mkdir()
         (broken / ec.MANIFEST).write_text("{not json", encoding="utf-8")
-        chosen = ec.resolve(self.root, backend="cuda", runtime="1", target=PC)
+        rejected = {}
+        chosen = ec.resolve(self.root, backend="cuda", runtime="1", target=PC, rejected=rejected)
         self.assertEqual(chosen.version, "0.1.45")
+        self.assertEqual(list(rejected), [broken.name])
+        self.assertIn("is not valid JSON", rejected[broken.name])
         report = ec.status(self.root, backend="cuda")
         self.assertTrue(report["usable"])
         self.assertEqual(len(report["problems"]), 1)
+
+    def test_full_check_records_why_it_rejected_the_newer_package(self):
+        newer = make_package(self.root, version="0.1.46")
+        lib = next(p for p in newer.iterdir() if "cudart" in p.name)
+        lib.write_bytes(b"Y" * lib.stat().st_size)
+        rejected = {}
+        chosen = ec.resolve(self.root, backend="cuda", runtime="1", full=True, target=PC, rejected=rejected)
+        self.assertEqual(chosen.version, "0.1.45")
+        self.assertEqual(list(rejected), [newer.name])
+        self.assertIn(f"{lib.name} does not match its recorded SHA-256", rejected[newer.name])
 
     @unittest.skipIf(WINDOWS, "symlinks need a privilege on Windows")
     def test_a_symlinked_file_is_refused(self):

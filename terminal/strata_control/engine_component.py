@@ -1334,16 +1334,21 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None,
+            rejected: dict[str, str] | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
     the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
     `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
-    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
+    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520).
+    `rejected`: optional mapping populated with `{folder_name: reason}` for each package that could not be used."""
     base = root or components_dir()
     target = target or host_platform()
     found, problems = scan(base, component_id)
     if not found and not problems:
         raise EngineMissing("the component folder holds no engine package", base)
+    if rejected is not None:
+        for problem in problems:
+            rejected[Path(problem["folder"]).name] = problem["problem"]
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:
@@ -1361,42 +1366,49 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
     hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
+
+    def reject(folder: str, reason: str) -> None:
+        reasons.append(reason)
+        if rejected is not None:
+            rejected[folder] = reason
+
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"
         if item.platform != target:
-            reasons.append(f"{label} is for {item.platform}, this PC is {target}")
+            reject(item.root.name, f"{label} is for {item.platform}, this PC is {target}")
             continue
         ok, why = backend_supported(item.backend, target)
         if not ok:
-            reasons.append(f"{label}: {why}")
+            reject(item.root.name, f"{label}: {why}")
             continue
         if item.backend != wanted:
-            reasons.append(f"{label} is a {item.backend} engine, this PC needs {wanted} ({how})")
+            reject(item.root.name, f"{label} is a {item.backend} engine, this PC needs {wanted} ({how})")
             continue
         compatible += 1
         if item.min_runtime and have_runtime and _version_key(have_runtime) < _version_key(item.min_runtime):
-            reasons.append(f"{label} needs control {item.min_runtime} or newer, this is {have_runtime}")
+            reject(item.root.name, f"{label} needs control {item.min_runtime} or newer, this is {have_runtime}")
             continue
         if item.cuda_archs and archs_here and not arch_covers(item.cuda_archs, archs_here):
-            reasons.append(f"{label} has code for {', '.join(item.cuda_archs)}, this PC's GPU is "
-                           f"{', '.join(archs_here)}")
+            reject(item.root.name, f"{label} has code for {', '.join(item.cuda_archs)}, this PC's GPU is "
+                                   f"{', '.join(archs_here)}")
             continue
         if item.hip_archs and hip_here_base and not ({a.split(":", 1)[0].lower() for a in item.hip_archs} & hip_here_base):
-            reasons.append(f"{label} has code for {', '.join(item.hip_archs)}, this PC's GPU is "
-                           f"{', '.join(hip_here)}")
+            reject(item.root.name, f"{label} has code for {', '.join(item.hip_archs)}, this PC's GPU is "
+                                   f"{', '.join(hip_here)}")
             arch_blocked.append(item)
             continue
         need = item.min_driver.get("nvidia")
         if need and driver_here and _version_key(driver_here) < _version_key(need):
-            reasons.append(f"{label} needs NVIDIA driver {need} or newer, this PC has {driver_here}")
+            reject(item.root.name, f"{label} needs NVIDIA driver {need} or newer, this PC has {driver_here}")
             driver_blocked.append(need)
             continue
         try:
             verify_signature(item)
             verify(item, full=full, structure_only=full)       # a start hashes the engine it picks, not every copy that fits (#7622)
         except ComponentProblem as exc:
-            reasons.append(f"{label}: {exc}")
-            broken.append(f"{label}: {exc}")
+            reason = f"{label}: {exc}"
+            reject(item.root.name, reason)
+            broken.append(reason)
             continue
         usable.append(item)
     while True:
@@ -1441,8 +1453,9 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             verify(picked, full=True)
         except ComponentProblem as exc:
             label = f"{picked.version} {picked.platform}-{picked.backend}"
-            reasons.append(f"{label}: {exc}")
-            broken.append(f"{label}: {exc}")
+            reason = f"{label}: {exc}"
+            reject(picked.root.name, reason)
+            broken.append(reason)
             usable.remove(picked)                 # the next best copy is picked and checked the same way
             continue
         return picked
