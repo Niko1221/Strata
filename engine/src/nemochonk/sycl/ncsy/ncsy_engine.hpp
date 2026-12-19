@@ -6,6 +6,7 @@
 // =============================================================================
 #include "ncsy_kernels.hpp"
 #include "ncsy_xmx.hpp"
+#include "ncsy_xmx_i8.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -210,12 +211,23 @@ public:
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (fp16 DPAS) for prefill chunks, the scalar kernels for decode and odd shapes
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
+            if (code == C_S8R && i8pf && K % 64 == 0 && K <= 12288) {  // int8 DPAS: the activations are quantized once per chunk and matrix, the int8 weights are used as they are
+                quant_rows64(q, X, xq8, sx8, M, K);
+                gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                return;
+            }
             to_half(q, X, xh, static_cast<size_t>(M) * K);
             if (gemm_xmx(q, code, W, N, K, xh, Y, M, e8p)) return;
         }
         gemv(q, code, W, N, K, X, Y, M, e8p);
     }
     bool no_xmx = false;
+    bool i8pf = false;           // int8 XMX prefill GEMMs for the S8R trunk (NCSY_I8PF)
+    int8_t* xq8 = nullptr;       // quantized activations [CH + 64][12288]
+    uint8_t* i8tab_d = nullptr;  // E8P magnitudes / negatives and MXFP4 byte -> 2 x int8 tables of the int8 expert tiles
+    int8_t *xq_all = nullptr, *y1q = nullptr;  // int8 activations of the grouped expert GEMMs (w1 input [CH*10+64][768], w2 input [CH*10+64][4096])
+    float *sx_all = nullptr, *y1s = nullptr;   // their scales per 64
+    float* sx8 = nullptr;        // their scales per 64 values
     uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
     size_t tiles_cap = 0;
     struct Pool* pool = nullptr;

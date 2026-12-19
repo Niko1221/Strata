@@ -15,9 +15,10 @@
 // TF32 inputs (10 mantissa bits) with fp32 accumulation: not bit-identical to the fp32 per-pair kernels; checked by the golden top-1 / KL.
 // Selected by the arch table (grouped_prefill; GB10 on); NCX_NO_GROUPED=1 / NCX_GROUPED=1 override.
 #define NCX_GPC 16  // pairs per work item = the M of the mma
+
+#if !defined(STRATA_USE_HIP)
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
-
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -34,6 +35,7 @@ __device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], uint32_t a0, uin
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
+#endif  // !STRATA_USE_HIP
 // the 8 weights of one chunk (lane's share of a superblock), scaled
 __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {
     if (code == DC_MX) {
@@ -96,6 +98,7 @@ __global__ void k_group_pairs_t(const int* __restrict__ ids, const int* __restri
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 constexpr int NCX_XST1 = 768 + 4;    // smem row stride of the w1 activations (floats)
 constexpr int NCX_XST2 = 1024 + 4;   // smem row stride of one w2 activation tile
 
@@ -220,6 +223,10 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
 
 #include "ncx_expert_grouped_i8.inc"
 
+#else
+#include "ncx_expert_grouped_hip.inc"
+#endif  // !STRATA_USE_HIP
+
 struct GroupedScratch {
     int* order = nullptr;
     int* wl = nullptr;  // wl_e | wl_s | wl_c, each cap2 ints
@@ -248,16 +255,28 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_gs.cap = cap;
         g_gs.cap2 = cap2;
     }
+#if defined(STRATA_USE_HIP)
+    const size_t smem1 = 0, smem2 = 0;  // the WMMA kernels keep their half-precision activation tiles in static shared memory
+#else
     const size_t smem1 = (size_t)NCX_GPC * NCX_XST1 * sizeof(float), smem2 = (size_t)NCX_GPC * NCX_XST2 * sizeof(float);
     if (!g_grouped_attr) {
         cudaFuncSetAttribute(k_expert_w1_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_expert_w2_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
         g_grouped_attr = true;
     }
+#endif
+    { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
+#if defined(STRATA_USE_HIP)
+        "AMD f16 WMMA"
+#else
+        "TF32 mma"
+#endif
+        ); } }
     const int* wl_e = g_gs.wl;
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
+#if !defined(STRATA_USE_HIP)
     // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
     const bool bw = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
     uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
@@ -293,13 +312,22 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         ncx_bw_mm_all(big, false, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.h, g_bw_x2, st);
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
+#else
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+#endif
     if (g_probe) g_probe("x_w1");
+#if !defined(STRATA_USE_HIP)
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
     if (bw) {
         k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8, g_bw_x2);
         ncx_bw_mm_all(big, true, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.y, g_bw_x2, st);
     }
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
+#else
+    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    k_expert_w2_w<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+#endif
     if (g_probe) g_probe("x_w2");
     return true;
 }
