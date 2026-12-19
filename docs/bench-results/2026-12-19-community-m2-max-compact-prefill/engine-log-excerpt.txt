@@ -1,0 +1,49 @@
+baseline
+
+[strata] 2026-12-19 03:15:31 engine started: <HOME>/.local/share/strata-m2/official/strata --serve --pack <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/pack --native <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/Compact.gguf --native-dense-gguf <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/Compact.gguf --ple-gguf <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf --expert-profile <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/profile.bin --expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --draft-costs <HOME>/.config/strata/draft-costs/qwen4-35b-a3b-compact-0fe8f07b7bd8.costs --draft-costs-key engine file 6183568 bytes --mtp <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/mtp/rt
+strata generate: memory guard: limit 32.0 GiB (source: meminfo), current 7.2 GiB, reclaimable cache credited 0.0 GiB; available 24.8 GiB (MemAvailable 24.8 GiB), floor 2560 MiB
+strata generate: session is up (engine 0.1.84-metal)
+strata metal: MTP draft layer from <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/mtp/mtp-q2_0.gguf (0.11 GB, 9 norms folded), draft head over 106299 tokens
+strata serve: conversation cache sized from the free RAM: 1792 MiB for up to 4 parked conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)
+strata serve: 4583 MiB of VRAM free with everything loaded
+strata serve: draft costs: no table for this machine yet (<HOME>/.config/strata/draft-costs/qwen4-35b-a3b-compact-0fe8f07b7bd8.costs: learned on another machine or with other settings): it is built from real requests, live costs decide until every window size has 16 own rounds or 100 requests have run
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 83 rows, the older expert / attention kernels (no M5 layout), ready in 240 ms
+strata serve: prompt 88 tokens = 0 reused + 88 read in 982 ms (89.6 tok/s), 3 generated in 81 ms (37.0 tok/s), drafts accepted 0 of 2, 1 checkpoints
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 2048 rows, the older expert / attention kernels (no M5 layout), ready in 248 ms
+strata serve: prompt 2090 tokens = 0 reused + 2090 read in 8017 ms (260.7 tok/s), 3 generated in 79 ms (37.9 tok/s), drafts accepted 0 of 2, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 677 ms (130.0 tok/s), 512 generated in 9343 ms (54.8 tok/s), drafts accepted 193 of 324, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 741 ms (118.8 tok/s), 506 generated in 9289 ms (54.5 tok/s), drafts accepted 186 of 322, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 710 ms (124.0 tok/s), 458 generated in 8207 ms (55.8 tok/s), drafts accepted 174 of 283, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 32604 ms (274.2 tok/s), 512 generated in 9636 ms (53.1 tok/s), drafts accepted 188 of 330, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 32594 ms (274.3 tok/s), 512 generated in 9661 ms (53.0 tok/s), drafts accepted 185 of 329, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 32546 ms (274.7 tok/s), 512 generated in 9477 ms (54.0 tok/s), drafts accepted 192 of 326, 1 checkpoints
+strata serve: prompt 37 tokens = 0 reused + 37 read in 477 ms (77.6 tok/s), 58 generated in 1178 ms (49.3 tok/s), drafts accepted 17 of 40, 1 checkpoints
+strata serve: prompt 40 tokens = 0 reused + 40 read in 464 ms (86.2 tok/s), 17 generated in 282 ms (60.3 tok/s), drafts accepted 7 of 9, 1 checkpoints
+strata serve: prompt 176 tokens = 0 reused + 176 read in 997 ms (176.6 tok/s), 26 generated in 410 ms (63.4 tok/s), drafts accepted 13 of 16, 1 checkpoints
+strata serve: prompt 36 tokens = 0 reused + 36 read in 412 ms (87.4 tok/s), 195 generated in 3560 ms (54.8 tok/s), drafts accepted 74 of 126, 1 checkpoints
+strata serve: prompt 79 tokens = 0 reused + 79 read in 663 ms (119.1 tok/s), 349 generated in 5658 ms (61.7 tok/s), drafts accepted 156 of 194, 1 checkpoints
+
+simdgroup
+
+[strata] 2026-12-19 03:18:52 engine started: <HOME>/.local/share/strata-m2/official/strata --serve --pack <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/pack --native <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/Compact.gguf --native-dense-gguf <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/Compact.gguf --ple-gguf <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf --expert-profile <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/profile.bin --expert-cache 64 --mmap-experts --prefill auto --spec 2 --max-context 32768 --draft-costs <HOME>/.config/strata/draft-costs/qwen4-35b-a3b-compact-0fe8f07b7bd8.costs --draft-costs-key engine file 6183568 bytes --mtp <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/mtp/rt
+strata generate: memory guard: limit 32.0 GiB (source: meminfo), current 6.3 GiB, reclaimable cache credited 0.0 GiB; available 25.7 GiB (MemAvailable 25.7 GiB), floor 2560 MiB
+strata generate: session is up (engine 0.1.84-metal)
+strata metal: MTP draft layer from <HOME>/.local/share/strata-logout/model-data/models/qwen4-35b-a3b/metal/compact/mtp/mtp-q2_0.gguf (0.11 GB, 9 norms folded), draft head over 106299 tokens
+strata serve: conversation cache sized from the free RAM: 6400 MiB for up to 4 parked conversations, so an agent's next turn reuses its prompt (--conversation-cache-mib N sets it, 0 turns it off)
+strata serve: 4583 MiB of VRAM free with everything loaded
+strata serve: draft costs: this machine's table is being built from real requests (<HOME>/.config/strata/draft-costs/qwen4-35b-a3b-compact-0fe8f07b7bd8.costs; 13 requests so far): live costs decide until every window size has 16 own rounds or 100 requests have run
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 83 rows, the older expert / attention kernels (no M5 layout), ready in 144 ms
+strata serve: prompt 88 tokens = 0 reused + 88 read in 898 ms (98.0 tok/s), 3 generated in 80 ms (37.6 tok/s), drafts accepted 0 of 2, 1 checkpoints
+strata metal: prompt kernels (mac-kern's prompt chain) for chunks of 2048 rows, the older expert / attention kernels (no M5 layout), ready in 323 ms
+strata serve: prompt 2090 tokens = 0 reused + 2090 read in 5264 ms (397.0 tok/s), 3 generated in 78 ms (38.5 tok/s), drafts accepted 0 of 2, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 607 ms (145.0 tok/s), 512 generated in 9368 ms (54.7 tok/s), drafts accepted 190 of 324, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 882 ms (99.7 tok/s), 512 generated in 9180 ms (55.8 tok/s), drafts accepted 195 of 317, 1 checkpoints
+strata serve: prompt 88 tokens = 0 reused + 88 read in 686 ms (128.3 tok/s), 336 generated in 6048 ms (55.6 tok/s), drafts accepted 126 of 209, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 19231 ms (464.9 tok/s), 512 generated in 9588 ms (53.4 tok/s), drafts accepted 187 of 327, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 19215 ms (465.3 tok/s), 512 generated in 9543 ms (53.7 tok/s), drafts accepted 189 of 328, 1 checkpoints
+strata serve: prompt 8940 tokens = 0 reused + 8940 read in 19190 ms (465.9 tok/s), 512 generated in 9858 ms (51.9 tok/s), drafts accepted 177 of 336, 1 checkpoints
+strata serve: prompt 37 tokens = 0 reused + 37 read in 443 ms (83.5 tok/s), 58 generated in 1175 ms (49.4 tok/s), drafts accepted 17 of 40, 1 checkpoints
+strata serve: prompt 40 tokens = 0 reused + 40 read in 456 ms (87.7 tok/s), 17 generated in 281 ms (60.4 tok/s), drafts accepted 7 of 9, 1 checkpoints
+strata serve: prompt 176 tokens = 0 reused + 176 read in 835 ms (210.7 tok/s), 26 generated in 410 ms (63.4 tok/s), drafts accepted 13 of 16, 1 checkpoints
+strata serve: prompt 36 tokens = 0 reused + 36 read in 410 ms (87.8 tok/s), 195 generated in 3561 ms (54.8 tok/s), drafts accepted 76 of 130, 1 checkpoints
+strata serve: prompt 79 tokens = 0 reused + 79 read in 614 ms (128.8 tok/s), 329 generated in 5445 ms (60.4 tok/s), drafts accepted 143 of 187, 1 checkpoints
