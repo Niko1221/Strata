@@ -89,10 +89,26 @@ __device__ __forceinline__ uint32_t bw_quant4(const float (&v)[4], int lane, uin
     return (lo & 0xFFFFu) | (hi << 16);
 }
 
+// same, plus the residual plane: lo = x - dequant(hi), quantised with a scale 2^-4 smaller (the rounding error of an e4m3 value is at most 16 of its 2^e
+// units, i.e. 256 units of 2^(e-4): fits the e4m3 range); the MMA adds hi and lo products into the same accumulators. Scale byte of lo = sbyte - 4.
+__device__ __forceinline__ void bw_quant4x(const float (&v)[4], int lane, uint8_t& sbyte, uint32_t& hi, uint32_t& lo) {
+    hi = bw_quant4(v, lane, sbyte);
+    const float inv = __uint_as_float((uint32_t)(127 - ((int)sbyte - 127)) << 23);  // 2^-e
+    float r[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)((hi >> (8 * i)) & 255u), __NV_E4M3);
+        r[i] = (v[i] * inv - __half2float(*reinterpret_cast<const __half*>(&hr))) * 16.0f;
+    }
+    const uint32_t a = __nv_cvt_float2_to_fp8x2(make_float2(r[0], r[1]), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t b = __nv_cvt_float2_to_fp8x2(make_float2(r[2], r[3]), __NV_SATFINITE, __NV_E4M3);
+    lo = (a & 0xFFFFu) | (b << 16);
+}
+
 // Activation of the first matrix: z (latent, bf16) of the token of every pair, FWHT128 when the expert wants it, quantised per 32 to e4m3 + UE8M0.
 // grid: np pairs, 192 threads (6 warps = the 6 chunks of 128). Output per pair: 768 e4m3 bytes at aq + p * 8192, 24 scale bytes at asb + p * 128.
 __global__ void __launch_bounds__(192) k_bw_prep_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, const __nv_bfloat16* __restrict__ zb,
-                                                    int K10, uint8_t* __restrict__ aq, uint8_t* __restrict__ asb) {
+                                                    int K10, uint8_t* __restrict__ aq, uint8_t* __restrict__ asb, int x2) {
     const int p = pl ? pl[blockIdx.x] : blockIdx.x;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr || !ncx_bw_ok(d)) return;
@@ -104,15 +120,18 @@ __global__ void __launch_bounds__(192) k_bw_prep_w1(const ExpDesc* __restrict__ 
     for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
     if (d.flags & 1) warp_fwht128(v, lane);
     uint8_t sb;
-    const uint32_t q = bw_quant4(v, lane, sb);
+    uint32_t q, ql = 0;
+    if (x2) bw_quant4x(v, lane, sb, q, ql);
+    else q = bw_quant4(v, lane, sb);
     *reinterpret_cast<uint32_t*>(aq + (size_t)p * 8192 + warp * 128 + lane * 4) = q;
+    if (x2) *reinterpret_cast<uint32_t*>(aq + (size_t)p * 8192 + 4096 + warp * 128 + lane * 4) = ql;
     if ((lane & 7) == 0) asb[(size_t)p * 128 + warp * 4 + (lane >> 3)] = sb;
 }
 
 // a = clamped relu^2 of h (+ FWHT128 when the w2 matrix wants it), quantised to e4m3 + UE8M0. grid (32 / 4, np), 128 threads (4 warps = 4 chunks of 128)
 // Output per pair: 4096 e4m3 bytes at aq + p * 8192, 128 scale bytes at asb + p * 128.
 __global__ void __launch_bounds__(128) k_bw_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, const float* __restrict__ h,
-                                                float clamp_scale, uint8_t* __restrict__ aq, uint8_t* __restrict__ asb) {
+                                                float clamp_scale, uint8_t* __restrict__ aq, uint8_t* __restrict__ asb, int x2) {
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr || !ncx_bw_ok(d)) return;
@@ -122,8 +141,11 @@ __global__ void __launch_bounds__(128) k_bw_act(const ExpDesc* __restrict__ tab,
     float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     if (d.flags & 2) warp_fwht128(v, lane);
     uint8_t sb;
-    const uint32_t q = bw_quant4(v, lane, sb);
+    uint32_t q, ql = 0;
+    if (x2) bw_quant4x(v, lane, sb, q, ql);
+    else q = bw_quant4(v, lane, sb);
     *reinterpret_cast<uint32_t*>(aq + (size_t)p * 8192 + chunk * 128 + lane * 4) = q;
+    if (x2) *reinterpret_cast<uint32_t*>(aq + (size_t)p * 8192 + 4096 + chunk * 128 + lane * 4) = ql;
     if ((lane & 7) == 0) asb[(size_t)p * 128 + chunk * 4 + (lane >> 3)] = sb;
 }
 
@@ -164,15 +186,15 @@ constexpr int NCX_BW_ROWS_PER_BLOCK = 8 * 16 * NCX_BW_RT;
 template <int CODEC, bool W2>
 __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                const int* __restrict__ wl_c, const int* __restrict__ ng, const uint8_t* __restrict__ aq, const uint8_t* __restrict__ asb,
-                                               float* __restrict__ out) {
+                                               float* __restrict__ out, int x2) {
     constexpr int RT = NCX_BW_RT;
-    constexpr int ROWS = W2 ? 768 : 4096, COLS = W2 ? 4096 : 768, TK = W2 ? 1024 : 768, NKT = COLS / TK, KBT = TK / 32, XP = TK + 32;
+    constexpr int ROWS = W2 ? 768 : 4096, COLS = W2 ? 4096 : 768, TK = W2 ? 512 : 768, NKT = COLS / TK, KBT = TK / 32, XP = TK + 32;
     constexpr int SBB = CODEC == DC_E8P ? 70 : 102;
     const int it = blockIdx.y;
     if (it >= *ng) return;
     const ExpDesc d = tab[wl_e[it]];
     if (d.base == nullptr || (W2 ? d.c2 : d.c1) != CODEC || !ncx_bw_ok(d)) return;
-    __shared__ __align__(16) uint8_t xa[16 * XP];
+    __shared__ __align__(16) uint8_t xa[2 * 16 * XP];  // hi plane, then the residual plane (x2)
     __shared__ __align__(16) uint8_t xsm[16 * 32];
     __shared__ __align__(16) uint32_t tabs[CODEC == DC_S3 ? 4096 : (CODEC == DC_E8P ? 512 : 4)];
     const int cnt = wl_c[it], s0 = wl_s[it];
@@ -205,6 +227,8 @@ __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, 
     }
     const uint8_t* xr0 = xa + g * XP + 8 * t;        // token g of tile 0
     const uint8_t* xr1 = xa + (g + 8) * XP + 8 * t;  // token g+8 of tile 1
+    const uint8_t* xl0 = xr0 + 16 * XP;              // the same in the residual plane
+    const uint8_t* xl1 = xr1 + 16 * XP;
     float c[RT][2][4];
     #pragma unroll
     for (int r = 0; r < RT; ++r)
@@ -219,8 +243,14 @@ __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, 
         for (int i = tid; i < 16 * (TK / 16); i += 256) {
             const int q = i / (TK / 16), c4 = i % (TK / 16);
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (q < cnt) v = *reinterpret_cast<const uint4*>(aq + (size_t)order[s0 + q] * 8192 + kt * TK + c4 * 16);
+            uint4 vl = make_uint4(0, 0, 0, 0);
+            if (q < cnt) {
+                const uint8_t* ap = aq + (size_t)order[s0 + q] * 8192 + kt * TK + c4 * 16;
+                v = *reinterpret_cast<const uint4*>(ap);
+                if (x2) vl = *reinterpret_cast<const uint4*>(ap + 4096);
+            }
             *reinterpret_cast<uint4*>(xa + q * XP + c4 * 16) = v;
+            if (x2) *reinterpret_cast<uint4*>(xa + (16 + q) * XP + c4 * 16) = vl;
         }
         if (tid < 32) {
             const int q = tid >> 1, c2 = tid & 1;
@@ -248,18 +278,27 @@ __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, 
                     const int kb = k4 * 4 + j;
                     const uint2 x0 = *reinterpret_cast<const uint2*>(xr0 + kb * 32);
                     const uint32_t sb0 = xsm[g * 32 + kb];
-                    uint2 x1 = make_uint2(0, 0);
+                    uint2 x1 = make_uint2(0, 0), y0 = make_uint2(0, 0), y1 = make_uint2(0, 0);
                     uint32_t sb1 = 0x7f;
                     if (two) {
                         x1 = *reinterpret_cast<const uint2*>(xr1 + kb * 32);
                         sb1 = xsm[(g + 8) * 32 + kb];
                     }
+                    if (x2) {
+                        y0 = *reinterpret_cast<const uint2*>(xl0 + kb * 32);
+                        if (two) y1 = *reinterpret_cast<const uint2*>(xl1 + kb * 32);
+                    }
+                    const uint32_t tl0 = sb0 > 4u ? sb0 - 4u : 0u, tl1 = sb1 > 4u ? sb1 - 4u : 0u;
                     #pragma unroll
                     for (int r = 0; r < RT; ++r) {
                         const uint32_t a0 = bw_fp4x4(wa[r][j] & 0xFFFFu), a1 = bw_fp4x4(wb[r][j] & 0xFFFFu), a2 = bw_fp4x4(wa[r][j] >> 16), a3 = bw_fp4x4(wb[r][j] >> 16);
                         const uint32_t sa = (sw[r] >> (8 * j)) & 255u;
                         bw_mma<true>(c[r][0], a0, a1, a2, a3, x0.x, x0.y, sa, sb0);
                         if (two) bw_mma<true>(c[r][1], a0, a1, a2, a3, x1.x, x1.y, sa, sb1);
+                        if (x2) {
+                            bw_mma<true>(c[r][0], a0, a1, a2, a3, y0.x, y0.y, sa, tl0);
+                            if (two) bw_mma<true>(c[r][1], a0, a1, a2, a3, y1.x, y1.y, sa, tl1);
+                        }
                     }
                 }
             }
@@ -301,12 +340,17 @@ __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, 
                     }
                     const uint2 x0 = *reinterpret_cast<const uint2*>(xr0 + kb * 32);
                     const uint32_t sb0 = xsm[g * 32 + kb];
-                    uint2 x1 = make_uint2(0, 0);
+                    uint2 x1 = make_uint2(0, 0), y0 = make_uint2(0, 0), y1 = make_uint2(0, 0);
                     uint32_t sb1 = 0x7f;
                     if (two) {
                         x1 = *reinterpret_cast<const uint2*>(xr1 + kb * 32);
                         sb1 = xsm[(g + 8) * 32 + kb];
                     }
+                    if (x2) {
+                        y0 = *reinterpret_cast<const uint2*>(xl0 + kb * 32);
+                        if (two) y1 = *reinterpret_cast<const uint2*>(xl1 + kb * 32);
+                    }
+                    const uint32_t tl0 = sb0 > 4u ? sb0 - 4u : 0u, tl1 = sb1 > 4u ? sb1 - 4u : 0u;
                     #pragma unroll
                     for (int r = 0; r < RT; ++r) {
                         uint32_t a0, a1, a2, a3;
@@ -325,6 +369,10 @@ __global__ void __launch_bounds__(256) k_bw_mm(const ExpDesc* __restrict__ tab, 
                         }
                         bw_mma<false>(tmp[r][0], a0, a1, a2, a3, x0.x, x0.y, 0x7f7f7f7fu, sb0);
                         if (two) bw_mma<false>(tmp[r][1], a0, a1, a2, a3, x1.x, x1.y, 0x7f7f7f7fu, sb1);
+                        if (x2) {
+                            bw_mma<false>(tmp[r][0], a0, a1, a2, a3, y0.x, y0.y, 0x7f7f7f7fu, tl0);
+                            if (two) bw_mma<false>(tmp[r][1], a0, a1, a2, a3, y1.x, y1.y, 0x7f7f7f7fu, tl1);
+                        }
                     }
                 }
                 #pragma unroll

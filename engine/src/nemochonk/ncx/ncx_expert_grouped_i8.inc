@@ -1,3 +1,4 @@
+// Provenance: own code (sp-pp lane, no llama.cpp or ggml code); the mma.sync operand lists follow the PTX ISA syntax.
 // ncx_expert_grouped_i8.inc - INT8 tensor-core prefill experts (sp-pp lane, 12-19). Included by ncx_expert_grouped.inc (NVIDIA only).
 //
 // The TF32 grouped kernels (k_expert_w1_m / k_expert_w2_m) decode every weight to float and convert six operands per m16n8k8 mma with cvt.rna.tf32, so

@@ -1,3 +1,4 @@
+// Provenance: own code (nc-spark / sp-pp lanes, no llama.cpp or ggml code); the mma.sync operand lists follow the PTX ISA syntax (the same operand syntax every CUDA tensor-core wrapper uses).
 // ncx_expert_grouped.inc - prefill path of the routed experts on tensor cores: one weight decode per EXPERT, not per (token, expert) pair
 // (nc-spark lane).
 //
@@ -257,7 +258,11 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
-    if (g_grouped_i8 > 0 && !g_bw_on && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path (all codecs); work items of 8 * nt pairs (nt n-tiles share one weight decode). The sm_120 block-scaled path (g_bw_on) takes precedence where it is on.
+    // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
+    const bool bw = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
+    uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
+    if (!bw && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
         static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
         int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
         if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
@@ -273,10 +278,6 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         return true;
     }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
-    // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
-    const bool bw = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
-    uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
-    uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
     bool big = false;  // sp-basalt-pp: big-chunk item lists built (ncx_expert_bw_big.inc)
     if (bw) {
         static const uint8_t* s_e8_src[16] = {};
@@ -287,16 +288,16 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             k_bw_tabs_init<<<16, 256, 0, st>>>(e8p);
             s_e8_src[bwdev] = e8p;
         }
-        k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8);
-        big = ncx_bw_big_prepare(d_ids, d_pairs, np, st);  // sp-basalt-pp: experts with >= 24 pairs in items of 64 (k_bw_mm_big), the rest below
-        ncx_bw_mm_all(big, false, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.h, st);
+        k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8, g_bw_x2);
+        big = ncx_bw_big_prepare(d_ids, d_pairs, np, g_bw_x2, st);  // sp-basalt-pp: experts with >= 24 pairs in items of 64 (k_bw_mm_big), the rest below
+        ncx_bw_mm_all(big, false, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.h, g_bw_x2, st);
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
     if (g_probe) g_probe("x_w1");
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
     if (bw) {
-        k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8);
-        ncx_bw_mm_all(big, true, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.y, st);
+        k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8, g_bw_x2);
+        ncx_bw_mm_all(big, true, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.y, g_bw_x2, st);
     }
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
     if (g_probe) g_probe("x_w2");
