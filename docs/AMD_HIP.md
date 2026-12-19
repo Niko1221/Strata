@@ -533,6 +533,10 @@ If the engine cannot allocate mapped host memory for its doorbell, it retries wi
 The engine checks that the GPU and host can exchange a signal while a kernel is still running. A driver that
 registers pages but fails this check reports the failed handshake during startup.
 
+The two small QSA upload buffers also retry with registered pages on a pinned allocation failure due to
+insufficient memory. A `qsa_state_init` message names the affected buffer (`host_step` or `host_pos`).
+This retry does not cover the host copy of streamed KV.
+
 For diagnosis, `STRATA_HIP_DOORBELL_HOST_REGISTER=1` starts with registered pages for the doorbell.
 Use `STRATA_HIP_DOORBELL_HOST_REGISTER=0` to use the driver's mapped allocation alone. Leaving the variable
 unset uses registration only after an allocation reports out of memory.
