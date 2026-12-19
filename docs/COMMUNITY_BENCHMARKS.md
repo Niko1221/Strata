@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-09: NVIDIA GeForce RTX 5060 Laptop 8 GB (sm_120, 26 SM), Windows 11, 32 GB RAM](bench-results/2026-12-09-community-rtx-5060-laptop-8gb-qwen4-ud-iq4-xs/README.md):
+  official Strata `0.2.29` (`strata-q4-lite` `0.1.77`, CUDA `13.5`), `Qwen4-35B-A3B` `UD-IQ4_XS` + `DFlash2 Q4-sel` (default `STRATA_ROUTE_TAIL_SKIP=0`, `--track custom`), draft protocol `strata-qwen38-thinking-v1-draft.1` (`standard-v1` + 4-client concurrency, outside its Flash-Next profile; `Status: complete`) across **128K** (`114.4 / 101.3 / 114.0 t/s` decode, `1,906.0 t/s` 16K prefill), **256K** (`114.9 / 108.5 / 103.2 t/s`, `1,928.1 t/s` 16K prefill), **1M Tuned** (`107.9 / 105.9 / 89.3 t/s`, `1,780.8 t/s` 16K prefill; `--prefill 4096`, `--pcie-frac 0.25`, `STRATA_RESIDENT_HEADROOM_GIB=0.8`, `--spec 6 --draft-conf 0.40`, global expert slots), and **1M Baseline** (`86.3 / 68.8 / 77.7 t/s`, `1,315.4 t/s` 16K prefill with partial OS file-cache fallback).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
