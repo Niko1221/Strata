@@ -26,6 +26,19 @@ CHECK = "  checking Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf (SHA-256, 58.5 GB) ..."
 STEP6 = ["=== Step 6: preparing the model for Strata ==="]
 
 
+def _grow(fh, size: int) -> None:
+    """Make an open file `size` bytes long without writing them: truncate() on Windows writes the zeros (a model-sized file fills the disk), so mark it sparse and write only the last byte."""
+    if sys.platform != "win32":
+        fh.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    ctypes.windll.kernel32.DeviceIoControl(ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno())), 0x000900C4,  # FSCTL_SET_SPARSE
+                                           None, 0, None, 0, ctypes.byref(ctypes.c_ulong(0)), None)
+    fh.seek(size - 1)
+    fh.write(b"\0")
+
+
 def prog(lines):
     p = strata_mcp.install_progress(lines)
     return p, p.get("label"), p.get("phase")
@@ -155,7 +168,7 @@ class CombinedFigure(unittest.TestCase):
             # the .part says 1000 bytes here; make it say 1 GB without writing it
             import os
             with open(part, "r+b") as f:
-                f.truncate(1_000_000_000)
+                _grow(f, 1_000_000_000)
             out = strata_mcp.files_progress(prog_, {"total_gb": 1.0}, files)
             self.assertAlmostEqual(out["download"]["done_gb"], 0.5, places=2)
             self.assertEqual(out["download"]["percent"], 50)
@@ -175,7 +188,7 @@ class CombinedFigure(unittest.TestCase):
         reader = folder / "mmproj-F16.gguf"
         for path, size in ((model, 22_853_663_008), (reader if reader_done else reader.with_name(reader.name + ".part"), 899_283_584)):
             with open(path, "wb") as f:
-                f.truncate(size)
+                _grow(f, size)
         return [{"path": str(model), "bytes": 22_853_663_008, "role": "model"},
                 {"path": str(reader), "bytes": 899_283_584, "role": "vision"}]
 
