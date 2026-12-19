@@ -65,8 +65,9 @@ test('persistent failures have bounded retries, cooldown and rate-limited warnin
   f.store.save([]);
   assert.equal(f.retry(),250);assert.equal(f.retry(),1000);assert.equal(f.retry(),3000);
   assert.equal(writes,4);assert.equal(f.queue.size,0);assert.equal(f.warnings.length,1);
-  f.store.save([{id:'later'}]);assert.equal(writes,4);
-  f.advance(30001);f.store.save([{id:'later'}]);assert.equal(writes,5);
+  // a save during the cooldown is not dropped: it goes out when the cooldown ends
+  f.store.save([{id:'later'}]);assert.equal(writes,4);assert.equal(f.queue.size,1);
+  f.advance(30001);assert.equal(f.retry(),30000);assert.equal(writes,5);
   f.store.close();assert.equal(f.queue.size,0);
 });
 
