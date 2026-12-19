@@ -24391,6 +24391,15 @@ int main(int argc, char** argv) {
                     // abort-to-watermark mark (spec §2).  The ring stays unallocated on this path (the
                     // ledger's ruling): the reader's heap layer delivery is the bound today.
                     const bool streaming = session_stream_enabled();
+                    // Test seam (the write side's `fault` seam's read-side counterpart):
+                    // STRATA_SESSION_STREAM_FAULT=N fails the Nth layer's pool write (0-based, before
+                    // the write) — the deterministic abort-arm injection: the read fails after N
+                    // layers landed, the mark returns the pools to the switch's boundary, and the
+                    // next request cold-prefills.  Unset: no injection.
+                    const int stream_fault = []() {
+                        const char* v = std::getenv("STRATA_SESSION_STREAM_FAULT");
+                        return v && *v ? std::atoi(v) : -1;
+                    }();
                     bool pool_writes = false;   // the mark captured; device writes may have begun
                     strata::core::SessionRestoreMark mark;
                     bool failed = false;
@@ -24505,6 +24514,11 @@ int main(int argc, char** argv) {
                                         return false;
                                     }
                                     synced_stage = k;
+                                }
+                                if (stream_fault >= 0 && (int)delivered == stream_fault) {
+                                    fail_why = "session restore: injected fault (STRATA_SESSION_STREAM_FAULT)";
+                                    fail_kind = strata::core::SessionError::io;
+                                    return false;
                                 }
                                 const size_t layers = groups[k].second - (draft_of[k] ? 1 : 0);
                                 const bool ok = local < layers
