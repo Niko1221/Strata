@@ -241,6 +241,25 @@ class EngineUpdate(UpdaterCase):
         self.assertEqual(out["results"][0]["removed"], [f"0.1.45-{self.platform}-{self.tag}"])
         self.assertEqual(self.resolved(), "0.1.47")
 
+    def test_a_missing_entrypoint_during_switch_keeps_the_old_engine(self):
+        old = self.install_current()
+        new = self.publish(("0.1.46", fx.GOOD_ENGINE))[0]
+        entrypoint = ec.read_manifest(new).entrypoint
+        live = self.components / "engine" / new.name
+
+        def move_entrypoint(event):
+            if event.get("phase") == "switch":
+                (live / entrypoint).rename(self.root / "aside-entrypoint")
+
+        out = updater.run_update(self.ctx(emit=move_entrypoint), control=False)
+        result = out["results"][0]
+        self.assertEqual((out["exit_code"], result["status"]), (6, "failed"), out)
+        self.assertIn(f"a start would pick {old.name}, not {new.name}", result["error"])
+        self.assertIn(f"{entrypoint} is missing", result["error"])
+        self.assertNotIn("No engine for this PC", result["error"])
+        self.assertEqual(self.resolved(), "0.1.45")
+        self.assertTrue((self.components / "engine" / ".rejected" / new.name).is_dir())
+
     def test_a_failing_test_start_keeps_the_old_engine(self):
         self.install_current()
         self.publish(("0.1.47", fx.BAD_ENGINE))

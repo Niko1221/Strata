@@ -1989,11 +1989,16 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         section = state.section("engine")
         old_pin = section.pop("pinned", None)
         state.save()                                      # a start reads the pin from the file, so the unpin is written before the check
+        rejected = {}
+        rejection = None
         try:
-            chosen = ec.resolve(root, backend=ctx.hardware.get("backend"), full=True, runtime=ctx.hardware.get("runtime"))
+            chosen = ec.resolve(root, backend=ctx.hardware.get("backend"), full=True, runtime=ctx.hardware.get("runtime"), rejected=rejected)
             if chosen.root.name != final.name:
-                raise ec.EngineMissing(f"a start would pick {chosen.root.name}, not {final.name}", root)
+                why = rejected.get(final.name)
+                rejection = f"a start would pick {chosen.root.name}, not {final.name}" + (f": {why}" if why else "")
         except ec.EngineMissing as exc:
+            rejection = str(exc)
+        if rejection is not None:
             if old_pin:
                 section["pinned"] = old_pin
                 state.save()
@@ -2004,7 +2009,7 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
                 _move_dir(final, live / ".rejected" / final.name)
             if damaged_copy is not None and damaged_copy.exists() and not final.exists():
                 _move_dir(damaged_copy, final)                # the repair did not take: the folder is as it was (still damaged, still listed as such)
-            raise UpdateError(f"the new engine was not accepted after the switch ({exc}); the previous engine is unchanged", 6) from None
+            raise UpdateError(f"the new engine was not accepted after the switch ({rejection}); the previous engine is unchanged", 6) from None
         previous = before_installed.root.name if before_installed and before_installed.root.name != final.name else section.get("previous")
         section["previous"] = previous
         section["active"] = final.name
