@@ -978,11 +978,11 @@ public:
                 if (cfg_.use_gelu_tanh) {
                     constexpr float kSqrt2OverPi = 0.7978845608028654f;
                     for (float& v_i : p1) {
-                        v_i = 0.5f * v_i * (1.0f + std::tanhf(kSqrt2OverPi * (v_i + 0.044715f * v_i * v_i * v_i)));
+                        v_i = 0.5f * v_i * (1.0f + std::tanh(kSqrt2OverPi * (v_i + 0.044715f * v_i * v_i * v_i)));
                     }
                 } else {
                     for (float& v_i : p1) {
-                        v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
+                        v_i = 0.5f * v_i * (1.0f + std::erf(v_i * 0.7071067811865475f));
                     }
                 }
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);

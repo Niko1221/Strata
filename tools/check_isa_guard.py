@@ -43,6 +43,8 @@ WIDE_PUBLIC = {
     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
     "nc_q4k_row_multi_tok_avx512_impl", "nc_q6k_row_multi_tok_avx512_impl", "nc_q5k_row_multi_tok_avx512_impl",
     "nc_q3k_row_multi_tok_avx512_impl", "nc_q8_0_row_multi_tok_avx512_impl",   # nemochonk K-quant AVX-512 VNNI rows (nc_cpu_mxfp4.cpp: behind nc_cpu_has_avx512())
+    "nc_mxfp4_dot_f32_avx512_impl", "nc_mxfp4_gemv_4rows_avx512_impl", "nc_mxfp4_row_multi_tok_avx512_impl",
+    "nc_mxfp4blk_row_multi_tok_avx512_impl",   # nemochonk MXFP4 AVX-512 rows (nc_cpu_mxfp4.cpp: behind nc_cpu_has_avx512())
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
                 "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp")
