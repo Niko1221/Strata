@@ -1,0 +1,34 @@
+name: ds4-to-qwen4-engram
+
+on:
+  pull_request:
+    paths:
+      - 'tools/ds4_to_qwen4_engram/**'
+      - '.github/workflows/ds4-to-qwen4-engram.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: The judge's unit tests
+        working-directory: tools/ds4_to_qwen4_engram
+        run: python -m unittest -v test_hakua_llm_judge
+      - name: Build the CPU tests (no GPU)
+        working-directory: tools/ds4_to_qwen4_engram
+        run: |
+          cmake -S . -B build -DSTRATA_ENGRAM_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+      # test_d4q4_loader is left out: it reads out_real/ds4_to_qwen4_ple_distill.d4q4 (a model
+      # file no runner has) and crashes instead of failing cleanly - fix it before adding it here.
+      - name: The C++20 tests that need no model file
+        working-directory: tools/ds4_to_qwen4_engram
+        run: |
+          ./build/test_d4q4_nvme_cache
+          ./build/test_d4q4_online_residual
