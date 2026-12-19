@@ -115,6 +115,12 @@ export interface AppState {
   doneSound: boolean;
   /** Opt-in: a desktop notification when Manual mode waits for an approval (#3477). */
   approvalNotify: boolean;
+  /** Helpers show their own to-do list, a progress bar and the percentage of work done. */
+  helperProgress: boolean;
+  /** Helpers show how many tokens per second they produce while they work. */
+  helperSpeed: boolean;
+  /** Helpers note a lack of activity for five minutes, or a very large token count. */
+  helperHealth: boolean;
   /** #5993: a message that quotes two or more passages numbers them and names who wrote each (off by default). */
   numberQuotes: boolean;
   /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
@@ -211,6 +217,9 @@ export interface Prefs {
   electricityCurrency: string;
   doneSound: boolean;
   approvalNotify: boolean;
+  helperProgress: boolean;
+  helperSpeed: boolean;
+  helperHealth: boolean;
   numberQuotes: boolean;
   /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
   hideFailedTools?: boolean;
@@ -271,6 +280,9 @@ const PREFS_DEFAULTS: Prefs = {
   electricityCurrency: '',
   doneSound: false,
   approvalNotify: false,
+  helperProgress: true,
+  helperSpeed: true,
+  helperHealth: true,
   numberQuotes: false,
   autoUpdateCheck: false,
   lastAutoUpdateCheckAt: 0,
@@ -343,6 +355,9 @@ function loadPrefs(): Prefs {
         electricityCurrency: typeof parsed.electricityCurrency === 'string' && /^[A-Za-z]{3}$/.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
+        helperProgress: parsed.helperProgress !== false,
+        helperSpeed: parsed.helperSpeed !== false,
+        helperHealth: parsed.helperHealth !== false,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
@@ -399,6 +414,9 @@ let state: AppState = {
   electricityCurrency: prefs.electricityCurrency,
   doneSound: prefs.doneSound,
   approvalNotify: prefs.approvalNotify,
+  helperProgress: prefs.helperProgress !== false,
+  helperSpeed: prefs.helperSpeed !== false,
+  helperHealth: prefs.helperHealth !== false,
   numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
   autoUpdateCheck: prefs.autoUpdateCheck === true,
@@ -653,6 +671,9 @@ function savePrefs() {
     electricityCurrency: state.electricityCurrency,
     doneSound: state.doneSound,
     approvalNotify: state.approvalNotify,
+    helperProgress: state.helperProgress,
+    helperSpeed: state.helperSpeed,
+    helperHealth: state.helperHealth,
     numberQuotes: state.numberQuotes,
     hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
     autoUpdateCheck: state.autoUpdateCheck,
@@ -906,6 +927,24 @@ export function setDoneSound(doneSound: boolean) {
 
 export function setApprovalNotify(approvalNotify: boolean) {
   set({ approvalNotify });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: each helper shows its own to-do list and progress. */
+export function setHelperProgress(helperProgress: boolean) {
+  set({ helperProgress: helperProgress !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: helpers show how many tokens per second they produce while they work. */
+export function setHelperSpeed(helperSpeed: boolean) {
+  set({ helperSpeed: helperSpeed !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: helpers note five quiet minutes and very large token counts. */
+export function setHelperHealth(helperHealth: boolean) {
+  set({ helperHealth: helperHealth !== false });
   savePrefs();
 }
 

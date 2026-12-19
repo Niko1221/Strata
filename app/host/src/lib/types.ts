@@ -462,6 +462,14 @@ export interface SessionAgent {
   steps?: { verb?: string; target?: string; said?: string }[];
   /** Structured assistant replies from this helper, in order (#6516). */
   replies?: SessionAgentReply[];
+  /** The helper's newest to-do list, in order, from its todo_write calls (at most 12, short). */
+  todos?: { content: string; status: 'pending' | 'in_progress' | 'completed' }[];
+  /** Tokens per second while the helper is working; absent when it is not producing tokens or has finished. */
+  tps?: number;
+  /** Generated tokens so far; the row uses it for its average speed. */
+  outputTokens?: number;
+  /** True while a tool the helper called is still running. */
+  runningTool?: boolean;
 }
 
 export type ChatMode = 'chat' | 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';

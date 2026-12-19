@@ -3692,5 +3692,16 @@
   "s9215": "Retirer « {0} » de votre bibliothèque ?",
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
-  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez."
+  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
+  "s9219": "Progression des assistants",
+  "s9220": "{0} sur {1} terminés · {2}% · {3} restants",
+  "s9221": "Aucune activité depuis 5 minutes — cet assistant est peut-être bloqué.",
+  "s9222": "Cet assistant a utilisé plus d’un million de jetons.",
+  "s9223": "Jetons par seconde",
+  "s9224": "Afficher la progression des assistants",
+  "s9225": "Chaque assistant affiche sa propre liste de tâches, une barre de progression et le pourcentage de travail accompli.",
+  "s9226": "Afficher la vitesse des assistants",
+  "s9227": "Indique combien de jetons par seconde un assistant produit pendant qu’il travaille.",
+  "s9228": "Avertissements sur l’état des assistants",
+  "s9229": "Signale un assistant sans activité depuis cinq minutes, ainsi que celui qui a utilisé un très grand nombre de jetons."
 }

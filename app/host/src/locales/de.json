@@ -3692,5 +3692,16 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "s9219": "Fortschritt der Helfer",
+  "s9220": "{0} von {1} erledigt · {2}% · {3} übrig",
+  "s9221": "Seit 5 Minuten keine Aktivität — dieser Helfer hängt möglicherweise.",
+  "s9222": "Dieser Helfer hat über 1 Mio. Token verbraucht.",
+  "s9223": "Token pro Sekunde",
+  "s9224": "Fortschritt der Helfer anzeigen",
+  "s9225": "Jeder Helfer zeigt seine eigene To-do-Liste, einen Fortschrittsbalken und den Prozentsatz der erledigten Arbeit.",
+  "s9226": "Geschwindigkeit der Helfer anzeigen",
+  "s9227": "Zeigt, wie viele Token ein Helfer pro Sekunde erzeugt, während er arbeitet.",
+  "s9228": "Warnungen zum Helferzustand",
+  "s9229": "Meldet einen Helfer, der fünf Minuten lang keine Aktivität gezeigt hat, und einen, der sehr viele Token verbraucht hat."
 }
