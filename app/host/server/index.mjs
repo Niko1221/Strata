@@ -1430,7 +1430,33 @@ async function api(req, res, path, method, url) {
    for(const l of native.logs())lines.push(`${l.at} ${l.instanceId}: ${l.line}`);
    lines.push('','== Operations ==');for(const j of native.state().jobs)lines.push(`${j.startedAt} ${j.kind} ${j.state}${j.error?`: ${j.error}`:''}${j.details?`${NL}  ${j.details}`:''}`);
    try{const logs=join(dirname(componentsDirectory()),'logs');const names=readdirSync(logs).filter(n=>/^desktop-.*\.log$/.test(n)).sort();const crash=names.filter(n=>n.startsWith('desktop-crash-')).slice(-3).reverse();const runs=names.filter(n=>!n.startsWith('desktop-crash-')).slice(-2).reverse();lines.push('',`== Desktop shell: window crash logs (${crash.length} newest) ==`);for(const n of crash)lines.push('',`-- ${n}`,readFileSync(join(logs,n),'utf8'));lines.push('',`== Desktop shell: last lines of the newest ${runs.length} run logs ==`);for(const n of runs)lines.push('',`-- ${n}`,...readFileSync(join(logs,n),'utf8').split(NL).slice(-300));}catch{/* no desktop logs (not the Linux app, or no crash) */}
-   try{const runtime=process.env.STRATA_RUNTIME_DIR??join(dirname(componentsDirectory()),'runtime');for(const name of readdirSync(runtime).filter(n=>n.endsWith('.server.log'))){lines.push('',`== ${name} (last lines) ==`,...readFileSync(join(runtime,name),'utf8').split(NL).slice(-200));}}catch{/* no server logs yet */}
+   try {
+     const runtime = process.env.STRATA_RUNTIME_DIR ?? join(dirname(componentsDirectory()), 'runtime');
+     for (const name of readdirSync(runtime).filter(n => n.endsWith('.server.log'))) {
+       const log = readFileSync(join(runtime, name), 'utf8').split(NL);
+       const tailStart = Math.max(0, log.length - 200);
+       const loading = 'loading the model (the first start takes a minute or two) ...';
+       const deferred = 'model unloaded; the first request loads it ...';
+       const start = log.findLastIndex(raw => {
+         const line = raw.trimEnd();
+         return line === loading || line === deferred;
+       });
+       if (start >= 0 && start < tailStart && log[start].trimEnd() === loading) {
+         // These server logs are appended across runs. Keep only the latest start and only operational lines
+         // that would otherwise fall out of the export. Never add raw engine output from this older part.
+         const startup = [log[start].trimEnd()];
+         for (let i = start + 1; i < Math.min(tailStart, start + 128) && startup.length < 16; i++) {
+           const line = log[i].trimEnd();
+           if (line.startsWith('ready: ') || line.startsWith('[strata] stopping')) break;
+           if (/^\[strata\] (?:running on GPU |cards in stage order: |starting the engine: reading the model's weights|experts loaded: |filling the GPU's expert cache \(|Monitor: watching GPU |this RX 6000 card runs the engine )/.test(line)) {
+             startup.push(line.slice(0, 256));
+           }
+         }
+         lines.push('', `== ${name} (last recorded startup) ==`, ...startup);
+       }
+       lines.push('', `== ${name} (last lines) ==`, ...log.slice(tailStart));
+     }
+   } catch { /* no server logs yet */ }
    const folder=join(process.env.USERPROFILE??process.env.HOME??homedir(),'Downloads');mkdirSync(folder,{recursive:true});
    const file=join(folder,`strata-diagnostics-${new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)}.txt`);writeFileSync(file,lines.join(NL),'utf8');
    return json(res,200,{path:file});}
