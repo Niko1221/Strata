@@ -27,6 +27,36 @@ int main() {
         std::printf("[PASS] Default-OFF switch contract verified\n");
     }
 
+    // 1b. Verify-window graph capture guard (both linear MTP win_req and DFlash2 tree_req must stay eager when SpecMoEOff++ hybrid MoE is active,
+    //     while full-VRAM cards [experts_host == 0] and switch-off runs keep verify CUDA graphs).
+#ifdef Q4_SPECMOEOFF_HAS_WIN_GRAPH_GUARD
+    {
+        using strata::q4lite::specmoeoff::hybrid_verify_window_active;
+        using strata::q4lite::specmoeoff::verify_window_graphs_allowed;
+        const bool partial_t8  = hybrid_verify_window_active(true, true, 6912, false, 8);
+        const bool partial_t16 = hybrid_verify_window_active(true, true, 6912, false, 16);
+        const bool full_vram   = hybrid_verify_window_active(true, true, 0,    false, 16);
+        const bool switch_off  = hybrid_verify_window_active(false, true, 6912, false, 16);
+        const bool ssd_stager  = hybrid_verify_window_active(true, true, 6912, true,  16);
+        const bool single_tok  = hybrid_verify_window_active(true, true, 6912, false, 1);
+        const bool wide_win    = hybrid_verify_window_active(true, true, 6912, false, 32);
+        if (!partial_t8 || !partial_t16 || full_vram || switch_off || ssd_stager || single_tok || wide_win ||
+            verify_window_graphs_allowed(true, false, partial_t8) ||
+            verify_window_graphs_allowed(true, false, partial_t16) ||
+            !verify_window_graphs_allowed(true, false, full_vram) ||
+            !verify_window_graphs_allowed(true, false, switch_off) ||
+            verify_window_graphs_allowed(false, false, false) ||
+            verify_window_graphs_allowed(true, true, false)) {
+            std::fprintf(stderr, "q4_specmoeoff_test: FAIL verify-window graph guard predicate mismatch!\n");
+            return 1;
+        }
+        std::printf("[PASS] Verify-window graph guard verified (partial-VRAM eager, full-VRAM & switch-off graphed)\n");
+    }
+#else
+    std::fprintf(stderr, "q4_specmoeoff_test: FAIL Q4_SPECMOEOFF_HAS_WIN_GRAPH_GUARD missing (tree_req captures PCIe UVA graph on round 2)\n");
+    return 1;
+#endif
+
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
         std::printf("q4_specmoeoff_test: no GPU available, running CPU-only checks\n");
