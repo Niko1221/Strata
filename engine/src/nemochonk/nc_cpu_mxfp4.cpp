@@ -1709,6 +1709,19 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     const auto pt0 = pnow();
     run_phase(0);
     const auto pt1 = pnow();
+    // NC_PROF_WARM=1: every 64th decode job, phase 0 runs a second time straight away (weights now in cache):
+    // cold vs warm separates the weight fetch from the compute and fork/join cost. Phase 0 assigns, so it is idempotent.
+    static const bool pwarm = std::getenv("NC_PROF_WARM") != nullptr;
+    static double warm_us = 0, cold_us = 0; static long warm_n = 0, warm_tick = 0;
+    if (pwarm && n_tokens == 1 && (++warm_tick & 63) == 0) {
+        const auto pw0 = pnow();
+        run_phase(0);
+        warm_us += pdur(pw0, pnow()); cold_us += pdur(pt0, pt1);
+        if (++warm_n % 256 == 0) {
+            std::fprintf(stderr, "[nc] cpu pool w1 cold %.1f us | warm %.1f us (n=%ld)\n", cold_us / 256, warm_us / 256, warm_n);
+            warm_us = cold_us = 0;
+        }
+    }
     if (has_kq_groups_) {
         if (total_toks >= 4 && num_threads_ > 1) {
             run_phase(2);
