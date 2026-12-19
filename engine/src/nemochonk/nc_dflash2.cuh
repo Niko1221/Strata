@@ -290,6 +290,195 @@ __global__ void k_df2_ring_attn(const __nv_bfloat16* __restrict__ q,
     out[((size_t)t * n_heads + h) * head_dim + i] = __float2bfloat16_rn(res);
 }
 
+// Single-pass top-32 candidates + exact tail (m_all, l_all) per logit row for CandidateSelector.
+// Grid: req_depth blocks, Block: 1024 threads (32 warps).
+__global__ void __launch_bounds__(1024) k_df2_top32_tail(const float* __restrict__ logits, int V,
+                                                         int32_t* __restrict__ cand_ids,
+                                                         float* __restrict__ cand_vals,
+                                                         float* __restrict__ tail_ml) {
+    const int r = blockIdx.x;
+    const float* row = logits + (size_t)r * V;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // 1. Single coalesced pass over V: online softmax + per-thread top-4
+    float m = -1e30f, s = 0.0f;
+    float b0 = -1e30f, b1 = -1e30f, b2 = -1e30f, b3 = -1e30f;
+    int32_t i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    for (int i = tid; i < V; i += 1024) {
+        float v = row[i];
+        if (v > m) {
+            s = s * expf(m - v) + 1.0f;
+            m = v;
+        } else {
+            s += expf(v - m);
+        }
+        if (v > b3) {
+            if (v > b0)      { b3 = b2; i3 = i2; b2 = b1; i2 = i1; b1 = b0; i1 = i0; b0 = v; i0 = i; }
+            else if (v > b1) { b3 = b2; i3 = i2; b2 = b1; i2 = i1; b1 = v; i1 = i; }
+            else if (v > b2) { b3 = b2; i3 = i2; b2 = v; i2 = i; }
+            else             { b3 = v;  i3 = i; }
+        }
+    }
+
+    // Reduce online softmax across warp then block
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xffffffff, m, off);
+        float os = __shfl_down_sync(0xffffffff, s, off);
+        float nm = fmaxf(m, om);
+        s = s * expf(m - nm) + os * expf(om - nm);
+        m = nm;
+    }
+    __shared__ float sm_m[32];
+    __shared__ float sm_s[32];
+    if (lane == 0) { sm_m[warp] = m; sm_s[warp] = s; }
+    __syncthreads();
+    if (warp == 0) {
+        float vm = sm_m[lane];
+        float vs = sm_s[lane];
+        for (int off = 16; off > 0; off >>= 1) {
+            float om = __shfl_down_sync(0xffffffff, vm, off);
+            float os = __shfl_down_sync(0xffffffff, vs, off);
+            float nm = fmaxf(vm, om);
+            vs = vs * expf(vm - nm) + os * expf(om - nm);
+            vm = nm;
+        }
+        if (lane == 0) {
+            tail_ml[2 * r + 0] = vm;
+            tail_ml[2 * r + 1] = vs;
+        }
+    }
+
+    // 2. Gather per-thread top-1 into shared memory [1024] -> warp 0 picks top-32.
+    //    (Using b0..b3: each thread stores its top-4? Just top-1 per thread is 1024 slots;
+    //     to avoid collisions, each warp puts its top-8 into sh_v[256].)
+    __shared__ float sh_v[256];
+    __shared__ int32_t sh_i[256];
+    // Simple warp-local top-8 selection over the 32 lanes' top-4 (in registers)
+    for (int k = 0; k < 8; ++k) {
+        float tv = b0;
+        int32_t ti = i0;
+        float wv = tv;
+        int32_t wi = ti;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+            if (ov > wv) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) {
+            sh_v[warp * 8 + k] = wv;
+            sh_i[warp * 8 + k] = wi;
+        }
+        if (ti == wi) {
+            b0 = b1; i0 = i1;
+            b1 = b2; i1 = i2;
+            b2 = b3; i2 = i3;
+            b3 = -1e30f; i3 = -1;
+        }
+    }
+    __syncthreads();
+
+    // 3. Warp 0 selects final top-32 from the 256 warp-top-8 candidates (8 per lane)
+    if (warp == 0) {
+        float lv[8];
+        int32_t li[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            lv[j] = sh_v[lane + 32 * j];
+            li[j] = sh_i[lane + 32 * j];
+        }
+        for (int k = 0; k < 32; ++k) {
+            float mv = lv[0];
+            int32_t mi = li[0];
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {
+                if (lv[j] > mv) { mv = lv[j]; mi = li[j]; }
+            }
+            float wv = mv;
+            int32_t wi = mi;
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (ov > wv) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                cand_ids[r * 32 + k] = wi;
+                cand_vals[r * 32 + k] = wv;
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (li[j] == wi) { lv[j] = -1e30f; li[j] = -1; }
+            }
+        }
+    }
+}
+
+// Bilinear CandidateSelector: 1 CTA of 1024 threads (32 warps = 32 candidates) walks d = 0..n_drafts-1.
+// score(c) = raw(c) + sum_k pred[prev][k] * g[d][k] * succ[c][k].
+__global__ void __launch_bounds__(1024) k_df2_bilinear_select(
+    int anchor_id, int n_drafts, int nv, int rank,
+    const int32_t* __restrict__ cand_ids,   // [n_drafts, 32]
+    const float* __restrict__ cand_vals,    // [n_drafts, 32]
+    const float* __restrict__ tail_ml,      // [n_drafts, 2] (gm, sumexp_all)
+    const __nv_bfloat16* __restrict__ g,    // [n_drafts, 256]
+    const __nv_bfloat16* __restrict__ pred, // [V, 256]
+    const __nv_bfloat16* __restrict__ succ, // [V, 256]
+    int32_t* __restrict__ ids_out,          // [n_drafts]
+    float* __restrict__ prob_out) {         // [n_drafts]
+    __shared__ __align__(16) float pg[256];
+    __shared__ float sc_sh[32];
+    __shared__ int32_t prev_s;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    for (int d = 0; d < n_drafts; ++d) {
+        const int32_t prev = (d == 0) ? anchor_id : prev_s;
+        if (tid < rank) {
+            float pv = (prev >= 0 && prev < nv) ? __bfloat162float(pred[(size_t)prev * rank + tid]) : 0.0f;
+            float gv = __bfloat162float(g[(size_t)d * rank + tid]);
+            pg[tid] = pv * gv;
+        }
+        __syncthreads();
+
+        const int32_t id = cand_ids[d * 32 + warp];
+        float dot = 0.0f;
+        if (id >= 0 && id < nv) {
+            const uint4 sv = *(reinterpret_cast<const uint4*>(succ + (size_t)id * rank) + lane);
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(&sv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dot = fmaf(pg[lane * 8 + j], __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h[j])), dot);
+            }
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffff, dot, off);
+        }
+        if (lane == 0) sc_sh[warp] = cand_vals[d * 32 + warp] + dot;
+        __syncthreads();
+
+        if (warp == 0) {
+            float bv = sc_sh[lane];
+            int32_t bi = cand_ids[d * 32 + lane];
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                ids_out[d] = bi;
+                // Approximate probability of winner using raw tail sumexp
+                float gm = tail_ml[2 * d + 0];
+                float tot = tail_ml[2 * d + 1];
+                float raw_win = cand_vals[d * 32 + 0];
+                for (int k = 0; k < 32; ++k) {
+                    if (cand_ids[d * 32 + k] == bi) { raw_win = cand_vals[d * 32 + k]; break; }
+                }
+                prob_out[d] = (tot > 0.0f) ? (expf(raw_win - gm) / tot) : 0.5f;
+                prev_s = bi;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Probability of the argmax token of each logits row: 1 / sum(exp(x - max)). One block per row.
 __global__ void k_df2_row_top_prob(const float* __restrict__ logits, int V, float* __restrict__ out) {
     const float* row = logits + (size_t)blockIdx.x * V;
@@ -406,6 +595,16 @@ struct NcDFlash2 {
     __nv_bfloat16* fc_weight = nullptr;
     __nv_bfloat16* hidden_norm = nullptr;
     __nv_bfloat16* norm = nullptr;
+    // CandidateSelector (optional, 257.5 MiB BF16)
+    bool has_selector = false;
+    int selector_rank = 256;
+    __nv_bfloat16* sel_hproj = nullptr; // [256, H]
+    __nv_bfloat16* sel_pred = nullptr;  // [V, 256]
+    __nv_bfloat16* sel_succ = nullptr;  // [V, 256]
+    __nv_bfloat16* d_sel_g = nullptr;   // [16, 256]
+    int32_t* d_cand_ids = nullptr;      // [16, 32]
+    float* d_cand_vals = nullptr;       // [16, 32]
+    float* d_tail_ml = nullptr;         // [16, 2]
     std::vector<Layer> layers;
 
     // Runtime buffers
@@ -445,6 +644,9 @@ struct NcDFlash2 {
         allocs.clear();
         layers.clear();
         fc_weight = hidden_norm = norm = nullptr;
+        sel_hproj = sel_pred = sel_succ = d_sel_g = nullptr;
+        d_cand_ids = nullptr; d_cand_vals = d_tail_ml = nullptr;
+        has_selector = false;
         d_taps_chunk = d_ctx_tmp = d_ctx = d_k_ing = d_v_ing = nullptr;
         d_x = d_xn = d_dyn = d_c = d_q = d_k = d_v = d_attn = d_proj = d_mg = d_mu = d_h_out = nullptr;
         d_prob = nullptr;
@@ -586,6 +788,21 @@ struct NcDFlash2 {
         d_h_out = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
         d_prob = dev_alloc<float>(16, err);
         if (!d_h_out || !d_prob) return false;
+
+        // Optional CandidateSelector (loaded if present in model.safetensors and STRATA_NC_DF2_SEL != 0)
+        const char* se = std::getenv("STRATA_NC_DF2_SEL");
+        if ((!se || std::atoi(se) != 0) && st.tensors.count("candidate_selector.hidden_projection.weight")) {
+            std::string serr;
+            if (load_tensor_bf16(st_path, st, "candidate_selector.hidden_projection.weight", sel_hproj, (size_t)selector_rank * H, serr) &&
+                load_tensor_bf16(st_path, st, "candidate_selector.predecessor_codebook", sel_pred, 0, serr) &&
+                load_tensor_bf16(st_path, st, "candidate_selector.successor_codebook", sel_succ, 0, serr) &&
+                (d_sel_g = dev_alloc<__nv_bfloat16>((size_t)16 * selector_rank, serr)) &&
+                (d_cand_ids = dev_alloc<int32_t>(16 * 32, serr)) &&
+                (d_cand_vals = dev_alloc<float>(16 * 32, serr)) &&
+                (d_tail_ml = dev_alloc<float>(16 * 2, serr))) {
+                has_selector = true;
+            }
+        }
 
         loaded = true;
         std::fprintf(stderr, "[nc] Loaded DFlash2 drafter from %s (%.2f GiB VRAM, %d layers, block_size=%d, win=%d)\n",

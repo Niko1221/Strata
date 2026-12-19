@@ -7041,6 +7041,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 return e && std::atoi(e) != 0;
             }();
             draft_ids.resize((size_t)req_depth);
+            static const bool df2_adapt = []() {
+                const char* e = std::getenv("STRATA_NC_DF2_ADAPT");
+                return !e || std::atoi(e) != 0;
+            }();
+            float df2_probs[16];
+            for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
+            bool use_prob = false;
             if (use_draft32k_df2 && gl.draft32k_n > 0) {
                 for (int i = 0; i < req_depth; ++i) {
                     nc_mxfp4_shortlist_argmax_gpu(impl_->dflash2.d_h_out + (size_t)(i + 1) * H,
@@ -7051,22 +7058,32 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             } else {
                 nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
                               req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-                for (int i = 0; i < req_depth; ++i) {
-                    nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
-                                  gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                if (impl_->dflash2.has_selector) {
+                    impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
+                                             impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
+                    k_df2_top32_tail<<<req_depth, 1024, 0, gl.stream>>>(
+                        gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
+                        impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
+                    k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
+                        last_token, req_depth, cfg_.vocab_size, impl_->dflash2.selector_rank,
+                        impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
+                        impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
+                        gl.d_argmax_id, impl_->dflash2.d_prob);
+                    use_prob = df2_adapt;
+                } else {
+                    for (int i = 0; i < req_depth; ++i) {
+                        nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
+                                      gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                    }
+                    if (df2_adapt) {
+                        k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
+                        use_prob = true;
+                    }
                 }
             }
             NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
                                           cudaMemcpyDeviceToHost, gl.stream));
-            float df2_probs[16];
-            for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
-            static const bool df2_adapt = []() {
-                const char* e = std::getenv("STRATA_NC_DF2_ADAPT");
-                return !e || std::atoi(e) != 0;
-            }();
-            const bool use_prob = df2_adapt && !(use_draft32k_df2 && gl.draft32k_n > 0);
             if (use_prob) {
-                k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
                 NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
                                               cudaMemcpyDeviceToHost, gl.stream));
             }
