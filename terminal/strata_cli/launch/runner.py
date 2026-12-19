@@ -316,6 +316,7 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
     """The NemoChonk-Nano-95B-A7B part of apply_choices.  One of our packs (ncx, nemochonk_fit.PACK_ENGINE_FLAGS): `--ctx N`, `--vision FILE --vision-mode cpu|gpu`, `--dmtp5 FILE` on opt-in; a tier is the config key
     nemochonk_tier, never a flag.  A community GGUF (the PR #10138 engine, nemochonk_fit.ENGINE_FLAGS): `--ctx N`, `--kv bf16|q8_0|q4_0`, `--elastic`, `--mtp` / `--mmproj`.  The Mac engine (backend metal): `--ctx N` only."""
     from strata_control import nemochonk_family as NF, nemochonk_fit as NFIT
+    mtp = S.nemochonk_mtp(s)
 
     def put(flag: str, value: str) -> None:
         if flag in args:
@@ -339,7 +340,7 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             drop(gone)
         for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
             cfg.pop(key, None)
-        if s.mtp == "off":                                    # drafting is on by default on a Mac (NF.DEFAULT_DMTP5_METAL): the key (serve writes --spec-pack from it) goes only when it is turned off
+        if mtp == "off":                                      # drafting is on by default on a Mac (NF.DEFAULT_DMTP5_METAL): the key (serve writes --spec-pack from it) goes only when it is turned off
             drop(NFIT.METAL_ENGINE_FLAGS["dmtp5"])
             cfg.pop(NF.DMTP5_CONFIG_KEY, None)
         cfg["args"] = args
@@ -356,7 +357,7 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
                 cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # ncx plans the tiers itself: the word is the plan's and serve's, never a flag
             else:
                 cfg.pop("nemochonk_tier", None)
-        if s.mtp == "off":
+        if mtp == "off":
             drop(pf["dmtp5"])
             cfg.pop(NF.DMTP5_CONFIG_KEY, None)
         if s.vision in ("off", "no"):
@@ -390,7 +391,7 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # the engine has no tier flag yet (nemochonk_fit.ENGINE_FLAGS): the plan and serve carry the word
         else:
             cfg.pop("nemochonk_tier", None)
-    if s.mtp == "off":                                       # DMTP5 off: the drafter's file and flags go, `--mtp 0` stays
+    if mtp == "off":                                         # DMTP5 off: the drafter's file and flags go, `--mtp 0` stays
         for f in (flags["mtp_file"], flags["mtp_gguf"], flags["mtp_depth"], flags["mtp"]):
             drop(f)                                          # no --mtp flag at all: the engine's own default is off
         cfg.pop(NF.DMTP5_CONFIG_KEY, None)
@@ -1107,6 +1108,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if is_nemochonk:                                         # NemoChonk-Nano-95B-A7B: reasoning effort (the model card's low / high / max; off = no [MODEL_SETTINGS] block), the DMTP5 shard, the engine flags of this launch
         from strata_control import nemochonk_family as _NF, nemochonk_fit as _NFIT
         cfg.pop("mtp", None)
+        mtp_n = S.nemochonk_mtp(s)
         word = s.effort or s.thinking
         if word:
             level = _NF.reasoning_level({"on": "high"}.get(str(word).lower(), word))
@@ -1117,7 +1119,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         is_pack = bool(model_n) and str(model_n).lower().endswith(".strata")
         if is_pack and str(cfg.get("backend") or "").lower() != "metal":     # one of our packs: the ncx flags (nemochonk_fit.PACK_ENGINE_FLAGS): --dmtp5 FILE only on `--mtp on`, --vision FILE --vision-mode cpu|gpu
             _pf = _NFIT.PACK_ENGINE_FLAGS
-            if s.mtp == "on" and _pf["dmtp5"] not in cargs_n:
+            if mtp_n == "on" and _pf["dmtp5"] not in cargs_n:
                 shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
                 if shard is not None:
                     cargs_n += [_pf["dmtp5"], str(shard)]
@@ -1132,13 +1134,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
         if str(cfg.get("backend") or "").lower() == "metal":             # the Mac: drafting ON by default (DEFAULT_DMTP5_METAL) when the shard is beside the pack; serve writes --spec-pack from the key
-            if is_pack and s.mtp != "off" and not cfg.get(_NF.DMTP5_CONFIG_KEY):
+            if is_pack and mtp_n != "off" and not cfg.get(_NF.DMTP5_CONFIG_KEY):
                 shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
                 if shard is not None:
                     cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)
         elif is_pack:
             pass                                                              # ncx's pack flags were written above
-        elif s.mtp == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
+        elif mtp_n == "on" and mtp_file_at is None and model_n:                   # drafting is opt-in (nemochonk_family.DEFAULT_DMTP5 is False): only `--mtp on` brings the shard in
             shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)         # the DMTP5 shard beside the pack: the engine's MTP head (`--mtp 1 --mtp-depth K --mtp-dir FILE`)
             if shard is not None:
                 for f in (_fl["mtp"], _fl["mtp_depth"]):
@@ -1881,11 +1883,13 @@ class Runner:
                 mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
+        if self.is_nemochonk():
+            mtp_word = S.nemochonk_mtp(s)                    # setup downloads the DMTP5 shard only on --mtp on
         if self.is_qwen4() and s.ple:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
-        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4()):
+        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_nemochonk()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer
@@ -2017,12 +2021,24 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable config is setup's to report; nothing changes here
             return False
 
+    def nemochonk_layer_needed(self, path: Path | None = None) -> bool:
+        """An installed NemoChonk pack whose drafter was NAMED (`--mtp on`, `--drafting mtp`) while the DMTP5 shard is not beside it: setup runs again and downloads it."""
+        if self.s.family != "nemochonk" or S.nemochonk_mtp(self.s) != "on" or path is None:
+            return False
+        try:
+            from strata_control import nemochonk_family as NF
+            args = [str(a) for a in read_config(path).get("args") or []]
+            model = args[args.index("--model") + 1]
+            return model.lower().endswith(".strata") and NF.companion_of(model, NF.DMTP5_FILE) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable config is setup's to report; nothing changes here
+            return False
+
     def layer_back(self, path: Path | None = None) -> bool:
         """A drafter is named at this launch (Auto, MTP or DFlash2, not Off; no --mtp) while the installed config says "mtp": false: a Drafting Off launch hands
         setup "--mtp off", and setup keeps that at every later run, so Auto read it as "the draft layer is off" and started without a drafter (0.2.13.1, REAL-USE-1).
         Then setup runs again with "--mtp on", and the start is the one a first launch with that choice gets.  A model the feed says has no draft layer stays off."""
         s = self.s
-        if self.mac_qwen4_layer_needed(path):
+        if self.mac_qwen4_layer_needed(path) or self.nemochonk_layer_needed(path):
             return True
         if s.mtp is not None or s.drafting is None or s.family not in modelstate.HELPER_FAMILIES:
             return False                                     # (a Mac's setup takes the --mtp word too: setup_args)
@@ -4292,10 +4308,10 @@ class Runner:
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_nemochonk():                              # drafting (the DMTP5 shard) is opt-in: net slower on every measured device (nemochonk_family.DEFAULT_DMTP5 is False)
-            from strata_control import nemochonk_family
+            mtp = S.nemochonk_mtp(self.s)
             if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out
-                return "Drafting: off (--mtp on turns it on)" if self.s.mtp == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"
-            return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.s.mtp == "on" else "Drafting: off (--mtp on turns it on)"
+                return "Drafting: off (--mtp on turns it on)" if mtp == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"
+            return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if mtp == "on" else "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:
                 return f"Drafting: DFly ({self.s.draft_tokens} tokens per window)"

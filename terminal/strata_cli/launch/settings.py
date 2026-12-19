@@ -508,6 +508,11 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
+def nemochonk_mtp(s: LaunchSettings) -> str | None:
+    """NemoChonk's drafting word: --mtp, else `--drafting mtp|off` (the Docker image's DRAFTING), which asks the same question: its only drafter is the DMTP5 shard.  None = not said (auto)."""
+    return s.mtp or {"mtp": "on", "off": "off"}.get(str(s.drafting or "").strip().lower())
+
+
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
     """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
     another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
@@ -520,7 +525,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
         p = nemochonk_fit.plan(build, [] if unified else gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
-                               vision=s.vision not in ("off", "no"), dmtp5=s.mtp, kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
+                               vision=s.vision not in ("off", "no"), dmtp5=nemochonk_mtp(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")

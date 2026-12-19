@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from sparse_sized import sparse_sized
+from launch_support import HW_24, Home, catalog
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +47,47 @@ def value(args, flag):
 
 def derive(**kw):
     return R.derive_config(BASE, S.LaunchSettings(family="nemochonk", port=8123, **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+
+
+class DraftingWord(unittest.TestCase):
+    """`--drafting mtp|off` (the Docker image's DRAFTING) is --mtp on|off for NemoChonk: in the run config, in the plan line and in what setup is asked to download."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="strata-nemo-draft-")
+        self.addCleanup(tmp.cleanup)
+        self.pack = Path(tmp.name) / F.MODEL_FILES["Ultra"]
+        self.shard = Path(tmp.name) / F.DMTP5_FILE
+        self.pack.write_text("x", encoding="utf-8")
+        with open(self.shard, "wb") as f:
+            sparse_sized(f, F.FILES[F.DMTP5_FILE][0])                                            # companion_of checks the pinned size
+
+    def start(self, backend, *more, **kw):
+        base = {"arch": "nemochonk", "backend": backend, "drafting": "off", "args": ["--model", str(self.pack), "--ctx", "131072", *more]}
+        return R.derive_config(base, S.LaunchSettings(family="nemochonk", **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+
+    def test_the_run_config(self):
+        for kw, on in (({}, False), ({"drafting": "auto"}, False), ({"drafting": "mtp"}, True), ({"mtp": "on"}, True), ({"mtp": "on", "drafting": "off"}, True), ({"mtp": "off", "drafting": "mtp"}, False)):
+            with self.subTest(**kw):
+                self.assertEqual(value(self.start("hip", **kw)["args"], "--dmtp5"), str(self.shard) if on else None)
+        self.assertNotIn("--dmtp5", self.start("hip", "--dmtp5", str(self.shard), drafting="off")["args"])
+        self.assertIn(F.DMTP5_CONFIG_KEY, self.start("metal"))                                  # the Mac's default stays on
+        self.assertNotIn(F.DMTP5_CONFIG_KEY, self.start("metal", drafting="off"))
+
+    def test_setup_is_asked_for_the_shard_and_the_plan_says_so(self):
+        for kw, word in (({}, None), ({"drafting": "auto"}, None), ({"drafting": "mtp"}, "on"), ({"mtp": "on"}, "on"), ({"drafting": "off"}, "off")):
+            with self.subTest(**kw), Home():
+                r = R.Runner(S.LaunchSettings(family="nemochonk", model="Ultra", context=131072, vision="off", **kw), catalog=catalog(HW_24))
+                self.assertEqual(value([str(a) for a in r.setup_args()], "--mtp"), word)
+                self.assertEqual(r.drafting_plan_line().startswith("Drafting: DMTP5 (on"), word == "on")
+
+    def test_an_installed_pack_without_the_shard_runs_setup_again_only_when_it_is_named(self):
+        cfg = self.pack.parent / "run.json"
+        cfg.write_text(json.dumps({"arch": "nemochonk", "args": ["--model", str(self.pack)]}), encoding="utf-8")
+        self.assertFalse(runner_for("nemochonk", drafting="mtp").layer_back(cfg))                # the shard is there
+        self.shard.unlink()
+        for kw, again in (({"drafting": "mtp"}, True), ({"mtp": "on"}, True), ({}, False), ({"drafting": "auto"}, False), ({"drafting": "off"}, False)):
+            with self.subTest(**kw):
+                self.assertEqual(runner_for("nemochonk", **kw).layer_back(cfg), again)
 
 
 class Which(unittest.TestCase):
