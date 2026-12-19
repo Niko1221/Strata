@@ -4,6 +4,7 @@
 
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
+#include "nc_image_ids.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -894,12 +895,22 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
+        bool img_outside_user = false;
         msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
+            if (const auto* c = jm.get("content")) {
+                const size_t n_before = image_urls.size();
+                m.content = extract_message_text(*c, &image_urls);
+                const int n_img = (int)(image_urls.size() - n_before);
+                if (m.role == "assistant" || m.role == "tool" || m.role == "system" || m.role == "developer") {
+                    if (n_img > 0) img_outside_user = true;
+                } else {
+                    m.n_images = n_img;
+                }
+            }
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
                 for (const auto& jtc : tcs->arr) {
@@ -972,7 +983,69 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
+        // Pictures in user messages go right after their message's [INST] and their vision tokens get content ids
+        // (nc_image_ids.hpp), so the prefix is reused through them. Pictures elsewhere, MTP and lookup drafting
+        // (which read the recorded ids as tokens) keep the old path: every picture after the last [INST].
+        const bool img_ids_path = !image_urls.empty() && eng.has_mmproj() && !img_outside_user &&
+                                  !pl.mtp_loaded && opts.lookup_min_match <= 0;
+        if (!img_ids_path) {
+            for (auto& m : msgs) m.n_images = 0;
+        }
         std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+        struct ImgSeg { bool is_image; int start; int len; const uint16_t* emb; };
+        std::vector<ImgSeg> img_segs;
+        std::vector<std::vector<uint16_t>> img_emb;
+        if (img_ids_path) {
+            static NcImageCache http_img_cache;
+            http_img_cache.budget = (size_t)std::max(0, opts.image_cache_mib) * 1048576u;
+            std::vector<int> img_pos;
+            for (size_t i = 0; i < prompt_ids.size(); ++i)
+                if (prompt_ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
+            std::string img_err;
+            if (img_pos.size() != image_urls.size()) img_err = "image placeholder count mismatch";
+            img_emb.resize(image_urls.size());
+            std::vector<int> img_toks(image_urls.size(), 0);
+            std::vector<uint64_t> img_hash(image_urls.size(), 0);
+            int from_cache = 0;
+            for (size_t k = 0; img_err.empty() && k < image_urls.size(); ++k) {
+                img_hash[k] = nc_bytes_hash(image_urls[k].data(), image_urls[k].size());
+                if (const auto* ce = http_img_cache.get(img_hash[k])) {
+                    img_emb[k] = ce->bf16;
+                    img_toks[k] = ce->tokens;
+                    ++from_cache;
+                } else if (eng.encode_image_url(image_urls[k], img_emb[k], img_toks[k], img_err)) {
+                    http_img_cache.put(img_hash[k], img_emb[k], img_toks[k]);
+                }
+            }
+            if (!img_err.empty()) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(img_err) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+            if (from_cache > 0)
+                std::fprintf(stderr, "[nc-http] images: %d of %zu from the image cache (%zu cached, %.0f MiB)\n",
+                             from_cache, image_urls.size(), http_img_cache.map.size(),
+                             (double)http_img_cache.bytes / 1048576.0);
+            static const int kImgEndId = TekkenTokenizer::ID_IMG_END;
+            std::vector<int> vids;
+            auto add_text = [&](const int* p, int n) {
+                if (n <= 0) return;
+                img_segs.push_back({false, (int)vids.size(), n, nullptr});
+                vids.insert(vids.end(), p, p + n);
+            };
+            int cur = 0;
+            for (size_t k = 0; k < image_urls.size(); ++k) {
+                add_text(prompt_ids.data() + cur, img_pos[k] - cur);
+                if (img_toks[k] > 0) {
+                    img_segs.push_back({true, (int)vids.size(), img_toks[k], img_emb[k].data()});
+                    for (int j = 0; j < img_toks[k]; ++j) vids.push_back(nc_image_id(img_hash[k], j, eng.config().vocab_size));
+                }
+                add_text(&kImgEndId, 1);
+                cur = img_pos[k] + 1;
+            }
+            add_text(prompt_ids.data() + cur, (int)prompt_ids.size() - cur);
+            prompt_ids.swap(vids);
+        }
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -1007,7 +1080,7 @@ inline int run_openai_http_server(NcEngine& eng,
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
             TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
         int inst_split = -1;
-        if (!image_urls.empty() && eng.has_mmproj()) {
+        if (!image_urls.empty() && eng.has_mmproj() && !img_ids_path) {
             for (int i = (int)prompt_ids.size() - 1; i >= cache_n; --i) {
                 if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
             }
@@ -1050,6 +1123,35 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
             }
             if (!img_ok) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        } else if (img_ids_path) {
+            // Text and pictures in prompt order from the reused prefix on, a checkpoint at the last turn boundary,
+            // and the last piece (text: the prompt ends after [/INST]) sampled.
+            const int N = (int)prompt_ids.size();
+            bool ok = true;
+            int pos = cache_n;
+            size_t si = 0;
+            while (ok && pos < N) {
+                while (img_segs[si].start + img_segs[si].len <= pos) ++si;
+                const ImgSeg& sg = img_segs[si];
+                int chunk = sg.start + sg.len - pos;
+                if (split_pos > pos && pos + chunk > split_pos) chunk = split_pos - pos;
+                const bool is_last = (pos + chunk == N);
+                if (sg.is_image) {
+                    ok = eng.forward_embeddings_bf16(sg.emb + (size_t)(pos - sg.start) * (size_t)eng.config().dim, chunk,
+                                                     false, nullptr, nullptr, err, prompt_ids.data() + pos);
+                } else if (is_last) {
+                    ok = eng.forward_and_sample(prompt_ids.data() + pos, chunk, temp, top_p, min_p, top_k, rng(), &next_id, err);
+                } else {
+                    ok = eng.forward_tokens(prompt_ids.data() + pos, chunk, false, nullptr, nullptr, err);
+                }
+                pos += chunk;
+                if (ok && split_pos > 0 && pos == split_pos && pos < N) eng.save_prefix_checkpoint();
+            }
+            if (!ok) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
