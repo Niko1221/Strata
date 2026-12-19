@@ -68,8 +68,8 @@ int main(int argc, char** argv) {
     try {
         const strata::core::DeviceInfo d = strata::core::device_info(0);
         std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
-#if defined(STRATA_USE_HIP)
-        std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
+#if defined(STRATA_HIP_ARCH_REPORTING)
+        std::printf("  HIP arch            %s wave%d (compiled for %s)\n", d.arch.c_str(), d.warp_size,
                     strata::core::compiled_gpu_archs());
 #else
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);

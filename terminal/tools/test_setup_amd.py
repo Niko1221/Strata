@@ -868,5 +868,28 @@ class RocmSplitLayout(unittest.TestCase):
         self.assertEqual(setup.rocm_clang(root_), root_ / "lib64/rocm/llvm/bin/clang++")
 
 
+class ProbeOutputFormats(unittest.TestCase):
+    """#7627: setup reads the same `strata-device --list-devices` text as the server. A gfx906 build printed the CUDA-style
+    summary, so every card came out as arch "unknown" with 0 GiB and setup could not tell the cards apart."""
+
+    COMPAT = ("device 0: AMD Radeon RX 5700 XT\n  compute capability 10.1, 8.0 GiB\n"
+              "device 1: AMD Radeon Graphics\n  compute capability 9.0, 32.0 GiB\n")
+    FIXED = ("device 0: AMD Radeon RX 5700 XT\n  arch gfx1010, 8.0 GiB, wave32\n"
+             "  cannot run: GPU 0 (AMD Radeon RX 5700 XT, gfx1010) is not an architecture this Strata engine was compiled for (gfx906); "
+             "compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=gfx1010, docs/AMD_HIP.md) or choose "
+             "another GPU with HIP_VISIBLE_DEVICES\n"
+             "device 1: AMD Radeon Graphics\n  arch gfx906, 32.0 GiB, wave64\n")
+
+    def test_the_cuda_style_summary_has_no_arch_and_no_memory(self):
+        devices = setup.hip_devices(text=self.COMPAT)
+        self.assertEqual([(d["arch"], d["vram_gb"]) for d in devices], [("unknown", 0.0), ("unknown", 0.0)])
+
+    def test_the_arch_line_names_the_cards(self):
+        devices = setup.hip_devices(text=self.FIXED)
+        self.assertEqual([(d["arch"], d["vram_gb"]) for d in devices], [("gfx1010", 8.0), ("gfx906", 32.0)])
+        self.assertIn("MI50", devices[1]["name"])                      # the family's product name for gfx906
+        self.assertIn("compiled for (gfx906)", devices[0]["cannot_run"])
+
+
 if __name__ == "__main__":
     unittest.main()
