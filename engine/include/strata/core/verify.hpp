@@ -528,6 +528,10 @@ public:
     /// the tap copies with later stages' compute.  Propagates along the verifier chain; nullptr disables.
     void set_split_tap_forward(float* landing, int landing_device);
 
+    /// LoopMax shallow pre-verification state snapshot/restore across all stages (opt-in, lazy <0.3 MiB scratch).
+    bool save_pre_window_state(int64_t pos0, int max_T, std::string& err);
+    bool restore_pre_window_state(std::string& err);
+
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -1002,6 +1006,9 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    struct LoopMaxSnap;
+    LoopMaxSnap* lm_snap_ = nullptr;
+    void free_loopmax_snap();
 };
 
 }  // namespace strata::core
