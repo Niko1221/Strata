@@ -37,6 +37,10 @@
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceReset hipDeviceReset
+#define cudaHostRegister hipHostRegister
+#define cudaHostUnregister hipHostUnregister
+#define cudaHostRegisterDefault hipHostRegisterDefault
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaDataType_t hipDataType
 #define cublasHandle_t hipblasHandle_t
@@ -460,6 +464,16 @@ struct VitGpuImpl {
     std::vector<void*> work;        // the work buffers (a prefix of allocs is weights, the rest are these)
     size_t n_weight_allocs = 0;
 
+    // RAM-resident standby arena: all weights packed contiguously in host RAM (256-byte aligned) for instant H2D attach/detach.
+    struct ArenaRef { void** ptr_slot; size_t offset; size_t nelem; bool bf16_to_f16; };
+    std::vector<uint8_t> h_arena;
+    std::vector<ArenaRef> arena_refs;
+    void* d_arena = nullptr;
+    bool ram_staged = false;
+    bool vram_attached = false;
+    bool h_arena_pinned = false;
+    int init_max_patches = 16;
+
     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
@@ -687,8 +701,80 @@ struct VitGpuImpl {
 #if defined(STRATA_VIT_HIPBLASLT)
         lt_close();
 #endif
+        if (h_arena_pinned && !h_arena.empty()) { (void) cudaHostUnregister(h_arena.data()); h_arena_pinned = false; }
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
+    }
+    size_t arena_append(const void* data, size_t nbytes, void** ptr_slot, size_t nelem = 0, bool bf16_to_f16 = false) {
+        const size_t aligned = (h_arena.size() + 255) & ~(size_t) 255;
+        h_arena.resize(aligned + nbytes);
+        if (nbytes > 0) std::memcpy(h_arena.data() + aligned, data, nbytes);
+        arena_refs.push_back({ptr_slot, aligned, nelem, bf16_to_f16});
+        return aligned;
+    }
+    bool stage_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+        const GgufTensorInfo* t = gg.tensor(name);
+        if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
+        std::vector<float> h((size_t) t->nelem());
+        if (!gg.read_f32(*t, h.data(), err)) return false;
+        arena_append(h.data(), h.size() * 4, reinterpret_cast<void**>(&dst));
+        return true;
+    }
+    bool stage_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err) {
+        const GgufTensorInfo* t = gg.tensor(name);
+        if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
+        w.cols = (int) t->ne[0];
+        w.rows = (int) t->ne[1];
+        const size_t n = (size_t) t->nelem();
+        std::vector<unsigned char> raw;
+        if (t->type == GT_BF16 && bf16_mode == BF16_TO_F16) {
+            raw.resize(n * 2);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            Bf16F16Count c;
+            if (trace) c = bf16_count_f16((const uint16_t*) raw.data(), (long long) n);
+            else c.overflow = bf16_count_beyond_f16((const uint16_t*) raw.data(), (long long) n);
+            w.kind = bf16_matrix_fits_f16(c.overflow) ? K_HF : K_BF16;
+            f16_notes.push_back({name, w.kind, c, (long long) n});
+            arena_append(raw.data(), raw.size(), &w.p, n, w.kind == K_HF);
+            return true;
+        } else if (t->type == GT_BF16 && bf16_mode == BF16_ROUNDED) {
+            std::vector<float> f(n);
+            if (!gg.read_f32(*t, f.data(), err)) return false;
+            raw.resize(n * 2);
+            w.kind = K_BH;
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t u = host_f32_to_f16(f[i]);
+                std::memcpy(&raw[i * 2], &u, 2);
+            }
+            arena_append(raw.data(), raw.size(), &w.p, n, false);
+            return true;
+        } else if (t->type == GT_F16 || t->type == GT_BF16) {
+            raw.resize(n * 2);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            w.kind = t->type == GT_F16 ? K_F16 : K_BF16;
+            arena_append(raw.data(), raw.size(), &w.p, n, false);
+            return true;
+        } else if (t->type == GT_Q8_0 && !q8_expand && (n % 32 == 0) && t->nbytes == (n / 32) * 34) {
+            raw.resize((size_t) t->nbytes);
+            if (!gg.read_raw(*t, raw.data(), err)) return false;
+            w.kind = K_F16;
+            w.is_q8 = true;
+            arena_append(raw.data(), raw.size(), &w.p, n, false);
+            if (n > q8_scratch_elems) q8_scratch_elems = n;
+            return true;
+        } else {
+            std::vector<float> f(n);
+            if (!gg.read_f32(*t, f.data(), err)) return false;
+            raw.resize(n * 2);
+            const bool bf = t->type == GT_F32;
+            w.kind = bf ? K_BF16 : K_F16;
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t u = bf ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
+                std::memcpy(&raw[i * 2], &u, 2);
+            }
+            arena_append(raw.data(), raw.size(), &w.p, n, false);
+            return true;
+        }
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -894,6 +980,144 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::is_vram_attached() const { return impl_->vram_attached; }
+size_t VitGpu::ram_bytes() const { return impl_->h_arena.size(); }
+
+bool VitGpu::load_ram(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    std::string why;
+    if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+    m.g = g;
+    m.device = device;
+    m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), m.bf16_mode);
+    if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
+    m.trace = std::getenv("STRATA_TRACE") != nullptr;
+    m.h_arena.clear();
+    m.arena_refs.clear();
+    m.h_arena.reserve((size_t) 640 << 20);
+    {
+        const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+        if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+        std::vector<float> w0((size_t) t0->nelem()), w1;
+        if (!gg.read_f32(*t0, w0.data(), err)) return false;
+        if (g.patch_taps == 2) {
+            const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+            w1.resize(w0.size());
+            if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+            for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+        }
+        m.arena_append(w0.data(), w0.size() * 4, reinterpret_cast<void**>(&m.patch_w));
+    }
+    if (!m.stage_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.stage_f32(m.pos, gg, "v.position_embd.weight", err) ||
+        !m.stage_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.stage_f32(m.post_b, gg, "v.post_ln.bias", err) ||
+        !m.stage_matrix(m.mm0, gg, "mm.0.weight", err) || !m.stage_f32(m.mm0_b, gg, "mm.0.bias", err) ||
+        !m.stage_matrix(m.mm2, gg, "mm.2.weight", err) || !m.stage_f32(m.mm2_b, gg, "mm.2.bias", err))
+        return false;
+    m.layers.assign((size_t) g.layers, DevLayer{});
+    for (int il = 0; il < g.layers; ++il) {
+        DevLayer& L = m.layers[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!m.stage_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.stage_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+            !m.stage_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.stage_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+            !m.stage_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.stage_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
+            !m.stage_matrix(L.o, gg, p + "attn_out.weight", err) || !m.stage_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+            !m.stage_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.stage_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+            !m.stage_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.stage_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            return false;
+    }
+    if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
+    if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
+    if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
+    if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
+    if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
+    if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
+    m.init_max_patches = std::max(max_patches, 16);
+    m.ram_staged = true;
+    m.vram_attached = false;
+    return true;
+}
+
+bool VitGpu::attach_vram(std::string& err) {
+    VitGpuImpl& m = *impl_;
+    if (m.vram_attached) return true;
+    if (!m.ram_staged || m.h_arena.empty()) { err = "weights are not staged in RAM"; return false; }
+    {
+        const cudaError_t se = set_device_retrying(m.device);
+        if (se != cudaSuccess) { err = std::string("cannot use GPU ") + std::to_string(m.device) + ": " + cudaGetErrorString(se); return false; }
+    }
+    if (!m.blas) {
+        if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create the BLAS handle"; return false; }
+    }
+    if (!m.h_arena_pinned) {
+        if (cudaHostRegister(m.h_arena.data(), m.h_arena.size(), cudaHostRegisterDefault) == cudaSuccess) {
+            m.h_arena_pinned = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    uint8_t* dev_arena = nullptr;
+    if (!m.alloc(dev_arena, m.h_arena.size(), err, true)) return false;
+    m.d_arena = dev_arena;
+    if (cudaMemcpy(dev_arena, m.h_arena.data(), m.h_arena.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "GPU arena copy failed";
+        (void) detach_vram(false);
+        return false;
+    }
+    for (const auto& r : m.arena_refs) {
+        *r.ptr_slot = dev_arena + r.offset;
+        if (r.bf16_to_f16 && r.nelem > 0) {
+            k_bf16_to_f16<<<VitGpuImpl::blocks_for(r.nelem), 256>>>((uint16_t*) (dev_arena + r.offset), r.nelem);
+            if (cudaGetLastError() != cudaSuccess) {
+                err = "the BF16 to F16 conversion failed on the GPU";
+                (void) detach_vram(false);
+                return false;
+            }
+        }
+    }
+    if (m.q8_scratch_elems > 0 && !m.alloc(m.d_q8_f16, m.q8_scratch_elems, err, true)) {
+        (void) detach_vram(false);
+        return false;
+    }
+    m.n_weight_allocs = m.allocs.size();
+    if (!m.size_buffers(m.init_max_patches, err)) {
+        (void) detach_vram(false);
+        return false;
+    }
+    m.vram_attached = true;
+    return true;
+}
+
+bool VitGpu::detach_vram(bool reset_ctx) {
+    VitGpuImpl& m = *impl_;
+    if (m.vram_attached || !m.allocs.empty() || (reset_ctx && (m.blas || m.h_arena_pinned))) {
+        (void) cudaSetDevice(m.device);
+        (void) cudaDeviceSynchronize();
+        for (void* p : m.allocs) (void) cudaFree(p);
+        m.allocs.clear();
+        m.bytes = 0;
+        m.work_bytes = 0;
+        m.n_weight_allocs = 0;
+        m.cap_patches = 0;
+        m.d_arena = nullptr;
+        m.d_q8_f16 = nullptr;
+        m.d_x = m.d_ctx = m.d_y = m.d_out = nullptr;
+        m.d_a = m.d_f16 = m.d_q16 = m.d_k16 = m.d_v16 = m.d_S = nullptr;
+        for (const auto& r : m.arena_refs) *r.ptr_slot = nullptr;
+        if (reset_ctx) {
+            if (m.h_arena_pinned && !m.h_arena.empty()) {
+                (void) cudaHostUnregister(m.h_arena.data());
+                m.h_arena_pinned = false;
+            }
+            if (m.blas) {
+                (void) cublasDestroy(m.blas);
+                m.blas = nullptr;
+            }
+            (void) cudaDeviceReset();
+        }
+        m.vram_attached = false;
+    }
+    return true;
+}
 
 bool VitGpu::available(std::string& why) {
     int n = 0;
@@ -1037,6 +1261,9 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (m.ram_staged && !m.vram_attached) {
+        if (!attach_vram(err)) return false;
+    }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;

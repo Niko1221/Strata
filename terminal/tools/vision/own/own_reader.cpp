@@ -73,7 +73,11 @@ int own_reader_run(const OwnReaderOptions& o) {
         // buffers for the warm-up picture below (2048 x 2048: 4,096 tokens at most, fewer under a lower limit): claimed now, before READY.  A larger limit
         // (the app allows up to 16,384 image tokens) grows them when such a picture comes: slower for that picture, never an error.
         const int tokens = std::min(o.max_tokens > 0 ? o.max_tokens : geo.max_tokens, 4096);
-        if (!gpu->load(gg, geo, 0, tokens * 4, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+        if (o.standby) {
+            if (!gpu->load_ram(gg, geo, 0, tokens * 4, err)) return fail("cannot stage the vision encoder in RAM " + o.mmproj + " (" + err + ")", 1);
+        } else {
+            if (!gpu->load(gg, geo, 0, tokens * 4, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+        }
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);   // after the load: its memory is freed on return
     }
 #endif
@@ -90,8 +94,10 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);
         if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
-    std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
-                 std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
+    std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) %s in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
+                 (o.gpu && o.standby) ? "staged in RAM" : "loaded",
+                 std::chrono::duration<double>(clock::now() - load_t0).count(),
+                 (o.gpu && o.standby) ? "standby (0 MiB VRAM)" : (o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str()));
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
 #ifdef STRATA_VIT_GPU
         if (gpu) return gpu->encode(prep, rows, nx, ny, e);
@@ -100,7 +106,7 @@ int own_reader_run(const OwnReaderOptions& o) {
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
 #ifdef STRATA_VIT_GPU
-    if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+    if (gpu && !o.standby) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
         ImageU8 gray;
         gray.w = gray.h = 2048;
@@ -124,6 +130,27 @@ int own_reader_run(const OwnReaderOptions& o) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
+#ifdef STRATA_VIT_GPU
+        if (line == "ATTACH") {
+            const auto t0 = clock::now();
+            if (!gpu || !gpu->attach_vram(err)) {
+                std::printf("ERR %s\n", err.empty() ? "attach failed" : err.c_str());
+            } else {
+                const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+                std::printf("OK %.0f %.1f\n", (double) gpu->device_bytes() / 1048576.0, ms);
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (line == "DETACH" || line == "DETACH_RESET") {
+            const auto t0 = clock::now();
+            if (gpu) (void) gpu->detach_vram(line == "DETACH_RESET");
+            const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+            std::printf("OK %.1f\n", ms);
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         std::string img, out;
         if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = clock::now();
