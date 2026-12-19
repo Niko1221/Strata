@@ -510,6 +510,47 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
     return _ordinals(raw, cards)
 
 
+def amd_render_minors(sysfs: str = "/sys") -> list[int]:
+    """The render node (128 for /dev/dri/renderD128) of each AMD card in HIP's numbering: the KFD topology's GPU nodes in order, as setup's amd_gpus reads them.
+    [] when the topology is not there (not Linux, no amdgpu driver)."""
+    from pathlib import Path
+    base = Path(sysfs) / "class/kfd/kfd/topology/nodes"
+    out: list[int] = []
+    try:
+        nodes = sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    except OSError:
+        return out
+    for node in nodes:
+        try:
+            props = dict(line.partition(" ")[::2] for line in (node / "properties").read_text().splitlines())
+            if int(props.get("gfx_target_version") or 0) == 0 or int(props.get("simd_count") or 0) == 0:
+                continue
+            out.append(int(props.get("drm_render_minor", "-1").strip()))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def env_amd_card(indexes: list[int], environ: dict | None = None, sysfs: str = "/sys") -> tuple[int | None, str]:
+    """The AMD card the environment chose for a start that names none (no --gpu), and the variable that chose it: (its number in HIP's numbering, the one
+    `--gpu` and setup's card list use, "HIP_VISIBLE_DEVICES").  `indexes`: every AMD card's number, in HIP's order.
+    The engine runs on the first card HIP_VISIBLE_DEVICES leaves visible.  Setup has to know that card:
+    the run config's "gpu" becomes the server's HIP_VISIBLE_DEVICES, so a config that named the largest card moved the engine and the picture reader off the
+    card the person chose, and the picture rule read the wrong card's memory.  (None, "") when it names no card, and when ROCR_VISIBLE_DEVICES is set
+    (it renumbers the cards HIP sees, which the server's HIP_VISIBLE_DEVICES does not follow: left as it was)."""
+    import os
+    env = os.environ if environ is None else environ
+    if env.get("ROCR_VISIBLE_DEVICES") is not None:
+        return None, ""
+    have = {int(i) for i in indexes}
+    minors = amd_render_minors(sysfs)
+    hip = list(range(len(minors))) if minors else sorted(have)   # HIP's numbers: every GPU node, also a card the caller's list leaves out (an iGPU)
+    vis = _ordinals(env.get("HIP_VISIBLE_DEVICES"), hip)
+    if vis and vis[0] in have:
+        return vis[0], "HIP_VISIBLE_DEVICES"
+    return None, ""
+
+
 def visible_cards(cards: list[dict], vendor: str | None, environ: dict | None = None, keep: set[int] | frozenset[int] = frozenset()) -> list[dict]:
     """`cards` without the ones the environment hides (env_visible); a card in `keep` (named with --gpu, which the server sets the visibility from) stays."""
     vis = env_visible([_idx(c) for c in cards], vendor, environ, alike=len({(str(c.get("name")), rnd_(_mem(c))) for c in cards}) <= 1)

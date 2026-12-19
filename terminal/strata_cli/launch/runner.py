@@ -1973,11 +1973,50 @@ class Runner:
             except Exception:                                # noqa: BLE001
                 usable_now = None
             cards = installed_cards(base, usable_now)
+            chosen = self.env_card()
+            if chosen is not None and (not cards or len(cards) == 1):
+                # the card the environment chose for this start (HIP_VISIBLE_DEVICES) wins over the one card the config
+                # remembers: setup records even its own pick on a two-card AMD PC, which then held the engine on the other card
+                return ["--gpu", str(int(chosen[0].get("index", 0)))]
             if cards:
                 return ["--gpus", ",".join(str(g) for g in cards)] if len(cards) > 1 else ["--gpu", str(cards[0])]
         except Exception:                                    # noqa: BLE001 - never block a launch over remembering the cards
             pass
         return []
+
+    def env_card(self) -> tuple[dict, str] | None:
+        """The card the environment chose for this start (catalog Computer.env_card); None when it chose none or the PC cannot be read."""
+        try:
+            return self.catalog.computer().env_card
+        except Exception:                                    # noqa: BLE001 - never block a launch over it
+            return None
+
+    def env_card_moved(self, path: Path) -> bool:
+        """The environment chose another card (env_card) than the one card the installed config names: setup runs again (installed_card_args
+        passes it the card), since the server sets HIP_VISIBLE_DEVICES from the config's "gpu" and the config's picture reader was chosen for
+        the other card's memory.  False for a split, Main/Helper roles, a card named on this launch, or a config that names no card."""
+        if self.s.gpus or self.s.gpu_roles:
+            return False
+        chosen = self.env_card()
+        if chosen is None:
+            return False
+        try:
+            base = read_config(path)
+        except Exception:                                    # noqa: BLE001 - the usual check decides
+            return False
+        if not isinstance(base, dict) or base.get("gpu_roles"):
+            return False
+        g = base.get("gpu")
+        if isinstance(g, (list, tuple)):
+            if len(g) != 1:
+                return False
+            g = g[0]
+        if g is None or str(g).strip() == "":
+            return False
+        try:
+            return int(str(g).strip()) != int(chosen[0].get("index", 0))
+        except ValueError:
+            return False
 
     def installed_state(self) -> tuple[Path | None, dict | None]:
         tag = self.catalog.tag_of(self.s.family, self.s.model, self.s.custom_id)
@@ -2269,7 +2308,8 @@ class Runner:
         except (OSError, ValueError):
             installed = None                                    # setup can recreate an unreadable saved config
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
-                and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
+                and not files_present(installed) and not self.layer_back(path) and not self.env_card_moved(path)
+                and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
@@ -3099,6 +3139,15 @@ class Runner:
         if s.gpus or s.gpu_roles:
             return
         if base.get("gpus_by") == "start":                   # the start picked the card (repair_hip_card said so in its own line): it was not "chosen earlier"
+            return
+        chosen = self.env_card()
+        remembered = installed_cards(base, None)
+        if chosen is not None and not (isinstance(base, dict) and base.get("gpu_roles")) and (not remembered or len(remembered) == 1):
+            # the environment chose the card (installed_card_args): say that, not the remembered one
+            card, by = chosen
+            text = f"This start uses card {int(card.get('index', 0))} ({card.get('name', 'GPU')}): {by} chooses it."
+            self.notices.append(text)
+            self.emit("config", text, None)
             return
         try:
             usable = [int(g.get("index", 0)) for g in self.catalog.computer().usable_gpus]
