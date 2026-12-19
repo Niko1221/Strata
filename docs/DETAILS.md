@@ -1367,9 +1367,13 @@ cold prefill from 32K to 207K tokens). `STRATA_SM75_PERF=0` turns the whole seri
 that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`, `STRATA_SCORES_HALVE`,
 `STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`, `STRATA_QIL`,
 `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
-Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
-(Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
-`STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+Options that change answers keep their own switches; on Turing cards with FP16 tensor cores (RTX 20, TITAN RTX, Quadro
+RTX, Tesla T4/T10/T40) the sm_75 default table turns on `STRATA_BF16_TC=1`, `STRATA_SELECT_SIMT=1` and
+`STRATA_PA_V2T=1` (measured on an RTX 2060 SUPER, see [OLDER_GPUS.md](OLDER_GPUS.md)).
+`STRATA_SM75_PERF=0` or `STRATA_DEFAULTS=026` leaves the table out. GTX 16 and other sm_75 parts without tensor cores
+do not take the table. The remaining ones
+stay opt-in: `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1` (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native
+Q2_0 pack's prompt experts on sm_80+, below) and `STRATA_XN_F16`.
 
 ### The native Q2_0 pack's prompt experts on the fused int8 kernels (`STRATA_PF_FUSED_Q2N=1`, opt-in, sm_80+)
 

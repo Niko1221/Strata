@@ -29,6 +29,21 @@ constexpr bool is_hip_build() {
     return false;
 #endif
 }
+
+bool icontains(const char* hay, const char* needle) {
+    if (hay == nullptr || needle == nullptr || needle[0] == '\0') return false;
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        for (; needle[i] && p[i]; ++i) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (needle[i] == '\0') return true;
+    }
+    return false;
+}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
@@ -37,6 +52,12 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
     if (cc == 86 || cc == 89) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
+}
+
+bool sm75_tensor_core_card(const char* name) {
+    // Allowlist only: an unknown sm_75 name keeps the pre-0.2.34 path rather than take a table measured on RTX 20.
+    return icontains(name, "RTX 20") || icontains(name, "TITAN RTX") || icontains(name, "Quadro RTX") ||
+           icontains(name, "Tesla T");
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor) {
@@ -48,10 +69,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
-    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0);
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0, true);
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version) {
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, cudart_version, true);
+}
+
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores) {
     std::vector<std::pair<std::string, std::string>> t;
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
@@ -272,6 +297,20 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // (the engine turns it off, with a line, for a layer split, helper cards, --batch and the other cases of the DETAILS.md row).  STRATA_ADAPT_FETCH=0 is the way back.
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+    } else if (mj == 7 && mn == 5) {
+        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75): FP16 tensor-core projection
+        // path, SIMT QSA block scorer and V2 prompt attention.  Measured on an RTX 2060 SUPER 8 GB, Qwen4-35B-A3B
+        // GSQ-RCO-IQ2_S (q4_lite), 30,023-token prompt + 128 output tokens, engine 0.1.84, single profile run per arm:
+        // request wall 24.36 s baseline against 20.08 s with BF16_TC alone.  These switches round differently from the
+        // paths they replace (FP16 tensor cores, FP32 scorer, v2 attention); STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026
+        // leave the table out, and each switch can be set by hand.  GTX 16 and other sm_75 parts without tensor cores keep
+        // the old paths.
+        if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_BF16_TC", "1"},
+            {"STRATA_SELECT_SIMT", "1"},
+            {"STRATA_PA_V2T", "1"},
+        };
     } else if (mj == 7 && (mn == 0 || mn == 2)) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70): 21 validated bit-exact switches measured on locked-clock
         // dual V100-SXM2-16GB (200 W / 1020 MHz and 300 W / 1530 MHz SM / 877 MHz MEM; identical sha and needle checks).
@@ -364,12 +403,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version) {
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores) {
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
@@ -392,15 +431,18 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches.  sm_121 / sm_100: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
         const bool sm120 = mj == 12 && mn == 0;
+        const bool sm75 = mj == 7 && mn == 5;
         const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
         const char* arch_label = sm80 ? "sm_80 (Ampere)" : sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm90 ? "sm_90 (Hopper)"
-                               : sm100 ? "sm_100 (Blackwell)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)";
+                               : sm100 ? "sm_100 (Blackwell)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)"
+                               : sm75 ? "sm_75 (Turing)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)";
         const char* perf_env   = sm80 ? "STRATA_SM80_PERF" : sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm90 ? "STRATA_SM90_PERF"
-                               : sm100 ? "STRATA_SM100_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF";
-        const bool has_026     = sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm70;
+                               : sm100 ? "STRATA_SM100_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF"
+                               : sm75 ? "STRATA_SM75_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF";
+        const bool has_026     = sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm75 || sm70;
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     arch_label, set.size(), sm100 || sm121 || fetch_set ? "" : "exact ",
+                     arch_label, set.size(), sm100 || sm121 || sm75 || fetch_set ? "" : "exact ",
                      perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);

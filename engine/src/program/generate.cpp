@@ -5015,12 +5015,14 @@ int main(int argc, char** argv) {
                 // STRATA_ADAPT_FETCH=2 for a card of 16 GiB or less: only a one-card run uses the switch (it is read once per process), so the engine's main card
                 // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
                 uint64_t main_vram = 0;
+                bool main_sm75_tc = false;
                 {
                     const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
                     const int pd = pv != nullptr ? std::atoi(pv) : 0;
                     cudaDeviceProp mp{};
                     if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
                         main_vram = (uint64_t) mp.totalGlobalMem;
+                        main_sm75_tc = strata::core::sm75_tensor_core_card(mp.name);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                         // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
                         strata::core::nv8211_main_card_flag() =
@@ -5028,13 +5030,14 @@ int main(int argc, char** argv) {
 #endif
                     } else {
                         (void) cudaGetLastError();
+                        main_sm75_tc = false;
                         strata::core::nv8211_main_card_flag() = 0;
                     }
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
-                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION);
+                strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc);
 #else
-                strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
+                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc);
 #endif
                 strata::core::apply_spec_adapt_default(m0, n0);
             } else if (nd > 1) {
