@@ -21948,7 +21948,6 @@ int main(int argc, char** argv) {
                     sl.cached = false;
                     sl.checks.clear();
                     if (slot_kv_elastic && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
-                    else if (can_shrink_shared_idx_vmm(b)) shrink_shared_idx_vmm(*bslot_ss[0][(size_t) b], 0);
                     if (slot_gdn_elastic && !in_prompt_read) shrink_slot_gdn(b);
                     shared_kv_pending_release.push_back(b);
                     nan_flush = true;
@@ -21985,13 +21984,8 @@ int main(int argc, char** argv) {
                         if (bucket_graph && batch_on()) {
                             prepare_finished_pad(b);
                         } else {
-                            if (slot_kv_elastic && !sl.cached && !in_prompt_read) {
-                                shrink_slot_kv(b, slot_kv_init);
-                            } else {
-                                prepare_finished_pad(b);
-                                if (!sl.cached && can_shrink_shared_idx_vmm(b))
-                                    shrink_shared_idx_vmm(*bslot_ss[0][(size_t) b], 0);
-                            }
+                            if (slot_kv_elastic && !sl.cached && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
+                            else prepare_finished_pad(b);
                             if (slot_gdn_elastic && !sl.cached && !in_prompt_read) shrink_slot_gdn(b);
                         }
                         if (!sl.cached) shared_kv_pending_release.push_back(b);
