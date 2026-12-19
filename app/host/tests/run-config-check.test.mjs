@@ -47,6 +47,20 @@ test('every key the app edits is a known key', () => {
   for (const field of NATIVE_FIELDS) assert.ok(KNOWN_KEYS.has(field.id), field.id);
 });
 
+test('a Qwen4 kquants run config with its word table choice (qwen4_ple) and a draft-layer sidecar shows no warning (QA 0232: "qwen4_ple" was flagged as not read)', () => {
+  for (const ple of ['default', 'bf16']) {
+    const text = JSON.stringify({ exe: 'e', args: ['--native', 'm'], model_name: 'qwen4-35b-a3b', drafting: 'off', qwen4_ple: ple, qwen4_mtp: '/d/mtp/rt', qwen4_mtp_mode: 'auto', qwen4_mtp_spec: 3, qwen4_mtp_sidecar: '/d/mtp-sidecar.gguf' }, null, 2);
+    assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] }, ple);
+  }
+});
+
+test('every run config key the Qwen4 Control names (qwen4_family.py: NAME_KEY = "...") is a known key or one of the app\'s own ui_* notes', async () => {
+  const family = await readFile(new URL('../../../terminal/strata_control/qwen4_family.py', import.meta.url), 'utf8');
+  const keys = [...family.matchAll(/^[A-Z][A-Z0-9_]*_KEY = "([a-z0-9_]+)"/gm)].map(m => m[1]);
+  assert.ok(keys.includes('qwen4_ple') && keys.includes('qwen4_mtp') && keys.length >= 8, `found ${keys.join(', ')}`);
+  for (const key of keys) assert.ok(KNOWN_KEYS.has(key) || key.startsWith('ui_'), `${key} is written by Control's setup but the settings check calls it unknown`);
+});
+
 test('every key setup itself writes into a run config is a known key, so a freshly set-up model shows no warning in the settings file panel (QA 0213: "args_written" was flagged as unknown)', async () => {
   const setup = await readFile(new URL('../../../terminal/setup.py', import.meta.url), 'utf8');
   const block = /^SETUP_KEYS = frozenset\(\{([^}]*)\}\)/m.exec(setup);

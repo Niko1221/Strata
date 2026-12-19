@@ -24,6 +24,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/kqp_amd.hpp"
 
 #include <cuda_runtime.h>
 
@@ -776,7 +777,6 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     }
 }
 
-#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const SamplerSlotRow* rows,
                           int n_blocks, int2* __restrict__ cand) {
@@ -863,8 +863,6 @@ sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const S
     }
 }
 
-#endif
-
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
 __global__ void __launch_bounds__(32)
@@ -886,7 +884,6 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
-#if !defined(__HIPCC__)
 __global__ void __launch_bounds__(32)
 sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const SamplerSlotRow* rows,
                            int gumbel, int* out) {
@@ -909,7 +906,6 @@ sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const Sa
     __syncwarp();
     sampled_tail_warp(sel_ids, sel_logit, k, p, 0, out + row.out_idx, ex);
 }
-#endif
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp): the MTP draft layer samples its draft with the
 // target's chain and the target's Philox draw.  Everything that varies per request or per round - the chain's
@@ -1374,9 +1370,8 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
 #if defined(__HIPCC__)
-    (void) logits; (void) n_vocab; (void) rows; (void) n_rows; (void) out; (void) stream;
-    return false;
-#else
+    if (!strata::core::kqp_amd_sampler()) return false;
+#endif
     if (!logits || !rows || !out || n_vocab <= 0 || n_rows < 1 || n_rows > kSplitMaxRows ||
         sampled_path() != SampledPath::Split || stream_capturing(stream)) return false;
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
@@ -1401,7 +1396,6 @@ bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow*
     if (e != cudaSuccess) { std::fprintf(stderr, "sample_tokens_slots launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
     if (stream == nullptr) cudaDeviceSynchronize();
     return true;
-#endif
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

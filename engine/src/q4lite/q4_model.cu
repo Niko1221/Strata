@@ -7,6 +7,9 @@
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 
 #include <algorithm>
 #include <chrono>
@@ -282,7 +285,16 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
     {
+#ifdef STRATA_RTX30_CUDA
+        static const bool pf_exp = [] {
+            const char* e = std::getenv("STRATA_RTX30_Q4_PF_EXP");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8") ||
+                             (pf_exp && strata::core::rtx30_q4_fast(device_));
+#else  // not STRATA_RTX30_CUDA: the base text
         const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+#endif  // STRATA_RTX30_CUDA
         const char* np1 = std::getenv("STRATA_Q4_NO_PACKED");
         const char* np2 = std::getenv("STRATA_Q4_NO_PACK");
         const char* pf = std::getenv("STRATA_Q4_PF_I8");
@@ -386,9 +398,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
+    const bool r97_on = r9700::enabled(device_);
+    if (r97_on && std::getenv("STRATA_R9700_Q4_PACK_S8") != nullptr && !r9700::pack_s8_on(device_)) return true;
     std::vector<DevMat*> mats;
     auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
-    add(head);
+    if (!(r97_on && r9700::vhead_on(device_))) add(head);
     add(mixer.down); add(mixer.up);
     const bool bw_pack_gdn = bw::s8f_on(device_) && bw::device_profile(device_).allow_qp_full;
     for (Layer& L : layers) {
@@ -404,7 +418,8 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     for (DevMat* m : mats) need += static_cast<uint64_t>(m->rows) * m->cols + static_cast<uint64_t>(m->rows) * (m->cols / 64) * 4;
     size_t freeb = 0, totalb = 0;
     freeb = static_cast<size_t>(q4_free_device_bytes(device_, nullptr)); (void)totalb;
-    if (need + keep_free > freeb) return true;   // not enough room: the plain S8_K GEMV stays
+    const uint64_t r97_extra = r97_on ? (1536ull << 20) : 0ull;
+    if (need + keep_free + r97_extra > freeb) return true;   // not enough room: keep VRAM for 100% resident experts + 128K KV
     for (DevMat* m : mats) {
         const size_t qb = static_cast<size_t>(m->rows) * m->cols, eb = static_cast<size_t>(m->rows) * (m->cols / 64) * 4;
         void* buf = nullptr;
@@ -423,6 +438,10 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
 }
 
 bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
+    if (r9700::vhead_on(device_) && has_data(head) && head.code == 8) {
+        if (!r9700::vhead_forced(device_) && experts_host > 0) return true;
+        return gpu::r9700_vhead_build(vhead_bp, head.p, head.qp, head.ep, head.rows, head.cols, keep_free, device_, err);
+    }
     if (!bw::vhead_on(device_) || !has_data(head) || head.code != 8) return true;
     // Never steal 242 MiB from MoE experts when any expert overflowed to host (5070 Ti / 5080 / 5090 high-ctx or C64) unless explicitly forced
     if (!bw::vhead_forced(device_) && experts_host > 0) return true;
@@ -488,7 +507,11 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
+#if defined(STRATA_USE_HIP)
+    gpu::r9700_vhead_release(vhead_bp);
+#else
     gpu::bw_vhead_release(vhead_bp);
+#endif
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;

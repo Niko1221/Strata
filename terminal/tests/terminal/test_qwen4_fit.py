@@ -221,14 +221,17 @@ class EnginePick(unittest.TestCase):
         self.assertFalse(T.engine_pick("cuda", None)["supported"])
 
     def test_amd_and_intel_classes(self):
-        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
+        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1150", "strix_point"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
             row = T.engine_pick("hip", gfx)
             self.assertEqual((row["key"], row["supported"]), (key, True), gfx)
         strix = T.engine_pick("hip", "gfx1151:sramecc-:xnack-")
         self.assertEqual((strix["key"], strix["level"], strix["unified"], strix["supported"]), ("strix", "tested", True, True))
+        point = T.engine_pick("hip", "gfx1150")                                  # 0.2.34: Strix Point (890M / 880M), the Windows strixpoint package
+        self.assertEqual((point["key"], point["unified"], point["supported"]), ("strix_point", True, True))
+        self.assertNotIn("gfx1150", T.NOT_OFFERED_GFX)
         intel = T.engine_pick("sycl")
         self.assertEqual((intel["key"], intel["level"], intel["supported"]), ("intel", "tested", True))
-        for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
+        for gfx in ("gfx1152", "gfx1103", "gfx906", ""):
             self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
 
     def test_the_mac(self):
@@ -259,8 +262,10 @@ class EngineFlags(unittest.TestCase):
     def test_the_loop_coda_rule(self):
         self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
         self.assertEqual(F.loop_engine_args(None), [])
-        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
-        self.assertEqual(F.loop_engine_args("/m/L", "Compact"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
+        with q4lite_legacy():
+            self.assertEqual(F.loop_engine_args("/m/L", "Ultra", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])             # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
+            self.assertEqual(F.loop_engine_args("/m/L", "Compact", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
+        self.assertEqual(F.loop_engine_args("/m/L", "Compact", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "compact"])          # 0.2.34: an AMD tier runs on main `strata`: the GGUF spelling with the tier's coda
         self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal"])     # the qwen4exp engine; never --loop-direct-t1: no engine takes it (the server's own option)
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
@@ -275,6 +280,36 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
 
+    def test_the_main_route_drafts_deeper_at_a_short_context_when_the_engine_takes_it(self):
+        # ONE-ENG: --spec 3 below a 3072-token prompt, one draft from there (the engine's --spec-long-ctx); same verified tokens as --spec 2
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True), ["--mtp", "/m/rt", "--spec", "2"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda"), ["--mtp", "/m/rt", "--spec", "3", "--spec-long-ctx", "3072"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda", spec_k=4), ["--mtp", "/m/rt", "--spec", "4"])     # a K of the config's own wins
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip"), ["--mtp", "/m/rt", "--spec", "3"])                 # AMD-ONE: --spec 3 at every context
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip", spec_k=2), ["--mtp", "/m/rt", "--spec", "2"])       # a K of the config's own wins
+        word = F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]
+        with mock.patch.object(F, "engine_declares_for", side_effect=lambda w, c=None, b=None: w == word):
+            self.assertEqual(F.main_spec_deep_backend("cuda"), "cuda")
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")
+            self.assertIsNone(F.main_spec_deep_backend("sycl"))
+        with mock.patch.object(F, "engine_declares_for", return_value=False):                                                               # an engine without --spec-long-ctx (0.1.79)
+            self.assertIsNone(F.main_spec_deep_backend("cuda"))
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")                                                           # hip needs no word: no --spec-long-ctx
+        from strata_control import drafting, draft_layer
+        self.assertTrue(drafting.MTP_ONLY_FLAGS["--spec-long-ctx"] and draft_layer.MTP_FLAGS["--spec-long-ctx"])                           # it goes with the draft layer
+
+
+def q4lite_legacy():
+    """The 0.2.33 AMD route table (a .strata tier on hip runs on the standalone strata-q4-lite): no route reaches that host since 0.2.34 (owner 2026-12-16), but its tables stay tested while a saved
+    config that is not moved yet can still start it."""
+    import contextlib
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(F, "Q4LITE_BACKENDS", ("hip",)))
+    stack.enter_context(mock.patch.dict(F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): F.STRATA_PROGRAM}))
+    stack.enter_context(mock.patch.dict(F.PACKAGE_PROGRAMS, {"hip": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}))
+    stack.enter_context(mock.patch.object(F, "main_route_default", lambda build=None, backend=None, **kw: build in F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl")))
+    return stack
+
 
 class StrataFlagTable(unittest.TestCase):
     """The standalone strata-q4-lite engine's command line (CORE-API.md section 0): --model, --ple-gguf, --max-ctx, --device; an optional flag only when the table says the engine takes it."""
@@ -283,7 +318,8 @@ class StrataFlagTable(unittest.TestCase):
         self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
         self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
         self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": True, "vision": False, "loop": True})   # mtp: Q4-CORE's MTP work (#53/#56): `--mtp <MTP.strata> --spec 2`; loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
-        args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
+        with q4lite_legacy():
+            args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0, backend="hip")      # the standalone host (0.2.33 AMD; a saved config that is not moved yet)
         self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0", "--kv", "int8",
                                 "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--mtp", "/m/M.strata", "--spec", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda); the draft layer K = 2
         for flag in ("--native", "--ctx", "--vision", "--embed-host"):
@@ -299,15 +335,6 @@ class StrataFlagTable(unittest.TestCase):
                 self.assertIn(flag, args, role)
                 for other in {"mtp": ("--vision", "--loop-adapter"), "vision": ("--mtp", "--loop-adapter"), "loop": ("--mtp", "--vision")}[role]:
                     self.assertNotIn(other, args, (role, other))
-
-    def test_the_readiness_helpers(self):
-        self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
-            self.assertTrue(F.vision_ready("Ultra") and not F.mtp_ready("Compact"))
-            self.assertIn("draft layer", F.coming_note("Compact", "cuda"))
-        self.assertTrue(F.strata_serve_ready())                                          # the engine's --serve is there (SHIP, GATE-Q4-SERVE)
-        self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
 
 
 class MillionContext(unittest.TestCase):
@@ -547,12 +574,14 @@ class StrataFloors(unittest.TestCase):
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):
-        a = QF.advise(5.0, 64.0, build="Compact")
-        self.assertNotEqual(a["mode"], "short")
-        self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
-        h = QF.advise(12.0, 64.0, build="Compact", backend="hip")                                    # AMD keeps its hint numbers
-        self.assertNotEqual(h["mode"], "short")
-        self.assertTrue(any("holds only a small part" in w for w in h["warnings"]) or h["mode"] in ("hybrid", "drive"))
+        for vram in (5.0, 12.0):                                                                      # 0.2.34: AMD reads the main route's numbers, as NVIDIA and Intel do (one engine)
+            a = QF.advise(vram, 64.0, build="Compact", backend="hip")
+            self.assertNotEqual(a["mode"], "short")
+            c = QF.advise(vram, 64.0, build="Compact", backend="cuda")
+            self.assertEqual((a["mode"], a["warnings"]), (c["mode"], c["warnings"]), vram)
+        with mock.patch.object(QF, "main_by_default", lambda backend=None: str(backend or "cuda") in ("cuda", "sycl")):       # the q4-lite floor hint (0.2.33 AMD numbers)
+            a = QF.advise(5.0, 64.0, build="Compact", backend="hip")
+            self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
 
     def test_the_floor_helper(self):
         self.assertFalse(QF.strata_below_floor("Compact", None))

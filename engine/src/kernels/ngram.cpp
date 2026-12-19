@@ -1056,21 +1056,15 @@ bool PleTable::collect_batch_raw(std::string& err) {
     return true;
 }
 #endif
-bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
-    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
-    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    const uint8_t* data = impl_->data;
-    const uint64_t n_rows = impl_->n_rows;
+namespace {
+// The mapped table's raw rows `rows[0..n)` (`rb` bytes each) into `out`, a row past the table zero-filled (all-zero
+// Q8_0 blocks and all-zero BF16 values both decode to +0.0f, matching read_row).  Large batches copy on up to 8 threads.
+void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n, uint8_t* out) {
     auto copy_range = [&](size_t lo, size_t hi) {
         for (size_t i = lo; i < hi; ++i) {
-            uint8_t* o = out + i * PLE_ROW_BYTES_Q8_0;
-            if (rows[i] >= n_rows) {
-                // All-zero Q8_0 blocks have fp16 scale +0.0f and int8 codes 0, decoding to +0.0f (matching read_row).
-                std::memset(o, 0, PLE_ROW_BYTES_Q8_0);
-            } else {
-                std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES_Q8_0, PLE_ROW_BYTES_Q8_0);
-            }
+            uint8_t* o = out + i * rb;
+            if (rows[i] >= n_rows) std::memset(o, 0, rb);
+            else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
         }
     };
     const unsigned max_thr = std::thread::hardware_concurrency();
@@ -1087,7 +1081,24 @@ bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* o
     } else {
         copy_range(0, n);
     }
+}
+}  // namespace
+
+bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
+    return true;
+}
+
+bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+    impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
     return true;
 }
 

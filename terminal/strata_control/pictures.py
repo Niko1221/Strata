@@ -103,7 +103,7 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
     without it the model's own file name and name decide (Swift's files are called Swift-..., Qwen3.6's start with Qwen3.6)."""
     if asked:
         low = asked.lower()
-        if low in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+        if low in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b", "nemochonk"):
             return low
         return low if low in PROJECTOR_BY_FAMILY else None
     arch = str(cfg.get("arch") or "").lower()
@@ -115,6 +115,8 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "ling-3.2-air"
     if arch == "qwen4exp_q4_lite" or "strata-q4-lite" in str(cfg.get("exe") or "").lower():
         return "qwen4-35b-a3b"
+    if arch == "nemochonk" or "strata-nemochonk" in str(cfg.get("exe") or "").lower():
+        return "nemochonk"
     names = [str(cfg.get("model_name") or "").lower(), (gguf.name.lower() if gguf else "")]
     if any(n.startswith("hy4-flash") for n in names):
         return "hy4-flash"
@@ -124,6 +126,8 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "ling-3.2-air"
     if any(n.startswith("qwen4-35b-a3b") for n in names):
         return "qwen4-35b-a3b"
+    if any(n.startswith("nemochonk") for n in names):
+        return "nemochonk"
     from strata_control import retired
     if retired.config_reason(cfg) or any("deepseek" in n for n in names):      # never a DeepSeek config (retired.py)
         return None
@@ -446,6 +450,14 @@ def _fetch_ling32(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_
     return _fetch_strata_vision(ling32_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online, model_flag="--model")
 
 
+def _fetch_nemochonk(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
+                     progress: Progress | None = None, cancel: threading.Event | None = None,
+                     endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
+    """NemoChonk-Nano-95B-A7B's picture reader (NemoChonk-Nano-95B-A7B-Vision.strata, beside the model; its run config names the model with --model)."""
+    from strata_control import nemochonk_family
+    return _fetch_strata_vision(nemochonk_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online, model_flag="--model")
+
+
 def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
                  progress: Progress | None = None, cancel: threading.Event | None = None,
                  endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
@@ -484,6 +496,8 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
         return _fetch_hy4(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "ling-3.2-air":
         return _fetch_ling32(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+    if name == "nemochonk":
+        return _fetch_nemochonk(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "qwen4-35b-a3b":
         return _fetch_qwen4(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "inkling-2-mini":

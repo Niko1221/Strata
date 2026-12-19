@@ -26,14 +26,14 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     try:
         from strata_control import qwen4_family
         if family == qwen4_family.FAMILY:
-            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
+            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())):
                 return list(setup.qwen4_gguf_urls(role, model))
             return list(setup.qwen4_repo_plan(name)[0])         # the hosts in the order of the Download source setting (see plain_qwen4_repo_file)
         own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
-        for modname in ("ling32_family", "inkling_family", "hy4_family"):
+        for modname in ("ling32_family", "inkling_family", "hy4_family", "nemochonk_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []
