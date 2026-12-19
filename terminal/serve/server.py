@@ -1811,6 +1811,8 @@ class StrataEngine:
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
                     send_stop()
                     stopped = True
+                if not stopped and on_quiet is not None:
+                    on_quiet()
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
