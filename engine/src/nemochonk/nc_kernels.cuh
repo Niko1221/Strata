@@ -70,7 +70,8 @@ void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cu
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
-void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
+void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
+                const volatile uint32_t* d_wait_timed_out = nullptr);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);

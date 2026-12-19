@@ -1958,9 +1958,11 @@ k_strata_wait_add_rmsnorm_q8(
     const int lane = tid & 31;
 
     __shared__ uint32_t s_peer_skip;
-    if (tid == 0) s_peer_skip = 0u;
-    if (d_flag_dev != nullptr) {
-        if (tid == 0) {
+    if (tid == 0) {
+        s_peer_skip = 0u;
+        if (d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) {
+            s_peer_skip = 1u;
+        } else if (d_flag_dev != nullptr) {
             const uint64_t t0 = strata_globaltimer_ns();
             uint64_t iters = 0;
             constexpr uint64_t kMaxSpinIters = 100000000ULL;
@@ -1983,11 +1985,10 @@ k_strata_wait_add_rmsnorm_q8(
 #endif
             }
             __threadfence_system();
+            if (d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) s_peer_skip = 1u;
         }
-        __syncthreads();
-    } else {
-        __syncthreads();
     }
+    __syncthreads();
 
     __shared__ float s_warp[8];
     const float* a_row = latent_accum + (int64_t)t * L;
