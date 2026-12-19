@@ -2049,7 +2049,8 @@ static bool test_mmproj_gguf() {
         std::printf("[FAIL] mmproj encode_rgb(56x56) failed: %s\n", err.c_str());
         return false;
     }
-    bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
+    const int expect_toks = enc.needs_img_break() ? 4 : 5;
+    bool pass = (toks == expect_toks && (int)out.size() == expect_toks * 3072);
     std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
     return pass;
