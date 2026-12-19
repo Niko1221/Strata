@@ -4043,6 +4043,34 @@ def range_total(url: str) -> int:
         return 0
 
 
+def _reuse_pinned_download(dst: Path, pin: tuple[int, str] | None, label: str) -> bool:
+    """Use a complete local pinned file even if a stale partial is beside it."""
+    if not pin or not dst.is_file():
+        return False
+    size, sha = pin
+    stamp = f"sha256 {sha}"
+    try:
+        before = dst.stat()
+        if before.st_size != size:
+            return False
+        if mark_text(dst) == stamp:
+            ok(f"{label} already downloaded")
+            return True
+        changed = _change_time_ns(dst, before)
+        say(f"  checking {dst.name} (SHA-256) ...")
+        if _hash_file(dst, size) != sha:
+            return False
+        after = dst.stat()
+        if (not os.path.samestat(before, after) or after.st_size != size
+                or _change_time_ns(dst, after) != changed):
+            return False
+    except OSError:
+        return False
+    mark(dst, stamp)
+    ok(f"{label} is already here (checked)")
+    return True
+
+
 def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None, also: tuple = (), also_note: str | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
@@ -4055,14 +4083,8 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         ok(f"{what or dst.name} already downloaded")
         return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
-    if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
-        # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
-        # but no internet can start
-        say(f"  checking {dst.name} (SHA-256) ...")
-        if _hash_file(dst, pin_here[0]) == pin_here[1]:
-            mark(dst, f"sha256 {pin_here[1]}")
-            ok(f"{what or dst.name} is already here (checked)")
-            return
+    if _reuse_pinned_download(dst, pin_here, what or dst.name):
+        return
     bad = dst.with_name(dst.name + ".bad")
     if pin_here and not dst.exists() and bad.is_file():
         # an earlier run kept this file as .bad (keep_bad): hash it again before anything is downloaded; if it matches the pin now it is the file
@@ -11834,10 +11856,14 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     if own:
         fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
+    size, sha = qwen4_family.FILES[name]
+    if dst.with_name(dst.name + ".part").exists():
+        local_pin = qwen4_family.pin_for_file(name, dst)
+        if local_pin != (size, sha) and _reuse_pinned_download(dst, local_pin, name):
+            return dst                                        # a verified earlier tier is still a supported local model
     srcs = qwen4_family.sources()
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
-    size, sha = qwen4_family.FILES[name]
     return qwen4_download(name, dst, name, size=size, sha=sha, verify=lambda p: qwen4_verify(p, name, own))      # Hugging Face and ModelScope in the order of the Download source setting
 
 
@@ -12111,10 +12137,18 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
     pinned one) hands over to the next, and the .part the first one left is continued there (same bytes by pin); a host that crawls while another was measured faster hands over too
     (SourceTooSlow).  `size`/`sha`: the pin, checked by download() on every host; `verify(path)`: a further check after the download (it may end the host with fail()).  When every host failed,
     the last one's SystemExit is raised."""
+    label = what or name
+    if (size and sha and dst.with_name(dst.name + ".part").exists()
+            and _reuse_pinned_download(dst, (size, sha), label)):
+        try:
+            if verify is not None:
+                verify(dst)
+            return dst
+        except (SystemExit, OSError):
+            pass                                        # a further check can still reject the file; try the usual sources
     urls, mirrors, switch = qwen4_repo_plan(name, subdir, size)
     if not urls:
         fail(f"no source lists {name}")
-    label = what or name
     last = None
     for i, url in enumerate(urls):
         try:

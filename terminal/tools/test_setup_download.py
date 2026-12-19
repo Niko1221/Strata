@@ -196,6 +196,81 @@ def files(d):
     return sorted(p.name for p in Path(d).iterdir())
 
 
+class CompleteFileWithPartial(unittest.TestCase):
+    ledger = {"v": 1, "total": len(DATA), "chunk": CHUNK, "done": [[0, 1]]}
+
+    def stage_files(self, folder, data=DATA):
+        dest = Path(folder) / NAME
+        dest.write_bytes(data)
+        part = dest.with_name(NAME + ".part")
+        part.write_bytes(DATA[:CHUNK])
+        chunks = dest.with_name(NAME + ".part.chunks")
+        chunks.write_text(json.dumps(self.ledger), encoding="utf-8")
+        return dest, part, chunks
+
+    def test_pinned_complete_file_ignores_stale_partial(self):
+        with small_pieces(), Server() as server, tempfile.TemporaryDirectory() as folder:
+            dest, part, chunks = self.stage_files(folder)
+            code, out = run(server, folder)
+            self.assertIsNone(code, out)
+            self.assertEqual((server.heads, server.gets), (0, []))
+            self.assertEqual(setup.mark_text(dest), "sha256 " + pin_of(DATA)[1])
+            self.assertEqual(dest.read_bytes(), DATA)
+            self.assertEqual(part.read_bytes(), DATA[:CHUNK])
+            self.assertEqual(json.loads(chunks.read_text(encoding="utf-8")), self.ledger)
+
+    def test_qwen4_complete_file_never_plans_mirrors(self):
+        with small_pieces(), Server() as server, tempfile.TemporaryDirectory() as folder:
+            dest, part, chunks = self.stage_files(folder)
+            size, sha = pin_of(DATA)
+            with mock.patch.object(setup, "qwen4_repo_plan", return_value=([server.url], (), None)) as plan, \
+                    mock.patch.object(setup, "_hash_file", wraps=setup._hash_file) as check_hash:
+                verified = []
+
+                def verify(path):
+                    self.assertEqual(setup.mark_text(path), "sha256 " + sha)
+                    verified.append(path)
+
+                for _ in range(2):
+                    self.assertEqual(setup.qwen4_download(NAME, dest, size=size, sha=sha, verify=verify), dest)
+                plan.assert_not_called()
+                check_hash.assert_called_once()
+            self.assertEqual(verified, [dest, dest])
+            self.assertEqual((server.heads, server.gets), (0, []))
+            self.assertEqual(part.read_bytes(), DATA[:CHUNK])
+            self.assertEqual(json.loads(chunks.read_text(encoding="utf-8")), self.ledger)
+
+    def test_qwen4_earlier_tier_is_reused_with_its_own_pin(self):
+        with small_pieces(), Server() as server, tempfile.TemporaryDirectory() as folder:
+            dest, part, chunks = self.stage_files(folder)
+            current, earlier = pin_of(DATA + b"new tier"), pin_of(DATA)
+            with mock.patch.dict(setup.qwen4_family.FILES, {NAME: current}), \
+                    mock.patch.dict(setup.qwen4_family.FILES_V2, {NAME: earlier}), \
+                    mock.patch.object(setup, "qwen4_repo_plan", return_value=([server.url], (), None)) as plan:
+                self.assertEqual(setup.qwen4_fetch(mock.Mock(gguf_dir=None), NAME, Path(folder), own=False), dest)
+                plan.assert_not_called()
+            self.assertEqual(setup.mark_text(dest), "sha256 " + earlier[1])
+            self.assertEqual((server.heads, server.gets), (0, []))
+            self.assertEqual(part.read_bytes(), DATA[:CHUNK])
+            self.assertEqual(json.loads(chunks.read_text(encoding="utf-8")), self.ledger)
+
+    def test_qwen4_same_size_corrupt_file_still_checks_the_mirror(self):
+        data = bytes([DATA[0] ^ 1]) + DATA[1:]
+        with small_pieces(), Server() as server, tempfile.TemporaryDirectory() as folder:
+            dest, part, chunks = self.stage_files(folder, data)
+            size, sha = pin_of(DATA)
+            with mock.patch.object(setup, "qwen4_repo_plan", return_value=([server.url], (), None)) as plan:
+                with self.assertRaises(SystemExit) as failure:
+                    setup.qwen4_download(NAME, dest, size=size, sha=sha)
+                plan.assert_called_once()
+            self.assertEqual(failure.exception.code, 1)
+            self.assertGreater(server.heads, 0)
+            self.assertFalse(setup.done(dest))
+            self.assertEqual(dest.with_name(NAME + ".bad").read_bytes(), data)
+            self.assertEqual(part.read_bytes(), DATA[:CHUNK])
+            self.assertEqual(json.loads(chunks.read_text(encoding="utf-8")), self.ledger)
+
+
 class ParallelDownload(unittest.TestCase):
     def test_a_big_file_comes_over_several_connections(self):
         with small_pieces(), Server(redirect=True) as srv, tempfile.TemporaryDirectory() as d:
