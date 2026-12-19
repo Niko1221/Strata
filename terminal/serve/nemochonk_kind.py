@@ -30,7 +30,10 @@ picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO 
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+from strata_control import nemochonk_family
 
 ARCH = "nemochonk"
 EXE_PREFIX = "strata-nemochonk"
@@ -178,6 +181,107 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     return args
 
 
+def _ram_now() -> tuple[float, float]:
+    """(total, available) GiB of this PC's RAM at this moment (a container's limit inside one); (0, 0) when it cannot be read."""
+    try:
+        from strata_control import split_engine
+        total, avail = split_engine.ram_gib()
+        return float(total or 0.0), float(avail or 0.0)
+    except Exception:  # noqa: BLE001 - an unreadable figure leaves the engine's own sizing
+        return 0.0, 0.0
+
+
+def _card_gib(index: int) -> float | None:
+    """The video memory (GiB) of card `index` (NVML), None when it cannot be read."""
+    try:
+        from serve.telemetry import gpu_reader
+        g = gpu_reader(index, amd=False)
+        total = g.read().get("mem_total") if g.ok() else None
+        return float(total) / (1 << 30) if total else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _gpu_indices(cfg: dict) -> list[int]:
+    raw = cfg.get("gpu")
+    raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
+    out = []
+    for v in raw:
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            pass
+    return out or [0]
+
+
+def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
+    """The "GPU memory for other apps" the person typed (MiB), None when they typed none: `--vram-reserve-mib N` among their own options, else the run config's `vram_reserve_mib` unless it is the
+    number the app itself wrote (`ui_reserve_applied`).  The Computer use choice adds none (nemochonk_family.VRAM_RESERVE_WORK_MIB = 0)."""
+    val = next((str(mine[i + 1]) for i, a in enumerate(mine[:-1]) if a == "--vram-reserve-mib"), None)
+    if val is None:
+        key = cfg.get("vram_reserve_mib")
+        applied = cfg.get("ui_reserve_applied")
+        if key is not None and str(key) != "" and (applied is None or str(key) != str(applied)):
+            val = str(key)
+    try:
+        n = float(val) if val is not None else 0.0
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
+    """The person's own RAM reserve (STRATA_RAM_KEEP_GIB in the run config's env, then the environment), None when they set none."""
+    own = (cfg.get("env") or {}).get(nemochonk_family.RAM_KEEP_ENV, (environ if environ is not None else os.environ).get(nemochonk_family.RAM_KEEP_ENV))
+    try:
+        n = float(own) if own is not None and str(own).strip() != "" else 0.0
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) -> list[str]:
+    """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
+    * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
+      person's own STRATA_RAM_KEEP_GIB wins over both), at most the experts' size.  Made at every start from the live figure; ncx's own default (the free RAM less 20 GiB) is the conservative rule.
+    * `--vram-gib N` (and `--vram-gib1` for the second card): only when the person typed "GPU memory for other apps": the card less that number.  Neither profile holds video memory back.
+    A `--ram-gib` / `--vram-gib` the person wrote by hand stays as it is; the launcher's own is replaced.  A community GGUF (the PR engine) and the Mac engine are untouched here: the PR engine's
+    `--vram-reserve-gb` is the person's number in GiB, nothing else."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    reserve_mib = person_vram_reserve_mib(cfg, mine)
+    if not model.lower().endswith(".strata"):
+        if str(cfg.get("backend") or "").lower() != "metal" and reserve_mib and "--vram-reserve-gb" not in args:
+            return [*args, ENGINE_FLAGS_GGUF_RESERVE, f"{reserve_mib / 1024.0:g}"]
+        return args
+    if str(cfg.get("backend") or "").lower() == "metal":
+        return args
+    profile = nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY))
+    for flag in ("--ram-gib", "--vram-gib", "--vram-gib1"):
+        if flag not in mine:
+            args = _drop(args, flag)
+    if "--ram-gib" not in args:
+        total, avail = _ram_now()
+        if total > 0:
+            build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
+            from strata_control import nemochonk_fit
+            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if str(cfg.get("nemochonk_vision_device") or "").lower() == "cpu" else 0.0
+            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ), extra_gib=vision_ram)
+            args = [*args, "--ram-gib", f"{gib:g}"]
+    if reserve_mib and "--vram-gib" not in args:
+        cards = _gpu_indices(cfg)
+        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0]), reserve_mib)
+        if lead:
+            args = [*args, "--vram-gib", f"{lead:g}"]
+            if len(cards) > 1 and "--vram-gib1" not in args:
+                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1]), reserve_mib)
+                if second:
+                    args = [*args, "--vram-gib1", f"{second:g}"]
+    return args
+
+
+ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
     `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
@@ -203,7 +307,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return _pack_keys(args, cfg, [str(a) for a in mine])
+    return memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
 
 
 def ready_window(cfg: dict | None) -> float | None:

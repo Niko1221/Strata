@@ -150,5 +150,6 @@
  "nc02": "DMTP5 ist der Entwurfsmodus von NemoChonk-Nano-95B-A7B: eine 1,00-GB-Datei (NemoChonk-Nano-95B-A7B-DMTP5.strata), die die Einrichtung neben dem Modell herunterlädt und die die Engine beim Start lädt. Auto und Ein entwerfen damit, Aus lädt sie nie.",
  "nc03": "Bilder: werden auf dem Prozessor gelesen (braucht ca. 1,6 GiB RAM)",
  "nc04": "Bilder: werden auf der Grafikkarte gelesen (belegt ca. 1,6 GiB Videospeicher)",
- "nc05": "Hier noch nicht verfügbar"
+ "nc05": "Hier noch nicht verfügbar",
+ "nc06": "Das Modell bekommt den Speicher der Karte abzüglich dieser Zahl, für andere Apps. Leer (Standard) gibt ihm die ganze Karte."
 }

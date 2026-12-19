@@ -239,6 +239,85 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
 #: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
 DEFAULT_DMTP5 = False
+# ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
+#: "Full performance" (the default): ALL video memory goes to experts (the engine keeps its own small driver margin, ENGINE_VRAM_MARGIN_GIB), the rest of the experts are pinned in RAM and the system keeps
+#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and NO video memory is held back
+#: (VRAM_RESERVE_WORK_MIB = 0).  Video memory is held back ONLY by the person's own "GPU memory for other apps" number (`vram_reserve_mib`).  The person's own RAM reserve (STRATA_RAM_KEEP_GIB) wins over
+#: both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
+RAM_RESERVE_SYSTEM_MIB = 2048
+RAM_RESERVE_WORK_FRACTION = 0.2
+RAM_KEEP_MIN_GIB = 5
+RAM_KEEP_MAX_GIB = 8
+VRAM_RESERVE_WORK_MIB = 0
+RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"                   # the person's own RAM reserve (GiB; the app's work profile writes its number here too)
+RESOURCE_PROFILE_KEY = "ui_resource_profile"           # the run config's Computer use choice: "work" | "performance"
+RAM_PROFILES = ("performance", "work")
+DEFAULT_RESOURCE_PROFILE = "performance"               # no choice written (a Terminal start): Full performance
+ENGINE_VRAM_MARGIN_GIB = 0.375                         # ncx NCX_RESERVE_GIB (ncx_arch.hpp reserve_gib): the only video memory the engine keeps free of experts; not ours to add to
+IDLE_OS_USE_GIB = 3.0                                  # the RAM a PC uses with nothing running: the guess of the free RAM when it cannot be read
+VRAM_CAP_MIN_GIB = 1.0                                 # a "GPU memory for other apps" number that would leave less than this on the card is not passed (the engine would have no room to start)
+
+
+def resource_profile(value) -> str:
+    """"performance" or "work": the word of a run config; anything else (none written) is DEFAULT_RESOURCE_PROFILE."""
+    w = str(value or "").strip().lower()
+    return w if w in RAM_PROFILES else DEFAULT_RESOURCE_PROFILE
+
+
+def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:
+    """The RAM (GiB) the system keeps while NemoChonk runs: the person's own reserve (`user_gib`, STRATA_RAM_KEEP_GIB, a number above 0) when set; else 2 GiB for "performance"; else a fifth of the
+    physical RAM (`ram_gib`) rounded up, never under RAM_KEEP_MIN_GIB or over RAM_KEEP_MAX_GIB for "work" (the app's ramKeepGib).  0.0 when "work" is asked and the RAM is not known."""
+    try:
+        if user_gib is not None and float(user_gib) > 0:
+            return float(user_gib)
+    except (TypeError, ValueError):
+        pass
+    if resource_profile(profile) == "performance":
+        return RAM_RESERVE_SYSTEM_MIB / 1024.0
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        ram = 0.0
+    if ram <= 0:
+        return 0.0
+    return float(min(RAM_KEEP_MAX_GIB, max(RAM_KEEP_MIN_GIB, -(-ram * RAM_RESERVE_WORK_FRACTION // 1))))
+
+
+def free_ram_gib(total_gib, available_gib=None) -> float:
+    """The RAM that is free to use now: the live figure when it is known, else the total less what an idle PC uses (IDLE_OS_USE_GIB)."""
+    try:
+        total = float(total_gib or 0.0)
+    except (TypeError, ValueError):
+        total = 0.0
+    try:
+        avail = float(available_gib) if available_gib not in (None, "") else None
+    except (TypeError, ValueError):
+        avail = None
+    if avail is not None and avail > 0:
+        return avail
+    return max(0.0, total - IDLE_OS_USE_GIB)
+
+
+def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, user_reserve_gib=None, extra_gib: float = 0.0) -> float:
+    """The RAM (GiB) the engine may pin for the experts that do not fit in video memory (ncx `--ram-gib`): the free RAM less the profile's reserve (and `extra_gib`, e.g. the picture reader's weights
+    when it runs on the processor), never below 0 and never more than the experts need.  ncx's own default (the free RAM less 20 GiB) is the conservative rule the owner does not want."""
+    free = free_ram_gib(total_gib, available_gib)
+    keep = ram_reserve_gib(profile, total_gib, user_reserve_gib)
+    return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
+
+
+def vram_cap_gib(card_gib, reserve_mib=None):
+    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB): the card less that number.  None (pass no flag: ALL the card) for no number,
+    0, or a number that would leave less than VRAM_CAP_MIN_GIB."""
+    try:
+        card = float(card_gib or 0.0)
+        mib = float(reserve_mib) if reserve_mib not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return None
+    if card <= 0 or mib <= 0:
+        return None
+    cap = card - mib / 1024.0
+    return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
 #: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
