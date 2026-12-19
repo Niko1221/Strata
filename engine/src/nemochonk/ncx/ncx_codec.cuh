@@ -5,6 +5,16 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP)
+// HIP has no __ldcs(uint4): streaming (non-temporal) 16-byte load through the builtin on a native vector type
+__device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) {
+    typedef unsigned int ncx_u32x4 __attribute__((ext_vector_type(4)));
+    const ncx_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const ncx_u32x4*>(p));
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+#else
+__device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) { return __ldcs(p); }
+#endif
 #include <cstdint>
 
 namespace ncx {

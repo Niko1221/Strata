@@ -4123,6 +4123,9 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     bool use_tc) {
     if (n_groups <= 0) return;
+#if defined(STRATA_USE_HIP)
+    use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
+#endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(

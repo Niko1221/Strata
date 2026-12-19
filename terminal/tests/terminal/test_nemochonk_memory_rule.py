@@ -1,0 +1,283 @@
+"""NemoChonk follows the app's "Computer use" rule exactly as Qwen4 does (owner rule 2026-12-19 03:40: "always keep full VRAM loaded and CPU RAM busy, only if the 20% option is checked you don't"):
+
+* "Full performance" (the default): ALL video memory for experts (the engine's small driver margin only), the rest of the experts pinned in RAM, the system keeps 2 GiB.
+* "Leave room for my work": a fifth of the RAM stays free (5 to 8 GiB, as the app's ramKeepGib), NO video memory held back.
+* Video memory is held back ONLY by the person's own "GPU memory for other apps"; the person's own RAM reserve wins over both profiles.
+ncx's own default for the pinned RAM (the free RAM less 20 GiB) is the conservative rule: a pack start always gets an explicit `--ram-gib`."""
+
+from __future__ import annotations
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from serve import nemochonk_kind as K
+from strata_control import nemochonk_family as F
+from strata_control import nemochonk_fit as N
+
+PACK = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
+GGUF = "C:/m/NemoChonk-Q4_K_M.gguf"
+EXPERTS = N.experts_gib("Ultra")                                      # what ncx may pin at most: the experts of the build (the pack less its trunk)
+
+
+def card(i, gb):
+    return {"index": i, "name": f"card{i}", "compute_cap": "8.6", "vram_gb": gb}
+
+
+def value(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def cfg(profile=None, **kw):
+    c = {"arch": "nemochonk", "args": ["--serve", "--model", PACK, "--ctx", "32768"], "gpu": [0]}
+    if profile:
+        c[F.RESOURCE_PROFILE_KEY] = profile
+    c.update(kw)
+    return c
+
+
+class Start:
+    """A start of a pack with fake machine readings."""
+
+    def __init__(self, total=64.0, avail=60.0, cards=(24.0, 24.0)):
+        self.total, self.avail, self.cards = total, avail, list(cards)
+
+    def args(self, c, mine=None, environ=None):
+        old = (K._ram_now, K._card_gib)
+        K._ram_now = lambda: (self.total, self.avail)
+        K._card_gib = lambda i: self.cards[i] if i < len(self.cards) else None
+        try:
+            c = dict(c)
+            if mine:
+                c["user_args"] = list(mine)
+            import os
+            saved = dict(os.environ)
+            os.environ.pop(F.RAM_KEEP_ENV, None)
+            os.environ.update(environ or {})
+            try:
+                return K.engine_args(c)
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+        finally:
+            K._ram_now, K._card_gib = old
+
+
+class Numbers(unittest.TestCase):
+    def test_the_constants_are_the_qwen4_rule(self):
+        from strata_control import qwen4_family as Q
+        self.assertEqual(F.RAM_RESERVE_SYSTEM_MIB, Q.RAM_RESERVE_SYSTEM_MIB)
+        self.assertEqual(F.RAM_RESERVE_SYSTEM_MIB, 2048)
+        self.assertEqual(F.RAM_RESERVE_WORK_FRACTION, Q.RAM_RESERVE_WORK_FRACTION)
+        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, Q.VRAM_RESERVE_WORK_MIB)
+        self.assertEqual(F.VRAM_RESERVE_WORK_MIB, 0)
+        self.assertEqual((F.RAM_KEEP_MIN_GIB, F.RAM_KEEP_MAX_GIB), (Q.RAM_KEEP_MIN_GIB, Q.RAM_KEEP_MAX_GIB))
+        self.assertEqual(F.RAM_KEEP_ENV, Q.RAM_KEEP_ENV)
+        self.assertEqual(F.DEFAULT_RESOURCE_PROFILE, "performance")
+
+    def test_the_reserve_of_each_profile(self):
+        for ram in (16, 24, 31.5, 32, 48, 64, 96, 128):
+            self.assertEqual(F.ram_reserve_gib("performance", ram), 2.0)
+            from strata_control import qwen4_family as Q
+            self.assertEqual(F.ram_reserve_gib("work", ram), float(Q.ram_keep_gib(ram)))          # the same 5..8 GiB the app's ramKeepGib gives
+        self.assertEqual([F.ram_reserve_gib("work", r) for r in (16, 24, 32, 64, 128)], [5.0, 5.0, 7.0, 8.0, 8.0])
+        self.assertEqual(F.ram_reserve_gib(None, 64), 2.0)                                       # no choice written: Full performance
+        self.assertEqual(F.ram_reserve_gib("nonsense", 64), 2.0)
+        self.assertEqual(F.ram_reserve_gib("work", None), 0.0)                                   # a fifth of an unknown RAM cannot be made
+
+    def test_the_persons_ram_number_wins_over_both(self):
+        self.assertEqual(F.ram_reserve_gib("performance", 64, 12), 12.0)
+        self.assertEqual(F.ram_reserve_gib("work", 64, 1), 1.0)
+        self.assertEqual(F.ram_reserve_gib("work", 64, 0), 8.0)                                  # 0 / none is "not set"
+
+    def test_the_pinned_ram(self):
+        # 60 GiB free: performance keeps 2, work keeps 8 (64 GiB machine), the person's number replaces either; never above the experts, never below 0
+        self.assertEqual(F.pinned_ram_gib(47.0, 64, 60, profile="performance"), 47.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="performance"), 58.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="work"), 52.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="work", user_reserve_gib=20), 40.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="performance", user_reserve_gib=1), 59.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 16, 3, profile="work"), 0.0)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, 60, profile="performance", extra_gib=1.62), 56.38)
+        self.assertEqual(F.pinned_ram_gib(100.0, 64, None, profile="performance"), 59.0)          # unknown free RAM: the total less an idle PC's use (3), less the reserve (2)
+
+    def test_the_video_memory_cap_is_only_the_persons(self):
+        self.assertIsNone(F.vram_cap_gib(24.0, None))
+        self.assertIsNone(F.vram_cap_gib(24.0, 0))
+        self.assertEqual(F.vram_cap_gib(24.0, 2048), 22.0)
+        self.assertEqual(F.vram_cap_gib(12.0, 1536), 10.5)
+        self.assertIsNone(F.vram_cap_gib(8.0, 8192))                                             # nothing would be left: not passed
+        self.assertIsNone(F.vram_cap_gib(None, 2048))
+
+
+class Pack(unittest.TestCase):
+    def test_full_performance_takes_all_vram_and_pins_the_ram(self):
+        for c in (cfg("performance"), cfg()):
+            a = Start(64, 60, (24.0,)).args(c)
+            self.assertAlmostEqual(float(value(a, "--ram-gib")), EXPERTS, delta=0.01)             # 58 GiB are free to pin, the experts are fewer: all of them
+            self.assertNotIn("--vram-gib", a)                                                   # all video memory
+            self.assertNotIn("--vram-gib1", a)
+
+    def test_full_performance_on_a_small_ram_keeps_two_gib(self):
+        a = Start(32, 28, (12.0,)).args(cfg("performance"))
+        self.assertEqual(float(value(a, "--ram-gib")), 26.0)                                    # 28 free less 2
+        self.assertNotIn("--vram-gib", a)
+
+    def test_leave_room_keeps_a_fifth_free_and_no_vram_back(self):
+        a = Start(64, 60, (24.0,)).args(cfg("work"))
+        self.assertAlmostEqual(float(value(a, "--ram-gib")), EXPERTS, delta=0.01)                 # 60 - 8 = 52: all of the experts
+        self.assertNotIn("--vram-gib", a)
+        a = Start(32, 28, (12.0,)).args(cfg("work"))
+        self.assertEqual(float(value(a, "--ram-gib")), 21.0)                                    # 28 free less 7 (a fifth of 32, rounded up)
+        self.assertNotIn("--vram-gib", a)
+        a = Start(24, 20, (8.0,)).args(cfg("work"))
+        self.assertEqual(float(value(a, "--ram-gib")), 15.0)                                    # 20 - 5
+        self.assertNotIn("--vram-gib", a)
+
+    def test_the_two_profiles_differ_only_in_the_ram(self):
+        perf = Start(32, 28, (12.0,)).args(cfg("performance"))
+        work = Start(32, 28, (12.0,)).args(cfg("work"))
+        self.assertGreater(float(value(perf, "--ram-gib")), float(value(work, "--ram-gib")))
+        strip = lambda a: [x for i, x in enumerate(a) if x != "--ram-gib" and (i == 0 or a[i - 1] != "--ram-gib")]
+        self.assertEqual(strip(perf), strip(work))
+
+    def test_the_persons_gpu_memory_number_is_the_only_vram_held_back(self):
+        for profile in ("performance", "work"):
+            a = Start(64, 60, (24.0, 16.0)).args(cfg(profile, vram_reserve_mib=2048))
+            self.assertEqual(float(value(a, "--vram-gib")), 22.0)
+        a = Start(64, 60, (24.0, 16.0)).args(cfg("performance", vram_reserve_mib=2048, gpu=[0, 1]))
+        self.assertEqual(float(value(a, "--vram-gib")), 22.0)
+        self.assertEqual(float(value(a, "--vram-gib1")), 14.0)                                  # the second card holds back the same number
+        a = Start(64, 60, (24.0,)).args(cfg("performance"), mine=["--vram-reserve-mib", "4096"])
+        self.assertEqual(float(value(a, "--vram-gib")), 20.0)
+        a = Start(64, 60, (24.0,)).args(cfg("performance", vram_reserve_mib=1536, ui_reserve_applied=1536))      # the app's own number is not the person's
+        self.assertNotIn("--vram-gib", a)
+        a = Start(64, 60, (24.0,)).args(cfg("performance", vram_reserve_mib=0))
+        self.assertNotIn("--vram-gib", a)
+
+    def test_the_persons_ram_number_wins_over_both_profiles(self):
+        for profile in ("performance", "work"):
+            a = Start(64, 60, (24.0,)).args(cfg(profile, env={F.RAM_KEEP_ENV: "30"}))
+            self.assertEqual(float(value(a, "--ram-gib")), 30.0)                                 # 60 - 30
+            a = Start(64, 60, (24.0,)).args(cfg(profile), environ={F.RAM_KEEP_ENV: "40"})
+            self.assertEqual(float(value(a, "--ram-gib")), 20.0)
+        a = Start(32, 28, (12.0,)).args(cfg("work", env={F.RAM_KEEP_ENV: "1"}))
+        self.assertEqual(float(value(a, "--ram-gib")), 27.0)                                    # lower than the work rule: theirs
+
+    def test_a_ram_gib_the_person_wrote_stays(self):
+        a = Start(64, 60, (24.0,)).args(cfg("work", args=["--serve", "--model", PACK, "--ctx", "32768", "--ram-gib", "10"]), mine=["--ram-gib", "10"])
+        self.assertEqual(a.count("--ram-gib"), 1)
+        self.assertEqual(value(a, "--ram-gib"), "10")
+
+    def test_the_launchers_ram_gib_is_replaced_at_every_start(self):
+        c = cfg("performance", args=["--serve", "--model", PACK, "--ctx", "32768", "--ram-gib", "3"])
+        a = Start(64, 60, (24.0,)).args(c)
+        self.assertEqual(a.count("--ram-gib"), 1)
+        self.assertAlmostEqual(float(value(a, "--ram-gib")), EXPERTS, delta=0.01)
+
+    def test_the_live_free_ram_is_used_not_the_total(self):
+        a = Start(64, 20, (24.0,)).args(cfg("performance"))                                      # 44 GiB are used by other programs: only 18 may be pinned
+        self.assertEqual(float(value(a, "--ram-gib")), 18.0)
+
+    def test_the_cpu_picture_reader_comes_out_of_the_ram(self):
+        a = Start(32, 28, (12.0,)).args(cfg("performance", nemochonk_vision_device="cpu", nemochonk_vision_ram_gib=1.62))
+        self.assertEqual(float(value(a, "--ram-gib")), 24.38)
+
+    def test_an_unreadable_ram_adds_nothing(self):
+        a = Start(0, 0, (24.0,)).args(cfg("performance"))
+        self.assertNotIn("--ram-gib", a)
+
+    def test_only_ncx_flags_are_added(self):
+        a = Start(64, 60, (24.0, 24.0)).args(cfg("work", vram_reserve_mib=1024, gpu=[0, 1]))
+        self.assertLessEqual({x for x in a if x.startswith("--")} - {"--serve"}, {"--model", "--ctx", "--ram-gib", "--vram-gib", "--vram-gib1"})
+
+
+class Others(unittest.TestCase):
+    def test_a_gguf_gets_the_persons_number_in_the_pr_engines_flag_only(self):
+        c = cfg("work", args=["--serve", "--model", GGUF, "--ctx", "32768"])
+        a = Start().args(c)
+        self.assertNotIn("--ram-gib", a)
+        self.assertNotIn("--vram-gib", a)
+        self.assertNotIn("--vram-reserve-gb", a)                       # the engine's own default (0.375 GiB) is its driver margin: neither profile adds to it
+        c = cfg("performance", args=["--serve", "--model", GGUF, "--ctx", "32768"], vram_reserve_mib=2048)
+        a = Start().args(c)
+        self.assertEqual(float(value(a, "--vram-reserve-gb")), 2.0)
+        self.assertNotIn("--ram-gib", a)
+
+    def test_the_mac_engine_is_untouched(self):
+        c = cfg("work", backend="metal", vram_reserve_mib=2048)
+        self.assertEqual(Start().args(c), ["--model", PACK, "--ctx", "32768"])
+
+
+class Plan(unittest.TestCase):
+    """The words of the placement are computed from the same budgets."""
+
+    def test_no_reserve_of_ours_is_left(self):
+        for name in ("OS_RESERVE_GIB", "PINNED_RAM_ROOF", "MAC_POOL_SHARE", "UMA_SYSTEM_GIB", "EXPERT_RESERVE_GIB", "DRIVER_HEADROOM_GIB"):
+            self.assertFalse(hasattr(N, name), name)
+        self.assertEqual(N.SECOND_CARD_RESERVE_GIB, F.ENGINE_VRAM_MARGIN_GIB)
+
+    def test_full_performance_places_more_than_work(self):
+        perf = N.plan("Ultra", [12.0], 32.0, profile="performance", ram_available_gib=28.0)
+        work = N.plan("Ultra", [12.0], 32.0, profile="work", ram_available_gib=28.0)
+        self.assertGreater(perf["experts_ram_gib"], work["experts_ram_gib"])
+        self.assertEqual(perf["experts_vram_gib"], work["experts_vram_gib"])                    # the card is the same: the work profile holds no video memory back
+        self.assertEqual((perf["ram_reserve_gib"], work["ram_reserve_gib"]), (2.0, 7.0))
+        self.assertEqual(perf["ram_budget_gib"], 24.38)                                       # 28 free less 2, less the picture reader (a 12 GB card reads pictures on the processor: 1.62 GiB)
+        self.assertEqual(work["ram_budget_gib"], 19.38)
+
+    def test_more_memory_is_a_better_tier(self):
+        order = {"nvme": 0, "hybrid": 1, "vram": 2}
+        small = N.plan("Ultra", [8.0], 16.0, profile="work")
+        mid = N.plan("Ultra", [24.0], 32.0, profile="work")
+        big = N.plan("Ultra", [96.0], 64.0, profile="work")
+        self.assertLessEqual(order[small["tier"]], order[mid["tier"]])
+        self.assertLessEqual(order[mid["tier"]], order[big["tier"]])
+        self.assertEqual(big["tier"], "vram")
+        self.assertEqual(big["experts_vram_gib"], big["experts_gib"])
+
+    def test_the_card_gives_all_but_the_engines_margin(self):
+        p = N.plan("Ultra", [24.0], 64.0, profile="performance")
+        per_fixed = N.fixed_gib(1, p["dmtp5"]) + N.kv_gib(p["ctx"], p["kv"], p["dmtp5"]) + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
+        self.assertAlmostEqual(p["experts_vram_gib"], round(24.0 - per_fixed - F.ENGINE_VRAM_MARGIN_GIB, 2), delta=0.01)
+
+    def test_the_persons_gpu_number_shrinks_the_card_only_then(self):
+        a = N.plan("Ultra", [24.0], 64.0, profile="work")
+        b = N.plan("Ultra", [24.0], 64.0, profile="work", vram_reserve_gib=2.0)
+        self.assertAlmostEqual(a["experts_vram_gib"] - b["experts_vram_gib"], 2.0, delta=0.02)
+
+    def test_a_shared_pool_is_the_free_ram_less_the_reserve(self):
+        p = N.plan("Ultra", [], 128.0, unified=True, profile="performance", ram_available_gib=120.0)
+        self.assertEqual(p["tier"], "vram")
+        self.assertAlmostEqual(N.pool_gib(128.0, reserve_gib=2.0, available_gib=120.0), 118.0)
+        self.assertAlmostEqual(N.pool_gib(128.0, True, reserve_gib=8.0), 117.0)                  # a Mac: no 75 % share of ours
+
+    def test_launch_plan_writes_the_flags(self):
+        p = N.launch_plan("Ultra", [card(0, 24.0)], 64.0, profile="performance", ram_available_gib=60.0)
+        self.assertAlmostEqual(float(value(p["memory_args"], "--ram-gib")), EXPERTS, delta=0.01)
+        self.assertNotIn("--vram-gib", p["memory_args"])
+        self.assertNotIn("--ram-gib", p["args"])                                  # the run config carries none: serve makes it at every start
+        p = N.launch_plan("Ultra", [card(0, 24.0), card(1, 16.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        self.assertEqual(float(value(p["memory_args"], "--vram-gib")), 22.0)
+        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 14.0)
+        self.assertEqual(p["profile"], "work")
+
+
+class HostPin(unittest.TestCase):
+    """The numbers the app's host mirrors (app/host/server/nemochonk.mjs, once it carries them) are the ones in this Python file."""
+
+    def test_the_numbers_are_plain_assignments_a_host_test_can_parse(self):
+        src = (ROOT / "strata_control" / "nemochonk_family.py").read_text(encoding="utf-8")
+        for name, want in (("RAM_RESERVE_SYSTEM_MIB", "2048"), ("RAM_RESERVE_WORK_FRACTION", "0.2"), ("VRAM_RESERVE_WORK_MIB", "0")):
+            m = re.search(rf"^{name}\s*=\s*([0-9.]+)", src, re.M)
+            self.assertIsNotNone(m, name)
+            self.assertEqual(m.group(1), want)
+
+
+if __name__ == "__main__":
+    unittest.main()

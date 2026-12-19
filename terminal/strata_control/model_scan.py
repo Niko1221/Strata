@@ -242,7 +242,7 @@ def build_sets(setup=None) -> list[dict]:
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
     except Exception:                                     # noqa: BLE001
         pass
-    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY")):
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY")):
         try:
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             fam = getattr(mod, fam_attr, None) or modname
@@ -254,6 +254,9 @@ def build_sets(setup=None) -> list[dict]:
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)
+            elif modname == "nemochonk_family":
+                builds = list(mod.BUILDS)
+                names_of = lambda b: mod.files_of(b, True, True)
             else:
                 builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
                 names_of = lambda b: mod.files_of(b, True)
@@ -262,7 +265,7 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]mtp[-_.]", low) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]d?mtp5?[-_.]", low) else "model"
                     slots.append({"role": role, "optional": role != "model",
                                   "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
                 if slots:

@@ -287,12 +287,12 @@ STRATA_NC_HD T nt_load(const T* ptr) noexcept {
 typedef _Float16 hip_f16x8_t __attribute__((ext_vector_type(8)));
 typedef uint32_t hip_fp8x8_t __attribute__((ext_vector_type(2)));
 typedef int32_t  hip_i32x8_t __attribute__((ext_vector_type(8)));
-typedef int32_t  hip_u32x4_t __attribute__((ext_vector_type(4)));
+typedef int32_t  hip_u32x2_t __attribute__((ext_vector_type(2)));
 
-__device__ __forceinline__ hip_i32x8_t wmma_i32_16x16x32_iu8(
-    const hip_u32x4_t& a, const hip_u32x4_t& b, const hip_i32x8_t& c
+__device__ __forceinline__ hip_i32x8_t wmma_i32_16x16x16_iu8_gfx12(
+    const hip_u32x2_t& a, const hip_u32x2_t& b, const hip_i32x8_t& c
 ) noexcept {
-    return __builtin_amdgcn_wmma_i32_16x16x32_iu8_w32_gfx12(true, a, true, b, c, false);
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
 }
 #elif defined(__GFX11__)
 typedef int32_t hip_i32x8_t __attribute__((ext_vector_type(8)));
