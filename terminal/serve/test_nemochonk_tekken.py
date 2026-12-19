@@ -42,7 +42,10 @@ def synthetic_tekken() -> dict:
 
 
 def tiktoken_of(d: dict):
-    import tiktoken
+    try:
+        import tiktoken
+    except ImportError:                                  # the Linux runners' venv has no tiktoken: the reference is optional
+        raise unittest.SkipTest("tiktoken is not installed") from None
     ranks = {base64.b64decode(v["token_bytes"]): v["rank"] for v in d["vocab"]}
     enc = tiktoken.Encoding("tekken-test", pat_str=d["config"]["pattern"], mergeable_ranks=ranks, special_tokens={})
     return lambda s: [1000 + r for r in enc.encode_ordinary(s)]
