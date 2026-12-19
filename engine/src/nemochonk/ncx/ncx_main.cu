@@ -1517,6 +1517,8 @@ void Engine::forward(const int* ids, int T) {
                 ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pf_blocks, stp);
             }
             if ((pf_mode & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pf_blocks, stp);
+            if ((pf_mode & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
+                for (auto& r : L[li + 1].pf) if (r.second < ((size_t)8 << 20)) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pf_blocks, stp);
             if ((pf_mode & 16) && li + 1 < L.size())
                 for (auto& r : L[li + 1].pf) if (r.second >= pf_min) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pf_blocks, stp);
             CK(cudaEventRecord(ev_pfj, stp));
