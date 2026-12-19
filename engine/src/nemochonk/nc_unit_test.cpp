@@ -4483,10 +4483,89 @@ static bool test_mxfp4_w1_unaligned_warp_divergence() {
     return ce == cudaSuccess && cos_sim > 0.9999;
 }
 
+static bool test_mxfp4_avx512_parity() {
+    if (!nc_cpu_has_avx512()) {
+        std::printf("[PASS/CHECK] MXFP4 AVX-512 parity skipped (CPU ISA=%s)\n", active_mxfp4_cpu_isa());
+        return true;
+    }
+    const int L = 256, I = 128, M = 6;
+    const int nbL = L / 32, nbI = I / 32;
+    std::mt19937 rng(512);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> exp_dist(122, 129);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    std::vector<uint8_t> w1_p((size_t)I * (L / 2)), w1_s((size_t)I * nbL);
+    std::vector<uint8_t> w2_p((size_t)L * (I / 2)), w2_s((size_t)L * nbI);
+    for (auto& b : w1_p) b = (uint8_t)byte_dist(rng);
+    for (auto& b : w2_p) b = (uint8_t)byte_dist(rng);
+    for (size_t i = 0; i < w1_s.size(); ++i) w1_s[i] = (i % 11 == 0) ? 0u : (uint8_t)exp_dist(rng);
+    for (size_t i = 0; i < w2_s.size(); ++i) w2_s[i] = (i % 13 == 0) ? 0u : (uint8_t)exp_dist(rng);
+
+    std::vector<float> lat((size_t)M * L);
+    for (float& v : lat) v = nd(rng);
+
+    static constexpr float kLut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    auto ref_dot = [&](const uint8_t* pr, const uint8_t* sr, const float* x, int K) -> float {
+        double acc = 0.0;
+        for (int b = 0; b < K / 32; ++b) {
+            if (sr[b] == 0 || sr[b] == 255) continue;
+            float sc = nc_dq::e8m0_to_f32(sr[b]);
+            double ba = 0.0;
+            for (int j = 0; j < 16; ++j) {
+                uint8_t byte = pr[b * 16 + j];
+                ba += (double)kLut[byte & 0x0F] * x[b * 32 + 2 * j]
+                    + (double)kLut[byte >> 4]   * x[b * 32 + 2 * j + 1];
+            }
+            acc += ba * (double)sc;
+        }
+        return (float)acc;
+    };
+
+    double max_err = 0.0;
+    for (int r = 0; r < 8; ++r) {
+        float got = mxfp4_dot_f32_avx2(w1_p.data() + (size_t)r * (L / 2),
+                                       w1_s.data() + (size_t)r * nbL, lat.data(), L);
+        float ref = ref_dot(w1_p.data() + (size_t)r * (L / 2), w1_s.data() + (size_t)r * nbL, lat.data(), L);
+        max_err = std::max(max_err, (double)std::abs(got - ref));
+    }
+
+    CpuMxfp4Pool pool(2);
+    std::vector<float> out_single((size_t)M * L, 0.0f), out_multi((size_t)M * L, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        CpuExpertGroup g{};
+        g.fmt = ExpertFmt::MXFP4;
+        g.w1_packed = w1_p.data(); g.w1_scale = w1_s.data();
+        g.w2_packed = w2_p.data(); g.w2_scale = w2_s.data();
+        g.count = 1; g.token_idx[0] = m; g.weight[0] = 0.75f;
+        pool.run_groups(&g, 1, lat.data(), out_single.data(), M, L, I, 16.0f);
+    }
+    CpuExpertGroup gm{};
+    gm.fmt = ExpertFmt::MXFP4;
+    gm.w1_packed = w1_p.data(); gm.w1_scale = w1_s.data();
+    gm.w2_packed = w2_p.data(); gm.w2_scale = w2_s.data();
+    gm.count = M;
+    for (int m = 0; m < M; ++m) { gm.token_idx[m] = m; gm.weight[m] = 0.75f; }
+    pool.run_groups(&gm, 1, lat.data(), out_multi.data(), M, L, I, 16.0f);
+
+    double max_sm = 0.0;
+    for (size_t i = 0; i < out_single.size(); ++i) {
+        max_sm = std::max(max_sm, (double)std::abs(out_single[i] - out_multi[i]));
+    }
+    bool pass = (max_err < 1e-3 && max_sm < 1e-3);
+    std::printf("[%s] MXFP4 AVX-512 parity (ISA=%s, L=%d, I=%d, M=%d): dot_err=%.3e 4row_vs_mtok=%.3e\n",
+                pass ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), L, I, M, max_err, max_sm);
+    return pass;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
+    ok &= test_mxfp4_avx512_parity();
     ok &= test_kquant_cpu_avx512_parity();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
