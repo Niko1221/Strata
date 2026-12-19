@@ -85,8 +85,8 @@ void conversation_checkpoint_join(const void* only = nullptr);
 void conversation_park_join();
 /// STRATA_PARK_ASYNC=1 (CUDA, opt-in): between begin and launch, conversation_kv_save copies the device K/V device to
 /// device into a VRAM stage (only while 1.5 GB of VRAM stays free beside it; else as before) and records where it
-/// goes; launch moves the stage into the host buffers on a background thread (4 MiB pieces through two pinned
-/// buffers), so the next prompt starts at once.  conversation_park_join (above) waits for it.
+/// goes; launch moves the stage into the host buffers on a background thread (two pinned bounce buffers, 4 MiB each
+/// stepping down to 512 KiB under pinned-memory pressure), so the next prompt starts at once.  conversation_park_join (above) waits for it.
 /// begin: false when it is off (the saves then copy as before); `need` is the K/V bytes the saves will copy.
 bool conversation_park_async_begin(size_t need);
 /// The recorded copies start (the device copies into the stage have landed when it returns); false: a copy failed.
