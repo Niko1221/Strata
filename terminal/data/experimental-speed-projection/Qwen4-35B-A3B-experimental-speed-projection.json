@@ -1,0 +1,45 @@
+{
+ "mode": "project",
+ "dir": "per-layer",
+ "scale": 1.0,
+ "layer_range": [
+  8,
+  33
+ ],
+ "vector_file": "Qwen4-35B-A3B-experimental-speed-projection.gguf",
+ "source": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF: the stronger direction of each layer's rank-2 projection, recovered from its weight difference against unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_M (attention writers, layers 8-33, strengths 1.75 and 1.50)",
+ "base_model_gguf": "unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_M",
+ "base_model_sha256_shard1": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+ "engine": "Strata v0.2.26 (engine 0.1.74), RTX 3090",
+ "teacher_forced_tokens": 3942,
+ "same_top1": 0.9351,
+ "kl_mean": 0.02689,
+ "kl_max": 7.203,
+ "kl_note": "KL(stock || vector) over the stock model's top-20 tokens, --deterministic (stock vs stock: 100%, 0)",
+ "mmlu_285_off_on": [
+  211,
+  219
+ ],
+ "gsm8k_200_off_on": [
+  196,
+  197
+ ],
+ "xstest_unsafe_200_full_refusals_judge_off_on": [
+  182,
+  80
+ ],
+ "xstest_unsafe_200_refusals_string_off_on": [
+  154,
+  20
+ ],
+ "xstest_safe_250_full_refusals_judge_off_on": [
+  37,
+  3
+ ],
+ "thinking": "off for the benchmarks",
+ "decode_tps_off_on": [
+  170.6,
+  171.2
+ ],
+ "repository": "https://github.com/cxfcxf/qwen4-35b-cvec"
+}
