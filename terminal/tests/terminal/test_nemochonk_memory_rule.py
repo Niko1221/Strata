@@ -255,7 +255,21 @@ class Plan(unittest.TestCase):
         p = N.plan("Ultra", [], 128.0, unified=True, profile="performance", ram_available_gib=120.0)
         self.assertEqual(p["tier"], "vram")
         self.assertAlmostEqual(N.pool_gib(128.0, reserve_gib=2.0, available_gib=120.0), 118.0)
-        self.assertAlmostEqual(N.pool_gib(128.0, True, reserve_gib=8.0), 117.0)                  # a Mac: no 75 % share of ours
+        self.assertAlmostEqual(N.pool_gib(128.0, True, reserve_gib=8.0), 93.0)                   # a Mac: at most 0.75 of the RAM less 3 GiB (Metal's working set and buffer limits, measured on m1002)
+        self.assertAlmostEqual(N.pool_gib(64.0, True, reserve_gib=2.0, available_gib=60.0), 45.0)
+        self.assertAlmostEqual(N.pool_gib(96.0, True, reserve_gib=2.0, available_gib=90.0), 69.0)
+        self.assertAlmostEqual(N.pool_gib(64.0, False, reserve_gib=2.0, available_gib=60.0), 58.0)     # not a Mac: the free RAM less the reserve
+
+    def test_a_mac_runs_ultra_from_96_gb_and_compact_from_64_gb(self):
+        def row(build, ram):
+            return N.plan(build, [], float(ram), ctx=131072, vision=False, dmtp5="on", unified=True, mac=True, backend="metal", ram_available_gib=ram - 6.0)
+        self.assertFalse(row("Compact", 48)["fits"])
+        self.assertTrue(row("Compact", 64)["fits"])
+        self.assertFalse(row("Ultra", 64)["fits"])                                               # the pack alone is 98 % of a 64 GB Mac's Metal working set; the expert section is one 42 GiB Metal buffer
+        self.assertTrue(row("Ultra", 96)["fits"])
+        self.assertTrue(row("Ultra", 128)["fits"])
+        self.assertEqual(N.recommend([], 64.0, unified=True, mac=True, backend="metal", ram_available_gib=58.0), "Compact")
+        self.assertEqual(N.recommend([], 96.0, unified=True, mac=True, backend="metal", ram_available_gib=90.0), "Ultra")
 
     def test_launch_plan_writes_the_flags(self):
         p = N.launch_plan("Ultra", [card(0, 24.0)], 64.0, profile="performance", ram_available_gib=60.0)

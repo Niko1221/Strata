@@ -356,8 +356,12 @@ def pick_cards(cards, unified: bool = False) -> list[float]:
 
 def pool_gib(ram_gib: float, mac: bool = False, *, reserve_gib: float = 0.0, available_gib: float | None = None) -> float:
     """The shared pool of a unified-memory PC (Strix Halo, DGX Spark, a Mac): the free RAM (the live figure when known, else the RAM less an idle PC's use) less the RAM reserve of the Computer use
-    choice (`reserve_gib`).  `mac` is kept for the callers' spelling; Metal's own working-set limit is the engine's to enforce, not ours to guess."""
-    return max(0.0, F.free_ram_gib(ram_gib, available_gib) - float(reserve_gib or 0.0))
+    choice (`reserve_gib`).  A Mac's pool is also at most METAL_WORKING_SET_FRACTION of its RAM less METAL_HEADROOM_GIB: Metal's recommendedMaxWorkingSetSize and maxBufferLength (measured, nemochonk_family.py) are
+    smaller than the free RAM, and the engine maps the pack's sections as single Metal buffers; a 64 GB Mac holds Compact, not Ultra."""
+    pool = max(0.0, F.free_ram_gib(ram_gib, available_gib) - float(reserve_gib or 0.0))
+    if mac:
+        pool = min(pool, max(0.0, F.METAL_WORKING_SET_FRACTION * float(ram_gib or 0.0) - F.METAL_HEADROOM_GIB))
+    return pool
 
 
 def tier_flag(word) -> str:
@@ -453,6 +457,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     elif unified:
         if vram < fixed + floor:
             fits, need_more = False, fixed + floor - vram
+        elif backend == "metal" and ssd > 0.05:       # the Metal engine has no tiers: it maps the whole pack, so what does not fit the Mac's pool is a build this Mac cannot run
+            fits, need_more = False, ssd
     elif free_ram - keep < host_fixed + vision_ram:
         fits, need_more = False, host_fixed + vision_ram + keep - free_ram
     ram_use = exp_ram + vision_ram + (host_fixed if not discrete and not unified else 0.0)
