@@ -1,6 +1,6 @@
 // metal/kernels/qsa2.metal - QSA decode v2 (after qsa.metal): the same selection and attention math, more parallel.
 //
-//   qsa_attn2   chunks of 32 cells, the 12 query heads of a kv head in 2 groups of 6: 4x the threadgroups of
+//   qsa_attn2   chunks of 32 cells, the query heads of a kv head in 2 groups (12 -> 6, 8 -> 4): 4x the threadgroups of
 //               qsa_attn (at a 1K context 128 instead of 32); V loads 8 cells at a time.
 //   qsa_merge2  qsa_merge for that chunking.
 //   qsa_topk2   the digit of each radix pass found by a parallel suffix scan of the 256 bins (simdgroup prefix
@@ -16,7 +16,8 @@ kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char*
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV / QHG;   // 6
+    constexpr int HPG = QH / QKV / QHG;   // 6 (Flash-Next 24:2), 4 (q4_lite 16:2)
+    static_assert(QH % (QKV * QHG) == 0 && HPG <= 8, "qsa_attn2: the head groups must divide the heads, at most 8 (one simdgroup each)");
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH2];
     threadgroup float mh[HPG], lh[HPG];
@@ -200,7 +201,7 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
 }
 
 // qsa_attn3: qsa_attn's chunking and partial layout (qsa_merge reads it), without a reduction per (cell, head):
-// for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of 3 heads; q from threadgroup
+// for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of HPG / 4 heads (3 for 24:2, 2 for 16:2); q from threadgroup
 // memory, read by every lane alike), for p.v a thread owns a dimension.  grid (33, QKV, n_tok), 256 threads.
 kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
@@ -208,7 +209,9 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12
+    constexpr int HPG = QH / QKV;   // 12 (Flash-Next), 8 (q4_lite)
+    constexpr int HG = HPG / 4;     // heads per simdgroup pair: 3 / 2
+    static_assert(QH % QKV == 0 && HPG % 4 == 0 && HPG <= 16, "qsa_attn3: heads per kv head must be a multiple of 4, at most 16");
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH];
     threadgroup float mh[HPG], lh[HPG];
@@ -224,32 +227,27 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
     if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
-        const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads 3 * hgrp .. + 3
+        const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads HG * hgrp .. + HG
         const int c = 32 * half_ + lane;
         if (c < nc) {
             const uint rowi = uint(cid[c]) * QKV + uint(g);
             device const char4* kr = (device const char4*)(kq + rowi * QD);
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+            float dd[HG];
+            for (int j = 0; j < HG; ++j) dd[j] = 0.0f;
             for (int gq = 0; gq < 4; ++gq) {
                 const float scl = float(ksc[rowi * 4 + gq]);
-                float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f;
+                float ee[HG];
+                for (int j = 0; j < HG; ++j) ee[j] = 0.0f;
                 for (int i = 0; i < 16; ++i) {
                     const char4 k4 = kr[gq * 16 + i];
                     const int base = gq * 64 + 4 * i;
                     const float kv[4] = {float(k4.x), float(k4.y), float(k4.z), float(k4.w)};
-                    for (int e = 0; e < 4; ++e) {
-                        e0 = fma(qs[3 * hgrp][base + e], kv[e], e0);
-                        e1 = fma(qs[3 * hgrp + 1][base + e], kv[e], e1);
-                        e2 = fma(qs[3 * hgrp + 2][base + e], kv[e], e2);
-                    }
+                    for (int e = 0; e < 4; ++e)
+                        for (int j = 0; j < HG; ++j) ee[j] = fma(qs[HG * hgrp + j][base + e], kv[e], ee[j]);
                 }
-                d0 = fma(e0, scl, d0);
-                d1 = fma(e1, scl, d1);
-                d2 = fma(e2, scl, d2);
+                for (int j = 0; j < HG; ++j) dd[j] = fma(ee[j], scl, dd[j]);
             }
-            s[3 * hgrp][c] = d0 * 0.0625f;
-            s[3 * hgrp + 1][c] = d1 * 0.0625f;
-            s[3 * hgrp + 2][c] = d2 * 0.0625f;
+            for (int j = 0; j < HG; ++j) s[HG * hgrp + j][c] = dd[j] * 0.0625f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
