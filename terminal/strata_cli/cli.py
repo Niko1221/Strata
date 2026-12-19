@@ -655,9 +655,13 @@ def _models(a: argparse.Namespace) -> int:
         if a.url or a.connection or a.credential_env or a.timeout is not None:
             return _error("connection options require --served", 2, a.output == "json")
         result = models.list_installed(a.install_dir)
-        lines = [f"{item['id']}  {item['component_status']}  "
-                 f"{item.get('name', item.get('error', ''))}" + _custom_tail(item) for item in result["models"]]
-        if not lines:
+        rows = [f"{item['id']}  {item['component_status']}  "
+                f"{item.get('name', item.get('error', ''))}" + _custom_tail(item) for item in result["models"]]
+        if rows:
+            lines = ["ID  STATUS  MODEL", *rows, "",
+                     f"{len(rows)} model{'s' if len(rows) != 1 else ''} found.",
+                     "STATUS 'present' means the model's files are on disk; it does not verify that the engine can load them."]
+        else:
             where = ", ".join(result.get("install_dirs") or [result["install_dir"]])
             lines = [f"No installed models found. Looked in: {where}. "
                      "If your models are somewhere else, add --install-dir FOLDER (the folder with the strata-*.json files), "
