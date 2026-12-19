@@ -9947,6 +9947,22 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 return True
         except Exception:                               # noqa: BLE001
             pass
+    # 0b. Native Mistral tekken.json extraction for NemoChonk safetensors directories
+    if is_nemo:
+        tk_cands: list[Path] = []
+        if model_path is not None:
+            base_dir = model_path if model_path.is_dir() else model_path.parent
+            tk_cands.extend([base_dir / "tekken.json", base_dir / "tokenizer" / "tekken.json"])
+        tk_cands.extend([tpath / "tekken.json", tpath.parent / "tekken.json"])
+        for tk_path in tk_cands:
+            if tk_path.is_file():
+                try:
+                    tok_mod.convert_tekken(tk_path, tpath)
+                    if (tpath / "vocab.json").exists() and (tpath / "tokenizer.json").exists():
+                        print(f"[strata] generated missing tokenizer from {tk_path} -> {tpath}", flush=True)
+                        return True
+                except Exception:                       # noqa: BLE001
+                    pass
     # 1. Direct Python Section 0 read from `.strata`
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
@@ -10256,7 +10272,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
