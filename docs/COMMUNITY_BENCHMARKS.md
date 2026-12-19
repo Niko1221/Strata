@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: RTX 2080 Ti + 2x RTX 3060 + Tesla V100 (4-card layer split, PCIe Gen3 x8), Xeon W-2150B, 188 GB RAM](bench-results/2026-12-08-community-2080ti-2x3060-v100-qwen4-flash-next/README.md):
+  Strata 0.2.27 source build (`117c554a8`, q4_lite GGUF engine), `Qwen4-35B-A3B` `UD-Q6_K_XL` with MTP and pipelined windows, 3 slots x 371,712:
+  short decode 147.8 tok/s, 16K prompt 4,310 tok/s, 200K prompt 4,269 tok/s (direct single-request timings with my own scripts).
+  Plus two standard runs (`strata bench run`, 2026-12-11), including the in-profile Qwen3.8-Flash-Next `UD-IQ4_XS`: 16K prompt
+  1,232 tok/s, decode 72-83 tok/s, sanity 12/12.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
