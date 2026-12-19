@@ -12009,7 +12009,8 @@ int main(int argc, char **argv) try {
                                              "(this prompt starts with %lld of them); on SSD %zu, %llu MiB\n", (long long) sp_tokens,
                                      ms, (long long) sp.tokens, spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
-                        parked = strata::core::ConversationCache::Match{SIZE_MAX, sp.tokens, false, 0};
+                        // sp.live: the prompt may continue the entry's live state, which no checkpoint of it holds
+                        parked = strata::core::ConversationCache::Match{SIZE_MAX, sp.tokens, sp.live, 0};
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %lld tokens back from the SSD tier "
                                              "(%s); the prompt is read again\n", (long long) sp_tokens, why.c_str());
