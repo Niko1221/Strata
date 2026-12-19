@@ -4913,11 +4913,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
         else                                                                 Tmax = 256;
         if ((impl_->is_strata || impl_->has_mtp_strata) && Tmax > 1024) Tmax = 1024;
-        // Host-offloaded MoE: the CPU pool dominates prefill and its intermediate buffers (T*K*I) stop fitting the
-        // last-level cache above ~512 tokens, while each extra chunk token also costs VRAM expert slots. Measured on
-        // 9950X3D + RTX 3080 Ti: 512 beat 1024/2048 by 5-10% with --elastic and beat 2048 without it. Cards where
-        // all experts fit VRAM keep the larger chunks above.
-        if (expert_bytes > 0 && !experts_fit_vram && Tmax > 512) Tmax = 512;
+        // Host-offloaded MoE: on 12-16 GB cards (!allow_1024) the CPU pool dominates prefill and its intermediate
+        // buffers (T*K*I) spill LLC above ~512 tokens while costing scarce VRAM expert slots (512 beats 1024/2048
+        // by 5-10% on RTX 3080 Ti). On 24 GB+ / multi-GPU rigs (allow_1024), PCIe cold-expert GPU prefill and
+        // 90%+ VRAM hit rates amortize best at 1024 (keeps +15..20% pp4K advantage over 512 on RTX 3090).
+        if (expert_bytes > 0 && !experts_fit_vram) {
+            const int off_cap = allow_1024 ? 1024 : 512;
+            if (Tmax > off_cap) Tmax = off_cap;
+        }
         if (!opts.quiet) {
             std::fprintf(stderr,
                          "[nc]   auto chunk=%d: free=%.2f GiB, dense=%.2f GiB, kv_est=%.2f GiB, headroom=%.2f GiB, experts=%.2f GiB\n",
