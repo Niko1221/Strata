@@ -194,11 +194,14 @@ class Publisher:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.status, int(r.headers.get("Content-Length") or -1)
 
+    def shipped_keys(self):
+        """The public keys Control ships with (terminal/strata_control/update_keys.json of the release worktree): what the feeds of a real release must verify against."""
+        return self.src / "terminal" / "strata_control" / "update_keys.json"
+
     def stage_verify(self):
         for feed_name in rp.FEEDS:
             cmd = [sys.executable, "-I", str(self.src / "tools" / "packaging" / "feed_tool.py"), "verify-feed", self.latest + feed_name]
-            if self.pub:
-                cmd += ["--pub", str(self.pub)]
+            cmd += ["--pub", str(self.pub or self.shipped_keys())]            # verify-feed needs a key file: the tree's shipped release keys unless a test run names its own
             self.sh(cmd, "feed_tool verify-feed (%s) from GitHub" % feed_name)
         order, want = self.order_list(), self.assets_txt()
         bad = []
@@ -244,7 +247,7 @@ def main(argv=None) -> int:
     ap.add_argument("--confirm-stage", default=None, help="must repeat the stage name for a stage that writes (%s)" % ", ".join(WRITING))
     ap.add_argument("--notes", type=Path, default=None)
     ap.add_argument("--src", type=Path, default=rp.REPO)
-    ap.add_argument("--pub", type=Path, default=None, help="public feed key file for the verify stage (default: the keys built into the tree)")
+    ap.add_argument("--pub", type=Path, default=None, help="public feed key file for the verify stage (default: terminal/strata_control/update_keys.json of --src, the keys shipped with Control)")
     ap.add_argument("--gh", default="gh", help="the GitHub CLI program (or a JSON list for another command)")
     ap.add_argument("--remote-url", default=None)
     ap.add_argument("--latest-url", default=None)

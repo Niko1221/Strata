@@ -444,7 +444,8 @@ split, the helper caches, `--peer-device` or the resident low-RAM mode.
 **Keep what the expert cache learned across restarts** (opt-in). `"expert_profile_save": "expert-profile-learned.bin"` saves
 the experts in VRAM, then the counted routing, then the shipped order, on a clean exit and every 10 minutes between
 requests (`"expert_profile_save_every": 5` for another interval, `0` for exit only). The next start begins from it when it
-is a profile of the same model. A relative path is in the Strata folder. The file is a fingerprint of what you used the model
+is a profile of the same model. The main `strata` engine also gets this check when the run config sets `--expert-profile-save` in `args`.
+A relative path is in the Strata folder. The file is a fingerprint of what you used the model
 for and stays on your PC. A profile learned from one kind of text speeds that kind up and can slow others, so keep one file
 per kind of work. Setup rewrites the config when run again, so add the key again then.
 
@@ -584,7 +585,10 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `<function:NAME>` or `<NAME>` instead of `<function=NAME>`) is read as the call when NAME is a declared tool.
 - **What the parser repairs, and what it leaves.** A string argument that quotes a whole tool call, or repeats its own
   `</parameter><parameter=NAME>`, stays exact (#4078). A call whose `</function>` was left out is read as the call (#4427), in the
-  answer and inside the thinking. An argument the tool declares as an array or an object, or declares nothing for, is read as
+  answer and inside the thinking. A call with no `</parameter>` at all (each value runs to the next parameter's opener on a line of its own, the
+  last one to `</tool_call>`) is read too, when the opener names a declared parameter that is not set yet (#10203). A call written inside
+  the thinking counts when its `<tool_call>` starts a line, or follows its prose directly on the same line (`...in the tests:<tool_call>`, #10174);
+  `I could run <tool_call>` (a word, a space, the tag) is a mention and stays reasoning. An argument the tool declares as an array or an object, or declares nothing for, is read as
   written when it has a slip in it: a trailing or doubled comma, single quotes or `True`/`False`/`None`, a bare string between two
   members of an object (`"status": "pending", "in_progress", "pending": false`), brackets left open at the end. The server window
   says `N tool call argument(s) repaired` and `/metrics/prometheus` counts them in `strata:tool_args_repaired_total`. Text that
@@ -1558,8 +1562,8 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`; `ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite`): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
 - strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
   OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set

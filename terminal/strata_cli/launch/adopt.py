@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -118,6 +118,13 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: one of the packs (the DMTP5 and Vision shards are not models), a community GGUF, or the original safetensors folder
+        from strata_control import nemochonk_family
+        target = Path(folder)
+        if target.is_file() and not nemochonk_family.is_companion_path(target):
+            return [target]
+        found = nemochonk_family.local_model_in(target)
+        return [found] if found is not None else []
     if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
         target = Path(folder)
         if target.is_file() and target.suffix.lower() == ".strata":
@@ -232,7 +239,9 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if sidecar is None and not draft_off and notes is not None:
             notes.append(f"No {inkling_family.DFLASH2_FILE} beside the model: it runs without a drafter. `strata launch` downloads it for a model Strata installed; for your own files put it next to the model.")
         asked = str(drafting or "").strip().lower()
-        mode = "off" if (draft_off or sidecar is None) else (
+        # 0.2.32: only the person's Off is written as `--draft off`; a missing dflash2.safetensors is decided at each start (serve/inkling_kind.engine_args), so the drafter
+        # comes back once the file is there (a later setup, update or the app's Load fetch), instead of a run config that stays off for good
+        mode = "off" if draft_off else (
             "auto" if asked == "auto" else inkling_family.DEFAULT_DRAFTER if asked in ("dflash2", "dspark", "on") else inkling_family.default_drafting(backend))
         if mode == "off":
             args += ["--draft", "off"]
@@ -286,6 +295,44 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
+    if family == "nemochonk":
+        from strata_control import nemochonk_family, nemochonk_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / nemochonk_family.build_file(model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            if cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
+        native = shards[0]
+        tag = (pack_name or (nemochonk_family.TAG + model)).lower()
+        tokenizer = nemochonk_family.tokenizer_dir_of(native) or (Path(data_dir) / "packs" / tag / "tokenizer")
+        if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        build = nemochonk_family.build_of_file(native) or (model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+        dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
+        vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
+        gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
+        mac = str(backend or "").lower() == "metal"                           # the Metal engine: --model PACK --ctx N [--spec-pack DMTP5], no pictures; drafting on by default when the shard is there
+        word = str(drafting or "").strip().lower()
+        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
+                                       dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
+        serve_tok = (tokenizer.parent / nemochonk_family.SERVE_TOKENIZER_DIR) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
+        cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
+               "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
+        if mac:
+            vis = None
+        if dm is not None and pl["dmtp5"]:
+            cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
+        if vis is not None:
+            cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis)
+            cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB reads pictures on the processor (owner rule), 24 GB or more on the card
+            cfg[nemochonk_family.VISION_RAM_KEY] = pl.get("vision_ram_gib", 0.0)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
     if family == "ling-3.2-air":
         from strata_control import ling32_family, ling32_fit
         shards = model_files(model_dir, family, family_def)
@@ -323,6 +370,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         folder = Path(model_dir)
         trunk = folder / qwen4_family.gguf_trunk_view(model)
         shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
+        bf16_role = qwen4_family.gguf_ple_role(model, "bf16")
+        ple_word = None
+        if not shard2.is_file() and bf16_role != "shard2" and (folder / qwen4_family.gguf_files(model)[bf16_role][0]).is_file():
+            shard2, ple_word = folder / qwen4_family.gguf_files(model)[bf16_role][0], "bf16"      # the full-precision table the person chose (a kquants build, GSQ-RCO-IQ3_S): it is the PLE table here
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
@@ -338,10 +389,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
-        if not profile.is_file():
-            try:
-                qwen4_family.write_uniform_profile(profile)
-            except OSError:
+        try:
+            qwen4_family.ensure_gguf_profile(profile, backend=backend)
+        except OSError:
+            if not profile.is_file():
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
         args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
@@ -350,6 +401,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         if qwen4_family.gguf_run_env(model):                 # a GSQ-RCO build's own env (STRATA_SPEC_COST=1), as setup writes it; nothing for an Unsloth build
             cfg["env"] = qwen4_family.gguf_run_env(model)
+        if qwen4_family.gguf_ple_options(model):
+            cfg[qwen4_family.PLE_CHOICE_KEY] = ple_word or "default"
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
@@ -390,7 +443,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
         args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
-        cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+        cfg = {"exe": qwen4_family.q4lite_exe_reference(), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),          # the file is a .strata tier: the config is written in the q4-lite shape on every backend, and on NVIDIA / AMD / Intel the move to the main engine converts it right after (runner.move_adopted_tier; one engine, owner 2026-12-14, AMD 2026-12-16)
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)

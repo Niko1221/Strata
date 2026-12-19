@@ -772,6 +772,12 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
               "reasons": reasons, "status": "none-for-this-pc", "download_bytes": 0,
               "previous": section.get("previous"), "pinned": section.get("pinned"),
               "problem": missing_reason if installed is None and missing_reason and "holds no engine" not in missing_reason else None}
+    if installed is None and missing_reason and "failed its integrity check" in missing_reason:
+        # #10186: nothing usable is installed because a copy is damaged: say which, so the app and `strata update --check` can offer the repair (the update is the repair).
+        # (Only this case hashes the copies again; with a usable engine the check hashes the offered version's folder once, below.)
+        damaged = damaged_engines(ctx.components, ctx.hardware)
+        if damaged:
+            report["damaged"] = damaged
     if offered is None:
         if not feed.engine:
             report["status"] = "not-in-feed"
@@ -796,7 +802,9 @@ def _choose_engine(feed: feedmod.Feed, ctx: Context, state: State) -> tuple[dict
         report["status"] = "available"
     # The offered engine is already installed (the person switched to an older one for a test): the update only makes it the engine in use again,
     # with nothing to download. A version the person switched away from is never hidden from the update (owner, 11-01).
-    local = installed_copy(ctx.components, offered)
+    local, damaged_copy = _copy_state(ctx.components, offered) if report["status"] == "available" else (None, None)
+    if damaged_copy is not None:                            # #10186: the folder is the offered version's, its manifest is the feed's, its files are not: the update downloads a clean copy
+        report["damaged"] = [damaged_copy]
     if report["status"] == "available" and local:
         report["installed_locally"] = local
         report["download_bytes"] = 0
@@ -845,15 +853,52 @@ def _failed_by_an_older_control(mark: dict) -> bool:
     return mark.get("control") != mine if mine else mark.get("control") is None
 
 
-def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
-    """The installed package folder that is byte for byte the feed's ``pkg`` (same name, same manifest hash), or None."""
+def _copy_state(root: Path, pkg: feedmod.EnginePackage) -> tuple[str | None, dict | None]:
+    """(the folder's name, None) when the installed package folder is byte for byte the feed's ``pkg`` (same name, same manifest hash, and every file the
+    hash the manifest names); (None, {folder, version, backend, problem}) when its manifest is the feed's but a file is missing or differs (a corrupt or
+    partial download, #10186); (None, None) when there is no such folder. Every file is hashed once."""
     folder = ec.engine_dir(root) / folder_name(pkg)
     try:
         if (folder / ec.MANIFEST).is_file() and _manifest_sha(folder) == pkg.manifest_sha256:
-            return folder.name
+            try:
+                ec.verify(ec.read_manifest(folder), full=True)
+                return folder.name, None
+            except ec.ComponentProblem as exc:
+                return None, {"folder": folder.name, "version": pkg.version, "backend": pkg.backend, "problem": str(exc)}
     except OSError:
         pass
-    return None
+    return None, None
+
+
+def installed_copy(root: Path, pkg: feedmod.EnginePackage) -> str | None:
+    """The installed package folder that is byte for byte the feed's ``pkg``, or None. A damaged one is not "installed": switching to it made the start
+    refuse it, and the update then threw the clean copy it had just downloaded away (#10186)."""
+    return _copy_state(root, pkg)[0]
+
+
+def damaged_engines(root: Path, hardware: dict | None = None) -> list[dict]:
+    """The installed engine packages of this PC's platform whose files are not what their manifest says (a missing or changed file, #10186), each as
+    {folder, version, backend, problem}; the plain words of the first difference are the problem. Every file is hashed (the same check a start makes), so this is
+    for the update check and the engine list, never for a path a person waits on. Reads only."""
+    out: list[dict] = []
+    try:
+        found, _ = ec.scan(root)
+    except (OSError, ec.ComponentProblem):
+        return out
+    platform_name = (hardware or {}).get("platform")
+    wanted = ec.split_backend((hardware or {}).get("backend"))[0] if (hardware or {}).get("backend") else None
+    for item in found:
+        if platform_name and item.platform != platform_name:
+            continue
+        if wanted and item.backend != wanted:               # the copies for another make of card are none of this PC's business
+            continue
+        try:
+            ec.verify(item, full=True)
+        except ec.ComponentProblem as exc:
+            out.append({"folder": item.root.name, "version": item.version, "backend": item.backend, "problem": str(exc)})
+        except Exception:                                   # noqa: BLE001 - a copy that cannot be read at all is not claimed to be "damaged" by this list
+            continue
+    return out
 
 
 def _serving_or_empty(ctx: Context) -> list[dict]:
@@ -1109,6 +1154,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if exe_base.startswith("strata-ling32"):
         return "strata-ling32"
+    if exe_base.startswith("strata-nemochonk"):
+        return "strata-nemochonk"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1116,6 +1163,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if arch == "ling32":
         return "strata-ling32"
+    if arch == "nemochonk":
+        return "strata-nemochonk"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")
@@ -1129,7 +1178,7 @@ def _config_component_id(source) -> str:
         native = next((arg_list[i + 1] for i, a in enumerate(arg_list) if a in ("--native", "--model") and i + 1 < len(arg_list)), "")
         low = native.lower()
         if low.endswith(".strata"):
-            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
+            return "strata-inkling" if "inkling" in low else "strata-ling32" if "ling-3.2" in low else "strata-nemochonk" if "nemochonk" in low else "strata-q4-lite" if "qwen4-35b-a3b" in low else "strata-hy4"
         if arg_set & _SHAPE_ONLY_FLAGS:                  # --vram-experts-gb and the like belong to a shape engine, never to `strata`
             return "strata-inkling" if "inkling" in low else "strata-hy4"
     return ec.COMPONENT_ID
@@ -1900,9 +1949,29 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         live.mkdir(parents=True, exist_ok=True)
         final = live / name
         staged_folder = stage_root / "engine" / name
+        damaged_copy: Path | None = None
         if final.exists():
             if (final / ec.MANIFEST).is_file() and _manifest_sha(final) == pkg.manifest_sha256:
-                shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
+                try:
+                    ec.verify(ec.read_manifest(final), full=True)
+                    whole = True
+                except (OSError, ec.ComponentProblem):
+                    whole = False
+                if whole:
+                    shutil.rmtree(longpath.long_path(staged_folder), ignore_errors=True)       # already installed byte for byte: only the state changes
+                else:
+                    # #10186: the manifest is the feed's but a file is cut short or changed (a corrupt or partial download): the clean copy just downloaded and
+                    # checked replaces it. The damaged folder is moved aside first (never half-overwritten) and deleted once the switch worked.
+                    ctx.say("repair", f"The installed engine {pkg.label} is damaged; replacing it with the clean copy from the signed feed", component="engine")
+                    damaged_copy = live / ".damaged" / final.name
+                    shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
+                    (live / ".damaged").mkdir(parents=True, exist_ok=True)
+                    _move_dir(final, damaged_copy)
+                    _move_dir(staged_folder, final)
+                    try:
+                        dedupe_engine_files(ec.read_manifest(final), root)
+                    except (ec.ComponentProblem, OSError):
+                        pass
             else:
                 final = live / f"{name}-{pkg.manifest_sha256[:8]}"
                 _move_dir(staged_folder, final)
@@ -1933,6 +2002,8 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
             (live / ".rejected").mkdir(parents=True, exist_ok=True)
             if final.exists():
                 _move_dir(final, live / ".rejected" / final.name)
+            if damaged_copy is not None and damaged_copy.exists() and not final.exists():
+                _move_dir(damaged_copy, final)                # the repair did not take: the folder is as it was (still damaged, still listed as such)
             raise UpdateError(f"the new engine was not accepted after the switch ({exc}); the previous engine is unchanged", 6) from None
         previous = before_installed.root.name if before_installed and before_installed.root.name != final.name else section.get("previous")
         section["previous"] = previous
@@ -1949,6 +2020,8 @@ def _finish_engine_install(ctx: Context, state: State, pkg: feedmod.EnginePackag
         section["skipped"] = skipped
         after_identity = preset_marks.identity_of(chosen, pkg.manifest_sha256)
         mark = preset_marks.mark_engine_changed(before_identity, after_identity, base=ctx.state_base)
+        if damaged_copy is not None:                      # the repair worked: the damaged copy has no use any more
+            shutil.rmtree(longpath.long_path(live / ".damaged"), ignore_errors=True)
         removed = prune_old_engines(root, active=chosen, section=section)
         previous = section.get("previous")
         state.history({"at": (ctx.now or dt.datetime.now(dt.timezone.utc)).isoformat(), "action": "update-engine",
@@ -2551,6 +2624,51 @@ def _shape_steps(ctx: Context, feed: feedmod.Feed, engine: bool) -> list:
     return [(shape_engine.component_id(shape), (lambda shape=shape: step(shape))) for shape in shape_engine.installed_shapes(ctx.components)]
 
 
+MOVE_COMPONENT = "model-move"
+
+
+def _move_steps(ctx: Context, engine: bool) -> list:
+    """The step AFTER the engine steps (owner, 2026-12-14: one engine): an installed Qwen4-35B-A3B .strata config that runs on strata-q4-lite and that the route rule now sends to the main `strata` (the engine this update
+    just installed declares what the rule asks for) is moved there once, inside the update's own progress (setup.py --move-to-main: made from the files on the disk, nothing downloaded, the run config written only when
+    it worked).  The list of configs is read when the step runs, after the engine is in.  A PC with nothing to move gets no result row; a move that does not happen (short disk, a conversion that failed) is a row, never a failed update."""
+    if not engine:
+        return []
+
+    def step():
+        from strata_cli import route_move_cmd
+        configs = route_move_cmd.pending_configs()
+        if not configs:
+            return None
+        try:
+            busy = bool(ctx.serving())
+        except Exception:                                  # noqa: BLE001 - not knowing is not a reason to move under a running model
+            busy = True
+        result = {"component": MOVE_COMPONENT, "status": "current", "changed": False, "moved": [], "failed": [], "note": ""}
+        if busy:
+            result.update(status="skipped", note="A model is running, so the move to the faster engine waits: it happens at the next update, or the first time the model is loaded.")
+            return result
+        for path in configs:
+            if ctx.cancel is not None and ctx.cancel.is_set():
+                break
+
+            def on_event(ev: dict, path=path) -> None:
+                text = ev.get("text") or ev.get("step") or ""
+                if text:
+                    ctx.say("move", str(text), component=MOVE_COMPONENT, **({"done": ev["done"], "total": ev["total"]} if ev.get("event") == "progress" else {}))
+            got = route_move_cmd.run_move(path, on_event)
+            if got.get("moved"):
+                result["moved"].append(path.name)
+            elif got.get("failed") or got.get("reason"):
+                result["failed"].append({"config": path.name, "note": got.get("note") or ""})
+        if result["moved"]:
+            result.update(status="moved", changed=True, note="Moved to the faster engine: " + ", ".join(result["moved"]) + ".")
+        if result["failed"]:
+            result["status"] = "moved" if result["moved"] else "not-moved"
+            result["note"] = (result["note"] + " " if result["note"] else "") + " ".join(f["note"] for f in result["failed"] if f["note"])
+        return result
+    return [(MOVE_COMPONENT, step)]
+
+
 def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: bool = False, want_engine: bool = False) -> dict:
     """`strata update`: the feed once, then the engine, Control and (if asked) the app installer, each reported separately.
     A component that fails does not undo one that succeeded; the exit code is the worst one.
@@ -2565,11 +2683,14 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         _model_check(ctx, feed, state, engine=engine, control=control)
         steps = ([("engine", lambda: update_engine(ctx, feed, state))] if engine and qwen_engine_wanted(ctx, want_engine) else []) + \
                 _shape_steps(ctx, feed, engine) + \
+                _move_steps(ctx, engine) + \
                 ([("control", lambda: update_control(ctx, feed, state))] if control else []) + \
                 ([("app", lambda: update_app(ctx, feed))] if app else [])
         for name, step in steps:
             try:
-                results.append(step())
+                row = step()
+                if row is not None:                       # (the move step has nothing to say on a PC with nothing to move)
+                    results.append(row)
             except UpdateError as exc:
                 results.append({"component": name, "status": "failed", "changed": False, "error": str(exc), "exit_code": exc.exit_code,
                                 "installed_before": _installed_before(name, ctx)})

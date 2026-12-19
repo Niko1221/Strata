@@ -145,11 +145,14 @@ class CatalogRules(unittest.TestCase):
         with Home():
             cat = catalog(hw)
             rows = {r.model: r for r in cat.rows()}
-            self.assertEqual(set(rows), {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
+            from strata_control import qwen4_family
+            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
+            self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
                                 "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
                                 "SQ-64", "SQ-96", "SQ-128",
                                 "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
-                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
+            self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
             self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))
             self.assertEqual(rows["IQ3_S"].verdict, "slower")
@@ -429,6 +432,17 @@ class RunConfig(unittest.TestCase):
         self.assertFalse(desc_matches(d, S.LaunchSettings(context=32768, vision="on")))
         self.assertFalse(desc_matches({**d, "images": "cpu"}, S.LaunchSettings(context=32768, vision="off")))
         self.assertFalse(desc_matches(d, S.LaunchSettings(context=32768, kv="q4_0")))
+
+    def test_explicit_q36_kv_only_reuses_an_installed_matching_format(self):
+        for context in (8192, 32768):
+            for requested, stored in (("int8", "fp8"), ("q4_0", "fp4"), ("fp16", "fp16")):
+                with self.subTest(context=context, requested=requested):
+                    settings = S.LaunchSettings(family="qwen36", context=context, kv=requested)
+                    desc = {"context": context, "images": "off"}
+                    self.assertFalse(desc_matches(desc, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": stored}, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": requested}, settings))
+                    self.assertFalse(desc_matches({**desc, "kv": "fp32"}, settings))
 
     def test_tune_words(self):
         self.assertEqual(tune_words({"outcome": "improved", "gain_pct": 4.2})[0], "faster")
@@ -1332,6 +1346,27 @@ class ConnectCommand(unittest.TestCase):
         code, out, _ = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--show-key"])
         self.assertIn("sk-strata-abcdefghij1234", out)
 
+    def test_opencode_uses_health_to_advertise_image_input(self):
+        from strata_cli.client import Endpoint
+
+        health = {"service": "strata", "model": "m1", "images": True}
+        for reply, expected in (
+            (health, ["text", "image"]),
+            ({**health, "images": False}, ["text"]),
+            ({**health, "model": "other"}, ["text"]),
+            ({**health, "service": "other"}, ["text"]),
+        ):
+            with self.subTest(reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply) as get:
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--model", "m1",
+                                              "--url", "http://127.0.0.1:8123/v1", "--key", "sk-local"])
+                self.assertEqual(code, 0, err)
+                endpoint, path = get.call_args.args
+                self.assertEqual((endpoint.base_url, path), ("http://127.0.0.1:8123", "/health"))
+                self.assertIsNone(endpoint.credential)
+                model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+                self.assertEqual(model["capabilities"]["input"], expected)
+
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])
         self.assertIn("ANTHROPIC_BASE_URL", out)
@@ -1601,16 +1636,14 @@ class GpuRolesFlag(unittest.TestCase):
         self.assertEqual(cfg["gpu"], 0)
         self.assertNotIn("--peer-device", cfg["args"])
 
-    def test_q36_kv_in_apply_choices_uses_its_own_widths_not_flash_nexts(self):
-        # Flash-Next's int8 default (and q4_0/k8v4) are not q36 --kv values; the preview must not write them.
+    def test_q36_kv_in_apply_choices_uses_its_own_widths(self):
         from strata_cli.launch.runner import apply_choices
         cfg = {"exe": "/x/strata", "arch": "qwen35moe", "args": ["--native", "/m.gguf", "--max-context", "65536"]}
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536))
-        self.assertNotIn("--kv", out["args"])                       # no --kv asked: none written (the engine's own fp32 default)
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="fp16"))
-        self.assertEqual(out["args"][out["args"].index("--kv") + 1], "fp16")
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="int8"))
-        self.assertNotIn("--kv", out["args"])                       # a Flash-Next value: not q36's, so not written
+        for requested, expected in ((None, []), ("fp16", ["--kv", "fp16"]), ("int8", ["--kv", "fp8"]),
+                                    ("q4_0", ["--kv", "fp4"]), ("k8v4", [])):
+            with self.subTest(requested=requested):
+                settings = S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv=requested)
+                self.assertEqual(apply_choices(cfg, settings)["args"], cfg["args"] + expected)
 
 
 if __name__ == "__main__":

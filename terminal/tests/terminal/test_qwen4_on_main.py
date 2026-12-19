@@ -1,10 +1,10 @@
 """Tests for Qwen4-35B-A3B `.strata` builds on the main `strata` engine (STRATA_QWEN4_ON_MAIN / capability strata_on_main).
 
 Verifies:
-1. Default behavior (`STRATA_QWEN4_ON_MAIN` unset/0, released engine manifests without `strata_on_main`) is 100% unchanged.
-2. Opt-in switch (`STRATA_QWEN4_ON_MAIN=1`) and capability flag (`strata_on_main`) route single-request `.strata` tiers
-   on CUDA / HIP / SYCL to `strata` (`main_paths`, `main_engine_args`, `MAIN_ENV`, calibrated hot-expert profile).
-3. Parallel > 1 rule (§8 Q1) keeps multi-request `.strata` runs on `strata-q4-lite`.
+1. ONE ENGINE (owner decision 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): every tier runs on the main `strata` on NVIDIA, AMD and Intel Arc whatever the retired switch
+   STRATA_QWEN4_ON_MAIN or the engine manifest says; a Mac is its own conversion.
+2. The main route of a tier on CUDA / HIP / SYCL (`main_paths`, `main_engine_args`, `MAIN_ENV`, calibrated hot-expert profile).
+3. Parallel > 1 never changes the route (no backend has strata-q4-lite).
 4. Disk-space check (`need + 5 GB` headroom) refuses with one plain sentence and stays cleanly on `strata-q4-lite`.
 5. `setup.qwen4_main_prepare` and lazy `qwen4_main_prepare_if_needed` invoke the exact conversion chain (`Q4S_ROT=0`,
    `iq_pack --compat-bf16`, `qwen4_strata_pack_fix --q4s --strata`, `write_main_profile`, `qwen4_mtp_strata_rt`,
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,50 +41,47 @@ def _fake_component(version: str = "0.1.79", features=None):
 
 
 class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
-    def test_default_behavior_is_100_percent_unchanged(self):
+    def test_default_behavior_is_the_main_route_on_nvidia_amd_and_intel_and_unchanged_on_the_mac(self):
         env = {}
         with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.78", [])):
-            self.assertFalse(F.qwen4_on_main_enabled(env=env))
+            self.assertFalse(F.qwen4_on_main_enabled(env=env))                    # no build named: nothing to judge
             for b in F.BUILDS:
-                for be in ("cuda", "hip", "sycl"):
-                    self.assertFalse(F.uses_main_converter(b, be, env=env))
-                    self.assertEqual(F.program_for(b, be, env=env), F.STRATA_PROGRAM)
-                    self.assertTrue(F.uses_standalone_host(b, be, env=env))
-                    self.assertEqual(F.exe_reference(b, be, env=env), "component:strata-q4-lite/strata-q4-lite")
+                for be in ("cuda", "hip", "sycl"):                                # one engine (owner 2026-12-14; AMD 2026-12-16): the main route, whatever the engine manifest declares
+                    self.assertTrue(F.uses_main_converter(b, be, env=env))
+                    self.assertEqual(F.program_for(b, be, env=env), F.GGUF_PROGRAM)
+                    self.assertFalse(F.uses_standalone_host(b, be, env=env))
+                    self.assertEqual(F.exe_reference(b, be, env=env), "component:strata-q4-lite")
                 # Mac Metal unchanged
                 self.assertTrue(F.uses_metal_converter(b, "metal"))
                 self.assertEqual(F.program_for(b, "metal", env=env), F.GGUF_PROGRAM)
         self.assertEqual(FIT.recommend(16, 32), {"build": "Compact", "ple": "Q4"})          # (the v3 Compact file is bigger than v2: the Q8_0 table no longer fits beside it on 32 GB of RAM)
         self.assertEqual(FIT.recommend_build(16, 32, env={}), {"build": "Compact", "ple": "Q4"})
 
-    def test_env_switch_and_engine_capability_flag(self):
+    def test_the_retired_switch_and_the_engine_word_do_not_decide_the_route(self):
         with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.78", [])):
-            for truthy in ("1", "true", "ON", "yes"):
-                self.assertTrue(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: truthy}), truthy)
-            for falsy in ("0", "false", "off", "no", ""):
-                self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), repr(falsy))
+            for word in ("1", "true", "ON", "yes", "0", "false", "off", "no", ""):
+                self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: word}), repr(word))          # no build named: nothing to judge, whatever the retired switch says
+                for be in ("cuda", "hip", "sycl"):
+                    self.assertTrue(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: word}, build="Compact", backend=be), (word, be))
+                    self.assertEqual(F.program_for("Compact", be, env={F.QWEN4_ON_MAIN_ENV: word}), F.GGUF_PROGRAM, (word, be))
 
-        # An engine declaring the capability flag "strata_on_main" does NOT flip every tier any more (release v3): the default rule needs a tier that does not fit the card (tests/terminal/test_qwen4_route_default.py)
+        # One engine (owner 2026-12-14): the capability word, the card and the RAM no longer decide the route (tests/terminal/test_qwen4_route_default.py); the word says whether the engine can run it (tier_engine_ready)
         with mock.patch("strata_control.shape_engine.installed", return_value=_fake_component("0.1.79", ["strata_on_main"])):
             self.assertFalse(F.qwen4_on_main_enabled(env={}))                                       # nothing named: nothing to judge
-            self.assertFalse(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=48.0, ram_gib=64.0))      # fits a 48 GB card: strata-q4-lite
-            self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=12.0, ram_gib=64.0))      # spills a 12 GB card: the main route
-            self.assertEqual(F.program_for("Compact", "cuda", env={}, vram_gib=12.0, ram_gib=64.0), F.GGUF_PROGRAM)
-            self.assertEqual(F.program_for("Compact", "cuda", env={}, vram_gib=48.0, ram_gib=64.0), F.STRATA_PROGRAM)
-            # Explicit STRATA_QWEN4_ON_MAIN=0/false/off still forces fallback to strata-q4-lite
-            for falsy in ("0", "false", "off", "no"):
-                self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), falsy)
-                self.assertEqual(F.program_for("Compact", "cuda", env={F.QWEN4_ON_MAIN_ENV: falsy}), F.STRATA_PROGRAM)
+            for be in ("cuda", "hip"):
+                self.assertTrue(F.uses_main_converter("Compact", be, env={}, vram_gib=48.0, ram_gib=64.0), be)      # fits a 48 GB card: the main route as well
+                self.assertTrue(F.uses_main_converter("Compact", be, env={}, vram_gib=12.0, ram_gib=64.0), be)
+                self.assertEqual(F.program_for("Compact", be, env={}, vram_gib=48.0, ram_gib=64.0), F.GGUF_PROGRAM, be)
 
-    def test_parallel_greater_than_1_stays_on_strata_q4_lite(self):
+    def test_parallel_greater_than_1_never_changes_the_route(self):
         on = {F.QWEN4_ON_MAIN_ENV: "1"}
         for b in F.BUILDS:
             for be in ("cuda", "hip", "sycl"):
-                self.assertTrue(F.uses_main_converter(b, be, env=on, parallel=1))
-                self.assertEqual(F.program_for(b, be, env=on, parallel=1), F.GGUF_PROGRAM)
-                self.assertFalse(F.uses_main_converter(b, be, env=on, parallel=4))
-                self.assertEqual(F.program_for(b, be, env=on, parallel=4), F.STRATA_PROGRAM)
-                self.assertTrue(F.uses_standalone_host(b, be, env=on, parallel=4))
+                for env in (on, {}):
+                    for par in (1, 4):
+                        self.assertTrue(F.uses_main_converter(b, be, env=env, parallel=par), (b, be, par))
+                        self.assertEqual(F.program_for(b, be, env=env, parallel=par), F.GGUF_PROGRAM, (b, be, par))
+                        self.assertFalse(F.uses_standalone_host(b, be, env=env, parallel=par), (b, be, par))
         # GGUF builds and Metal are never routed through main_converter
         self.assertFalse(F.uses_main_converter(F.GGUF_BUILD, "cuda", env=on))
         self.assertFalse(F.uses_main_converter("Compact", "metal", env=on))
@@ -104,7 +102,7 @@ class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
             need = F.main_disk_need_bytes("Compact", mtp=True, vision=True)
             ok_low, msg_low = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 4_999_999_999)
             self.assertFalse(ok_low)
-            self.assertIn("strata-q4-lite", msg_low)
+            self.assertIsNone(__import__("re").search(r"q4.?lite", msg_low or "", __import__("re").I))   # NVIDIA: no engine to stay on (the default backend is cuda); AMD keeps its text (test_qwen4_display_names)
             self.assertIn("5 GB headroom", msg_low)
             ok_hi, msg_hi = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 5_000_000_000)
             self.assertTrue(ok_hi)
@@ -175,7 +173,7 @@ class TestSetupMainPrepare(unittest.TestCase):
                 res = setup.qwen4_main_prepare(mp, strata, ple, self._tok_files(root), mtp, vis, free_bytes=1_000_000_000)
             self.assertFalse(res["ok"])
             self.assertEqual(res["reason"], "disk")
-            self.assertIn("strata-q4-lite", res["message"])
+            self.assertIn("free some disk space", res["message"])          # (no backend named: NVIDIA, which has no other engine to stay on)
             m_run.assert_not_called()
             m_warn.assert_called_once()
 
@@ -225,18 +223,13 @@ class TestSetupMainPrepare(unittest.TestCase):
                 "exe": "component:strata-q4-lite/strata-q4-lite",
                 "arch": F.ARCH,
                 "model_name": "qwen4-35b-a3b-compact",
-                "backend": "cuda",
+                "backend": "hip",          # AMD: since 0.2.34 on the main route like every backend (the retired switch changes nothing)
                 "args": ["--model", str(strata), "--ple-gguf", str(ple), "--max-ctx", "131072", "--kv", "int8", "--vision", str(vis)],
                 F.MTP_CONFIG_KEY: str(mtp),
                 F.MTP_MODE_KEY: "auto",
             }
 
             with mock.patch.object(setup, "run", side_effect=fake_run), mock.patch.object(setup, "qwen4_ensure_zstd"):
-                # With switch OFF: returns original strata-q4-lite config unchanged
-                unchanged = setup.qwen4_main_prepare_if_needed(old_cfg, tok=tok, reader=reader, free_bytes=50_000_000_000, env={})
-                self.assertEqual(unchanged, old_cfg)
-                self.assertEqual(ran, [])
-
                 # With switch ON + low disk: returns original config unchanged
                 low_disk = setup.qwen4_main_prepare_if_needed(old_cfg, tok=tok, reader=reader, free_bytes=1_000_000_000, env={F.QWEN4_ON_MAIN_ENV: "1"})
                 self.assertEqual(low_disk, old_cfg)
@@ -261,6 +254,73 @@ class TestSetupMainPrepare(unittest.TestCase):
             self.assertTrue(F.is_main_converted_config(converted))
             self.assertEqual(converted["vision"]["mmproj"], str(F.main_paths(root, "Compact")["mmproj"]))
             self.assertEqual(converted[F.MTP_CONFIG_KEY], str(F.main_paths(root, "Compact")["mtp_rt"]))
+
+
+class TestPictureBudgetIsKept(unittest.TestCase):
+    """W1-15: a `.strata` tier's picture budget (vision.max_tokens) survives a setup run again and the v3 conversion; it became the 1024 default because only the GGUF builds (#9362) read the earlier config."""
+
+    def convert(self, old_vision):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata, ple, mtp, vis, reader = (root / n for n in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-MTP.strata", "Qwen4-35B-A3B-Vision.strata", "strata-vision.exe"))
+            for p in (strata, ple, mtp, vis, reader):
+                p.write_bytes(b"x")
+            tok = TestSetupMainPrepare._tok_files(None, root)
+
+            def fake_run(cmd, cwd=None, env=None, check=True, quiet=False):
+                tool = Path(cmd[1]).name
+                out = Path(cmd[cmd.index("--out") + 1]) if "--out" in cmd else None
+                if tool == "qwen4_strata_to_gguf.py":
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"GGUF")
+                elif tool == "iq_pack.py":
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")
+                elif tool == "qwen4_strata_pack_fix.py":
+                    (Path(cmd[2]) / "native_experts.txt").write_text("# strata native experts v6 (n_expert 256)\n", encoding="utf-8")
+                elif tool == "qwen4_mtp_strata_rt.py":
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "dense.bin").write_bytes(b"d")
+                    (out / "dense.txt").write_text("t f32 1 1 0 4\n", encoding="utf-8")
+                    (out / "experts.txt").write_text(f"format q4s\nstrata_file {mtp}\n", encoding="utf-8")
+                elif tool == "qwen4_vision_strata_to_gguf.py":
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"MMPROJ")
+            old = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
+                   "args": ["--model", str(strata), "--ple-gguf", str(ple), "--max-ctx", "131072", "--kv", "int8", "--vision", str(vis)], F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"}
+            if old_vision is not None:
+                old["vision"] = old_vision
+            with mock.patch.object(setup, "run", side_effect=fake_run), mock.patch.object(setup, "qwen4_ensure_zstd"):
+                return setup.qwen4_main_prepare_if_needed(old, tok=tok, reader=reader, free_bytes=50_000_000_000, env={F.QWEN4_ON_MAIN_ENV: "1"})
+
+    def test_a_saved_budget_stays_through_the_conversion_again(self):
+        got = self.convert({"gpu": True, "max_tokens": 700, "exe": "x", "mmproj": "y", "model": "z"})
+        self.assertEqual(got["vision"]["max_tokens"], 700)
+        self.assertIs(got["vision"]["gpu"], True)
+
+    def test_no_saved_budget_is_the_default_as_before(self):
+        self.assertEqual(self.convert(None)["vision"]["max_tokens"], setup.VISION["gpu"]["max_tokens"])
+        self.assertEqual(self.convert({"gpu": True, "max_tokens": 1024})["vision"]["max_tokens"], 1024)
+
+    def test_the_install_reads_the_earlier_config_of_the_model_or_the_adopted_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "install"
+            adopted_dir = Path(td) / "adopted"
+            home.mkdir()
+            adopted_dir.mkdir()
+            tag = "qwen4-35b-a3b-compact"
+            with mock.patch.object(setup, "home", return_value=home):
+                self.assertIsNone(setup.qwen4_saved_vision(tag, None))
+                adopted = adopted_dir / f"strata-{tag}.json"
+                adopted.write_text(json.dumps({"vision": {"gpu": True, "max_tokens": 700}}), encoding="utf-8")
+                self.assertEqual(setup.qwen4_saved_vision(tag, adopted)["max_tokens"], 700)
+                self.assertIsNone(setup.qwen4_saved_vision(tag, adopted_dir / "strata-another-model.json"), "an adopted config of another model is not this one's")
+                (home / f"strata-{tag}.json").write_text(json.dumps({"vision": {"gpu": True, "max_tokens": 512}}), encoding="utf-8")
+                self.assertEqual(setup.qwen4_saved_vision(tag, adopted)["max_tokens"], 512, "the model's own config comes first")
+                self.assertEqual(setup.vision_tokens(None, "gpu", setup.qwen4_saved_vision(tag, adopted)), 512)
+                self.assertEqual(setup.vision_tokens(2048, "gpu", setup.qwen4_saved_vision(tag, adopted)), 2048, "an explicit --vision-tokens wins")
+                self.assertEqual(setup.vision_tokens(None, "cpu", setup.qwen4_saved_vision(tag, adopted)), 300, "another reader device does not take a GPU budget")
 
 
 class TestServeMainDialectAndHealth(unittest.TestCase):
@@ -296,14 +356,16 @@ class TestServeMainDialectAndHealth(unittest.TestCase):
                 "vision": F.main_vision_section(root / "strata-vision.exe", mp, 2048),
             }
             self.assertFalse(K.is_strata_build(cfg))
-            self.assertTrue(K.engine_serves(cfg))
 
-            with mock.patch.object(K, "probe", return_value=None):
+            with mock.patch.object(K, "probe", return_value=None), mock.patch.object(F, "main_spec_deep_backend", return_value=None):   # an engine without --spec-long-ctx
                 args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
             self.assertIn("--vision", args)
             self.assertEqual(args[args.index("--mtp") + 1], str(mp["mtp_rt"]))
             self.assertEqual(args.count("--spec"), 1)
             self.assertEqual(args[args.index("--spec") + 1], "2")
+            with mock.patch.object(K, "probe", return_value=None), mock.patch.object(F, "main_spec_deep_backend", return_value="cuda"):  # ONE-ENG: an engine that takes it
+                args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
+            self.assertEqual((args.count("--spec"), args[args.index("--spec") + 1], args[args.index("--spec-long-ctx") + 1]), (1, "3", "3072"))
 
             # Verify /health images=True when vision section creates svc.vision
             fake_svc = SimpleNamespace(vision=object(), hy4=False, inkling=False, ling32=False, engine=SimpleNamespace(info={}))
@@ -341,8 +403,8 @@ class TestFitOnMainAndStopgap(unittest.TestCase):
         self.assertIn(rec["mode"], ("resident", "hybrid"))
 
         adv_main = FIT.advise(16.0, 32.0, backend="cuda", on_main=True)
-        adv_def = FIT.advise(16.0, 32.0, backend="cuda", on_main=False)
-        self.assertGreater(adv_main["download_gb"], adv_def["download_gb"])
+        for backend in ("cuda", "hip", "sycl"):          # every backend follows the main route by default (owner 2026-12-14; AMD 2026-12-16)
+            self.assertEqual(FIT.advise(16.0, 32.0, backend=backend)["download_gb"], adv_main["download_gb"], backend)
 
     def test_stopgap_spill_gguf_flag(self):
         # Unset -> unchanged (.strata)

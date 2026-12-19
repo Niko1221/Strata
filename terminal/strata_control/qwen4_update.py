@@ -70,6 +70,31 @@ def update_for_config(cfg) -> dict | None:
         return None
 
 
+def engine_plan(cfg, components=None) -> dict | None:
+    """The engine step of the update (owner, W1-13: "Update brings the engine"): what the person's Update installs BEFORE the v3 file, or None when the engine here is good enough.
+    The q4_lite engine this PC has is older than the one the kept feed offers for it, or it lacks a capability word the engine of this generation declares for this backend (strata_on_main on CUDA / HIP /
+    SYCL, strata_tiers on an Intel Arc card the port fits: qwen4_family.planned_features), or there is none.  No kept feed: the words this Control's packages declare (PLANNED_FEATURES_BY_BACKEND).
+    Reads manifests and the kept feed only (no network).  {"shape", "from", "to", "bytes" (the package, 0 when unknown), "lacks": [...]}.  Never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        be = str((cfg or {}).get("backend") or "cuda").strip().lower()
+        if be not in F.MAIN_BACKENDS:
+            return None
+        have = shape_engine.newest_version(F.SHAPE, components)
+        pkg = shape_engine.planned_package(F.SHAPE, components)
+        lacks: list[str] = []
+        if have:
+            lacks = sorted(w for w in F.planned_features(components, be) if not F.engine_declares(w, components))
+        older = pkg is not None and (not have or ec._version_key(str(pkg.version)) > ec._version_key(str(have)))
+        if have and not older and not lacks:
+            return None
+        if not have and pkg is None:
+            return None                                       # nothing is installed and nothing is known to fetch: the install flow's business, not the update's
+        return {"shape": F.SHAPE, "from": have, "to": str(pkg.version) if pkg is not None else None, "bytes": int(pkg.size) if pkg is not None else 0, "lacks": lacks}
+    except Exception:                                        # noqa: BLE001 - not judged: no engine step
+        return None
+
+
 # ---- the lock: one update at a time; a crash leaves a state that the next call undoes ----
 def _pid_alive(pid: int) -> bool:
     try:
@@ -190,7 +215,7 @@ def _free(folder, free_bytes) -> int | None:
 
 
 def room_sentence(need: int, free: int) -> str:
-    return f"Not enough free disk space for the update: it needs about {need / 1e9:.1f} GB and {free / 1e9:.1f} GB are free. The model keeps running as it is."
+    return f"Not enough free disk space for the update: it needs about {need / 1e9:.1f} GB and {free / 1e9:.1f} GB are free. Nothing was changed."
 
 
 def _why(e) -> str:
@@ -200,10 +225,12 @@ def _why(e) -> str:
 
 def apply_update(folder, build: str, *, fetch: Callable[[Path], None], rebuild: Callable[[], bool] | None = None, rebuild_bytes: int = 0, free_bytes=None,
                  running: Callable[[Path], bool] | None = None, read_mark: Callable[[Path], str | None] | None = None, write_mark: Callable[[Path, str | None], None] | None = None,
-                 say: Callable[[str], None] | None = None, rebuild_wanted: bool = False) -> dict:
+                 say: Callable[[str], None] | None = None, rebuild_wanted: bool | Callable[[], bool] = False, prepare: Callable[[], None] | None = None) -> dict:
     """The update, in the order of the module text.  `fetch(new_path)` downloads the v3 file to `new_path` and checks its size and SHA-256 (raises on any failure); `rebuild()` makes the main-route conversion for the
     new file (True = done); `rebuild_bytes` is the disk it needs; `rebuild_wanted` says the tier runs (or will run) on the main route; `read_mark` / `write_mark` read and write the finish mark of the tier file
-    (write_mark(path, None) removes it).  Returns {"needed", "updated", "rebuilt", "note", "failed"}: a failure leaves the old file and its conversion where they were (note says why in plain words); it never raises
+    (write_mark(path, None) removes it).  `prepare()` is the engine step (W1-13): it runs after the checks that cost nothing (room, a loaded model) and BEFORE anything of the v3 file is downloaded or touched;
+    it raises when the newer engine cannot be had, and then the update ends there (failed, the model and the engine as they were).  `rebuild_wanted` may be a function: it is asked after `prepare`, because a
+    newer engine changes the route.  Returns {"needed", "updated", "rebuilt", "note", "failed"}: a failure leaves the old file and its conversion where they were (note says why in plain words); it never raises
     for the things that go wrong on a PC (no room, no connection, a wrong file, a model that is loaded)."""
     say = say or (lambda _t: None)
     folder = Path(folder)
@@ -233,12 +260,22 @@ def apply_update(folder, build: str, *, fetch: Callable[[Path], None], rebuild: 
                     have = max(have, cand.stat().st_size)
             except OSError:
                 pass
-        need = max(0, info["new_bytes"] - have) + F.UPDATE_DISK_MARGIN_BYTES + (int(rebuild_bytes) if rebuild_wanted else 0)
+        wanted_now = rebuild_wanted() if callable(rebuild_wanted) else bool(rebuild_wanted)
+        need = max(0, info["new_bytes"] - have) + F.UPDATE_DISK_MARGIN_BYTES + (int(rebuild_bytes) if (wanted_now or prepare is not None) else 0)          # (a newer engine may move the tier to the main route: room for its conversion too)
         free = _free(folder, free_bytes)
         if free is not None and free < need:
             out["failed"] = True
             out["note"] = room_sentence(need, free)
             return out
+        if prepare is not None:
+            try:
+                prepare()
+            except (SystemExit, OSError, ValueError, RuntimeError) as e:
+                out["failed"] = True
+                out["engine_failed"] = True
+                out["note"] = f"The newer Qwen4 engine could not be installed ({_why(e)}). The v3 update did not start: the model and the engine keep running as they are."
+                return out
+        wanted_final = (rebuild_wanted() if callable(rebuild_wanted) else bool(rebuild_wanted)) if prepare is not None else wanted_now          # with the newer engine the route may be another one
         stage.mkdir(parents=True, exist_ok=True)
         say("Downloading the new file ...")
         try:
@@ -247,9 +284,9 @@ def apply_update(folder, build: str, *, fetch: Callable[[Path], None], rebuild: 
                 raise OSError("the new file is not whole")
         except (SystemExit, OSError, ValueError, RuntimeError) as e:
             out["failed"] = True
-            out["note"] = f"The new file could not be downloaded or checked ({_why(e)}). The model keeps running as it is."
+            out["note"] = f"The new file could not be downloaded or checked ({_why(e)}). Nothing was changed."
             return out
-        return _swap(folder, build, path, new, info, rebuild, rebuild_wanted, read_mark, write_mark, say, out)
+        return _swap(folder, build, path, new, info, rebuild, wanted_final, read_mark, write_mark, say, out)
     finally:
         drop_lock(folder)
 
@@ -293,7 +330,7 @@ def _swap(folder, build, path, new, info, rebuild, rebuild_wanted, read_mark, wr
     except OSError as e:
         undo()
         out["failed"] = True
-        out["note"] = f"The new file could not be put in place ({_why(e)}): the model keeps running as before."
+        out["note"] = f"The new file could not be put in place ({_why(e)}): nothing was changed."
         return out
     if rebuild is not None and (had_conversion or rebuild_wanted):
         say("Preparing the model for the new file ...")
@@ -301,11 +338,11 @@ def _swap(folder, build, path, new, info, rebuild, rebuild_wanted, read_mark, wr
         try:
             ok = bool(rebuild())
         except (SystemExit, OSError, ValueError, RuntimeError) as e:
-            out["note"] = f"The model could not be prepared for the new file ({_why(e)}): it keeps running as before."
+            out["note"] = f"The model could not be prepared for the new file ({_why(e)}): nothing was changed."
         if not ok:
             undo()
             out["failed"] = True
-            out["note"] = out["note"] or "The model could not be prepared for the new file: it keeps running as before."
+            out["note"] = out["note"] or "The model could not be prepared for the new file: nothing was changed."
             return out
         out["rebuilt"] = True
     try:                                                      # the new file is in place and its conversion (if any) is made: the old ones go

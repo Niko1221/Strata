@@ -10,11 +10,14 @@
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_mixers.hpp"
 #include "q4_radix_arena.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
+#include "q4_r9700.hpp"
+#include "q4_verify_r9700.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -57,6 +60,7 @@ public:
         slot_ = 0;
         base_ = 0;
         use_halo_ = halo_q4_on(opt.device);
+        use_r9700_reuse_ = r9700_pf_on(opt.device) && r9700_pf_env_sub("STRATA_R9700_Q4_PF_REUSE", true);
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
@@ -350,7 +354,7 @@ public:
                 // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
                 // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_) || opt.warm_df2_windows) {
+                if (bw::enabled(device_) || r9700::enabled(device_) || opt.warm_df2_windows) {
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
                     if (bw::enabled(device_)) {
                         if (max_ver_n_ >= 32) warm_ns.push_back(32);
@@ -677,7 +681,7 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = (use_halo_ || use_r9700_reuse_) && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         bool gdn_in_fused = false;
         if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
             gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
@@ -692,8 +696,8 @@ public:
             if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
             else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
             else {
-                L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-                L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+                if (!gpu::gemv_f32_r9700(W.a, gs_.hv, D_, x, N, pj_a_, s)) L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+                if (!gpu::gemv_f32_r9700(W.b, gs_.hv, D_, x, N, pj_b_, s)) L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
             }
         }
         if (verify_mode_ && N <= kGdnVerifyMax) {
@@ -735,7 +739,7 @@ public:
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        const bool reuse_n = (use_halo_ || use_r9700_reuse_) && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         if (!(reuse_n && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
             gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
         if (!(reuse_n && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
@@ -831,6 +835,13 @@ public:
                 }
             }
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
 #endif
         {
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
@@ -889,6 +900,17 @@ public:
                 }
             }
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        } else
 #endif
         {
             gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
@@ -938,6 +960,13 @@ public:
             if (!gpu::bw_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
                 gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
 #endif
         {
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
@@ -984,6 +1013,17 @@ public:
                     gemv_dense(W.ix_qk, xr_sub, nb, ix_sub, as_.ix_width(), s);
                 }
             }
+        } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
         } else
 #endif
         {
@@ -1203,7 +1243,7 @@ private:
     int32_t* d_bslot_ = nullptr;
     int32_t* d_bpos_ = nullptr;
     bool verify_mode_ = false, global_ = false;
-    bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
+    bool use_halo_ = false, use_r9700_reuse_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
     StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;

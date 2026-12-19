@@ -269,7 +269,7 @@ uint64_t Context::max_buffer_length() const { return [impl_->dev maxBufferLength
 const char* deterministic_env_violation() {
     if (const char* m = std::getenv("STRATA_METAL_MATH"))
         if (std::string(m) == "fast") return "STRATA_METAL_MATH=fast";
-    if (std::getenv("STRATA_METAL_F16")) return "STRATA_METAL_F16";
+    if (const char* v = std::getenv("STRATA_METAL_F16"); v != nullptr && v[0] == '1' && v[1] == '\0') return "STRATA_METAL_F16";
     if (std::getenv("STRATA_METAL_SKIP")) return "STRATA_METAL_SKIP";
     if (std::getenv("STRATA_METAL_GEMV_NR")) return "STRATA_METAL_GEMV_NR";
     return nullptr;

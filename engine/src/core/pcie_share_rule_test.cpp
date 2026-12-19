@@ -80,6 +80,19 @@ int main() {
     CHECK(!pcie_auto_hip_default(nullptr, true, false, nullptr));
     CHECK(pcie_auto_hip_default("gfx1100", true, false, "auto"));
     CHECK(pcie_auto_hip_default("gfx1036", false, true, "auto"));
+    // STRATA_PCIE_FAST_LINK=1 (opt-in): fast discrete link (>= 20 GB/s) jumps to 1.0 when link >= 0.75 * r; slow links / APU / 026 / unset stay unchanged
+    CHECK(!pcie_fast_link_on(true, false, nullptr));
+    CHECK(!pcie_fast_link_on(true, false, "0"));
+    CHECK(pcie_fast_link_on(true, false, "1"));
+    CHECK(!pcie_fast_link_on(false, false, "1"));
+    CHECK(!pcie_fast_link_on(true, true, "1"));
+    CHECK(near(pcie_start_frac_fast(28.9, 0.55, true), 1.0));
+    CHECK(near(pcie_start_frac_fast(28.9, 0.55, false), 0.55));
+    CHECK(near(pcie_start_frac_fast(3.2, 0.55, true), 0.55 * (3.2 / 20.0)));
+    CHECK(near(pcie_share_for_fast(28.9, 34.0, kPcieCeilingFollow, true, true), 1.0));
+    CHECK(near(pcie_share_for_fast(28.9, 34.0, kPcieCeilingFollow, true, false), pcie_share_for(28.9, 34.0, kPcieCeilingFollow, true)));
+    CHECK(near(pcie_share_for_fast(3.2, 34.0, kPcieCeilingFollow, true, true), pcie_share_for(3.2, 34.0, kPcieCeilingFollow, true)));
+    CHECK(near(pcie_share_for_fast(28.9, 60.0, kPcieCeilingFollow, true, true), pcie_share_for(28.9, 60.0, kPcieCeilingFollow, true)));
     if (fails == 0) std::printf("pcie_share_rule_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

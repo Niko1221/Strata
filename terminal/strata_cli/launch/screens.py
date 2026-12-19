@@ -91,7 +91,7 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     (the Model step asks for the one under the cursor); default the chosen one."""
     from strata_control import drafting
     family = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
-    if family not in drafting.SUPPORTED_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:
+    if family not in drafting.SUPPORTED_FAMILIES + drafting.NAMED_ONLY_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:      # the Coder too (owner 2026-12-15: "Auto = DFlash2 + menu")
         return False
     catalog = getattr(ctx, "catalog", None)
     backend, archs = drafting.hardware_for(catalog.installed_backend() if catalog is not None else None)   # #5109: the installed engine's family
@@ -598,13 +598,24 @@ class ModelScreen(Base):
             return None
         return next((x for x in self.rows if row_key(x) == cur.key), None)
 
-    def update_words(self, r) -> str:
+    def update_words(self, r, engine: dict | None = None) -> str:
         from strata_control import qwen4_family
         try:
             gb = qwen4_family.FILES[qwen4_family.MODEL_FILES[r.model]][0] / 1e9
-            return f"{gb:.0f} GB"
         except KeyError:
             return "a download"
+        if engine and engine.get("bytes"):                       # W1-13: the newer Qwen4 engine comes first, in the same click: the size includes it
+            return f"{gb + engine['bytes'] / 1e9:.0f} GB ({gb:.0f} GB for the model and {engine['bytes'] / 1e9:.1f} GB for the newer Qwen4 engine, which is installed first)"
+        return f"{gb:.0f} GB"
+
+    def update_engine(self, cfg) -> dict | None:
+        """The engine step of this update (qwen4_update.engine_plan), None when the engine here is good enough."""
+        try:
+            import json as _json
+            from strata_control import qwen4_update
+            return qwen4_update.engine_plan(_json.loads(Path(cfg).read_text(encoding="utf-8-sig")))
+        except Exception:                                        # noqa: BLE001
+            return None
 
     def action_update_model(self) -> None:
         if self.input_open():
@@ -625,9 +636,11 @@ class ModelScreen(Base):
             if choice == "go":
                 self.start_update(r, Path(cfg))
 
+        engine = self.update_engine(cfg)
         self.app.push_screen(ConfirmScreen(f"Update {r.title} to the v3 file?",
-                                           f"About {self.update_words(r)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
-                                           "If anything fails the model keeps running as it is. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
+                                           (f"The Qwen4 engine is updated first. " if engine else "")
+                                           + f"About {self.update_words(r, engine)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
+                                           "If anything fails, nothing is changed. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
                                            [("go", "Update now"), ("no", "Later")]), done)
 
     def start_update(self, r, cfg: Path) -> None:
@@ -642,18 +655,19 @@ class ModelScreen(Base):
             try:
                 def on_event(ev: dict) -> None:
                     if ev.get("event") == "progress" and ev.get("total"):
-                        say(f"Updating {r.title}: {ev['done'] / 1e9:.1f} of {ev['total'] / 1e9:.1f} GB")
+                        engine_step = "engine" in str(ev.get("step") or "").lower()
+                        say(f"Updating the Qwen4 engine: {ev['done'] / 1e9:.2f} of {ev['total'] / 1e9:.2f} GB" if engine_step else f"Updating {r.title}: {ev['done'] / 1e9:.1f} of {ev['total'] / 1e9:.1f} GB")
                     elif ev.get("event") == "line" and ev.get("text"):
                         say(str(ev["text"])[:200])
                 res = tier_update_cmd.run_update(cfg, on_event)
             except Exception as e:                           # noqa: BLE001 - the model keeps running as before
-                res = {"updated": False, "note": f"The update could not run ({e}). The model keeps running as it is."}
+                res = {"updated": False, "note": f"The update could not run ({e}). Nothing was changed."}
             finally:
                 self._updating = False
             if res.get("updated"):
                 app.call_from_thread(self.after_update, r, True, "")
             else:
-                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. The model keeps running as before."))
+                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. Nothing was changed."))
 
         threading.Thread(target=work, daemon=True).start()
         self.say(f"Updating {r.title} to the v3 file ... (Esc leaves it running; the old file stays until the new one is checked)")
@@ -1310,7 +1324,7 @@ class PicturesScreen(Base):
         s = self.ctx.settings
         r = self.row()
         self.supported = True if r is None else r.images
-        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card()
+        self.not_on_card = False if self.is_native_strata() else self.ctx.catalog.pictures_not_on_card(s.family)        # the family exempts Qwen4 (strata-q4-lite reads pictures itself), Ling, Hy4 and Inkling: asked without it a Linux Intel Arc card said "not available on Intel Arc cards yet" for a Qwen4 tier (0.2.30 known issue)
         items = [Item(["No pictures"], key="off")]
         if self.supported and self.not_on_card:              # T14: an Intel Arc card starts text-only for now: do not offer what does not work
             items.append(Item([Cell("Yes, read pictures: not available on Intel Arc cards yet", MUTE)], key="on", enabled=False))

@@ -352,6 +352,11 @@ the GPU reader.
   and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not start, the server falls back to
   the CPU reader with one log line. It takes VRAM the experts would use, which is why the rule gives it to 24 GB cards only. Nobody
   has run it on a card of 24 GB or more.
+- **Qwen4-35B-A3B tiers on the main `strata` route (0.2.32, one engine).** Every Compact / Balanced / Ultra tier on an Intel Arc card runs on the main `strata`; the SYCL package no longer holds `strata-q4-lite`
+  (owner decision 2026-12-14). The q4_lite engine package (component `strata-q4-lite`) carries `strata-vision`, the CPU reader above, beside `strata`, and its manifest declares the capability word `strata_vision`.
+  Read pictures is on by default: the run config's `vision` section starts `strata-vision` (CPU, no `--gpu`, at most 1024 image tokens a picture like the CUDA main route; a kept `--vision-tokens` value wins) and `strata --vision`
+  takes its embeddings the way the CUDA engine does. An older package (0.1.79, 0.1.80) declares no word and holds no reader: the tier runs on the main route with pictures off until the engine is updated, and a saved
+  q4-lite config with pictures moves to the main route without them (said once). The Control decides from the installed engine's manifest (`qwen4_family.main_route_reads_pictures`), never from the table alone.
 - **Known risk on Battlemage.** The first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, CPU reader) logged an xe engine
   reset (ccs + bcs) and `Fault response: Unsuccessful -EINVAL`, and the request ended 503. It has not been looked at since.
   Setup and `strata launch` print one plain line that the card is new to Strata and how to report a problem. `--vision no`
@@ -445,6 +450,7 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | `STRATA_UMA` | From the device | `1` / `0`: plan the GPU as one that shares the system's RAM (an integrated GPU), or as a card. Linux. See [INTEL_ARC.md](INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3) |
 | `STRATA_UMA_HEADROOM_GIB` | 6 | On such a GPU, the GiB of RAM the engine leaves free when it sizes its cache |
 | `STRATA_PF_XMX` | 2 on Alchemist | Grouped XMX expert launch; `0` off, `1` dequantize first |
+| `STRATA_PF_KQ_GROUP` | On for the kquants (GSQ-RCO-Q3_K_XXS / Q3_K / Q3_K_XL / Q4_K_S) on Battlemage in builds without oneMKL (the Windows package); off in oneMKL builds | Their Q2_K / Q3_K / Q2_0 expert layers on the grouped XMX GEMM instead of one expert at a time (B70: prompt x1.07 to x2.5, the same output). `0` off, `1` on (also in a oneMKL build, not measured there). Only these four builds have such layers; `STRATA_PF_XMX` set decides alone |
 | `STRATA_SYCL_NO_XMX` | Off (XMX on) | Inkling 2 Mini engine: `1` turns the oneMKL XMX matrix path off. On an Alchemist card this makes prompt reading repeatable between runs, at about 60% of the prompt speed ([above](#repeatable-answers-on-an-alchemist-card-inkling-2-mini)). `INK_SYCL_NO_XMX=1` is the older name |
 | `STRATA_GDN_XE` | On for Alchemist | Sub-group GDN recurrence |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | Automatic on Level Zero Battlemage for the 128-wide, 16-key/48-value-head recurrence at 128 or more tokens | Load two consecutive inputs into subgroup registers and update the FP32 state in token order. Unset enables automatic selection. A value beginning with `1` requests the register kernel on supported inputs. Other explicit values, including `0`, an empty string, `on` and `true`, select the original column kernel. |

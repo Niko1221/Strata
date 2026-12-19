@@ -134,7 +134,7 @@ class ReleaseManifest(unittest.TestCase):
         try:
             rm.release_switch_problems = lambda fams, data_dir=None: seen.append(list(fams)) or []
             rm.check(m, ["inkling", "ling32"])
-            self.assertEqual(seen[-1], ["ling32", "inkling"])                                    # manifest first, no duplicates
+            self.assertEqual(seen[-1], list(dict.fromkeys(m["planned_families"] + ["inkling", "ling32"])))   # manifest first, no duplicates (0.2.35: the manifest plans more than ling32)
         finally:
             rm.release_switch_problems = real
         self.assertEqual(rm.split_families("ling32, hy4  inkling"), ["ling32", "hy4", "inkling"])

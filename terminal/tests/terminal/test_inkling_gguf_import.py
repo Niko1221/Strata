@@ -223,8 +223,8 @@ class InklingGgufImportTests(unittest.TestCase):
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["exe"], "component:strata-inkling")
         self.assertEqual(cfg["arch"], "inkling2_loop")
-        self.assertEqual(cfg["drafting"], "off")                                          # DFlash 2 is the only drafter and there is no dflash2.safetensors beside the person's model
-        self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "off")
+        self.assertNotEqual(cfg["drafting"], "off")                                       # 0.2.32: the choice is kept; with no dflash2.safetensors beside the model the start says `--draft off`
+        self.assertNotIn("--draft", cfg["args"])
         self.assertNotIn("reasoning_effort", cfg)
         self.assertIn(str(gguf), cfg["args"])
         self.assertIn("--vision", cfg["args"])
@@ -281,7 +281,8 @@ class InklingGgufImportTests(unittest.TestCase):
             rc = setup.install_inkling2(args_ns, "inkling-2-mini", gpu, False, False, None, False, 8080, 32.0, None)
         self.assertEqual(rc, 0)
         cfg = json.loads((install_dir / "strata-inkling-2-mini-sq-10.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["drafting"], "off")
+        self.assertNotEqual(cfg["drafting"], "off")                    # 0.2.32: no sidecar is decided at the start (`--draft off` there), not written
+        self.assertNotIn("--draft", cfg["args"])
         self.assertNotIn("--vision", cfg["args"])
         said = " ".join(str(c.args[0]) for c in warned.call_args_list)         # no silent start without a reader: the sentence says how to add it
         self.assertIn("images will not work", said)
@@ -317,7 +318,8 @@ class InklingGgufImportTests(unittest.TestCase):
         self.assertIsNotNone(cfg)
         self.assertEqual(cfg["exe"], "component:strata-inkling")
         self.assertEqual(cfg["arch"], "inkling2_loop")
-        self.assertEqual(cfg["drafting"], "off")
+        self.assertNotEqual(cfg["drafting"], "off")                    # 0.2.32: adopt keeps the choice; no sidecar = `--draft off` at the start
+        self.assertNotIn("--draft", cfg["args"])
         self.assertIn(str(gguf), cfg["args"])
         self.assertNotIn("reasoning_effort", cfg)
 

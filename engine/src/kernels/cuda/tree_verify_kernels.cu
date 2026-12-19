@@ -391,12 +391,13 @@ constexpr int kTreeDfsCols = 8;
 constexpr int kTreeDfsRG = 4;
 constexpr int kTreeDfsRPG = S / kTreeDfsRG;  // 32
 
+template <int kMaxStack>
 __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
     const float* state_, const float* hbuf_, int C,
     const float* gate_, const float* beta_, float* y_raw_,
     int h_k, int h_v, int T, const int32_t* d_dfs_ops_) {
     __shared__ __align__(16) float sk[S], sq[S];
-    __shared__ float s_stack[2][kTreeDfsRPG][32];
+    __shared__ float s_stack[kMaxStack][kTreeDfsRPG][32];
 
     const int head = (int) blockIdx.x;
     const int c0 = (int) blockIdx.y * kTreeDfsCols;
@@ -423,20 +424,22 @@ __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
     const int32_t* STRATA_PDL_RESTRICT d_dfs_ops = d_dfs_ops_;
 
     const int my_op = (lane < T) ? d_dfs_ops[lane] : 0;
+    const bool wide_ops = ((__shfl_sync(0xffffffffu, my_op, 0) >> 17) & 1) != 0;
     const float inv_sqrt_s = rsqrtf((float) S);
     for (int step = 0; step < T; ++step) {
         const int op = __shfl_sync(0xffffffffu, my_op, step);
-        const int u = op & 15;
-        const int rslot = ((op >> 4) & 15) - 1;
-        const int sslot = ((op >> 8) & 15) - 1;
+        const int u = wide_ops ? (op & 31) : (op & 15);
+        const int rslot = wide_ops ? (((op >> 5) & 15) - 1) : (((op >> 4) & 15) - 1);
+        const int sslot = wide_ops ? (((op >> 9) & 15) - 1) : (((op >> 8) & 15) - 1);
         if (rslot >= 0) {
 #pragma unroll
             for (int r = 0; r < kTreeDfsRPG; ++r) s[r] = s_stack[rslot][r][lane];
         }
         const float* ht = hbuf + (size_t) u * C;
+        __syncthreads();
         *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
         *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
-        __syncwarp();
+        __syncthreads();
 
         const float g = __expf(gate[(size_t) u * h_v + head]);
         float kv = 0.0f;
@@ -485,6 +488,18 @@ __device__ __forceinline__ void tree_q8_1_store(TreeGdnQ81* xq, size_t idx, floa
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
 }
 
+__device__ __forceinline__ float tree_gdn_sq_warp_sum(float oc) {
+#if defined(__HIPCC__)
+    // Prevent hipcc/LLVM from contracting `oc * oc + __shfl_xor_sync(..., 16)` into v_fma_f32
+    // so gdn_tree_out_norm_kernel matches gdn_step_norm_multi_kernel bit-for-bit (0 ULP).
+#pragma clang fp contract(off)
+#endif
+    float sq = oc * oc;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    return sq;
+}
+
 template <bool Q>
 __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
     float* y_, const float* z_, const float* gamma_,
@@ -503,9 +518,7 @@ __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
     const size_t idx = (size_t) t * value_dim + head * S + col;
 
     const float oc = y[idx];
-    float sq = oc * oc;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float sq = tree_gdn_sq_warp_sum(oc);
     if ((col & 31) == 0) wsum[col >> 5] = sq;
     __syncthreads();
     pdl_trigger();
@@ -521,6 +534,51 @@ __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
 // ============================================================================
 // 4. QSA Tree Ancestor Cell Append (zero change to qsa_decode_attn.cu!)
 // ============================================================================
+__global__ void __launch_bounds__(32) qsa_tree_fill_sel_steps_kernel(
+    const int32_t* __restrict__ step_in, int32_t* __restrict__ step_attn,
+    const uint32_t* __restrict__ d_anc_mask, int T, int32_t idx_block, int32_t w_max) {
+    const int u = (int) threadIdx.x;
+    if (u >= T) return;
+    const int32_t pos0 = step_in[kStepPos];
+    const int32_t depth = __popc(d_anc_mask[u]);
+    const int32_t pos_u = pos0 + depth;
+    const int32_t n_kv = pos_u + 1;
+    const int32_t n_bid = n_kv / idx_block;
+    const int32_t width = (n_kv < w_max) ? n_kv : w_max;
+    int32_t* st_out = step_attn + u * kStepCount;
+    st_out[kStepPos]   = pos_u;
+    st_out[kStepNKv]   = n_kv;
+    st_out[kStepNBid]  = n_bid;
+    st_out[kStepWidth] = width;
+}
+
+__global__ void __launch_bounds__(256) qsa_tree_remap_sel_ids_kernel(
+    int32_t* __restrict__ sel, const int32_t* __restrict__ step_in,
+    const int32_t* __restrict__ step_attn, const uint32_t* __restrict__ d_anc_mask,
+    int64_t cap) {
+    const int u = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int32_t pos0 = step_in[kStepPos];
+    const int32_t width = step_attn[u * kStepCount + kStepWidth];
+    __shared__ int32_t s_anc[32];
+    const uint32_t inc = d_anc_mask[u] | (1u << u);
+    if (tid < 32) {
+        if ((inc >> tid) & 1u) {
+            const int ord = __popc(inc & ((1u << tid) - 1u));
+            s_anc[ord] = tid;
+        }
+    }
+    __syncthreads();
+    int32_t* row = sel + (size_t) u * cap;
+    for (int j = tid; j < width; j += 256) {
+        const int32_t c = row[j];
+        if (c >= pos0) {
+            const int d = c - pos0;
+            if (d < 32) row[j] = pos0 + s_anc[d];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ step_in, int32_t* __restrict__ step_attn,
     const uint32_t* __restrict__ d_anc_mask, int64_t cap) {
@@ -532,7 +590,7 @@ __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     const int32_t w_hist = st_in[kStepWidth];
     const uint32_t inc = d_anc_mask[u] | (1u << u);
 
-    if (lane < kTreeMaxT && ((inc >> lane) & 1u)) {
+    if (lane < (int) gridDim.x && ((inc >> lane) & 1u)) {
         const int ord = __popc(inc & ((1u << lane) - 1u));
         const int dst = w_hist + ord;
         if (dst < (int) cap) sel[(size_t) u * cap + dst] = pos0 + lane;
@@ -825,6 +883,103 @@ __global__ void __launch_bounds__(256) tap_tree_compact_kernel(
 }
 
 
+
+// ============================================================================
+// 7. Fast 1-CTA Exact Top-4 + Softmax Probability Extractor for MTP Tree Fusion
+// ============================================================================
+__global__ void __launch_bounds__(256) mtp_top4_prob_kernel(
+    const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ dvocab,
+    int32_t* __restrict__ out_tok4, float* __restrict__ out_prob4) {
+    __shared__ float s_val[8][4];
+    __shared__ int32_t s_idx[8][4];
+    __shared__ float s_sum[8];
+    __shared__ float s_max;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+    int32_t i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    for (int i = tid; i < n_vocab; i += 256) {
+        const float v = logits[i];
+        if (v > v3) {
+            if (v > v0)      { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = i; }
+            else if (v > v1) { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = i; }
+            else if (v > v2) { v3 = v2; i3 = i2; v2 = v; i2 = i; }
+            else             { v3 = v; i3 = i; }
+        }
+    }
+    // Warp-level top-4 merge (extract best across 32 lanes 4 times)
+    float wv[4];
+    int32_t wi[4];
+    float cur_v = v0; int32_t cur_i = i0;
+    int taken = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float bv = cur_v;
+        int32_t bi = cur_i;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        wv[k] = bv; wi[k] = bi;
+        if (cur_i == bi && bi >= 0) {
+            ++taken;
+            if (taken == 1)      { cur_v = v1; cur_i = i1; }
+            else if (taken == 2) { cur_v = v2; cur_i = i2; }
+            else if (taken == 3) { cur_v = v3; cur_i = i3; }
+            else                 { cur_v = -1e30f; cur_i = -1; }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { s_val[warp][k] = wv[k]; s_idx[warp][k] = wi[k]; }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int32_t bi[4] = {0, 0, 0, 0};
+        for (int w = 0; w < 8; ++w) {
+            for (int k = 0; k < 4; ++k) {
+                const float v = s_val[w][k];
+                const int32_t idx = s_idx[w][k];
+                if (idx < 0) continue;
+                if (v > bv[3]) {
+                    if (v > bv[0])      { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=bv[0]; bi[1]=bi[0]; bv[0]=v; bi[0]=idx; }
+                    else if (v > bv[1]) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=v; bi[1]=idx; }
+                    else if (v > bv[2]) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=v; bi[2]=idx; }
+                    else                { bv[3]=v; bi[3]=idx; }
+                }
+            }
+        }
+        s_max = bv[0];
+        for (int k = 0; k < 4; ++k) { s_val[0][k] = bv[k]; s_idx[0][k] = bi[k]; }
+    }
+    __syncthreads();
+
+    const float m = s_max;
+    float ls = 0.0f;
+    for (int i = tid; i < n_vocab; i += 256) ls += __expf(logits[i] - m);
+    ls = warp_sum32(ls);
+    if (lane == 0) s_sum[warp] = ls;
+    __syncthreads();
+
+    if (tid == 0) {
+        float z = 0.0f;
+        for (int w = 0; w < 8; ++w) z += s_sum[w];
+        const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const int32_t idx = s_idx[0][k];
+            out_tok4[k] = (dvocab != nullptr) ? dvocab[idx] : idx;
+            out_prob4[k] = __expf(s_val[0][k] - m) * inv_z;
+        }
+    }
+}
+
 }  // namespace
 
 void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval, int rows,
@@ -865,7 +1020,7 @@ void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
 
 void gdn_conv_l2_tree(const float* hist, const float* qkv, const float* w, float* h,
                       int C, int qk_heads, float eps, int T, const int32_t* d_parent, void* stream) {
-    if (T < 1 || T > kTreeMaxT || (C % S) != 0)
+    if (T < 1 || T > 32 || (C % S) != 0)
         throw std::invalid_argument("gdn_conv_l2_tree: invalid T or C");
     gdn_conv_l2_tree_kernel<<<dim3((unsigned) (C / S), (unsigned) T), S, 0, (cudaStream_t) stream>>>(
         hist, qkv, w, h, C, qk_heads, eps, d_parent);
@@ -878,7 +1033,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
                       const uint32_t* d_anc_mask, void* stream, void* xq_q8_1,
                       const int32_t* d_dfs_ops) {
     (void) d_anc_mask;
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 8]");
+    if (T < 1 || T > 32) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 32]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
 #if !defined(__HIPCC__)
@@ -890,7 +1045,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             strata::cc_major_of(maj) >= 8) {
-            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel,
+            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel<2>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 65);
             (void) cudaGetLastError();
         }
@@ -899,8 +1054,16 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 #endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const dim3 dfs_grid((unsigned) h_v, (unsigned) (S / kTreeDfsCols));
-    launch_pdl(gdn_tree_dfs_split8_kernel, dfs_grid, dim3(32), 0, cs,
-               state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    if (T <= kTreeMaxT) {
+        launch_pdl(gdn_tree_dfs_split8_kernel<2>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    } else if (T <= 16) {
+        launch_pdl(gdn_tree_dfs_split8_kernel<3>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    } else {
+        launch_pdl(gdn_tree_dfs_split8_kernel<4>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    }
     const dim3 norm_grid((unsigned) h_v, (unsigned) T);
     if (xq_q8_1 != nullptr) {
         launch_pdl(gdn_tree_out_norm_kernel<true>, norm_grid, dim3(S), 0, cs,
@@ -912,9 +1075,26 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
     check("gdn_tree_wy_norm");
 }
 
+void qsa_tree_fill_sel_steps(const int32_t* step_in, int32_t* step_attn,
+                             const uint32_t* d_anc_mask, int T, const QsaShapes& s, void* stream) {
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_fill_sel_steps: T out of range [1, 32]");
+    const int32_t w_max = (int32_t) (s.idx_top_k + s.idx_block - 1);
+    qsa_tree_fill_sel_steps_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        step_in, step_attn, d_anc_mask, T, (int32_t) s.idx_block, w_max);
+    check("qsa_tree_fill_sel_steps");
+}
+
+void qsa_tree_remap_sel_ids(int32_t* sel, const int32_t* step_in, const int32_t* step_attn,
+                            const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_remap_sel_ids: T out of range [1, 32]");
+    qsa_tree_remap_sel_ids_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        sel, step_in, step_attn, d_anc_mask, cap);
+    check("qsa_tree_remap_sel_ids");
+}
+
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 8]");
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 32]");
     qsa_tree_append_ancestors_kernel<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_append_ancestors");
@@ -962,5 +1142,239 @@ void tap_tree_compact(float* tap_dev, int64_t row_floats, const int32_t* d_tree_
     check("tap_tree_compact");
 }
 
+
+
+struct alignas(16) MtpTop4Part {
+    float   val[4];
+    int32_t idx[4];
+    float   lmax;
+    float   lsum;
+    float   pad[2];
+};
+
+__global__ void __launch_bounds__(256) mtp_top4_stage1_kernel(
+    const float* __restrict__ logits, int n_vocab, MtpTop4Part* __restrict__ parts) {
+    __shared__ float s_val[8][4];
+    __shared__ int32_t s_idx[8][4];
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+
+    const int bid = (int) blockIdx.x;
+    const int nblk = (int) gridDim.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int chunk = (n_vocab + nblk - 1) / nblk;
+    const int beg = bid * chunk;
+    const int end = (beg + chunk < n_vocab) ? (beg + chunk) : n_vocab;
+
+    float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+    int32_t i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    float tmax = -1e30f;
+    float tsum = 0.0f;
+
+    for (int i = beg + tid; i < end; i += 256) {
+        const float v = logits[i];
+        if (v > tmax) {
+            tsum = (tmax > -1e29f) ? (tsum * __expf(tmax - v) + 1.0f) : 1.0f;
+            tmax = v;
+        } else {
+            tsum += __expf(v - tmax);
+        }
+        if (v > v3) {
+            if (v > v0)      { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = i; }
+            else if (v > v1) { v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = i; }
+            else if (v > v2) { v3 = v2; i3 = i2; v2 = v; i2 = i; }
+            else             { v3 = v; i3 = i; }
+        }
+    }
+
+    // Warp-level online (tmax, tsum) merge
+    float wm = tmax;
+    float ws = tsum;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, wm, off);
+        const float os = __shfl_xor_sync(0xffffffffu, ws, off);
+        if (om > wm) {
+            ws = ws * __expf(wm - om) + os;
+            wm = om;
+        } else if (om > -1e29f) {
+            ws += os * __expf(om - wm);
+        }
+    }
+
+    // Warp-level top-4 merge
+    float wv[4];
+    int32_t wi[4];
+    float cur_v = v0; int32_t cur_i = i0;
+    int taken = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float bv = cur_v;
+        int32_t bi = cur_i;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        wv[k] = bv; wi[k] = bi;
+        if (cur_i == bi && bi >= 0) {
+            ++taken;
+            if (taken == 1)      { cur_v = v1; cur_i = i1; }
+            else if (taken == 2) { cur_v = v2; cur_i = i2; }
+            else if (taken == 3) { cur_v = v3; cur_i = i3; }
+            else                 { cur_v = -1e30f; cur_i = -1; }
+        }
+    }
+    if (lane == 0) {
+        s_max[warp] = wm;
+        s_sum[warp] = ws;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { s_val[warp][k] = wv[k]; s_idx[warp][k] = wi[k]; }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bm = -1e30f, bs = 0.0f;
+        float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int32_t bi[4] = {-1, -1, -1, -1};
+        for (int w = 0; w < 8; ++w) {
+            const float om = s_max[w];
+            const float os = s_sum[w];
+            if (om > bm) {
+                bs = (bm > -1e29f) ? (bs * __expf(bm - om) + os) : os;
+                bm = om;
+            } else if (om > -1e29f) {
+                bs += os * __expf(om - bm);
+            }
+            for (int k = 0; k < 4; ++k) {
+                const float v = s_val[w][k];
+                const int32_t idx = s_idx[w][k];
+                if (idx < 0) continue;
+                if (v > bv[3] || (v == bv[3] && idx < bi[3])) {
+                    if (v > bv[0] || (v == bv[0] && idx < bi[0]))      { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=bv[0]; bi[1]=bi[0]; bv[0]=v; bi[0]=idx; }
+                    else if (v > bv[1] || (v == bv[1] && idx < bi[1])) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=v; bi[1]=idx; }
+                    else if (v > bv[2] || (v == bv[2] && idx < bi[2])) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=v; bi[2]=idx; }
+                    else                                               { bv[3]=v; bi[3]=idx; }
+                }
+            }
+        }
+        MtpTop4Part out;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { out.val[k] = bv[k]; out.idx[k] = bi[k]; }
+        out.lmax = bm;
+        out.lsum = bs;
+        out.pad[0] = 0.0f; out.pad[1] = 0.0f;
+        parts[bid] = out;
+    }
+}
+
+__global__ void __launch_bounds__(64) mtp_top4_stage2_kernel(
+    const MtpTop4Part* __restrict__ parts, int nblk, const int32_t* __restrict__ dvocab,
+    int32_t* __restrict__ out_tok4, float* __restrict__ out_prob4) {
+    __shared__ float s_val[2][4];
+    __shared__ int32_t s_idx[2][4];
+    __shared__ float s_max[2];
+    __shared__ float s_sum[2];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
+    int32_t i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    float wm = -1e30f, ws = 0.0f;
+    if (tid < nblk) {
+        const MtpTop4Part p = parts[tid];
+        v0 = p.val[0]; v1 = p.val[1]; v2 = p.val[2]; v3 = p.val[3];
+        i0 = p.idx[0]; i1 = p.idx[1]; i2 = p.idx[2]; i3 = p.idx[3];
+        wm = p.lmax; ws = p.lsum;
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, wm, off);
+        const float os = __shfl_xor_sync(0xffffffffu, ws, off);
+        if (om > wm) {
+            ws = ws * __expf(wm - om) + os;
+            wm = om;
+        } else if (om > -1e29f) {
+            ws += os * __expf(om - wm);
+        }
+    }
+
+    float wv[4]; int32_t wi[4];
+    float cur_v = v0; int32_t cur_i = i0; int taken = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float bv = cur_v; int32_t bi = cur_i;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        wv[k] = bv; wi[k] = bi;
+        if (cur_i == bi && bi >= 0) {
+            ++taken;
+            if (taken == 1)      { cur_v = v1; cur_i = i1; }
+            else if (taken == 2) { cur_v = v2; cur_i = i2; }
+            else if (taken == 3) { cur_v = v3; cur_i = i3; }
+            else                 { cur_v = -1e30f; cur_i = -1; }
+        }
+    }
+    if (lane == 0) {
+        s_max[warp] = wm; s_sum[warp] = ws;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { s_val[warp][k] = wv[k]; s_idx[warp][k] = wi[k]; }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float gm = s_max[0], gs = s_sum[0];
+        if (s_max[1] > gm) { gs = gs * __expf(gm - s_max[1]) + s_sum[1]; gm = s_max[1]; }
+        else if (s_max[1] > -1e29f) { gs += s_sum[1] * __expf(s_max[1] - gm); }
+
+        float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+        int32_t bi[4] = {0, 0, 0, 0};
+        for (int w = 0; w < 2; ++w) {
+            for (int k = 0; k < 4; ++k) {
+                const float v = s_val[w][k];
+                const int32_t idx = s_idx[w][k];
+                if (idx < 0) continue;
+                if (v > bv[3] || (v == bv[3] && idx < bi[3])) {
+                    if (v > bv[0] || (v == bv[0] && idx < bi[0]))      { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=bv[0]; bi[1]=bi[0]; bv[0]=v; bi[0]=idx; }
+                    else if (v > bv[1] || (v == bv[1] && idx < bi[1])) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=bv[1]; bi[2]=bi[1]; bv[1]=v; bi[1]=idx; }
+                    else if (v > bv[2] || (v == bv[2] && idx < bi[2])) { bv[3]=bv[2]; bi[3]=bi[2]; bv[2]=v; bi[2]=idx; }
+                    else                                               { bv[3]=v; bi[3]=idx; }
+                }
+            }
+        }
+        const float inv = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out_tok4[k] = (dvocab != nullptr) ? dvocab[bi[k]] : bi[k];
+            out_prob4[k] = __expf(bv[k] - gm) * inv;
+        }
+    }
+}
+
+void mtp_top4_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                   int32_t* out_tok4, float* out_prob4, void* stream, void* scratch) {
+    if (!logits || n_vocab <= 0 || !out_tok4 || !out_prob4) return;
+    if (scratch != nullptr && n_vocab >= 4096) {
+        auto* parts = static_cast<MtpTop4Part*>(scratch);
+        mtp_top4_stage1_kernel<<<64, 256, 0, static_cast<cudaStream_t>(stream)>>>(logits, n_vocab, parts);
+        mtp_top4_stage2_kernel<<<1, 64, 0, static_cast<cudaStream_t>(stream)>>>(parts, 64, dvocab, out_tok4, out_prob4);
+        check("mtp_top4_prob_64cta");
+        return;
+    }
+    mtp_top4_prob_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, n_vocab, dvocab, out_tok4, out_prob4);
+    check("mtp_top4_prob");
+}
 
 }  // namespace strata::kernels

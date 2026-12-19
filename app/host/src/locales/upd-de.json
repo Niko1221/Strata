@@ -17,5 +17,8 @@
  "upd16": "Sie können es unter „Modelle“ erneut laden.",
  "upd17": "Ein Modell, das nicht aus dieser App gestartet wurde, läuft noch, daher wurde nichts geändert. Halten Sie es an und aktualisieren Sie die Engine dann erneut.",
  "upd18": "Strata lädt das Update herunter, stoppt ein geladenes Modell, installiert das Update und startet neu. Ihre Modelle, Chats und Einstellungen bleiben erhalten, und das Modell wird danach wieder geladen.",
- "upd19": "Ein anderes Update läuft noch. Warten Sie, bis es abgeschlossen ist."
+ "upd19": "Ein anderes Update läuft noch. Warten Sie, bis es abgeschlossen ist.",
+ "upd20": "Das Modell wird für die schnellere Engine vorbereitet (einmalig, etwa {0} Min.)",
+ "upd21": "Die schnellere Engine braucht einmalig {0} GB freien Speicherplatz, auf {2} sind {1} GB frei. Es wurde nichts geändert; schaffen Sie Platz und drücken Sie dann erneut auf „Laden“.",
+ "upd22": "Die schnellere Engine braucht den Bildleser und die Bilddatei, und eines von beiden fehlt. Es wurde nichts geändert; aktualisieren Sie die Engine unter „Einstellungen“ und drücken Sie dann erneut auf „Laden“."
 }

@@ -21,5 +21,14 @@
  "df20": "Anticipation : désactivée (les cartes manquaient de mémoire)",
  "df21": "Sur votre Mac, DFlash2 a été plus rapide que MTP avec ce modèle lors de nos tests.",
  "df22": "DFlash2 est désactivé par défaut sur cette carte graphique pour le moment ; choisissez-le dans Anticipation pour l’utiliser.",
- "df23": "Anticipation : aucune dans les emplacements parallèles (un token par requête et par étape) ; une requête unique anticipe toujours"
+ "df23": "Anticipation : aucune dans les emplacements parallèles (un token par requête et par étape) ; une requête unique anticipe toujours",
+ "df24": "Télécharger le drafter DFlash2 ({0} Go) pour des réponses plus rapides",
+ "df25": "Le drafter DFlash2 est téléchargé. Le modèle garde son drafter actuel jusqu’à son prochain chargement.",
+ "df26": "Recharger pour utiliser DFlash2",
+ "df27": "DFlash2 n’est pas encore disponible sur cette carte AMD.",
+ "df28": "DFlash2 n’est pas encore disponible sur Mac.",
+ "df29": "DFlash2 n’a pas encore été testé sur les cartes antérieures à la série RTX 20.",
+ "df30": "Ce moteur ne peut pas encore exécuter DFlash2 ; mettez le moteur à jour.",
+ "df31": "DFlash2 n’est pas encore disponible sur cette carte.",
+ "df32": "Sur cette carte, DFlash2 est en général plus lent que MTP."
 }

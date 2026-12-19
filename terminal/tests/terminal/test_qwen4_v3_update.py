@@ -28,6 +28,17 @@ from strata_cli import tier_update_cmd  # noqa: E402
 from strata_cli.launch import modelstate  # noqa: E402
 from strata_control import model_scan, qwen4_family as F, qwen4_fit as FIT, qwen4_update as U  # noqa: E402
 
+REAL_ENGINE_PLAN = U.engine_plan
+_NO_ENGINE_STEP = mock.patch.object(U, "engine_plan", lambda cfg, components=None: None)
+
+
+def setUpModule():
+    _NO_ENGINE_STEP.start()           # the engine step reads this PC's own engine folders and the feed: only UpdateBringsTheEngine has one, with the fakes it names
+
+
+def tearDownModule():
+    _NO_ENGINE_STEP.stop()
+
 COMPACT = "Qwen4-35B-A3B-Compact.strata"
 BALANCED = "Qwen4-35B-A3B-Balanced.strata"
 V2_BYTES = b"v2" * 500                         # 1000 bytes: the "v2 file" of the tests (the pins are patched to small sizes)
@@ -231,7 +242,9 @@ class TierUpdateOffer(unittest.TestCase):
         self.assertIsNone(F.tier_update_hint("Compact", "cuda", 15.9))                  # NVIDIA: the main route is there for it
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 48.0))                   # fits both
         self.assertIsNone(F.tier_update_hint("Compact", "hip", 8.0))                    # fits neither
-        self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
+        self.assertIsNone(F.tier_update_hint("Compact", "hip", 15.9))                   # 0.2.34: an AMD tier's update goes to the main route, where v3 is not slower
+        with mock.patch.object(F, "uses_main_converter", return_value=False):          # a saved config still on strata-q4-lite (the q4-lite fit numbers)
+            self.assertEqual(F.tier_update_hint("Compact", "hip", 15.9), "v3 may run slower on this PC.")
         self.assertIsNone(F.tier_update_hint("Ultra", "hip", 15.9))
 
 
@@ -339,7 +352,7 @@ class ApplyUpdate(unittest.TestCase):
                 raise failure
             res = self.run_update(fetch=fetch)
             self.assertEqual((res["updated"], res["failed"]), (False, True), res)
-            self.assertIn("keeps running", res["note"])
+            self.assertIn("nothing was changed", res["note"].lower())
             self.assert_v2_as_it_was()
             self.assertTrue((self.folder / U.STAGE_NAME / (COMPACT + ".part")).is_file(), "the partial download is kept to continue from")
 
@@ -383,7 +396,7 @@ class ApplyUpdate(unittest.TestCase):
             raise OSError("the converter stopped")
         res = self.run_update(rebuild=rebuild, rebuild_wanted=True)
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
         self.assert_v2_as_it_was()
         self.assertFalse((self.main / "half.bin").exists())
         self.assertEqual((self.folder / U.STAGE_NAME / COMPACT).read_bytes(), V3_BYTES, "the checked download is kept for the next try")
@@ -504,6 +517,33 @@ class SetupUpdate(unittest.TestCase):
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertTrue(F.is_main_converted_config(cfg))
 
+    def test_the_main_rebuild_uses_the_raw_tokenizer_beside_the_runtime_copy(self):
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        runtime = self.folder.parent / "packs" / "compact" / "tokenizer"
+        raw = runtime.with_name("tokenizer-hf")
+        runtime.mkdir(parents=True)
+        raw.mkdir()
+        (runtime / "tokenizer.json").write_text("converted tokenizer", encoding="utf-8")
+        cfg["tokenizer"] = str(runtime)
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        pins = {}
+        expected = {}
+        for name in F.TOKENIZER_FILES:
+            data = name.encode("ascii")
+            pins[name] = (len(data), hashlib.sha256(data).hexdigest())
+            expected[name] = raw / name
+            expected[name].write_bytes(data)
+
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.dict(F.TOKENIZER_FILES, pins), mock.patch.object(F, "uses_main_converter", return_value=True), mock.patch.object(setup, "qwen4_main_prepare", return_value=outcome) as prepare:
+            res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
+        self.assertEqual((res["updated"], res["rebuilt"], res["route_changed"]), (True, True, True), res)
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.args[3], expected)
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
     def test_a_conversion_that_fails_keeps_the_q4_lite_config_and_v2(self):
         with mock.patch.object(F, "uses_main_converter", return_value=True), mock.patch.object(setup, "qwen4_main_prepare_if_needed", side_effect=lambda cfg, **kw: cfg):
             res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
@@ -515,6 +555,288 @@ class SetupUpdate(unittest.TestCase):
         self.path.write_bytes(V3_BYTES)
         res = setup.qwen4_update_tier(self.cfg_path, fetch=lambda new: self.fail("nothing to fetch"))
         self.assertEqual((res["needed"], res["updated"], res["failed"]), (False, False, False))
+
+
+class UpdateOfARealControl0178Install(unittest.TestCase):
+    """W1-1 (issue #9572): the v3 Update of an install made by Control 0.1.78 (the 0.2.29 app and Terminal) on an NVIDIA PC that moves to the main route failed with "could not be prepared for the new file".
+    The layout below is what setup.py of v0.2.29 writes (qwen4_tokenizer_dir, setup.py:11634 of that tag): `<data>/models/qwen4-35b-a3b/` with the v2 files, `<data>/packs/<tag>/tokenizer/` the CONVERTED
+    runtime copy (vocab.json, merges.txt, its own tokenizer.json and chat_template.jinja: other bytes than the published ones) and `<data>/packs/<tag>/tokenizer-hf/` the four files as published; the
+    run config's `tokenizer` names the runtime folder; there is NO main-route conversion folder yet.  Only the pins are small; the files and the folders are the real shape."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.data = Path(self.td.name) / "Strata-data"
+        self.folder = self.data / "models" / "qwen4-35b-a3b"
+        self.folder.mkdir(parents=True)
+        self.patches = small_pins()
+        for p in self.patches:
+            p.start()
+        self.path = self.folder / COMPACT
+        self.path.write_bytes(V2_BYTES)
+        self.path.with_name(COMPACT + ".done").write_text(f"sha256 {V2_SHA}", encoding="utf-8")
+        (self.folder / F.PLE_FILES["Q4"]).write_bytes(b"ple")
+        packs = self.data / "packs" / F.model_key("Compact")
+        self.runtime, self.raw = packs / "tokenizer", packs / "tokenizer-hf"
+        self.runtime.mkdir(parents=True)
+        self.raw.mkdir()
+        for name, data in (("vocab.json", b"{}"), ("merges.txt", b"a b"), ("tokenizer.json", b"converted tokenizer.json"), (F.CHAT_TEMPLATE_FILE, b"converted template")):
+            (self.runtime / name).write_bytes(data)
+        self.pins, self.published = {}, {}
+        for name in F.TOKENIZER_FILES:
+            data = ("published " + name).encode("ascii")
+            self.pins[name] = (len(data), hashlib.sha256(data).hexdigest())
+            self.published[name] = data
+            (self.raw / name).write_bytes(data)
+        self.cfg = {**_config(self.folder), "tokenizer": str(self.runtime), "arch": "qwen4exp_q4_lite", "backend": "cuda"}
+        self.cfg_path = Path(self.td.name) / "strata-qwen4-35b-a3b-compact.json"
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        self.assertFalse(F.main_paths(self.folder, "Compact")["dir"].exists(), "no main-route conversion in a 0.2.29 install")
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.td.cleanup()
+
+    def fetch_ok(self, new: Path):
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_bytes(V3_BYTES)
+
+    def update(self):
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.dict(F.TOKENIZER_FILES, self.pins), mock.patch.object(F, "uses_main_converter", return_value=True), \
+                mock.patch.object(setup, "qwen4_main_prepare", return_value=outcome) as prepare:
+            res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
+        return res, prepare
+
+    def test_the_rebuild_finds_the_published_tokenizer_files_in_tokenizer_hf(self):
+        res, prepare = self.update()
+        self.assertEqual((res["updated"], res["rebuilt"], res["route_changed"], res["failed"]), (True, True, True, False), res)
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.args[3], {name: self.raw / name for name in F.TOKENIZER_FILES})        # the four published files, not the converted copy
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
+    def test_a_missing_tokenizer_file_is_named_and_v2_keeps_running(self):
+        (self.raw / "chat_template.jinja").unlink()
+        (self.raw / "tokenizer.json").write_bytes(b"not the published bytes")              # a mismatched one counts as missing
+        res, prepare = self.update()
+        self.assertEqual((res["updated"], res["failed"]), (False, True), res)
+        self.assertIn("chat_template.jinja", res["note"])
+        self.assertIn("tokenizer.json", res["note"])
+        self.assertNotIn("tokenizer_config.json", res["note"])
+        prepare.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)                                  # v2 untouched
+        self.assertEqual(self.path.with_name(COMPACT + ".done").read_text(encoding="utf-8"), f"sha256 {V2_SHA}")
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), self.cfg)    # the q4-lite config is as it was
+
+    def test_no_tokenizer_hf_folder_at_all_names_every_file(self):
+        import shutil
+        shutil.rmtree(self.raw)
+        res, _prepare = self.update()
+        self.assertTrue(res["failed"], res)
+        for name in F.TOKENIZER_FILES:
+            self.assertIn(name, res["note"])
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+
+
+class UpdateBringsTheEngine(unittest.TestCase):
+    """W1-13 (owner: "Update brings the engine"): the person's Update of an install made by Control 0.1.78 (q4-lite 0.1.77, which does not declare strata_on_main) first installs the newer q4_lite engine from the
+    feed, THEN judges the route of the v3 file with it, THEN downloads v3.  A failing engine download leaves the v2 file, the config and the old engine as they were; an engine that is good enough is not downloaded
+    again.  Only what leaves the PC is faked (the engine download, the v3 download, the conversion); the plan, the order and the route rule are the real ones."""
+
+    def setUp(self):
+        UpdateOfARealControl0178Install.setUp(self)                         # the real 0.2.29 layout (the same fixture, not its tests)
+        self.addCleanup(UpdateOfARealControl0178Install.tearDown, self)
+        patch = mock.patch.object(U, "engine_plan", REAL_ENGINE_PLAN)         # (the rest of this file runs with no engine step: nothing here may reach the PC's own engine folders or the network)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.log: list[str] = []
+        self.engine = {"version": "0.1.77", "main": False}                  # what is installed: 0.2.29's q4-lite
+        self.feed_pkg = mock.Mock(version="0.1.79", size=905_000_000)       # what the kept feed offers this PC (declares strata_on_main)
+        patches = [
+            mock.patch("strata_control.shape_engine.newest_version", lambda shape, components=None: self.engine["version"]),
+            mock.patch("strata_control.shape_engine.planned_package", lambda shape, components=None, hardware=None: self.feed_pkg),
+            mock.patch.object(F, "engine_declares", lambda flag, components=None: bool(self.engine["main"]) if flag == "strata_on_main" else False),
+            mock.patch.object(F, "planned_features", lambda components=None, backend=None: {"strata_on_main"}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    fetch_ok = UpdateOfARealControl0178Install.fetch_ok
+
+    def route(self, *args, **kwargs):
+        self.log.append("route")
+        return bool(self.engine["main"])                                    # the main route needs an engine that declares strata_on_main
+
+    def fetch_v3(self, new: Path):
+        self.log.append("v3 download")
+        self.fetch_ok(new)
+
+    def refresh_ok(self, plan):
+        self.log.append("engine")
+        self.engine.update(version="0.1.79", main=True)
+        return {"ok": True, "changed": True, "status": "updated", "version": "0.1.79", "note": ""}
+
+    def run_update(self, refresh):
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+
+        def prepare(*a, **k):
+            self.log.append("main conversion")
+            return outcome
+        with mock.patch.object(F, "uses_main_converter", self.route), mock.patch.object(setup, "qwen4_main_prepare", prepare), \
+                mock.patch.dict(F.TOKENIZER_FILES, self.pins):
+            return setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_v3, free_bytes=10 ** 12, running=lambda p: False, engine_refresh=refresh)
+
+    def test_the_plan_names_the_old_engine_the_new_one_and_what_it_lacks(self):
+        plan = U.engine_plan(self.cfg)
+        self.assertEqual((plan["shape"], plan["from"], plan["to"], plan["bytes"], plan["lacks"]), ("q4_lite", "0.1.77", "0.1.79", 905_000_000, ["strata_on_main"]))
+        self.assertEqual(tier_update_cmd.check(self.cfg_path)["engine"], plan)             # the app's card and the Terminal's question read it from the check
+        self.engine.update(version="0.1.79", main=True)
+        self.assertIsNone(U.engine_plan(self.cfg))                                           # good enough: no step
+        self.assertIsNone(tier_update_cmd.check(self.cfg_path)["engine"])
+        self.engine.update(version="0.1.79", main=False)
+        self.assertEqual(U.engine_plan(self.cfg)["lacks"], ["strata_on_main"])               # as new as the feed's but without what the route needs: the step is still named
+        self.assertIsNone(U.engine_plan({**self.cfg, "backend": "metal"}))                   # a Mac has no q4_lite engine step
+
+    def test_the_engine_comes_first_then_the_route_is_judged_with_it_then_v3_then_the_main_route(self):
+        res = self.run_update(self.refresh_ok)
+        self.assertEqual((res["updated"], res["failed"], res["rebuilt"], res["route_changed"]), (True, False, True, True), res)
+        self.assertEqual([x for x in self.log if x != "route"], ["engine", "v3 download", "main conversion"], self.log)
+        self.assertEqual(self.log.index("engine"), self.log.index("route") + 1, "the route asked for the disk need before the engine step ...")
+        self.assertEqual(self.log[self.log.index("engine") + 1], "route", "... and again right after it, with the new engine")
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
+    def test_the_v3_file_comes_through_the_one_download_function_after_the_engine(self):
+        """W1-12 + W1-13: the hosts of the v3 file (Hugging Face, modelscope.ai, modelscope.cn, by the Download source setting) are setup.qwen4_download's; the engine step still comes first."""
+        calls = []
+
+        def download(name, dest, label, **kw):
+            self.log.append("v3 download")
+            calls.append((name, Path(dest).name, kw.get("size"), kw.get("sha")))
+            self.fetch_ok(Path(dest))
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.object(F, "uses_main_converter", self.route), mock.patch.object(setup, "qwen4_main_prepare", lambda *a, **k: outcome), \
+                mock.patch.object(setup, "qwen4_download", download), mock.patch.dict(F.TOKENIZER_FILES, self.pins), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None):
+            res = setup.qwen4_update_tier(self.cfg_path, free_bytes=10 ** 12, running=lambda p: False, engine_refresh=self.refresh_ok)
+        self.assertEqual((res["updated"], res["failed"]), (True, False), res)
+        self.assertEqual([x for x in self.log if x != "route"], ["engine", "v3 download"], self.log)
+        self.assertEqual(calls[0][0], COMPACT)
+        self.assertEqual(calls[0][2:], F.FILES[COMPACT])
+
+    def test_a_failing_engine_download_leaves_v2_the_config_and_the_old_engine_alone(self):
+        def refuse(plan):
+            self.log.append("engine")
+            return {"ok": False, "changed": False, "status": "failed", "version": "0.1.77", "note": "The engine for Q4 Lite could not be downloaded: no connection"}
+        before = self.cfg_path.read_text(encoding="utf-8")
+        res = self.run_update(refuse)
+        self.assertEqual((res["updated"], res["failed"], res.get("engine_failed")), (False, True, True), res)
+        self.assertIn("no connection", res["note"])
+        self.assertIn("The v3 update did not start", res["note"])
+        self.assertEqual(self.log.count("v3 download"), 0, self.log)
+        self.assertNotIn("main conversion", self.log)
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+        self.assertEqual(self.path.with_name(COMPACT + ".done").read_text(encoding="utf-8"), f"sha256 {V2_SHA}")
+        self.assertEqual(self.cfg_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.engine, {"version": "0.1.77", "main": False})                  # the old engine is as it was
+        self.assertFalse((self.folder / "update-new").exists() or U.stage_dir(self.folder).exists())
+
+    def test_an_engine_that_raises_is_the_same_failure(self):
+        def boom(plan):
+            raise OSError("disk full")
+        res = self.run_update(boom)
+        self.assertEqual((res["updated"], res["failed"], res.get("engine_failed")), (False, True, True), res)
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+
+    def test_an_engine_that_is_good_enough_downloads_nothing(self):
+        self.engine.update(version="0.1.79", main=True)
+        res = self.run_update(lambda plan: self.log.append("engine") or {"ok": True})
+        self.assertEqual((res["updated"], res["failed"]), (True, False), res)
+        self.assertNotIn("engine", self.log)
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+
+    def test_the_installed_model_row_of_the_app_carries_the_engine_step(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+        import strata_mcp
+        row = strata_mcp.Strata.tier_update_of(self.cfg)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["engine"]["to"], "0.1.79")
+        self.assertEqual(row["engine"]["bytes"], 905_000_000)
+        self.engine.update(version="0.1.79", main=True)
+        self.assertIsNone(strata_mcp.Strata.tier_update_of(self.cfg)["engine"])
+
+    def test_the_terminal_says_the_size_includes_the_engine(self):
+        from strata_cli.launch import screens
+        row = mock.Mock(model="Compact")
+        plain = screens.ModelScreen.update_words(None, row)
+        with_engine = screens.ModelScreen.update_words(None, row, {"bytes": 905_000_000})
+        self.assertIn("newer Qwen4 engine", with_engine)
+        self.assertIn("0.9 GB", with_engine)
+        self.assertNotIn("engine", plain)
+        gb = F.FILES[F.MODEL_FILES["Compact"]][0] / 1e9
+        self.assertTrue(with_engine.startswith(f"{gb + 0.905:.0f} GB"), with_engine)
+
+    def test_the_progress_lines_name_the_engine_step_and_then_the_v3_download(self):
+        lines = ["  " + setup.QWEN4_ENGINE_STEP_LINE, "  0.45 / 0.90 GB", "  Downloading the new file ...", "  4.00 / 8.00 GB", "UPDATE-RESULT {\"updated\": true}"]
+
+        class Proc:
+            stdout = iter(l + "\n" for l in lines)
+
+            def wait(self):
+                return 0
+        events: list[dict] = []
+        with mock.patch.object(tier_update_cmd.subprocess, "Popen", lambda *a, **k: Proc()):
+            res = tier_update_cmd.run_update(self.cfg_path, events.append)
+        self.assertTrue(res["updated"])
+        progress = [(e["step"], e["done"], e["total"]) for e in events if e["event"] == "progress"]
+        self.assertEqual(progress, [(tier_update_cmd.ENGINE_STEP, 450_000_000, 900_000_000), (tier_update_cmd.STEP, 4_000_000_000, 8_000_000_000)])
+        self.assertIn("Qwen4 engine", tier_update_cmd.ENGINE_STEP)
+        self.assertIn("v3", tier_update_cmd.ENGINE_STEP)
+
+
+class ShapeEngineRefresh(unittest.TestCase):
+    """shape_engine.refresh: the explicit engine step as a RESULT (ensure() hides an offline feed behind the installed engine)."""
+
+    def run_refresh(self, **patches):
+        from strata_control import shape_engine, feed as feedmod, updater, signing
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(signing, "load_trusted_keys", return_value={}), mock.patch.object(updater, "detect_hardware", return_value={"platform": "linux-x86_64"}), \
+                mock.patch.object(shape_engine, "newest_version", return_value="0.1.77"):
+            ctxmgr = mock.MagicMock()
+            with mock.patch.object(updater, "update_lock", return_value=ctxmgr), mock.patch.object(updater, "State"):
+                ctxmgr.__enter__.return_value = None
+                if "open_feed" in patches:
+                    mock.patch.object(updater, "open_feed", patches["open_feed"]).start()
+                if "update_one" in patches:
+                    mock.patch.object(shape_engine, "update_one", patches["update_one"]).start()
+                try:
+                    return shape_engine.refresh("q4_lite", "https://example.invalid/feed", components=Path(td), emit=lambda m: None), feedmod
+                finally:
+                    mock.patch.stopall()
+
+    def test_an_unreadable_feed_is_a_failed_result_not_a_silent_old_engine(self):
+        from strata_control import feed as feedmod
+
+        def no_feed(ctx, state):
+            raise feedmod.FeedError("no connection")
+        got, _ = self.run_refresh(open_feed=no_feed)
+        self.assertFalse(got["ok"])
+        self.assertIn("no connection", got["note"])
+
+    def test_a_current_engine_is_ok_and_unchanged(self):
+        got, _ = self.run_refresh(open_feed=lambda ctx, state: object(), update_one=lambda ctx, feed, shape, **k: {"status": "current", "changed": False, "note": "up to date"})
+        self.assertEqual((got["ok"], got["changed"], got["status"]), (True, False, "current"))
+
+    def test_a_refused_package_is_a_failed_result_with_the_reason(self):
+        from strata_control import updater
+
+        def refused(ctx, feed, shape, **k):
+            exc = updater.UpdateError("package refused", 6)
+            exc.refused_why = "it did not start"
+            raise exc
+        got, _ = self.run_refresh(open_feed=lambda ctx, state: object(), update_one=refused)
+        self.assertFalse(got["ok"])
+        self.assertIn("it did not start", got["note"])
 
 
 class MainConversionIsNeverUsedWithAnotherStrata(unittest.TestCase):
@@ -587,7 +909,7 @@ class CliAndCatalog(unittest.TestCase):
         with mock.patch.object(tier_update_cmd.subprocess, "Popen", return_value=Proc()):
             res = tier_update_cmd.run_update(Path("cfg.json"))
         self.assertEqual((res["updated"], res["failed"]), (False, True))
-        self.assertIn("keeps running", res["note"])
+        self.assertIn("nothing was changed", res["note"].lower())
 
 
 if __name__ == "__main__":

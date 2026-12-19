@@ -70,10 +70,64 @@ inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, 
     return false;
 }
 
-inline int choose_window(const WindowRuleIn& in) {
+/// Parses an opt-in MTP cumulative confidence threshold in (0, 1]; returns 0 for null, empty,
+/// non-finite, out-of-range, or malformed strings.
+inline float parse_mtp_tau(const char* e) {
+    if (e == nullptr || e[0] == '\0') return 0.0f;
+    char* end = nullptr;
+    const float x = std::strtof(e, &end);
+    if (end == e) return 0.0f;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return 0.0f;
+    return (std::isfinite(x) && x > 0.0f && x <= 1.0f) ? x : 0.0f;
+}
+
+/// STRATA_MTP_CONF_TAU=x (opt-in, default 0 = off): cumulative MTP draft confidence threshold.
+/// Stops further draft steps once prod_{i<=j} p_i < x, keeping all already-computed drafts
+/// (minimum 1 draft verified when cap >= 2 and dprob[0] > 0).
+inline float mtp_conf_tau_env() {
+    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_CONF_TAU"));
+    return v;
+}
+
+/// STRATA_MTP_STOCH_TAU=x (opt-in, default 0 = off): cumulative p_top1 threshold for stochastic
+/// MTP drafting (STRATA_SPEC_PROB=1 with STRATA_SPEC_PROB_GATE=top, or STRATA_SPEC_COUPLED=1).
+/// Stopping further draft steps on prod_{i<=j} p_top1(i) < x depends only on q_j, not the drawn
+/// token d_j, preserving the exact target distribution.
+inline float mtp_stoch_tau_env() {
+    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_STOCH_TAU"));
+    return v;
+}
+
+/// Per-thread active cumulative tau published by MtpDrafter::draft() on the most recent round
+/// (< 0 = unset, use mtp_conf_tau_env(); 0 = per-step spec_min_p; > 0 = cumulative tau).
+inline float& mtp_round_cum_tau() {
+    static thread_local float tau = -1.0f;
+    return tau;
+}
+
+/// Pure helper deciding MTP draft continuation after step j with probability pj: updates cum_p
+/// (initialized to 1.0f before step 0) and returns whether step j + 1 should execute.
+inline bool mtp_continue_draft(float pj, float min_p, float cum_tau, float& cum_p) {
+    cum_p *= pj;
+    if (cum_tau > 0.0f) return cum_p >= cum_tau;
+    return min_p <= 0.0f || pj >= min_p;
+}
+
+inline int choose_window_with_cum_tau(const WindowRuleIn& in, float cum_tau) {
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
         T = std::clamp(in.chain_rows, 1, in.cap);
+    } else if (in.draft_on && !in.df2_active && !in.first_window && cum_tau > 0.0f && in.dprob != nullptr) {
+        T = 1;
+        if (in.cap >= 2 && in.dprob[0] > 0.0f) {
+            T = 2;
+            float cum = in.dprob[0];
+            while (T < in.cap && cum >= cum_tau && in.dprob[T - 1] > 0.0f) {
+                cum *= in.dprob[T - 1];
+                ++T;
+            }
+        }
     } else if (in.draft_on && in.spec_min_p > 0.0 && in.dprob != nullptr) {
         T = 1;
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
@@ -84,6 +138,17 @@ inline int choose_window(const WindowRuleIn& in) {
         while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
     }
     return T;
+}
+
+inline int choose_window(const WindowRuleIn& in) {
+    const float env_conf = mtp_conf_tau_env();
+    const float env_stoch = mtp_stoch_tau_env();
+    float cum_tau = 0.0f;
+    if (env_conf > 0.0f || env_stoch > 0.0f) {
+        const float active = mtp_round_cum_tau();
+        cum_tau = active >= 0.0f ? active : env_conf;
+    }
+    return choose_window_with_cum_tau(in, cum_tau);
 }
 
 // (An opt-in calibrated DFlash2 window gate, STRATA_DF2_GATE / STRATA_DF2_ROW_MS, was removed in 0.2.13: it measured 2.7-4.9% slower.)
