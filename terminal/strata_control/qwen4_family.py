@@ -1654,6 +1654,8 @@ KQ_NOT_PUBLIC = "this build is not published yet; it is offered once its makers 
 #: The kquants' own picture reader (mmproj-Qwen4-35B-A3B-BF16.gguf in KQ_REPO): tensor-identical to the pinned Unsloth mmproj-BF16.gguf (same 334 tensors, types, offsets and data bytes; only general.name, the tags and
 #: two keys differ, 96 bytes of header).  Never downloaded (the pinned Unsloth file is); accepted where the person already has it (model_scan, --gguf-dir).
 KQ_MMPROJ_ALT = ("mmproj-Qwen4-35B-A3B-BF16.gguf", 902_822_048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a")
+#: Official Unsloth F16 picture reader (mmproj-F16.gguf in GGUF_REPO at GGUF_REVISION): never downloaded (mmproj-BF16.gguf is), accepted locally where present.
+GGUF_MMPROJ_F16_ALT = ("mmproj-F16.gguf", 899_283_200, "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
