@@ -31,6 +31,7 @@ class Words:
     phase: str        # a short key for tests and for the app to pick an icon: check, helpers, engine, download, verify, pictures,
     #                   pack, tokenizer, draft_download, draft, settings, ...
     label: str        # the sentence
+    awaiting_figure: bool = False  # a repair or its recheck has begun but has not printed a count
 
     def as_dict(self) -> dict:
         return {"phase": self.phase, "label": self.label}
@@ -75,11 +76,19 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
         return Words("engine", "Checking the engine for this PC")
     if step == 5:
         last = recent[-1] if recent else ""
-        for line in reversed(recent):                    # a file with a wrong SHA-256 is read again and only the bad parts rewritten
-            if "were damaged; downloading only those parts" in line:
-                return Words("repair", "Some parts of a model file were damaged; downloading only those parts again")
-            if CHECKING_RE.search(line) or "were different and have been written again" in line:
+        figure = False
+        for line in reversed(recent):
+            if line.lstrip().startswith("SHA-256 mismatch for ") or "were damaged; downloading only those parts" in line:
+                return Words("repair", "SHA-256 mismatch. Downloading the whole file again and rewriting only changed blocks", awaiting_figure=not figure)
+            if "were different and have been written again" in line:
+                if not figure:
+                    count = line.split(" parts were different", 1)[0].strip()
+                    return Words("verify", f"{count} parts differed. Checking the file again", awaiting_figure=True)
                 break
+            if CHECKING_RE.search(line) or "Could not compare the file with the server" in line or "The damaged parts could not be found" in line:
+                break
+            if not figure and PROGRESS_RE.match(line):
+                figure = True
         if dl_file.startswith("checking") or CHECKING_RE.search(last):
             return Words("verify", "Checking that the model files are complete (a few minutes for a big model; nothing is downloaded)")
         if "vision" in dl_file or "picture" in dl_file or "mmproj" in dl_file:
