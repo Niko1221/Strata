@@ -9087,6 +9087,16 @@ int main(int argc, char** argv) {
             main_skv_cfg.arena = shared_kv_arenas[0];
             main_skv_ptr = &main_skv_cfg;
         }
+        if (!shared_kv_arenas.empty() && !multi_gpu && o.kv_resident <= 0 && !o.vram_elastic && o.peer_device < 0) {
+            if (strata::core::slot_kv_shared_idx_vmm_parse(std::getenv("STRATA_SHARED_IDX_VMM"))) {
+                if (strata::core::vmm_available() && !strata::core::qsa_kv_elastic()) {
+                    strata::core::qsa_set_shared_idx_vmm(true);
+                    std::fprintf(stderr, "strata generate: STRATA_SHARED_IDX_VMM=1 active (lazy VMM idx_pooled under shared_kv_pool)\n");
+                } else {
+                    std::fprintf(stderr, "strata generate: STRATA_SHARED_IDX_VMM=1 ignored (requires VMM without global qsa_kv_elastic)\n");
+                }
+            }
+        }
         mem_mark("everything before the session carve");   // ONE-ENG VRAM census (STRATA_TRACE=1)
         if (std::getenv("STRATA_TRACE") != nullptr)
             std::fprintf(stderr, "strata trace: the session carve is %.1f MiB (context %lld, window %d)\n",
@@ -14105,13 +14115,67 @@ int main(int argc, char** argv) {
         kvg.spare.clear();
         return true;
     };
+    // STRATA_SHARED_IDX_VMM=1: on-demand VMM mapping/shrinking of idx_pooled under shared_kv_pool
+    // (fixes VA at init for CUDA-Graph invariance while keeping slot_kv_elastic=false so run_conc stays active).
+    auto ensure_shared_idx_vmm = [&](strata::core::SessionState& s, int64_t need_cells, std::string& e) -> bool {
+        if (!strata::core::qsa_shared_idx_vmm() || s.qsa_alloc <= 0 || s.qsa_states == nullptr) return true;
+        const int64_t target = std::min<int64_t>(o.max_context, std::max<int64_t>(need_cells, 64));
+        int64_t total_need = 0;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j)
+            total_need += strata::core::qsa_state_elastic_need(s.qsa_states[s.qsa_ord0 + j], target);
+        if (total_need == 0) return true;
+        const strata::core::OnDevice on_0(0);
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            if (!strata::core::qsa_state_elastic_ensure(s.qsa_states[s.qsa_ord0 + j], g, target, {}, false)) {
+                e = "STRATA_SHARED_IDX_VMM: out of VRAM mapping idx_pooled to " + std::to_string(target) + " cells";
+                return false;
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            e = "STRATA_SHARED_IDX_VMM: synchronize failed after mapping idx_pooled";
+            return false;
+        }
+        return true;
+    };
+    auto shrink_shared_idx_vmm = [&](strata::core::SessionState& s, int64_t keep_cells) {
+        if (!strata::core::qsa_shared_idx_vmm() || s.qsa_alloc <= 0 || s.qsa_states == nullptr) return;
+        const int64_t target = keep_cells > 0 ? std::min<int64_t>(o.max_context, keep_cells) : 0;
+        bool any_excess = false;
+        for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+            const auto& st = s.qsa_states[s.qsa_ord0 + j];
+            if (target == 0 ? (strata::core::qsa_state_elastic_mapped_bytes(st) > 0)
+                            : (strata::core::qsa_state_elastic_cells(st) > target)) {
+                any_excess = true;
+                break;
+            }
+        }
+        if (!any_excess) return;
+        const strata::core::OnDevice on_0(0);
+        (void) cudaDeviceSynchronize();
+        for (int64_t j = 0; j < s.qsa_alloc; ++j)
+            (void) strata::core::qsa_state_elastic_shrink(s.qsa_states[s.qsa_ord0 + j], g, target, {});
+    };
+    bool kvg_failed_shared_idx_vmm = false;
+    auto kvg_fail_reason = [&]() -> const char* {
+        if (kvg.on) return "no VRAM is left";
+        if (kvg_failed_shared_idx_vmm) return "shared idx VMM";
+        return "no pinned RAM is left";
+    };
     // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
     // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
     auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
+        kvg_failed_shared_idx_vmm = false;
         // Lazy streamed host K/V (STRATA_KV_HOST_LAZY=1): pin host steps before any device copy touches them.
         if (strata::core::qsa_kv_host_lazy() &&
             !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, cells)))
             return false;
+        if (strata::core::qsa_shared_idx_vmm()) {
+            std::string idx_err;
+            if (!ensure_shared_idx_vmm(ss, cells, idx_err)) {
+                kvg_failed_shared_idx_vmm = true;
+                return false;
+            }
+        }
         if (!kvg.on || cells <= kvg.cells) return true;
         const int64_t target = strata::core::kv_grow_target(cells, kvg.step, o.max_context);
         const int64_t need = strata::core::qsa_kv_elastic_need(target);
@@ -20585,7 +20649,7 @@ int main(int argc, char** argv) {
             return true;
         };
         auto slot_kv_fits_active = [&]() -> bool {
-            if (!slot_kv_elastic || bslot_ss.empty()) return true;
+            if ((!slot_kv_elastic && !strata::core::qsa_shared_idx_vmm()) || bslot_ss.empty()) return true;
             for (size_t i = 0; i < bs.size(); ++i) {
                 if (!bs[i].active) continue;
                 const int64_t need = std::min<int64_t>(bs[i].p + 2 * strata::kernels::kVerifyMaxT + 64, o.max_context);
@@ -20595,8 +20659,21 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        auto slot_shared_idx_fits = [&](int b, int64_t slot_pos, int64_t step_rows) -> bool {
+            if (!strata::core::qsa_shared_idx_vmm() || b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
+            const strata::core::SessionState& s0 = *bslot_ss[0][(size_t) b];
+            for (int64_t j = 0; j < s0.qsa_alloc; ++j) {
+                const int64_t mapped = strata::core::qsa_state_elastic_cells(s0.qsa_states[s0.qsa_ord0 + j]);
+                if (!strata::core::slot_kv_idx_step_fits(mapped, slot_pos, step_rows, o.max_context)) return false;
+            }
+            return true;
+        };
         auto ensure_slot_kv = [&](int b, int64_t need_cells, std::string& e, const CoFollowers* followers = nullptr) -> bool {
-            if (!slot_kv_elastic || b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
+            if (!slot_kv_elastic) {
+                if (!strata::core::qsa_shared_idx_vmm() || b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
+                return ensure_shared_idx_vmm(*bslot_ss[0][(size_t) b], need_cells, e);
+            }
+            if (b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
             const int64_t clamped = std::min<int64_t>(need_cells, o.max_context);
             const int64_t target = strata::core::slot_kv_target_cells(clamped, o.max_context);
             strata::core::SessionState& s0 = *bslot_ss[0][(size_t) b];
@@ -20894,11 +20971,19 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        auto can_shrink_shared_idx_vmm = [&](int b) -> bool {
+            return strata::core::slot_kv_shared_idx_can_shrink(
+                strata::core::qsa_shared_idx_vmm(), in_prompt_read,
+                bucket_graph, batch_on(), batch_mtp, batch_df2, fixed_graph,
+                b >= 0 && (size_t) b < bs.size() && bs[(size_t) b].pad_ready);
+        };
         auto release_slot_shared_kv = [&](int b) {
             if (b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return;
             for (size_t k = 0; k < bslot_ss.size(); ++k)
                 if (bslot_ss[k][(size_t) b] && bslot_ss[k][(size_t) b]->shared_kv)
                     strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], 0, nullptr);
+            if (can_shrink_shared_idx_vmm(b))
+                shrink_shared_idx_vmm(*bslot_ss[0][(size_t) b], 0);
         };
         auto trim_shared_kv_proposals = [&](const int* rows, const int64_t* pos, int count) {
             strata::core::shared_kv_trim_proposals(rows, pos, count, [&](int b, int64_t keep) {
@@ -21050,6 +21135,7 @@ int main(int argc, char** argv) {
         };
         // Only call while no pipeline work is in flight: clearing a previous bias may synchronize the device.
         auto prepare_pad = [&](int b) -> bool {
+            if (strata::core::qsa_shared_idx_vmm() && !ensure_slot_kv(b, 64, err)) return false;
             strata::kernels::SamplerParams greedy{};
             greedy.temperature = 0.0f;
             ver.set_slot_sampling(b, greedy);
@@ -21310,9 +21396,13 @@ int main(int argc, char** argv) {
                     if (!q.active) continue;
                     const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
                     const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
-                    const int want = skv_no_drafts ? 0
+                    int want = skv_no_drafts ? 0
                         : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
                         : (batch_mtp && q.draft_ready) ? 1 : 0;
+                    if (in_prompt_read && !slot_shared_idx_fits((int) b, q.p, 1 + want)) {
+                        if (want > 0 && slot_shared_idx_fits((int) b, q.p, 1)) want = 0;
+                        else continue;
+                    }
                     demands.push_back({(int) b, true, last_ms, want});
                 }
                 const auto wplan = strata::core::plan_rtx30_writer_window(
@@ -21413,6 +21503,10 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (in_prompt_read && !slot_shared_idx_fits(b, q.p, 1 + extra)) {
+                    if (extra > 0 && slot_shared_idx_fits(b, q.p, 1)) extra = 0;
+                    else continue;
+                }
                 if (S + 1 + extra > win_cap) break;
                 if (extra && batch_mtp && !kqp_ring_batch_mtp && !q.draft_ready && !batch_df2) {
                     err = "batch MTP: a live slot has no draft";
@@ -21441,14 +21535,15 @@ int main(int argc, char** argv) {
             }
 #endif  // STRATA_RTX30_CUDA
             if (S == 0) return true;
-            if ((slot_kv_elastic || slot_gdn_elastic) && !in_prompt_read) {
+            if ((slot_kv_elastic || slot_gdn_elastic || strata::core::qsa_shared_idx_vmm()) && !in_prompt_read) {
                 for (int a = 0; a < A; ++a) {
                     const int b = active[a];
                     if (slot_gdn_elastic && !ensure_slot_gdn(b, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return false;
                     }
-                    if (slot_kv_elastic && !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, err)) {
+                    if ((slot_kv_elastic || strata::core::qsa_shared_idx_vmm()) &&
+                        !ensure_slot_kv(b, bs[(size_t) b].p + nrow[a] + 64, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return false;
                     }
@@ -21460,7 +21555,7 @@ int main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
                     if (!sl.active && (co_held((int) b) || sl.partial ||
-                                       (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
+                                       (in_prompt_read && (sl.cached || !sl.pad_ready || !slot_shared_idx_fits((int) b, 0, 1))))) {
                         fixed = false;
                         break;
                     }
@@ -21506,6 +21601,8 @@ int main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                     if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; release_slot_shared_kv((int) b); }
                     if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
+                    if (strata::core::qsa_shared_idx_vmm() && !slot_shared_idx_fits((int) b, 0, 1) &&
+                        !ensure_slot_kv((int) b, 64, err)) return false;
                 }
                 S = (int) bs.size();
                 for (int b = 0; b < S; ++b) {
@@ -24015,8 +24112,7 @@ int main(int argc, char** argv) {
                     }
                     // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
-                        refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
-                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
+                        refuse(std::string("the K/V cannot grow to the saved conversation: ") + kvg_fail_reason(),
                                strata::core::SessionError::memory);
                         continue;
                     }
@@ -24551,19 +24647,20 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
             auto kv_quiesce = adapt_quiesce;
-            if (slot_kv_elastic && o.batch > 0) {
-                reclaim_idle_slot_kv(-1);
+            if ((slot_kv_elastic || strata::core::qsa_shared_idx_vmm()) && o.batch > 0) {
+                if (slot_kv_elastic) reclaim_idle_slot_kv(-1);
                 for (size_t i = 0; i < bs.size(); ++i) {
                     if (!bs[i].active) continue;
                     std::string skv_err;
-                    if (!ensure_slot_kv((int) i, bs[i].p + 2048 + n / 16, skv_err)) {
+                    const int64_t margin = strata::core::qsa_shared_idx_vmm() ? (4096 + n / 8) : (2048 + n / 16);
+                    if (!ensure_slot_kv((int) i, bs[i].p + margin, skv_err)) {
                         std::printf("ERR %s\n", skv_err.c_str());
                         std::fflush(stdout);
                         return 1;
                     }
                 }
             }
-            if (kvg.on || strata::core::qsa_kv_host_lazy()) {   // the elastic K/V or the lazy host copy: this prompt's cells
+            if (kvg.on || strata::core::qsa_kv_host_lazy() || strata::core::qsa_shared_idx_vmm()) {   // the elastic K/V, lazy host copy, or shared idx VMM: this prompt's cells
                 int64_t kv_need_cells = n;
                 if (strata::core::qsa_kv_host_lazy()) {
                     for (const CoReq& c : co_set)
@@ -24572,8 +24669,7 @@ int main(int argc, char** argv) {
                 }
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(kv_need_cells + 256, kv_quiesce)) {
-                    std::printf("ERR the K/V cannot grow to this prompt: %s\n",
-                                kvg.on ? "no VRAM is left" : "no pinned RAM is left");
+                    std::printf("ERR the K/V cannot grow to this prompt: %s\n", kvg_fail_reason());
                     std::fflush(stdout);
                     return 1;
                 }
@@ -25471,8 +25567,7 @@ int main(int argc, char** argv) {
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (strata::core::conversation_park_vram_release_all() == 0 ||
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: %s\n",
-                            kvg.on ? "no VRAM is left" : "no pinned RAM is left");
+                std::printf("ERR the K/V cannot grow to the parked conversation: %s\n", kvg_fail_reason());
                 return 1;
             }
             if (borrow) {
@@ -26838,9 +26933,11 @@ int main(int argc, char** argv) {
                     int64_t windows0 = bt_windows;
                     const auto tc = Clock::now();
                     while (!done.load(std::memory_order_acquire)) {
+                        const int64_t prev_win = bt_windows;
                         if (step_ok && batch_on()) {
                             step_ok = batch_step();
-                        } else {
+                        }
+                        if (!step_ok || !batch_on() || bt_windows == prev_win) {
                             std::unique_lock<std::mutex> lk(in_mu);
                             in_cv.wait_for(lk, std::chrono::milliseconds(2),
                                            [&] { return done.load(std::memory_order_acquire); });
@@ -30438,12 +30535,12 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
-                // the elastic K/V or lazy host copy: the window's cells and the drafter's beyond them
+                // the elastic K/V, lazy host copy, or shared idx VMM: the window's cells and the drafter's beyond them
                 if (((kvg.on && p + T + 64 > kvg.cells) ||
-                     (strata::core::qsa_kv_host_lazy() && p + T + 64 > strata::core::qsa_kv_host_pinned_cells())) &&
+                     (strata::core::qsa_kv_host_lazy() && p + T + 64 > strata::core::qsa_kv_host_pinned_cells()) ||
+                     strata::core::qsa_shared_idx_vmm()) &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
-                    std::printf("ERR the K/V cannot grow: %s\n",
-                                kvg.on ? "no VRAM is left" : "no pinned RAM is left");
+                    std::printf("ERR the K/V cannot grow: %s\n", kvg_fail_reason());
                     return 1;
                 }
                 tr("window", p, T);

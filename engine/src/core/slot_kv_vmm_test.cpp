@@ -107,6 +107,61 @@ int main() {
               "borrow plan: flags cache_floor_hit and passes residual to fallback");
     }
 
+    // STRATA_SHARED_IDX_VMM: decoupled 1-array idx_pooled VMM parsing, mapped-cell capacity, and zero-byte bounds.
+    check(!slot_kv_shared_idx_vmm_parse(nullptr), "shared_idx_vmm: unset is default OFF");
+    check(!slot_kv_shared_idx_vmm_parse(""), "shared_idx_vmm: empty is OFF");
+    check(!slot_kv_shared_idx_vmm_parse("0"), "shared_idx_vmm: 0 is OFF");
+    check(slot_kv_shared_idx_vmm_parse("1"), "shared_idx_vmm: 1 is ON");
+    {
+        const int64_t ctx = 524288;
+        const int64_t pooled_rows = ctx / 4 + 2;   // 131,074 rows (~64.001 MiB/layer at idx_dim=128 FP32)
+        const int64_t full_chunks = slot_kv_idx_chunks_for_cells(ctx, 4, 128, pooled_rows, G);
+        check(slot_kv_idx_uses_vmm(pooled_rows, 128, G), "shared_idx_vmm: 524K idx_pooled uses VMM");
+        check(slot_kv_idx_chunks_for_cells(0, 4, 128, pooled_rows, G) == 0, "shared_idx_vmm: idle maps 0 chunks");
+        check(full_chunks == 33, "shared_idx_vmm: 524K full maps 33 x 2 MiB chunks per layer");
+        check(slot_kv_idx_mapped_cells(0, ctx, 4, 128, pooled_rows, G) == 0,
+              "shared_idx_vmm: 0 mapped chunks cover 0 cells");
+        check(slot_kv_idx_mapped_cells(1, ctx, 4, 128, pooled_rows, G) == (4096 - 66) * 4,
+              "shared_idx_vmm: 1 chunk (4096 rows - 66 guard) covers 16120 cells");
+        check(slot_kv_idx_mapped_cells(full_chunks, ctx, 4, 128, pooled_rows, G) == ctx,
+              "shared_idx_vmm: full chunks cover full max_cells");
+        check(slot_kv_idx_zero_bytes(0, pooled_rows, 128, G) == 0,
+              "shared_idx_vmm: 0 mapped chunks zero 0 bytes (avoids unmapped cudaMemsetAsync)");
+        check(slot_kv_idx_zero_bytes(2, pooled_rows, 128, G) == (size_t) (2 * G),
+              "shared_idx_vmm: partial mapping zeroes only mapped bytes");
+        check(slot_kv_idx_zero_bytes(full_chunks, pooled_rows, 128, G) == (size_t) pooled_rows * 128 * sizeof(float),
+              "shared_idx_vmm: full mapping clamps zero bytes to exact idx_pooled size");
+
+        // F3a: in_prompt_read decode VMM cell boundary checks (exact boundary + draft fallback + max_context clamp)
+        const int64_t cap1 = slot_kv_idx_mapped_cells(1, ctx, 4, 128, pooled_rows, G);  // 16120
+        check(!slot_kv_idx_step_fits(0, 0, 1, ctx), "shared_idx_vmm step_fits: 0 mapped cells never fit");
+        check(slot_kv_idx_step_fits(cap1, cap1 - 1, 1, ctx), "shared_idx_vmm step_fits: exact last 1-row cell fits");
+        check(!slot_kv_idx_step_fits(cap1, cap1, 1, ctx), "shared_idx_vmm step_fits: crossing mapped cell pauses slot");
+        check(!slot_kv_idx_step_fits(cap1, cap1 - 2, 4, ctx), "shared_idx_vmm step_fits: 4-row draft window rejected past cap");
+        check(slot_kv_idx_step_fits(cap1, cap1 - 2, 1, ctx), "shared_idx_vmm step_fits: 1-row fallback still fits before cap");
+        check(slot_kv_idx_step_fits(ctx, ctx - 1, 4, ctx), "shared_idx_vmm step_fits: full mapping clamps need at max_context");
+        check(!slot_kv_idx_step_fits(cap1, -1, 1, ctx) && !slot_kv_idx_step_fits(cap1, 0, 0, ctx),
+              "shared_idx_vmm step_fits: rejects invalid pos or step_rows");
+
+        // F3b: unified shrink guard across release, BDONE, and non-finite (#879) sites
+        check(!slot_kv_shared_idx_can_shrink(false, false, false, false, false, false, false, false),
+              "shared_idx_vmm can_shrink: disabled when flag off");
+        check(!slot_kv_shared_idx_can_shrink(true, true, false, false, false, false, false, false),
+              "shared_idx_vmm can_shrink: blocked during in_prompt_read");
+        check(!slot_kv_shared_idx_can_shrink(true, false, true, true, true, false, false, false),
+              "shared_idx_vmm can_shrink: blocked while bucket_graph has active slots");
+        check(slot_kv_shared_idx_can_shrink(true, false, true, false, false, false, false, false),
+              "shared_idx_vmm can_shrink: allowed once bucket_graph batch goes idle");
+        check(!slot_kv_shared_idx_can_shrink(true, false, false, true, false, false, true, false),
+              "shared_idx_vmm can_shrink: blocked under plain fixed_graph");
+        check(slot_kv_shared_idx_can_shrink(true, false, false, true, true, false, true, false),
+              "shared_idx_vmm can_shrink: allowed under fixed_graph + batch_mtp when not pad_ready");
+        check(!slot_kv_shared_idx_can_shrink(true, false, false, true, true, false, true, true),
+              "shared_idx_vmm can_shrink: preserves prepared pad row (fixed_graph + batch_mtp + kqp_ring)");
+        check(slot_kv_shared_idx_can_shrink(true, false, false, true, false, true, true, false),
+              "shared_idx_vmm can_shrink: allowed under batch_df2 when not pad_ready");
+    }
+
     std::printf(g_fail == 0 ? "slot_kv_vmm_test: all passed\n" : "slot_kv_vmm_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
