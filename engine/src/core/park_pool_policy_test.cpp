@@ -56,6 +56,33 @@ int main() {
     // upkeep only while the engine is idle
     check(park_pool_permit(true, 64 * MiB) == 0 && park_pool_permit(true, 1) == 0, "a request in flight: the upkeep may make nothing");
     check(park_pool_permit(false, 64 * MiB) == 64 * MiB && park_pool_permit(false, 0) == 0, "idle: the upkeep may make what it wants");
+    // STRATA_PARK_ASYNC / STRATA_PARK_VRAM_MIB stage sizing under STRATA_SHARED_KV_POOL vs non-shared KV
+    {
+        const size_t layer_kv = 256 * MiB;
+        const size_t pooled_kv = 24 * MiB;
+        check(conversation_park_stage_bytes(/*shared_kv=*/true, /*kv_mode=*/0, layer_kv, std::nullopt) == 0,
+              "shared_kv kv_mode=0 contributes 0 bytes to async VRAM stage");
+        check(conversation_park_stage_bytes(/*shared_kv=*/true, /*kv_mode=*/1, layer_kv, pooled_kv) == 0,
+              "shared_kv streamed layer contributes 0 bytes to async VRAM stage");
+        check(conversation_park_stage_bytes(/*shared_kv=*/false, /*kv_mode=*/0, layer_kv, std::nullopt) == layer_kv,
+              "non-shared kv_mode=0 stages full device K/V bytes");
+        check(conversation_park_stage_bytes(/*shared_kv=*/false, /*kv_mode=*/1, layer_kv, pooled_kv) == pooled_kv,
+              "non-shared streamed layer stages only device-resident idx_pooled bytes");
+        check(conversation_park_stage_bytes(/*shared_kv=*/false, /*kv_mode=*/1, layer_kv, std::nullopt) == layer_kv,
+              "non-shared streamed layer falls back to total_kv_bytes if part sizes are unavailable");
+        // 12 shared_kv main layers + no MTP draft (e.g. DFlash2): total kv_need == 0 -> conversation_park_async_begin(0) returns false
+        size_t total_no_draft = 0;
+        for (int j = 0; j < 12; ++j)
+            total_no_draft += conversation_park_stage_bytes(true, 0, layer_kv, std::nullopt);
+        check(total_no_draft == 0, "12 shared_kv layers without draft require 0 stage bytes");
+        // 12 shared_kv main layers + 1 non-shared MTP draft layer (kv_mode=0): reserves only the 1 draft layer
+        const size_t draft_kv = 200 * MiB;
+        size_t total_with_mtp = total_no_draft + conversation_park_stage_bytes(false, 0, draft_kv, std::nullopt);
+        check(total_with_mtp == draft_kv, "12 shared_kv layers + non-shared MTP draft reserve only draft layer bytes");
+        // 12 shared_kv main layers + 1 streamed MTP draft (no indexer -> pooled=0): total kv_need == 0
+        size_t total_streamed_mtp = total_no_draft + conversation_park_stage_bytes(false, 1, draft_kv, 0);
+        check(total_streamed_mtp == 0, "12 shared_kv layers + streamed MTP draft (pooled=0) require 0 stage bytes");
+    }
     std::printf("park_pool_policy_test: %d checks passed\n", checks);
     return 0;
 }
