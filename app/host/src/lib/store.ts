@@ -2477,7 +2477,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         if (type === 'queued') {
           patchAssistant(m => ({ ...m, requestId: String(frame.requestId) }));
         } else if (type === 'start') {
-          patchAssistant((m) => ({ ...m, demo: frame.demo === true, remoteModel: frame.remoteModel === true, requestId: typeof frame.requestId === 'string' ? frame.requestId : m.requestId, model: String(frame.model), contextMax: Number(frame.contextMax), skillsUsed: Array.isArray(frame.skills) ? frame.skills.map(String) : [] }));
+          // A command's answer (/compact) with no known model says nothing about the kind or the window: the reply keeps what it had, and the meter reads the chat's own.
+          patchAssistant((m) => ({ ...m, demo: frame.demo === true, ...(typeof frame.remoteModel === 'boolean' ? { remoteModel: frame.remoteModel } : {}), requestId: typeof frame.requestId === 'string' ? frame.requestId : m.requestId, model: String(frame.model), ...(Number(frame.contextMax) > 0 ? { contextMax: Number(frame.contextMax) } : {}), skillsUsed: Array.isArray(frame.skills) ? frame.skills.map(String) : [] }));
         } else if (type === 'resync') {
           // A taken-over turn: what was said while no page was here. The reply continues from what the page had; where the two disagree the host's text stands.
           const said = String(frame.content ?? ''), thought = String(frame.reasoning ?? '');
@@ -2626,6 +2627,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
             ttftMs: typeof frame.ttftMs === 'number' ? frame.ttftMs : undefined,
             inputTokens: typeof frame.tokensIn === 'number' ? frame.tokensIn : undefined,
             contextUsed: typeof frame.contextTokens === 'number' ? frame.contextTokens : undefined,
+            // The window the context was measured against (a command's answer carries it when it measured the chat); an unknown one leaves the reply's own.
+            ...(Number(frame.contextMax) > 0 ? { contextMax: Number(frame.contextMax) } : {}),
             usageSource: frame.usageSource === 'reported' || frame.usageSource === 'demo' ? frame.usageSource : 'unavailable',
             tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
             promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,

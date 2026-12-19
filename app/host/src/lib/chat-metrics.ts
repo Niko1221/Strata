@@ -3,8 +3,10 @@ import type { MonitorState, Session } from './types';
 export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now()) {
   const messages=session?.messages??[];
   const replies=messages.filter(m=>m.role==='assistant'&&!m.timeSkipId);
-  const latest=[...replies].reverse().find(m=>m.inputTokens!==undefined);
-  const remote=replies.at(-1)?.remoteModel===true;
+  // The last reply that counted the context: a model reply (its prompt), or a /compact reply with the figure measured after its summary (not a model request's usage).
+  const latest=[...replies].reverse().find(m=>m.inputTokens!==undefined||typeof m.contextUsed==='number');
+  // Whether the chat's model is remote: the last reply that says so. A command's reply with no known model says nothing, so it does not switch the meter.
+  const remote=[...replies].reverse().find(m=>typeof m.remoteModel==='boolean')?.remoteModel===true;
   const working=replies.some(m=>m.streaming);
   // The Monitor's reading belongs to this chat when it names it, and also while this chat is the one working: a goal or an agent runs under its own
   // session ids, so matching on the chat id alone left the numbers frozen during a goal.

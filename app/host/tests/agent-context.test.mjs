@@ -501,6 +501,12 @@ test('/compact summarises the older messages with the real figures, and says so 
   const [was, now] = said.values;
   assert.ok(was > now && now > 0 && was <= 100, `the chat was ${was}% full and is now ${now}%`);
   assert.equal(done.at(-1).type, 'done');
+  // The local route says so, with its window; the context measured after the summary goes with the answer and is the figure the line shows.
+  const started = done.find(f => f.type === 'start');
+  assert.equal(started.remoteModel, false, 'a local model is not a remote one');
+  assert.equal(started.contextMax, 32768, 'with its window');
+  assert.equal(done.at(-1).contextMax, 32768);
+  assert.equal(Math.round(100 * done.at(-1).contextTokens / done.at(-1).contextMax), now, 'the meter reads what the line says the chat is now');
   assert.ok(worker.requests.some(r => r.summary));
   const again = await run('/compact');
   assert.ok([FIT_TEXT.nothingToSummarize, FIT_TEXT.nothingFull, FIT_TEXT.summarized].includes(again.find(f => f.type === 'delta').key), 'a second /compact is answered in plain words');
@@ -533,6 +539,56 @@ test('#8798 the real Harness summarizes a chat on a remote model without reasoni
   const summary = worker.requests.find(r => r.summary);
   assert.ok(summary, 'the Harness sent its compaction request to the model');
   assert.equal(summary.params.reasoning_effort, undefined);
+});
+
+test('#9265 /compact on a remote model: reports the remote window and measured context on the real Harness', { skip }, async t => {
+  const { bridge, ws, send, choice } = await rig(t, { remote: true });
+  const held = [];
+  for (let i = 0; i < 3; i++) held.push((await send(`SCRIPT:echo r${i} ${dense.repeat(700)}`)).at(-1).contextTokens);
+  const frames = [];
+  await bridge.compactCommand({ chatId: 'c', workspacePath: ws, mode: 'bypass', choice, onFrame: f => frames.push(f) });
+  const said = frames.find(f => f.type === 'delta');
+  const end = frames.at(-1);
+  assert.equal(said.key, FIT_TEXT.summarized, 'the summary ran: ' + said.text);
+  assert.equal(frames.find(f => f.type === 'start').remoteModel, true, 'the route is an API model');
+  assert.equal(frames.find(f => f.type === 'start').contextMax, 32768, 'its window goes with the answer');
+  assert.equal(end.type, 'done');
+  assert.equal(end.contextMax, 32768);
+  assert.equal(end.tokensIn, null, 'a summary is not a model request: no token counts');
+  assert.equal(end.usageSource, 'unavailable');
+  assert.ok(Number.isFinite(end.contextTokens) && end.contextTokens > 0 && end.contextTokens < held.at(-1), `the context after the summary (${end.contextTokens}) is less than before (${held.at(-1)})`);
+  assert.equal(Math.round(100 * end.contextTokens / end.contextMax), said.values[1], 'the meter reads the figure the line shows');
+});
+
+test('#9265 /compact answers with the route the chat names when the assistant does not start: a remote route says so and its window; an unknown one claims nothing', async t => {
+  // No Harness here: the runtime start is refused, so only the route, the chat's session and the answer are read (the Harness-backed cases are above).
+  const dir = mkdtempSync(join(tmpdir(), 'strata-compact-route-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
+  mkdirSync(join(dir, 'agent'), { recursive: true });
+  writeFileSync(join(dir, 'agent', 'sessions.json'), JSON.stringify({ started: { sessionId: 'session-1', cwd: ws, createdAt: new Date().toISOString() } }));
+  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [],
+    connections: () => [{ id: 'cloud', name: 'Cloud', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:9/v1', models: [{ id: 'cloud-model', name: 'Cloud model', contextMax: 1048576, reasoning: false }] }],
+    env: process.env, startRuntimeImpl: async () => { throw new Error('the assistant did not start'); } });
+  t.after(() => bridge.close());
+  const run = async (chatId, choice) => { const frames = []; await bridge.compactCommand({ chatId, choice, workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f) }); return frames; };
+  const cloud = { connectionId: 'cloud', modelId: 'cloud-model' };
+  const noChat = await run('no-chat', cloud);
+  assert.equal(noChat.find(f => f.type === 'delta').key, FIT_TEXT.noChatYet);
+  const failed = await run('started', cloud);
+  assert.equal(failed.find(f => f.type === 'delta').key, FIT_TEXT.compactFailed);
+  for (const frames of [noChat, failed]) {
+    assert.equal(frames.find(f => f.type === 'start').remoteModel, true, 'the chat\'s model is an API model');
+    assert.equal(frames.find(f => f.type === 'start').contextMax, 1048576, 'and its window');
+    assert.equal(frames.at(-1).type, 'done');
+    assert.equal(frames.at(-1).contextMax, 1048576);
+    assert.equal('contextTokens' in frames.at(-1), false, 'nothing was measured, so no figure is claimed');
+  }
+  const unknown = await run('started', { connectionId: 'gone', modelId: 'nothing' });
+  const start = unknown.find(f => f.type === 'start');
+  assert.equal('remoteModel' in start, false, 'a route that is not known claims neither kind (the meter keeps the chat\'s own)');
+  assert.equal(start.contextMax, 0);
+  assert.equal('contextMax' in unknown.at(-1), false, 'and no window');
 });
 
 test('the summary request asks for the language of the conversation and leaves the original messages alone (#4750)', () => {
