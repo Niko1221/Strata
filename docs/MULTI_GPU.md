@@ -77,7 +77,7 @@ The server reads `gpu_roles`. If `gpu` was edited by hand and no longer matches,
 `"gpu": [1, 0]` shows as Main = the last card, Helper = the first, the rest Off. The recommendation is not saved, so a card you
 add later is recommended again; a card you add after choosing roles starts Off.
 
-**Which cards count** (`terminal/strata_control/gpu_fit.py` holds the memory arithmetic): not an integrated chip beside a real card; at
+**Which cards count** (`terminal/crates/strata-fit` holds the memory arithmetic, `terminal/data/fit.json` its figures): not an integrated chip beside a real card; at
 least 4 GB of graphics memory to be listed; 8 GB or less starts Off beside a bigger card. Each extra card of a split costs an
 estimated 2 GB of its own buffers.
 

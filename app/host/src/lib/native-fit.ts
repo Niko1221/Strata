@@ -172,7 +172,7 @@ export function cardRoomGb(cards: readonly Pick<RunCard, 'vram_gb' | 'uma' | 'de
 }
 
 /**
- * The cards a model can be placed on: the ones this engine can drive (strata_control/gpu_fit.py `usable_cards` and `for_vendor`, same rule).
+ * The cards a model can be placed on: the ones this engine can drive (terminal/crates/strata-fit `usable_cards` and `for_vendor`, same rule).
  * A card the engine has no code for, a card of the other make (an engine drives one make; the report numbers each make from 0, so
  * two cards could share a number) and a chip that shares the system memory while the computer has a card of its own are left out.
  */
@@ -200,7 +200,7 @@ export interface SsdStreamingPlan {
 }
 
 /**
- * First-class `GPU + SSD` Only and `CPU + SSD` Only classification matching `strata_control/gpu_fit.py` `ssd_streaming_plan`.
+ * First-class `GPU + SSD` Only and `CPU + SSD` Only classification matching terminal/crates/strata-fit `ssd_streaming_plan`.
  * Ensures the Desktop GUI never blocks or overcommits RAM on low-RAM GPU hosts or no-GPU hosts streaming big MoEs from NVMe.
  */
 export function ssdStreamingMode(fit: Fit, hw: FitHardware | null | undefined): SsdStreamingPlan {

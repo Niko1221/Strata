@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use crate::Failure;
 use crate::files::{failed, read_range};
 use crate::quants::{BF16, F16, F32, dequantize};
-use crate::values::tuple;
+use strata_helper::python::tuple;
 
 /// A Hugging Face safetensors file: a little-endian u64 header length, a JSON header of the tensors, then their bytes.
 pub struct Checkpoint<'a> {

@@ -12,7 +12,7 @@ use strata_helper::json::{dumps, float};
 use crate::Failure;
 use crate::files::{failed, read_range, write_file};
 use crate::mtp_fetch::{Reader, Trouble};
-use crate::values::{int, quoted, repr, round, truthy};
+use strata_helper::python::{self, int, quoted, repr, round, truthy};
 
 const ARCH: &str = "qwen4exp";
 const PREVIEW_ARCHS: [(&str, &str); 1] = [("qwen35moe", "Qwen3.6-35B-A3B")];
@@ -382,12 +382,7 @@ fn class(bits: f64) -> &'static str {
 
 /// A figure with `decimals` decimals right-aligned in `width`, as Python formats it (`nan` included).
 fn fixed(value: f64, decimals: usize, width: usize) -> String {
-    let text = if value.is_nan() {
-        "nan".to_owned()
-    } else {
-        format!("{value:.decimals$}")
-    };
-    format!("{text:>width$}")
+    format!("{:>width$}", python::fixed(value, decimals))
 }
 
 #[derive(Default)]

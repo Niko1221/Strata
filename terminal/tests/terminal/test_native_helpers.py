@@ -224,6 +224,81 @@ class LongCommands(unittest.TestCase):
                 fetch.sha256(self.dir / "missing.bin")
 
 
+@unittest.skipIf(os.name == "nt", "script stand-ins for the program; the Windows program needs a real .exe")
+class Sessions(unittest.TestCase):
+    """native_helpers.Session: one process answers question after question, under the bounds of `call`, and is started again after a
+    death or a broken answer."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="strata-session-")
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.starts = self.dir / "starts.txt"
+        env = mock.patch.dict(os.environ, {native_helpers.DIR_ENV: str(self.dir)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.session = native_helpers.Session("test")
+        self.addCleanup(self.session.close)
+
+    def helper(self, body: str) -> None:
+        """A stand-in strata-test in session mode: counts its starts, then runs `body` (Python) for each question `q`."""
+        path = self.dir / "strata-test"
+        path.write_text(f"#!{sys.executable}\n"
+                        "import json, sys, time\n"
+                        f"open({str(self.starts)!r}, 'a').write('start\\n')\n"
+                        "assert sys.argv[1:] == ['--strata-protocol', '1', 'session'], sys.argv\n"
+                        "def answer(r): print(json.dumps({'protocol': 1, 'ok': True, 'result': r}), flush=True)\n"
+                        "for line in sys.stdin:\n"
+                        "    q = json.loads(line)\n"
+                        + "".join(f"    {part}\n" for part in body.splitlines()), encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def ask(self, args, **kw):
+        return self.session.ask("echo", args, validate=lambda r: isinstance(r, dict), **kw)
+
+    def start_count(self) -> int:
+        return len(self.starts.read_text().splitlines()) if self.starts.exists() else 0
+
+    def test_one_process_answers_every_question(self):
+        self.helper("answer({'command': q['command'], 'args': q['args']})")
+        self.assertEqual([self.ask({"n": n}) for n in range(3)], [{"command": "echo", "args": {"n": n}} for n in range(3)])
+        self.assertEqual(self.start_count(), 1)
+
+    def test_a_refusal_keeps_its_message_and_code_and_the_process(self):
+        self.helper("print(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 3, 'message': 'no such quant'}}), flush=True)")
+        for _ in range(2):
+            with self.assertRaises(native_helpers.HelperError) as caught:
+                self.ask({})
+            self.assertEqual((caught.exception.code, caught.exception.message), (3, "no such quant"))
+        self.assertEqual(self.start_count(), 1)
+
+    def test_a_process_that_died_is_started_again(self):
+        self.helper("answer({})\nsys.exit(0)")
+        self.assertEqual([self.ask({}) for _ in range(2)], [{}, {}])
+        self.assertEqual(self.start_count(), 2)
+
+    def test_a_line_that_is_not_json_or_none_in_time_ends_the_process(self):
+        for body, words in (("print('not json', flush=True)", "does not follow its protocol"),
+                            ("time.sleep(30)", "did not answer in time")):
+            self.helper(body)
+            with self.assertRaisesRegex(native_helpers.HelperError, words):
+                self.ask({}, timeout=1.0)
+        self.helper("answer({'fine': True})")
+        self.assertEqual(self.ask({}), {"fine": True})
+        self.assertEqual(self.start_count(), 3)
+
+    def test_a_result_of_another_shape(self):
+        self.helper("answer([])")
+        with self.assertRaisesRegex(native_helpers.HelperError, "does not follow its protocol"):
+            self.ask({})
+
+    def test_nan_never_leaves_python(self):
+        self.helper("answer({})")
+        with self.assertRaises(ValueError):
+            self.ask({"x": float("nan")})
+        self.assertEqual(self.start_count(), 0)
+
+
 class StrictJson(unittest.TestCase):
     """The parser is Python's own: the two losses found in the custom parser of #5972 / #5975 cannot happen here."""
 

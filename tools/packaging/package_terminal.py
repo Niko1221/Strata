@@ -128,6 +128,7 @@ PAYLOAD = (
     "data/ggml_types.json",            # strata_control/gguf_preflight.py reads its ggml type table here (bin/strata-gguf has it built in)
     "data/tokenizer_split.json",       # tools/strata_tokenizer.py reads its split rules here (bin/strata-prepare has them built in)
     "data/net_words.json",             # strata_control/fetch.py reads the network rule's words here (the Rust programs have them built in)
+    "data/fit.json",                   # strata_control/gpu_fit.py and fit_label.py read their figures here (bin/strata-fit has them built in)
     "bench/prompts/standard-v1",       # `strata bench run` (the standard benchmark) sends these frozen requests; hashed byte for byte
 )
 

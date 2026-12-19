@@ -9,8 +9,8 @@ use crate::files::{failed, file_name, read_range};
 use crate::quants::{IQ4_NL, Q4_0, Q8_0, dequantize};
 use crate::runtime::{Dense, Sink, native_experts, write_dense};
 use crate::safetensors::Checkpoint;
-use crate::values::tuple;
 use crate::{Failure, shown};
+use strata_helper::python::tuple;
 
 const LAYER: &str = "mtp.layers.0.";
 

@@ -1485,8 +1485,8 @@ class ParallelScreen(Base):
                 from strata_control import mac_fit
                 budget = mac_fit.gpu_budget_gb(float(c.ram_gb))
             else:
-                from strata_cli.launch.catalog import SYSTEM_ROOM_GB
-                budget = float(c.ram_gb) - SYSTEM_ROOM_GB
+                from strata_control import gpu_fit
+                budget = float(c.ram_gb) - gpu_fit.SYSTEM_ROOM_GB
             tokens = s.context or cat.max_context(s.family, s.model, c.raw) or 32768
             each = cat.kv_gb(int(tokens), s.kv or "int8")
         except Exception:                                    # noqa: BLE001 - without the figure the screen says what it always said

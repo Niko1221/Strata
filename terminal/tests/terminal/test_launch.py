@@ -12,9 +12,10 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli.launch import access, params, settings as S, store
-from strata_cli.launch.catalog import Catalog, CatalogUnavailable, fit_on, verdict
+from strata_cli.launch.catalog import Catalog, CatalogUnavailable, verdict
 from strata_cli.launch.runner import LaunchError, Result, Runner, WEB_SAMPLING_KEYS, WEB_SETTINGS_KEYS, derive_config, desc_matches, tune_words
 from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, run_cli
+from strata_control import gpu_fit
 
 
 class SettingsRules(unittest.TestCase):
@@ -127,16 +128,16 @@ class CatalogRules(unittest.TestCase):
             rec = catalog(hw).recommendation(hw)
             self.assertEqual((rec["family"], rec["model"]), ("qwen", "IQ3_XXS"))
 
-    def test_fit_on_matches_native_fit_ts(self):
+    def test_fit_matches_native_fit_ts(self):
         # app/host/src/lib/native-fit.ts: memory = experts + 1; GPU holds experts up to vram - 5; RAM holds up to ram - 10; the rest spills
-        f = fit_on({"experts_gb": 42.9, "ram_needed_gb": 60}, 64.0, 12.0)
-        self.assertEqual((f["memoryGb"], f["vramUseGb"], f["spillGb"]), (43.9, 12.0, 0.0))
-        self.assertAlmostEqual(f["ramUseGb"], 35.9, places=1)
-        spill = fit_on({"experts_gb": 98.4, "ram_needed_gb": 108}, 64.0, 12.0)
-        self.assertGreater(spill["spillGb"], 30)
-        self.assertFalse(fit_on({"experts_gb": 10}, None, 12)["known"])
-        gyro = fit_on({"mem_total": True, "ram_needed_gb": 27.6}, 64, 12)
-        self.assertEqual(gyro["memoryGb"], 27.6)
+        memory = gpu_fit.memory_needed({"experts_gb": 42.9, "ram_needed_gb": 60})
+        f = gpu_fit.fit(memory, 64.0, 12.0)
+        self.assertEqual((memory, f["vram_use_gb"], f["spill_gb"]), (43.9, 12.0, 0.0))
+        self.assertAlmostEqual(f["ram_use_gb"], 35.9, places=1)
+        spill = gpu_fit.fit(gpu_fit.memory_needed({"experts_gb": 98.4, "ram_needed_gb": 108}), 64.0, 12.0)
+        self.assertGreater(spill["spill_gb"], 30)
+        self.assertFalse(gpu_fit.fit(gpu_fit.memory_needed({"experts_gb": 10}), None, 12)["known"])
+        self.assertEqual(gpu_fit.memory_needed({"mem_total": True, "ram_needed_gb": 27.6}), 27.6)
 
     def test_a_mac_is_judged_by_unified_memory_and_the_words_follow(self):
         hw = {"ram_gb": 32.0, "disk_free_gb": 5000.0, "os": "Darwin", "cpu": {"avx2": None, "name": "Apple M4"}, "mac": {"chip": "Apple M4", "macos": "27.2", "unified_gb": 32.0},

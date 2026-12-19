@@ -10,8 +10,8 @@ use strata_gguf::model::{Gguf, Meta};
 use strata_helper::json::dumps;
 
 use crate::files::{failed, write_file};
-use crate::values::{quoted, repr, truthy};
 use crate::{Failure, shown};
+use strata_helper::python::{quoted, repr, truthy};
 
 /// How text is split before the merges, by `tokenizer.ggml.pre`: `data/tokenizer_split.json`, which the Python tokenizer reads too.
 #[derive(Deserialize)]

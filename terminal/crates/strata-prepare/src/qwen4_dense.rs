@@ -13,7 +13,7 @@ use crate::qwen4_meta::{diff_template, entries};
 use crate::qwen4_mtp::f32_bytes;
 use crate::qwen4_strata::{Planned, reversed, write_gguf};
 use crate::strata::{Strata, Tensor, decode_sk_parts, exact_codes, fwht128};
-use crate::values::tuple;
+use strata_helper::python::tuple;
 
 const LM: &str = "model.language_model.";
 

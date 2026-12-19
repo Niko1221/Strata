@@ -1,0 +1,168 @@
+{
+  "note": "The figures of the fit rules (terminal/crates/strata-fit, which has them built in; strata_control/gpu_fit.py and fit_label.py read them too).",
+  "gpu": {
+    "note": "Which graphics cards a model uses. The memory arithmetic is the desktop app's native-fit.ts fitOn with the same dense_gb, system_room_gb and dense_extra_gb (a test keeps them equal). split_card_overhead_gb: each extra card of a layer split holds its own dense layers and prompt buffers (docs/MULTI_GPU.md). min_card_gb admits 4 GB cards that report 3.8 to 3.9 GiB and still ignores 2 GB display cards. ssd_bounce_ring_gb: the bounded pinned DMA ring in RAM of GPU + SSD Only; ssd_min_ram_lru_gb: the smallest RAM cache of CPU + SSD Only. strix_q4: UD-Q4_K_XL on a Strix Halo sometimes stalled (0.2.9 release notes); remove it with its callers once the engine fix (STRIX-2Q) is in. unsloth: Qwen3.8-Flash-Next has 48 x 512 (layer, expert) pairs; a quant's max_expert_mib is the worst expert blob (the Q8_0 outlier); kv_bytes_per_token covers 13 attention layers (12 QSA and the draft layer); adapt coverage bounds are issue 4870's.",
+    "dense_gb": 5.0,
+    "system_room_gb": 10.0,
+    "dense_extra_gb": 1.0,
+    "split_card_overhead_gb": 2.0,
+    "split_min_vram_gb": 8.0,
+    "split_prompt_vram_gb": 12.0,
+    "min_card_gb": 3.5,
+    "fits_spare_ram_gb": 4.0,
+    "ssd_bounce_ring_gb": 1.5,
+    "ssd_min_ram_lru_gb": 1.0,
+    "split_prompt_gain": "about 20% faster",
+    "backend_vendor": {
+      "cuda": "nvidia",
+      "hip": "amd",
+      "sycl": "intel",
+      "metal": "apple"
+    },
+    "vendor_name": {
+      "nvidia": "NVIDIA",
+      "amd": "AMD",
+      "intel": "Intel",
+      "apple": "Apple"
+    },
+    "second_model_sentence": "Running two models at the same time, one on each make of graphics card, is not supported yet. Strata runs one model at a time on the cards of one make.",
+    "strix_q4_model": "UD-Q4_K_XL",
+    "strix_q4_note": "UD-Q4_K_XL on a Ryzen AI Max (Strix Halo) sometimes stopped on the first request after a start in our tests of older engines. Engine 0.1.62 did not in our tests (an 8-hour chat run and several starts), but that is too few starts to be sure. If it happens, stop the engine and start it again. UD-IQ4_XS is the choice if you want to be sure. Nothing is refused.",
+    "unsloth": {
+      "total_expert_pairs": 24576,
+      "kv_bytes_per_token": {
+        "fp16": 2112,
+        "int8": 1056,
+        "k8v4": 816,
+        "q4_0": 576
+      },
+      "adapt_min_coverage": 0.15,
+      "adapt_max_coverage": 0.65,
+      "quants": {
+        "UD-IQ1_S": {
+          "arena_gb": 32.5,
+          "download_gb": 65.8,
+          "dense_gb": 3.2,
+          "avg_expert_mib": 1.26,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ1_M": {
+          "arena_gb": 34.8,
+          "download_gb": 68.0,
+          "dense_gb": 3.2,
+          "avg_expert_mib": 1.35,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q2_0": {
+          "arena_gb": 37.4,
+          "download_gb": 70.5,
+          "dense_gb": 3.2,
+          "avg_expert_mib": 1.45,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ2_XXS": {
+          "arena_gb": 39.8,
+          "download_gb": 73.2,
+          "dense_gb": 3.2,
+          "avg_expert_mib": 1.54,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ2_XS": {
+          "arena_gb": 42.3,
+          "download_gb": 75.8,
+          "dense_gb": 3.2,
+          "avg_expert_mib": 1.64,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q2_K_XL": {
+          "arena_gb": 46.0,
+          "download_gb": 79.6,
+          "dense_gb": 3.3,
+          "avg_expert_mib": 1.78,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ3_XXS": {
+          "arena_gb": 50.3,
+          "download_gb": 83.6,
+          "dense_gb": 3.3,
+          "avg_expert_mib": 1.95,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q3_K_XL": {
+          "arena_gb": 56.2,
+          "download_gb": 89.5,
+          "dense_gb": 3.4,
+          "avg_expert_mib": 2.18,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ4_XS": {
+          "arena_gb": 59.5,
+          "download_gb": 93.7,
+          "dense_gb": 3.4,
+          "avg_expert_mib": 2.31,
+          "max_expert_mib": 5.05
+        },
+        "UD-IQ4_XS-v31": {
+          "arena_gb": 60.4,
+          "download_gb": 93.7,
+          "dense_gb": 3.4,
+          "avg_expert_mib": 2.34,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q4_K_XL": {
+          "arena_gb": 77.0,
+          "download_gb": 111.3,
+          "dense_gb": 3.5,
+          "avg_expert_mib": 2.99,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q5_K_XL": {
+          "arena_gb": 98.4,
+          "download_gb": 158.3,
+          "dense_gb": 3.6,
+          "avg_expert_mib": 3.82,
+          "max_expert_mib": 5.05
+        },
+        "UD-Q6_K_XL": {
+          "arena_gb": 109.2,
+          "download_gb": 169.2,
+          "dense_gb": 3.6,
+          "avg_expert_mib": 4.24,
+          "max_expert_mib": 5.05
+        },
+        "Q8_0": {
+          "arena_gb": 128.3,
+          "download_gb": 188.2,
+          "dense_gb": 3.8,
+          "avg_expert_mib": 4.98,
+          "max_expert_mib": 5.05
+        }
+      }
+    }
+  },
+  "label": {
+    "note": "The one fit label of a model on this computer (owner, 2026-11-08): the model's files without the n-gram / PLE / Engram lookup table against the RAM plus the largest card's memory. table_bytes: the table's file by family (the pinned shard lists of setup.py): the n-gram table IQ4_NL of qwen, swift, coder and unsloth, the FP8 ple-fp8.gguf of nvfp4; big_unsloth sets carry the Q8_0 table (shard 3) of big_table_bytes. pack_gb: a set whose download is not the files that run (NVFP4-QAD's 102.2 GB is NVIDIA's checkpoint, converted into a pack the size of the other NVFP4 sets). gyro and mem_total entries: the table is the download minus ram_gb.",
+    "fits": "fits",
+    "slower": "may run slower",
+    "table_bytes": {
+      "qwen": 28800138432,
+      "swift": 28800138432,
+      "coder": 28800138432,
+      "unsloth": 28800138432,
+      "nvfp4": 51200246176
+    },
+    "big_unsloth": [
+      "UD-Q5_K_XL",
+      "UD-Q6_K_XL",
+      "Q8_0"
+    ],
+    "big_table_bytes": 54400261312,
+    "pack_gb": [
+      {
+        "family": "nvfp4",
+        "model": "NVFP4-QAD",
+        "gb": 76.8
+      }
+    ]
+  }
+}

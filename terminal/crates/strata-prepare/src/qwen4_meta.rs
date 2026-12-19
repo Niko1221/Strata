@@ -6,8 +6,8 @@ use strata_gguf::model::{Gguf, Meta};
 use strata_helper::json::float;
 
 use crate::files::failed;
-use crate::values::int;
 use crate::{Failure, shown};
+use strata_helper::python::int;
 
 const BASE_TOKENS: usize = 248_044;
 const VOCABULARY: usize = 248_320;
@@ -245,7 +245,7 @@ pub fn entries(
         .iter()
         .map(|id| int(Some(id), "text_config: ple_layer_ids").map(|id| id - 1))
         .collect::<Result<_, _>>()?;
-    let padding = if crate::values::truthy(tc.get("pad_token_id")) {
+    let padding = if strata_helper::python::truthy(tc.get("pad_token_id")) {
         whole("pad_token_id")?
     } else {
         whole("eos_token_id")?

@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::Failure;
 use crate::files::{failed, read_json};
-use crate::values::{int, truthy};
+use strata_helper::python::{int, truthy};
 
 const FILES: [&str; 3] = ["dense.bin", "embd.bin", "experts.bin"];
 const VERBATIM: u8 = 0;
@@ -23,7 +23,7 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// `int(v.get(key) or 0)`.
 fn int_or_zero(fields: &Map<String, Value>, key: &str, name: &str) -> Result<i64, Failure> {
     if truthy(fields.get(key)) {
-        int(fields.get(key), &format!("{name}: {key}"))
+        Ok(int(fields.get(key), &format!("{name}: {key}"))?)
     } else {
         Ok(0)
     }
@@ -43,7 +43,7 @@ fn plane<'a>(
 fn plane_bytes(fields: &Map<String, Value>, key: &str, name: &str) -> Result<i64, Failure> {
     match fields.get(key).and_then(Value::as_object) {
         Some(plane) if plane.contains_key("bytes") => {
-            int(plane.get("bytes"), &format!("{name}: {key}.bytes"))
+            Ok(int(plane.get("bytes"), &format!("{name}: {key}.bytes"))?)
         }
         _ => Ok(0),
     }

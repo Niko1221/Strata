@@ -1271,6 +1271,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-fit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "strata-helper",
+]
+
+[[package]]
 name = "strata-gguf"
 version = "0.1.0"
 dependencies = [

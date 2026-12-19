@@ -180,7 +180,7 @@ STRATA_PROGRAMS = {
     "strata_control/ling32_fit.py": 1,   # `strata-ling32 --probe-cap` (how much one process can allocate for a Windows integrated GPU; setup asks it once); env through quiet_crash_env
     "serve/ling32_kind.py": 1,         # `strata-ling32 --info <model> --kv` before a Ling-3.2-Air start (drafter, images, tiers); env through quiet_crash_env
     "serve/qwen4_kind.py": 2,          # `<q4_lite engine> --info <model> --kv` before a Qwen4-35B-A3B start (drafter, images) and `<engine> --features` (the picture flag: which options the engine takes); env through quiet_crash_env
-    "strata_control/native_helpers.py": 2,  # the native helpers (strata-<name>, no ggml; inherit): one answer (call) and a long command (stream)
+    "strata_control/native_helpers.py": 3,  # the native helpers (strata-<name>, no ggml; inherit): one answer (call), a long command (stream), a session
     "strata_control/drafting_fetch.py": 1,  # bin/strata-prepare's DFlash2 pack and selector conversion (no ggml; inherit)
     "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
     "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)

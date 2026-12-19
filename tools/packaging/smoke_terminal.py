@@ -23,6 +23,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata-prepare qwen4-pack-fix bin/strata-prepare must write the expert table of a tiny .strata (setup's preparation of the Qwen4 .strata tiers)
     strata-prepare dflash2-pack   bin/strata-prepare must pack a tiny DFlash2 checkpoint (the drafter's download is packed this way)
     gguf_preflight.directory(...) bin/strata-gguf must list that GGUF's tensors for setup (its check that a shard is whole, the n-gram table's shard)
+    gpu_fit.options(...)          bin/strata-fit must answer the fit rules of the model list (one session for many questions)
     strata-prepare metal-repack   bin/strata-prepare must repack a tiny GGUF for the Metal engine, its n-gram table left out (the Mac install of Unsloth's sets)
     strata-prepare strata-pack    bin/strata-prepare must build and verify the canonical pack of that GGUF (the Q2_0 AVX-512 route, without experts)
     strata-prepare mtp-fetch      bin/strata-prepare must check a draft layer's tensors against their pinned SHA-256 (setup's check of an install; no network)
@@ -338,6 +339,13 @@ def main() -> int:
         r = run([str(python), "-c", listing, str(tiny_gguf)], env, root)
         check("bin/strata-gguf lists a GGUF's tensors", r["rc"] == 0
               and "qwen35moe [('token_embd.weight', 'F32', 0, 16), ('per_layer_token_embd.weight', 'F32', 32, 16)]" in r["stdout"],
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+        fitting = ("import sys\nsys.path.insert(0, '.')\nfrom strata_control import fit_label, gpu_fit\n"
+                   "cards = [{'index': 0, 'name': 'NVIDIA GeForce RTX 4090', 'vendor': 'nvidia', 'vram_gb': 24.0},\n"
+                   "         {'index': 1, 'name': 'NVIDIA GeForce RTX 3090', 'vendor': 'nvidia', 'vram_gb': 24.0}]\n"
+                   "print(gpu_fit.options(80.0, 64.0, cards)['recommended'], fit_label.label(63.0, 31.0, 32.0))\n")
+        r = run([str(python), "-c", fitting], env, root)
+        check("bin/strata-fit answers the fit rules", r["rc"] == 0 and r["stdout"].strip() == "split fits",
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
         r = run([str(prepare), "metal-repack", "--shard1", str(tiny_gguf), "--out", str(sandbox / "tiny-metal.gguf"), "--verify"], env, root)
         check("bin/strata-prepare repacks a GGUF for the Metal engine", r["rc"] == 0 and "1 tensors (1 dense, 0 expert)" in r["stdout"]

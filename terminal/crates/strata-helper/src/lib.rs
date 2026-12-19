@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,7 @@ use std::thread;
 use serde_json::{Value, json};
 
 pub mod json;
+pub mod python;
 
 /// The protocol version in the command line and in every answer.
 pub const PROTOCOL: u32 = 1;
@@ -101,6 +102,72 @@ pub fn run(usage: &str, answer: impl FnOnce(&str, &[OsString]) -> Option<Reply>)
     }
 }
 
+/// Runs a program whose commands each take one JSON value. `--strata-protocol 1 <command> <json>` answers once, as `run` does;
+/// `--strata-protocol 1 session` answers the lines `{"command": "...", "args": <json>}` of its input in turn, each with one line, until
+/// its input ends: one process for a caller that asks many small questions.
+pub fn serve(usage: &str, mut answer: impl FnMut(&str, &Value) -> Option<Reply>) {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    if let [flag, protocol, session] = args.as_slice()
+        && flag == "--strata-protocol"
+        && *protocol == *PROTOCOL.to_string()
+        && session == "session"
+    {
+        let mut out = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let reply = request(&line, &mut answer);
+            if writeln!(out, "{}", wrapped(reply))
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+        return;
+    }
+    run(usage, |command, rest| match rest {
+        [json] => serde_json::from_str(json.to_str()?)
+            .ok()
+            .and_then(|args: Value| answer(command, &args)),
+        _ => None,
+    });
+}
+
+/// The answer to one line of a session.
+fn request(line: &str, answer: &mut impl FnMut(&str, &Value) -> Option<Reply>) -> Reply {
+    let asked: Value = serde_json::from_str(line)
+        .map_err(|_| Refusal::new(2, "a question of the session is not JSON"))?;
+    let (Some(command), Some(args)) = (
+        asked.get("command").and_then(Value::as_str),
+        asked.get("args"),
+    ) else {
+        return Err(Refusal::new(
+            2,
+            "a question of the session has no command or no args",
+        ));
+    };
+    answer(command, args).unwrap_or_else(|| {
+        Err(Refusal::new(
+            2,
+            format!("{command} is not a question this program answers"),
+        ))
+    })
+}
+
+/// The JSON object of an answer.
+fn wrapped(reply: Reply) -> Value {
+    match reply {
+        Ok(result) => json!({ "protocol": PROTOCOL, "ok": true, "result": result }),
+        Err(refusal) => json!({
+            "protocol": PROTOCOL,
+            "ok": false,
+            "error": { "code": refusal.code, "message": refusal.message },
+        }),
+    }
+}
+
 /// The JSON object for the arguments `args` (without the program's name), or None for a usage error.
 fn envelope(
     args: &[OsString],
@@ -112,14 +179,7 @@ fn envelope(
     if flag != "--strata-protocol" || *protocol != *PROTOCOL.to_string() {
         return None;
     }
-    Some(match answer(command.to_str()?, rest)? {
-        Ok(result) => json!({ "protocol": PROTOCOL, "ok": true, "result": result }),
-        Err(refusal) => json!({
-            "protocol": PROTOCOL,
-            "ok": false,
-            "error": { "code": refusal.code, "message": refusal.message },
-        }),
-    })
+    Some(wrapped(answer(command.to_str()?, rest)?))
 }
 
 #[cfg(test)]
@@ -134,6 +194,45 @@ mod tests {
             ("deny", []) => Some(Err(Refusal::new(4, "credential rejected"))),
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_session_answers_each_line() {
+        let mut answer = |command: &str, args: &Value| match command {
+            "double" => Some(
+                args.as_f64()
+                    .map(|x| json!(x * 2.0))
+                    .ok_or_else(|| Refusal::new(3, "not a number")),
+            ),
+            _ => None,
+        };
+        assert_eq!(
+            request(r#"{"command": "double", "args": 1.5}"#, &mut answer),
+            Ok(json!(3.0))
+        );
+        assert_eq!(
+            request(r#"{"command": "double", "args": "x"}"#, &mut answer),
+            Err(Refusal::new(3, "not a number"))
+        );
+        assert_eq!(
+            request(r#"{"command": "halve", "args": 1}"#, &mut answer),
+            Err(Refusal::new(
+                2,
+                "halve is not a question this program answers"
+            ))
+        );
+        assert_eq!(
+            request("[", &mut answer).map_err(|refusal| refusal.code),
+            Err(2)
+        );
+        assert_eq!(
+            request(r#"{"command": "double"}"#, &mut answer).map_err(|refusal| refusal.code),
+            Err(2)
+        );
+        assert_eq!(
+            wrapped(Ok(json!([1]))),
+            json!({"protocol": 1, "ok": true, "result": [1]})
+        );
     }
 
     #[test]

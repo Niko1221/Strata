@@ -20,7 +20,7 @@ use ureq::http::StatusCode;
 
 use crate::Failure;
 use crate::parent;
-use crate::values;
+use strata_helper::python;
 
 const PINNED_REVISION: &str = "de4b8e4d43b917e7706784d8bb445c9af86a3540";
 const CHECKPOINT: &str = "/Qwen/Qwen3.8-Flash-Next/resolve/";
@@ -698,7 +698,7 @@ fn check_range(
     if content_range.is_some_and(|text| text.trim().starts_with(&want)) {
         Ok(())
     } else {
-        let shown = content_range.map_or_else(|| "None".to_owned(), values::quoted);
+        let shown = content_range.map_or_else(|| "None".to_owned(), python::quoted);
         Err(other(format!(
             "range request answered with Content-Range {shown}, not {want}..."
         )))
@@ -1168,7 +1168,7 @@ fn inventory(reader: &Reader, repo: &str, out: &Path) -> Result<Vec<Map<String, 
     if !missing.is_empty() {
         return Err(other(format!(
             "tensors named in the index but absent from their shard headers: {}",
-            values::text(&Value::Array(missing))
+            python::text(&Value::Array(missing))
         )));
     }
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -1197,12 +1197,12 @@ fn inventory(reader: &Reader, repo: &str, out: &Path) -> Result<Vec<Map<String, 
     for row in &rows {
         let shape: Vec<String> = row["shape"]
             .as_array()
-            .map(|dims| dims.iter().map(values::text).collect())
+            .map(|dims| dims.iter().map(python::text).collect())
             .unwrap_or_default();
         lines.push(format!(
             "| `{}` | {} | {} | {:.1} |",
-            values::text(&row["name"]),
-            values::text(&row["dtype"]),
+            python::text(&row["name"]),
+            python::text(&row["dtype"]),
             shape.join("x"),
             row["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
         ));

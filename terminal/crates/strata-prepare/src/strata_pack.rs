@@ -671,13 +671,13 @@ pub fn verify(
         );
     };
     let want = &manifest["source"]["shard1_sha256"];
-    if limit.is_none() && crate::values::truthy(Some(want)) {
+    if limit.is_none() && strata_helper::python::truthy(Some(want)) {
         let got = sha256(gguf)?;
         if want.as_str() != Some(got.as_str()) {
             println!(
                 "{}: sha256 {got}, but the pack was built from {}",
                 file_name(gguf),
-                crate::values::text(want)
+                strata_helper::python::text(want)
             );
             verdict(false);
             return Ok(1);
@@ -767,7 +767,7 @@ pub fn info(out: &Path) -> Result<u8, Failure> {
         .flat_map(Map::values)
     {
         *forms
-            .entry(crate::values::text(&entry["form"]))
+            .entry(strata_helper::python::text(&entry["form"]))
             .or_default() += 1;
     }
     let forms: Vec<String> = forms
@@ -781,7 +781,7 @@ pub fn info(out: &Path) -> Result<u8, Failure> {
         experts["layers"].as_array().map_or(0, Vec::len) as i64
             * number(&manifest["n_experts_per_layer"]),
         number(&experts["blob_bytes"]),
-        crate::values::text(&experts["source_type"])
+        strata_helper::python::text(&experts["source_type"])
     );
     Ok(0)
 }

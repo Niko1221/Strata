@@ -14,7 +14,7 @@ use crate::Failure;
 use crate::encode::{Rounding, iq4_nl, q2_0, q4_0, q8_0, sum};
 use crate::files::{failed, read_range, remove, rename, tidy, with_suffix, write_file};
 use crate::quants::{BF16, F32, IQ4_NL, Q2_0, Q4_0, Q8_0, dequantize};
-use crate::values::round;
+use strata_helper::python::round;
 
 const EXPERTS: [&str; 2] = [
     "mtp.layers.0.mlp.experts.gate_up_proj",

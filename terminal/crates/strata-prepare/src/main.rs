@@ -25,7 +25,6 @@ mod safetensors;
 mod strata;
 mod strata_pack;
 mod tokenizer;
-mod values;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -340,6 +339,12 @@ enum Command {
 /// Why a file was not prepared.
 pub struct Failure(String);
 
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Self(why)
+    }
+}
+
 /// Copies the `bytes` bytes at `start` of `source` into the current tensor of `output`.
 fn copy(source: &mut File, start: u64, bytes: u64, output: &mut Output) -> io::Result<()> {
     source.seek(SeekFrom::Start(start))?;
@@ -358,7 +363,7 @@ fn copy(source: &mut File, start: u64, bytes: u64, output: &mut Output) -> io::R
 fn shown(value: Option<&Meta>) -> String {
     match value {
         None => "None".to_owned(),
-        Some(Meta::Text(text)) => values::quoted(text),
+        Some(Meta::Text(text)) => strata_helper::python::quoted(text),
         Some(other) => other
             .integer()
             .map_or_else(|| format!("{other:?}"), |value| value.to_string()),

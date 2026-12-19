@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::Failure;
 use crate::encode::rint;
 use crate::files::{failed, read_range};
-use crate::values::{int, tuple};
+use strata_helper::python::{int, tuple};
 
 const MAGIC: &[u8; 8] = b"STRATA\x00\x01";
 const HEADER: u64 = 4096;

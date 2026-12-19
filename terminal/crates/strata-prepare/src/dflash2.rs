@@ -10,7 +10,7 @@ use crate::files::failed;
 use crate::quants::{BF16, F16, dequantize};
 use crate::runtime::Sink;
 use crate::safetensors::{Checkpoint, Stored};
-use crate::values::{text, tuple};
+use strata_helper::python::{text, tuple};
 
 const MAGIC: &[u8; 4] = b"DF2P";
 const ALIGN: u64 = 256;

@@ -42,40 +42,6 @@ class CatalogUnavailable(RuntimeError):
     """The installer files (setup.py, tools/strata_mcp.py) are not there; the message is for the user."""
 
 
-# --- app/host/src/lib/native-fit.ts, ported (same constants, same rules) ------------------------------------------------
-DENSE_GB = 5.0
-SYSTEM_ROOM_GB = 10.0
-DENSE_EXTRA_GB = 1.0
-
-
-def _round1(n: float) -> float:
-    return round(n * 10) / 10
-
-
-def memory_needed(v: dict) -> float:
-    if isinstance(v.get("memory_gb"), (int, float)):
-        return float(v["memory_gb"])
-    if v.get("mem_total") and isinstance(v.get("ram_needed_gb"), (int, float)):
-        return float(v["ram_needed_gb"])
-    return _round1(float(v.get("experts_gb") or v.get("ram_needed_gb") or 0) + DENSE_EXTRA_GB)
-
-
-def fit_on(v: dict, ram_gb: float | None, vram_gb: float | None) -> dict[str, Any]:
-    """native-fit.ts `fitOn`: where the weights go on this computer. Returns memoryGb, vramUseGb, ramUseGb, spillGb, known."""
-    memory = memory_needed(v)
-    vram = float(vram_gb or 0)
-    if not ram_gb or ram_gb <= 0:
-        return {"memoryGb": memory, "vramUseGb": 0.0, "ramUseGb": 0.0, "spillGb": 0.0, "known": False}
-    experts = max(0.0, memory - DENSE_EXTRA_GB)
-    on_gpu = max(0.0, min(experts, vram - DENSE_GB))
-    ram_room = max(0.0, float(ram_gb) - SYSTEM_ROOM_GB)
-    spill = max(0.0, experts - on_gpu - ram_room)
-    in_ram = max(0.0, experts - on_gpu - spill)
-    vram_use = min(vram, DENSE_GB + on_gpu) if vram > 0 else 0.0
-    return {"memoryGb": memory, "vramUseGb": _round1(vram_use),
-            "ramUseGb": _round1(in_ram + (DENSE_EXTRA_GB if vram <= 0 else 0)), "spillGb": _round1(spill), "known": True}
-
-
 # --- the verdict words ---------------------------------------------------------------------------------------------------
 FITS, SLOWER, TIGHT, NO = "fits", "slower", "tight", "no"
 DISK = "disk"                    # fits the memory, but the download does not fit the free disk (T10)
@@ -517,6 +483,7 @@ class Catalog:
 
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
+        from strata_control import gpu_fit
         hw = hw or self.hardware()
         comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
         vram = comp.main_vram_gb
@@ -526,12 +493,12 @@ class Catalog:
         # are a group of their own (family_title), the Flash-Next rows are as before
         for fam in self.strata.model_table(hw):
             for size in fam["sizes"]:
-                f = fit_on(size, hw.get("ram_gb"), vram)
+                f = gpu_fit.fit(gpu_fit.memory_needed(size), hw.get("ram_gb"), vram)
                 cat, words = verdict(size.get("on_this_pc"))
                 out.append(ModelRow(
                     family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
-                    about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
-                    need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
+                    about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vram_use_gb"],
+                    need_ram_gb=f["ram_use_gb"], spill_gb=f["spill_gb"], verdict=cat, words=words,
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),

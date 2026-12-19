@@ -11,7 +11,7 @@ use crate::qwen4_meta::{equal, kinds, repr};
 use crate::qwen4_mtp::{Head, f32_bytes, finite};
 use crate::runtime::write_dense;
 use crate::strata::{Strata, Tensor, manifest, sections};
-use crate::values::{int, text, truthy, tuple};
+use strata_helper::python::{int, text, truthy, tuple};
 
 /// gate + up + down of one expert of the compiled shape in Q4_K (512 rows of 2048 values; down 2048 rows of 512: the same bytes).
 const METAL_BLOB: u64 = 3 * 512 * (2048 / 256) * 144;

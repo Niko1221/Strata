@@ -13,14 +13,20 @@
 * **Long commands** (a download, the SHA-256 of tens of GB) run through ``stream``: no time limit; before the answer (at most
   ``MAX_OUTPUT`` bytes) they send events, one line ``{"protocol": 1, "event": {...}}`` each (at most ``MAX_LINE`` bytes); their input
   stays open, and closing it asks them to stop: they end cleanly and answer the refusal ``STOPPED``.
+* **Many small questions** (the fit figures, asked hundreds of times for one screen) go through a ``Session``: one process,
+  ``strata-<name> --strata-protocol 1 session``, kept for this Python process; each question is one line ``{"command": "...", "args":
+  ...}`` on its input and each answer one line of the same object as above, under the same bounds.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import queue
 import stat
 import subprocess
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +36,7 @@ MAX_OUTPUT = 64 << 20
 MAX_LINE = 1 << 20
 DEFAULT_TIMEOUT = 120.0
 STOPPED = 130
+BIN = Path(__file__).resolve().parents[1] / "bin"
 
 
 class HelperError(Exception):
@@ -45,7 +52,7 @@ def folder(environ=None) -> Path:
     """Where the programs are: STRATA_NATIVE_HELPER_DIR, else the Terminal's bin folder."""
     env = os.environ if environ is None else environ
     chosen = str(env.get(DIR_ENV, "")).strip()
-    return Path(chosen) if chosen else Path(__file__).resolve().parents[1] / "bin"
+    return Path(chosen) if chosen else BIN
 
 
 def program(name: str, environ=None) -> Path:
@@ -186,3 +193,105 @@ def stream(name: str, command: str, args: list[str], *, validate: Callable[[obje
     if answer is None:
         raise HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {proc.returncode})")
     return _result(exe, answer, proc.returncode, validate)
+
+
+class Session:
+    """One helper process that answers many small questions in turn, so a caller that asks hundreds of them does not start a program for
+    each. Started at the first question and kept for this process (a forked child starts its own); one question at a time; bounded like
+    `call` (the time of each answer and its size); a process that died, gave no answer in time or a line that is not one JSON object is
+    started again at the next question."""
+
+    def __init__(self, name: str, environ=None):
+        self._name, self._environ = name, environ
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._answers: queue.SimpleQueue | None = None
+        self._exe = program(name, environ)
+        self._owner = 0
+
+    def _start(self) -> None:
+        exe = _checked(self._name, self._environ)
+        own_group = {} if os.name == "nt" else {"start_new_session": True}
+        try:
+            proc = subprocess.Popen([str(exe), "--strata-protocol", str(PROTOCOL), "session"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **own_group)
+        except OSError as exc:
+            raise HelperError(f"{exe.name} could not be started: {exc}") from None
+        answers: queue.SimpleQueue = queue.SimpleQueue()
+
+        def read() -> None:
+            for line in iter(lambda: proc.stdout.readline(MAX_OUTPUT + 1), b""):
+                answers.put(line)
+            answers.put(None)
+
+        threading.Thread(target=read, name=f"{exe.name} session", daemon=True).start()
+        self._proc, self._answers, self._exe, self._owner = proc, answers, exe, os.getpid()
+
+    def close(self) -> None:
+        """Ends the process: its input closes, it finishes the question it is on and stops."""
+        proc, self._proc = self._proc, None
+        if proc is None or self._owner != os.getpid():
+            return
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait()
+
+    def _send(self, line: bytes, timeout: float | None) -> tuple[bytes | None, bool]:
+        """The answer line to `line` (None: the process ended first) and whether the process was started for it."""
+        started = self._proc is None or self._owner != os.getpid() or self._proc.poll() is not None
+        if started:
+            self._start()
+        try:
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
+            answer = self._answers.get(timeout=DEFAULT_TIMEOUT if timeout is None else timeout)
+        except queue.Empty:
+            self._proc.kill()
+            self.close()
+            raise HelperError(f"{self._exe.name} did not answer in time") from None
+        except (OSError, ValueError):
+            answer = None
+        if answer is None:
+            self.close()
+        return answer, started
+
+    def ask(self, command: str, args: object, *, validate: Callable[[object], bool], timeout: float | None = None) -> object:
+        """The validated `result` of one question; HelperError otherwise (the helper's refusal keeps its message and code). A process that
+        ended since the last question is started again and asked once more."""
+        line = (json.dumps({"command": command, "args": args}, allow_nan=False) + "\n").encode("utf-8")
+        with self._lock:
+            answer, started = self._send(line, timeout)
+            if answer is None and not started:
+                answer, _ = self._send(line, timeout)
+            try:
+                if answer is None or len(answer) > MAX_OUTPUT:
+                    raise ValueError("no answer, or too long")
+                value = parse(answer.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                self.close()
+                raise HelperError(f"{self._exe.name} gave an answer that does not follow its protocol") from None
+            return _result(self._exe, value, 0, validate)
+
+
+_SESSIONS: dict[Path, Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def session(name: str, environ=None) -> Session:
+    """The session of the helper `name` for this process (one per program file: STRATA_NATIVE_HELPER_DIR may point elsewhere later)."""
+    exe = program(name, environ)
+    with _SESSIONS_LOCK:
+        found = _SESSIONS.get(exe)
+        if found is None:
+            found = _SESSIONS[exe] = Session(name, environ)
+        return found
+
+
+@atexit.register
+def _close_sessions() -> None:
+    for found in list(_SESSIONS.values()):
+        found.close()

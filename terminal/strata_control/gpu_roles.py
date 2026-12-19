@@ -45,7 +45,7 @@ def rnd_(x: float) -> int:
 
 
 def _shares(c: dict) -> bool:
-    return gpu_fit._shares_memory(c)
+    return gpu_fit.shares_memory(c)
 
 
 def _can_run(c: dict) -> bool:

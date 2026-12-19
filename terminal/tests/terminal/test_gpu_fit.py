@@ -119,15 +119,6 @@ class GpuFitRule(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual((G.DENSE_GB, G.SYSTEM_ROOM_GB, G.DENSE_EXTRA_GB), tuple(float(x) for x in m.groups()))
 
-    def test_fit_matches_the_launch_catalog_port_of_native_fit(self):
-        from strata_cli.launch.catalog import fit_on
-        for ram, vram in ((62, 16), (32, 10), (16, 0), (128, 24)):
-            a = fit_on({"memory_gb": 44.0}, ram, vram)
-            b = G.fit(44.0, ram, vram)
-            self.assertAlmostEqual(a["spillGb"], b["spill_gb"])
-            self.assertAlmostEqual(a["vramUseGb"], b["vram_use_gb"])
-            self.assertAlmostEqual(a["ramUseGb"], b["ram_use_gb"])
-
 
 class GpuFitInTheModelList(unittest.TestCase):
     """The app reads the options from the model list (tools/strata_mcp.py model_table): the same rule, nothing duplicated in the UI."""
