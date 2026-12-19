@@ -260,6 +260,7 @@ struct Engine {
 #else
     bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
 #endif
+    bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -1644,6 +1645,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         std::vector<int> grp;
         std::vector<char> protect((size_t)tier.nslots, 0);
         const bool hot = decode_like;
+        // sp-moe: with the early launch the resident experts already run on `st`; the miss copies go to the copy stream NOW (the copy engine at full rate beside the resident kernels and the
+        // mixer) and the miss kernels wait for them by event. The slots of this layer's resident experts are protected (their kernels read them concurrently).
+        const bool cc = hot && pp.early && miss_stc;
+        if (cc) for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         const int cap = hot ? tier.nhot : tier.nscratch;
         while (i < missing.size() && (int)grp.size() < cap) {
             const int e = missing[i++];
@@ -1652,7 +1657,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (s < 0) { --i; break; }
             protect[(size_t)s] = 1;
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
-            fetch_expert(g, s);
+            fetch_expert(g, s, cc ? stc : st);
             tier.res[(size_t)g] = s;
             if (hot) tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
@@ -1662,6 +1667,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             grp.push_back(e);
         }
         if (grp.empty()) { std::fprintf(stderr, "expert pool deadlock\n"); std::exit(7); }
+        if (cc) {
+            CK(cudaEventRecord(ev_copy, stc));
+            CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        }
         run_group(grp);
         if (!hot) {  // scratch slots are not kept: forget them so the next batch may reuse them
             for (int e : grp) {
