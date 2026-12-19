@@ -139,8 +139,8 @@ METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the
 #:   windows-x86_64: cuda, hip        linux-x86_64: cuda, hip        linux-aarch64: cuda (DGX Spark)        macos-arm64: metal (no pictures: nemochonk_family.METAL_NO_PICTURES_WORDS)
 #: sycl (Intel Arc) is False on EVERY row in 0.2.35 and says SYCL_LATER_WORDS.
 SHIPPED_BACKENDS = {
-    "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},     # rc0235: hip -> True
-    "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},       # rc0235: hip -> True
+    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},       # 0.2.35: AMD (HIP, RDNA2-4 + Strix Halo) and Intel Arc B70 (SYCL, ncsy engine); each is still offered only where the feed has the engine row
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": False, "metal": False},        # 0.2.35: AMD (HIP) when the feed has the Linux row (engine_offered); Intel Arc on Linux is a later version
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},      # DGX Spark (0.2.35: the GB10 row, golden-checked on the release build)
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
@@ -148,7 +148,7 @@ BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
 #: The Metal kernel library is Metal 4 (AIR v28): it loads on macOS 26 and later; 27 is the oldest release that was tested (27.3, 27.4).  An older Mac is not offered NemoChonk.
 METAL_MIN_MACOS = 27
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
-                     "It runs on an NVIDIA card (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
+                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows), a DGX Spark or an Apple Silicon Mac.")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -227,7 +227,7 @@ def shipped_backends(platform: str | None = None, machine: str | None = None, en
     return tuple(b for b in BACKENDS if backend_shipped(b, platform, machine, env))
 
 
-#: Intel Arc (sycl) is NOT in 0.2.35 (coordinator decision 2026-12-18: the Intel engine core has no --serve yet; 0.2.36): every row says False and the reason is this one sentence, in the launcher, setup, the model
+#: Intel Arc (sycl) ships in 0.2.35 on Windows only (the ncsy engine has --serve since sp/sycl 1395958227; the B70); every other row says False and the reason is this one sentence, in the launcher, setup, the model
 #: table's row (backend_words / offered_note, so the app too) and the installer's refusal.  STRATA_NEMOCHONK_BACKENDS=sycl stays the only developer's way in.
 SYCL_LATER_WORDS = "Coming in a later version."
 
