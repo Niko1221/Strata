@@ -111,3 +111,9 @@ test('the picker has no maker groups, and the technical lines sit behind Show de
   assert.ok(!/\(GSQ-RCO\)/.test(source), 'the maker is not part of the main name');
   assert.match(source, /details \? <span className="version-row__tech">/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
 });
+
+
+test('downloaded versions show a download label; custom builds keep their file size', () => {
+  assert.match(source, /const sizeText = v\.custom\s*\? gb\(v\.download_gb\)/);
+  assert.match(source, /: tr\("\{0\} download", \[gb\(v\.download_gb\)\]\)/);
+});
