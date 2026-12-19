@@ -233,6 +233,19 @@ inline bool nc_qtype_is_kquant(NcQuantType qt) noexcept {
            qt == NcQuantType::IQ4_XS;
 }
 
+// Types the GGUF k-quant routed-expert path runs (CPU and GPU). GGUF MXFP4 blocks join it so a layer may mix
+// MXFP4 with a k-quant or IQ type, as the GSQ-RCO quants do (MXFP4 up projection, IQ2/IQ3 down projection).
+inline bool nc_qtype_is_kquant_expert(NcQuantType qt) noexcept {
+    return nc_qtype_is_kquant(qt) || qt == NcQuantType::MXFP4_BLK;
+}
+
+// Half the E8M0 scale of a GGUF MXFP4 block: the scale for the doubled int8 code points (kvalues_mxfp4x2).
+inline float e8m0_half_to_f32(uint8_t e) noexcept {
+    if (e < 2) return e ? 0x1p-127f : 0.0f;  // 2^(e-128); e = 0 reads as zero, as in dequant_mxfp4_blk
+    uint32_t u = (uint32_t)(e - 1) << 23;
+    float f; std::memcpy(&f, &u, 4); return f;
+}
+
 inline bool nc_qtype_is_sk(NcQuantType qt) noexcept {
     return qt == NcQuantType::S4_K || qt == NcQuantType::S3_K || qt == NcQuantType::S2_K;
 }

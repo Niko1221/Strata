@@ -750,6 +750,24 @@ inline void kquant_row_multi_tok_scalar(NcQuantType qt, const uint8_t* row,
                 }
             }
         }
+    } else if (qt == NcQuantType::MXFP4_BLK) {
+        const int nb = K >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* p = row + (size_t)b * 17u;
+            const float d = e8m0_half_to_f32(p[0]);
+            const uint8_t* qs = p + 1;
+            int8_t q[32];
+            for (int j = 0; j < 16; ++j) {
+                q[j]      = iq::kvalues_mxfp4x2[qs[j] & 15u];
+                q[j + 16] = iq::kvalues_mxfp4x2[qs[j] >> 4];
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& a = act_ptrs[m][b];
+                int dot = 0;
+                for (int l = 0; l < 32; ++l) dot += (int)q[l] * (int)a.qs[l];
+                acc[m] += (d * a.d) * (float)dot;
+            }
+        }
     } else if (qt == NcQuantType::IQ4_NL) {
         const int nb = K >> 5;
         for (int b = 0; b < nb; ++b) {
@@ -990,6 +1008,7 @@ void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row
             case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::MXFP4_BLK: nc_mxfp4blk_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
 #endif
@@ -999,6 +1018,8 @@ void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row
         // Microbenchmarks on the 9950X3D: the 512-bit Q4_K/Q5_K/Q3_K/Q8_0 kernels are slower than the 256-bit
         // AVX2 kernels (extra unpack + dual-half horizontal sums; +4..23% for AVX2); only Q6_K wins (~+4%).
         if (qt == NcQuantType::Q6_K) { nc_q6k_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return; }
+        // GGUF MXFP4: 15.0 vs 11.4 Gweights/s per core against AVX2 (Xeon W-3223, one token).
+        if (qt == NcQuantType::MXFP4_BLK) { nc_mxfp4blk_row_multi_tok_avx512_impl(row, act_ptrs, cnt, K, out_m); return; }
 #endif
     }
     if (isa >= 1 && nc_cpu_has_avx2()) {
@@ -1009,6 +1030,10 @@ void nc_kquant_row_multi_tok_cpu_isa(int isa, NcQuantType qt, const uint8_t* row
             case NcQuantType::Q5_K: nc_q5k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q3_K: nc_q3k_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             case NcQuantType::Q8_0: nc_q8_0_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ2_XXS: nc_iq2xxs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ2_XS:  nc_iq2xs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::IQ3_XXS: nc_iq3xxs_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
+            case NcQuantType::MXFP4_BLK: nc_mxfp4blk_row_multi_tok_avx2_impl(row, act_ptrs, cnt, K, out_m); return;
             default: break;
         }
 #endif

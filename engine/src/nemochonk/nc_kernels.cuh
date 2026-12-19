@@ -295,7 +295,7 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // tokens in this group: 1..8, up to 64 on the tensor-core paths
 };
 
 void nc_mxfp4_w1_act_grouped(
@@ -342,7 +342,11 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, bool use_tc = false);
+
+// Tensor-core grouped prefill (sm_80+) covers both expert types and these dims: MXFP4 (GGUF), IQ2_XXS, IQ2_XS,
+// IQ3_XXS, IQ4_NL, IQ4_XS, Q8_0. Groups may then hold up to 64 tokens.
+bool nc_kquant_grouped_tc_supported(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim, int inter_dim);
 
 // ---- Native CUDA Strata S_K (S4_K / S3_K / S2_K) fwht64 + Q8_1_G64 + DP4A GEMV ----
 struct NcBlockQ8_1_G64 {

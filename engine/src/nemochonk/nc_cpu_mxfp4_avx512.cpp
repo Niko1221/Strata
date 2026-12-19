@@ -1,5 +1,5 @@
 // engine/src/nemochonk/nc_cpu_mxfp4_avx512.cpp - Isolated AVX-512 F/BW/VL/DQ + VNNI translation unit for
-// K-quant CPU expert rows (Q4_K, Q5_K, Q6_K, Q3_K, Q8_0).
+// K-quant CPU expert rows (Q4_K, Q5_K, Q6_K, Q3_K, Q8_0, GGUF MXFP4).
 // Compiled ONLY on x86_64 with AVX-512 flags; every entry point is called strictly behind nc_cpu_has_avx512().
 // No static initializers, no STL containers: the whole unit is safe to link next to baseline code.
 //
@@ -77,6 +77,107 @@ inline __m128i q6k_scale_row(const __m128i scales, int row) noexcept {
 }
 
 }  // namespace
+
+// ---- GGUF MXFP4 ---------------------------------------------------------------------------------------------------
+// Two 32-weight blocks per 512-bit register: E2M1 magnitudes (doubled, so int8) from a nibble LUT, and the sign bits
+// as a 64-bit mask that negates the activations (mask_sub); vpdpbusd gives 16 int32 lanes, 4 per 16 weights. This
+// kernel sums in its own order (not the AVX2 one); the unit test checks it against the scalar reference.
+// IQ2/IQ3 stay on AVX2: building their 512-bit grid vectors (inserts or gathers) costs more than it saves on
+// Cascade Lake (4.5-7.6 vs 7-9 Gweights/s per core).
+namespace {
+
+struct Mx4Pair {
+    __m512i mag;
+    __mmask64 neg;
+    __m512 sc;  // per lane: lanes 0..7 block 0 (0..3 weights 0..15, 4..7 weights 16..31), lanes 8..15 block 1
+};
+
+inline __m512 mx4_pair_dot(const Mx4Pair& w, const NcCpuActQ8_1& x0, const NcCpuActQ8_1& x1) noexcept {
+    const __m512i a = load2_256(x0.qs, x1.qs);
+    const __m512i as = _mm512_mask_sub_epi8(a, w.neg, _mm512_setzero_si512(), a);
+    const __m512i p = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w.mag, as);
+    const __m512 ad = _mm512_insertf32x8(_mm512_set1_ps(x0.d), _mm256_set1_ps(x1.d), 1);
+    return _mm512_mul_ps(_mm512_cvtepi32_ps(p), _mm512_mul_ps(w.sc, ad));
+}
+
+inline float hsum512_ps(__m512 v) noexcept {
+    const __m256 s = _mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1));
+    __m128 t = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+    t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+    t = _mm_add_ss(t, _mm_movehdup_ps(t));
+    return _mm_cvtss_f32(t);
+}
+
+// Decode(pair, w) fills blocks 2*pair and 2*pair+1 of the row. npairs = K / 64.
+template <class Decode>
+inline void mx4_pairs_accumulate_avx512(const Decode& decode, int npairs, const NcCpuActQ8_1* const* act_ptrs,
+                                        int cnt, float* out_m) noexcept {
+    if (cnt == 1) {
+        const NcCpuActQ8_1* a = act_ptrs[0];
+        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+        int p = 0;
+        for (; p + 1 < npairs; p += 2) {
+            Mx4Pair w0, w1;
+            decode(p, w0);
+            decode(p + 1, w1);
+            acc0 = _mm512_add_ps(acc0, mx4_pair_dot(w0, a[2 * p], a[2 * p + 1]));
+            acc1 = _mm512_add_ps(acc1, mx4_pair_dot(w1, a[2 * p + 2], a[2 * p + 3]));
+        }
+        if (p < npairs) {
+            Mx4Pair w0;
+            decode(p, w0);
+            acc0 = _mm512_add_ps(acc0, mx4_pair_dot(w0, a[2 * p], a[2 * p + 1]));
+        }
+        out_m[0] = hsum512_ps(_mm512_add_ps(acc0, acc1));
+        return;
+    }
+    __m512 acc[NC_KQUANT_MAX_GROUP];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm512_setzero_ps();
+    for (int p = 0; p < npairs; ++p) {
+        Mx4Pair w;
+        decode(p, w);
+        for (int m = 0; m < cnt; ++m) acc[m] = _mm512_add_ps(acc[m], mx4_pair_dot(w, act_ptrs[m][2 * p], act_ptrs[m][2 * p + 1]));
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = hsum512_ps(acc[m]);
+}
+
+inline __m512 mx4_scale_pair(float lo0, float hi0, float lo1, float hi1) noexcept {
+    return _mm512_setr_ps(lo0, lo0, lo0, lo0, hi0, hi0, hi0, hi0, lo1, lo1, lo1, lo1, hi1, hi1, hi1, hi1);
+}
+
+}  // namespace
+
+void nc_mxfp4blk_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                           int cnt, int K, float* out_m) noexcept {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12));
+    const __m512i m4 = _mm512_set1_epi8(0x0F), m8 = _mm512_set1_epi8(0x08);
+    static const NcCpuActQ8_1 kZeroAct = {};
+    const int nb = K >> 5;
+    // Pairs of blocks; an odd last block pairs with a zero block (scale 0, zero activations).
+    auto decode = [row, nb, &lut, &m4, &m8](int p, Mx4Pair& w) {
+        const uint8_t* b0 = row + (size_t)(2 * p) * 17u;
+        const bool two = 2 * p + 1 < nb;
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + 1));
+        const __m128i r1 = two ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + 18)) : _mm_setzero_si128();
+        __m512i v = _mm512_inserti32x4(_mm512_castsi128_si512(r0), r0, 1);
+        v = _mm512_inserti32x4(_mm512_inserti32x4(v, r1, 2), r1, 3);
+        v = _mm512_and_si512(_mm512_mask_blend_epi64(0xCC, v, _mm512_srli_epi16(v, 4)), m4);
+        w.mag = _mm512_shuffle_epi8(lut, v);
+        w.neg = _mm512_test_epi8_mask(v, m8);
+        const float d0 = e8m0_half_to_f32(b0[0]), d1 = two ? e8m0_half_to_f32(b0[17]) : 0.0f;
+        w.sc = mx4_scale_pair(d0, d0, d1, d1);
+    };
+    const int npairs = (nb + 1) >> 1;
+    if (nb & 1) {
+        if (nb > 1) mx4_pairs_accumulate_avx512(decode, npairs - 1, act_ptrs, cnt, out_m);
+        else for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+        Mx4Pair w;
+        decode(npairs - 1, w);
+        for (int m = 0; m < cnt; ++m) out_m[m] += hsum512_ps(mx4_pair_dot(w, act_ptrs[m][nb - 1], kZeroAct));
+        return;
+    }
+    mx4_pairs_accumulate_avx512(decode, npairs, act_ptrs, cnt, out_m);
+}
 
 void nc_q4k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                       int cnt, int K, float* out_m) noexcept {
@@ -480,6 +581,7 @@ void nc_mxfp4_row_multi_tok_avx512_impl(const uint8_t* packed_row, const uint8_t
 }  // namespace strata::nemochonk
 #else
 namespace strata::nemochonk {
+void nc_mxfp4blk_row_multi_tok_avx512_impl(const uint8_t*, const NcCpuActQ8_1* const*, int cnt, int, float* out_m) noexcept { for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f; }
 void nc_q4k_row_multi_tok_avx512_impl(const uint8_t*, const NcCpuActQ8_1* const*, int cnt, int, float* out_m) noexcept { for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f; }
 void nc_q6k_row_multi_tok_avx512_impl(const uint8_t*, const NcCpuActQ8_1* const*, int cnt, int, float* out_m) noexcept { for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f; }
 void nc_q5k_row_multi_tok_avx512_impl(const uint8_t*, const NcCpuActQ8_1* const*, int cnt, int, float* out_m) noexcept { for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f; }
