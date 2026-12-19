@@ -298,10 +298,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
+        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
-            int T = std::min(tmax, n - o);
+            int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
+            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.forward(ids.data() + o, T);
             if (mtp_live) {
                 Engine::Mtp& mm = e.mtp;
