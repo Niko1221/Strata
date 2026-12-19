@@ -3,6 +3,7 @@
 #include "ncx_kernels.hpp"
 
 #include "ncx_codec.cuh"
+#include "nc_pdl.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -628,6 +629,8 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
             ee[c] = sr0[base >> 6];
         }
     }
+    ncpdl::trigger();
+    ncpdl::wait();  // PDL: x is the output of the previous kernel; the weights above are not
     for (int ch = warp; ch < K / 128; ch += 8) {
         float v[4];
         const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
@@ -671,10 +674,10 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
     const dim3 grid((N + 7) / 8);
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
-        case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 4096: k_gemv_q8f<4096, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 6144: k_gemv_q8f<6144, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
         default: std::fprintf(stderr, "fused gemv: unsupported K=%d\n", K); std::abort();
     }
 }

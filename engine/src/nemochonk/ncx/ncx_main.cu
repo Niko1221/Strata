@@ -18,6 +18,7 @@
 #include "ncx_pack.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -623,7 +624,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
         if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
-            overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap; }
+            overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
+            ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -996,7 +998,9 @@ void Engine::setup_experts() {
             double v;
             std::string unit;
             while (mi >> k >> v >> unit) if (k == "MemAvailable:") avail_gib = v / 1048576.0;
-            ram_budget_gib = std::max(0.0, avail_gib - 20.0);
+            // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
+            const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
+            ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         uint64_t off = 0;
