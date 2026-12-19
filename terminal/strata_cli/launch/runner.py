@@ -935,7 +935,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
     persisted overrides, then calibrated values, then Auto)."""
-    from strata_control import arg_layers, tune_knobs
+    from strata_control import arg_layers, tune_knobs, user_args
     cfg = json.loads(json.dumps(base))
     cfg["host"] = acc.host_for(s.access, s.listen)
     cfg["port"] = int(s.port)
@@ -1184,6 +1184,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    # Older installs and launches could persist the launcher's drafting choice as an engine flag.
+    for key in ("args", user_args.USER_KEY):
+        if isinstance(cfg.get(key), list):
+            cfg[key] = user_args.flat([group for group in user_args.groups(cfg[key])
+                                       if user_args.flag_of(group).partition("=")[0] != "--drafting"])
+    if not cfg.get(user_args.USER_KEY):
+        cfg.pop(user_args.USER_KEY, None)
     return cfg
 
 

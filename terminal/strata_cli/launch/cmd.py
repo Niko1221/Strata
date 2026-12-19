@@ -318,13 +318,25 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    # Drafting is a launch setting. A raw --drafting passed to the engine makes it refuse to start.
+    advanced = S.settings_from_pairs(a.set) if a.set else {}
+    set_drafting = advanced.pop("--drafting", None)
+    saved_drafting = s.extra.pop("--drafting", None)
+    if set_drafting is None and s.drafting is None:
+        set_drafting = saved_drafting
+    drafting = a.drafting
+    if drafting is None and set_drafting is not None:
+        try:
+            drafting = _choice("a drafting setting", (*S.DRAFTING_MODES, "dfly"))(set_drafting)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(str(exc)) from None
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
         s.mtp = s.drafting = None
         if not s.dfly_model:
             s.draft_tokens = None
-    elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
+    elif s.dfly_model and (drafting not in (None, "dfly") or (a.mtp == "on" and drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
     for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
         value = getattr(a, key, None)
@@ -387,8 +399,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.parallel = a.parallel
     if a.mtp:
         s.mtp = a.mtp
-    if a.drafting:
-        s.drafting = a.drafting
+    if drafting:
+        s.drafting = drafting
     if a.draft_vocab:
         s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
@@ -453,8 +465,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.api_key, s.no_key = None, True             # also drops a key a saved preset had
     elif s.api_key:
         s.no_key = False
-    if a.set:
-        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if advanced:
+        s.extra = {**s.extra, **advanced}
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
