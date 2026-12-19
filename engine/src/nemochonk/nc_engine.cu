@@ -6591,6 +6591,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
     }
+    if (!impl_->defer_final_sync && impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
+        err = "Peer GPU direct-signal wait timed out or aborted";
+        return false;
+    }
     return true;
 }
 
@@ -6774,6 +6778,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
+            return false;
+        }
+        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
+            err = "Peer GPU direct-signal wait timed out or aborted";
             return false;
         }
     }
