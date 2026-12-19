@@ -212,7 +212,11 @@ else()
 endif()
 if(STRATA_OWN_CPU_QUANT)
   set(STRATA_QUANT_ROOT ${STRATA_ROOT})
-  set(STRATA_CPU_X86 OFF)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(STRATA_CPU_X86 ON)   # macOS x86_64 (discrete GPU): the AVX2/AVX-512 quant tiers
+  else()
+    set(STRATA_CPU_X86 OFF)
+  endif()
   include(${STRATA_ROOT}/cmake/backends/quant.cmake)
   strata_quant_layer()
 endif()
@@ -241,6 +245,24 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter
   list(APPEND STRATA_METAL_HOST_SOURCES ${S}/kernels/loop_adapter_stub.cpp)
 endif()
 add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
+# macOS on x86_64 (an AMD / Intel GPU, no unified memory): the CPU expert pool needs the x86 kernels the arm64 build replaces with its NEON tier
+# (the sources and flags are cmake/backends/cpu.cmake: -mavx2 / -mavx512* per file, picked at run time by the CPU probe in expert_layout.cpp).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+  set(_K ${S}/kernels/cpu)
+  target_sources(strata_metal_host PRIVATE
+    ${_K}/iq_avx512.cpp ${_K}/iq_avx2.cpp ${_K}/kq_avx2.cpp ${_K}/kq_dots_avx2.cpp ${_K}/kq_avx512.cpp ${_K}/kq_avx1.cpp ${_K}/q2_avx1.cpp
+    ${_K}/iq_avx1.cpp ${_K}/nvfp4_avx512.cpp ${_K}/nvfp4_avx2.cpp ${_K}/tq_avx2.cpp ${_K}/tq_avx512.cpp)
+  set_source_files_properties(${_K}/iq_avx512.cpp ${_K}/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+  set_source_files_properties(${_K}/iq_avx2.cpp ${_K}/kq_avx2.cpp ${_K}/kq_dots_avx2.cpp ${_K}/nvfp4_avx2.cpp ${_K}/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_K}/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_K}/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_K}/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+  set_source_files_properties(${_K}/q2_avx1.cpp ${_K}/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  set_property(SOURCE ${_K}/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_AVXVNNI=0)
+endif()
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.

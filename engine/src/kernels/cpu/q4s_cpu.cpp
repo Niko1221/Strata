@@ -108,7 +108,7 @@ bool q4s_avx512_cpu() {
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
     const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
-    if ((xcr0 & 0xE6) != 0xE6) return false;
+    if (!os_saves_avx512_state(xcr0)) return false;
     cpuid(7, 0);
     const unsigned ebx = r[1], ecx = r[2];
     // F (16), DQ (17), BW (30), VL (31); VNNI (ecx 11)
