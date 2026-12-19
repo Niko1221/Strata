@@ -873,7 +873,12 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     plan = plan or {}
     options = facts.parse_options(plan["engine_argv"]) if plan.get("engine_argv") else None
     model_paths = [str(props.get("model_path") or "")] + [str(v) for v in (plan.get("engine_argv") or [])]
-    files = facts.model_files_from([p for p in model_paths if p]) if hash_model else []
+    pack_exclusions: list[dict] = []
+    pack_errors: list[str] = []
+    if hash_model:
+        files, pack_exclusions, pack_errors = facts.discover_model_files([p for p in model_paths if p])
+    else:
+        files = []
     model_dir = files[0].parent if files else None
     selected = facts.gpu_selection(plan.get("config"), plan.get("engine_argv"))
     template_text = props.get("chat_template") if isinstance(props.get("chat_template"), str) else None
@@ -884,6 +889,17 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                                     build_options=declared.get("build_options"),
                                     engine_build=facts.engine_build_runtime(plan.get("engine_exe")))
     model_block = facts.model(why, props=props, status=status, files=files, declared=declared, log=log)
+    pack_extension = None
+    if hash_model:
+        by_name = {p.name: p for p in files}
+        rows = [(row["path"], by_name[row["path"]].stat().st_size, row["sha256"])
+                for row in (model_block.get("files") or []) if row.get("path") in by_name]
+        pack_extension = {"method": "strata-pack-discovery-v1",
+                          "manifest_sha256": facts.pack_manifest_sha256(rows) if rows else None,
+                          "included_count": len(files),
+                          "excluded": pack_exclusions,
+                          "algorithm": ("canonical manifest: one line per file 'name<TAB>size<TAB>sha256', sorted by name, "
+                                        "concatenated as UTF-8; manifest_sha256 is the SHA-256 of those bytes")}
     template_ref = {"path": "provenance/chat_template.jinja", "sha256": facts.sha256_text(template_text)} if template_text else None
     configuration_block, other_options = facts.configuration(
         why, options=options, env=(plan.get("config") or {}).get("env") if isinstance(plan.get("config"), dict) else None,
@@ -894,6 +910,8 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         reasons_nonconforming.append("the Strata commit is unknown (not a git checkout and no COMMIT file)")
     if not model_block["files"]:
         reasons_nonconforming.append("no model file could be hashed")
+    for err in pack_errors:
+        reasons_nonconforming.append(err)
     if template_ref is None:
         reasons_nonconforming.append("the effective chat template could not be read from the server")
     if props.get("is_sleeping"):
@@ -1007,6 +1025,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
         "requests": records, "summaries": summaries, "concurrency_rounds": rounds if optional_concurrency else [],
         "quality": quality_of(records), "artifacts": artifacts, "missing": {},
         "extensions": {"suite": SUITE, "runner": "strata_cli.bench_standard",
+                       "model_pack": pack_extension,
                        "status_reasons": reasons_nonconforming or (
                            [collector.abort] if collector.abort else []),
                        "started_engine": started_engine,

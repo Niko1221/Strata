@@ -531,6 +531,147 @@ def model_files_from(paths: list[str]) -> list[Path]:
     return sorted(found.values(), key=lambda p: p.name)
 
 
+#: Pack discovery classes: weight files hash at any depth of a walked directory;
+#: identity/manifest files (.txt/.json) hash at a walked directory's top level only; the tokenizer directory
+#: and junk directories/suffixes are excluded WITH A REASON (never silently). Deterministic: resolved paths,
+#: name-sorted results, no cwd or filesystem-enumeration-order dependence.
+PACK_WEIGHT_SUFFIXES = (".gguf", ".safetensors", ".pack", ".bin", ".strata")
+PACK_IDENTITY_SUFFIXES = (".txt", ".json")
+PACK_JUNK_DIRS = frozenset({".git", "__pycache__", "node_modules", ".cache", "cache", "tmp", "temp", "logs"})
+PACK_JUNK_SUFFIXES = (".log", ".tmp", ".partial", ".swp")
+TOKENIZER_DIR_NAME = "tokenizer"
+
+
+def discover_model_files(paths: list[str]) -> tuple[list[Path], list[dict], list[str]]:
+    """-> (files, exclusions, errors). Class-policy discovery over engine-argument values.
+
+    A weight-suffixed named path is a REQUIRED model file: missing or unreadable is an error, never a silent
+    skip. A directory is walked with the class policy: weight files (PACK_WEIGHT_SUFFIXES) at any depth,
+    identity/manifest files (PACK_IDENTITY_SUFFIXES) at the top level only, the tokenizer directory (its
+    identity belongs to the tokenizer_revision declaration and the attached chat-template provenance) and
+    junk directories/suffixes excluded with a reason. Symlinks are included once only when their resolved
+    target stays inside the walked directory's root. Two different files sharing a name are an error (the
+    result schema's file paths carry no directories). Repeated references to one file collapse to one entry.
+    Results are sorted by name."""
+    files: dict[str, Path] = {}
+    name_owner: dict[str, str] = {}
+    exclusions: list[dict] = []
+    errors: list[str] = []
+    walked_roots: set[str] = set()
+
+    def _exclude(path: Path, reason: str) -> None:
+        exclusions.append({"path": str(path), "reason": reason})
+
+    def _add(path: Path) -> bool:
+        resolved = str(path.resolve())
+        if resolved in files:
+            return True
+        if path.name in name_owner and name_owner[path.name] != resolved:
+            errors.append(f"ambiguous model identity: {name_owner[path.name]} and {path.name} share the file name {path.name}")
+            return False
+        name_owner[path.name] = resolved
+        files[resolved] = path
+        return True
+
+    def _readable(path: Path) -> bool:
+        try:
+            with open(path, "rb"):
+                return True
+        except OSError:
+            return False
+
+    def _walk(root: Path, directory: Path, top: bool) -> None:
+        root_resolved = str(root.resolve())
+        try:
+            entries = sorted(directory.iterdir(), key=lambda e: e.name)
+        except OSError as error:
+            errors.append(f"model directory cannot be read: {directory} ({error})")
+            return
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    target = str(entry.resolve())
+                    if target != root_resolved and not target.startswith(root_resolved + os.sep):
+                        _exclude(entry, "symlink target outside the pack root")
+                        continue
+            except OSError:
+                _exclude(entry, "symlink could not be resolved")
+                continue
+            if entry.is_dir():
+                if entry.name in PACK_JUNK_DIRS:
+                    _exclude(entry, "junk directory")
+                elif entry.name == TOKENIZER_DIR_NAME:
+                    _exclude(entry, "tokenizer directory: tokenizer identity is captured by the tokenizer_revision declaration and the attached chat-template provenance")
+                else:
+                    _walk(root, entry, top=False)
+                continue
+            if not entry.is_file():
+                _exclude(entry, "not a regular file")
+                continue
+            suffix = entry.suffix.lower()
+            if suffix in PACK_JUNK_SUFFIXES:
+                _exclude(entry, "junk suffix")
+            elif suffix in PACK_WEIGHT_SUFFIXES:
+                if not _readable(entry):
+                    errors.append(f"model file cannot be read: {entry}")
+                else:
+                    _add(entry)
+            elif top and suffix in PACK_IDENTITY_SUFFIXES:
+                if not _readable(entry):
+                    errors.append(f"model file cannot be read: {entry}")
+                else:
+                    _add(entry)
+            elif not top:
+                _exclude(entry, "nested non-weight file (identity policy: identity files are top-level only)")
+            else:
+                _exclude(entry, "no matching identity class")
+
+    for raw in paths:
+        path = Path(raw)
+        try:
+            if path.is_dir():
+                root_key = str(path.resolve())
+                before = len(files)
+                _walk(path, path, top=True)
+                if len(files) == before and root_key not in walked_roots:
+                    errors.append(f"model directory contained no eligible model files: {raw}")
+                walked_roots.add(root_key)
+            elif path.is_file():
+                if path.suffix.lower() in PACK_WEIGHT_SUFFIXES:
+                    if not _readable(path):
+                        errors.append(f"required model file cannot be read: {raw}")
+                    else:
+                        _add(path)
+            elif path.suffix.lower() in PACK_WEIGHT_SUFFIXES:
+                errors.append(f"required model file is missing: {raw}")
+            # anything else (option values, non-weight named files) is not a model file: ignored
+        except (OSError, ValueError):
+            errors.append(f"model path cannot be inspected: {raw}")
+
+    # split-GGUF sibling discovery (preserved from model_files_from): a shard brings its siblings
+    for path in list(files.values()):
+        match = SHARD.match(path.name)
+        if not match:
+            continue
+        total = int(match.group(3))
+        for index in range(1, total + 1):
+            sibling = path.with_name(f"{match.group(1)}-{index:05d}-of-{match.group(3)}{match.group(4)}")
+            if sibling.is_file():
+                if not _readable(sibling):
+                    errors.append(f"model file cannot be read: {sibling}")
+                else:
+                    _add(sibling)
+    return sorted(files.values(), key=lambda p: p.name), exclusions, errors
+
+
+def pack_manifest_sha256(rows: list[tuple[str, int, str]]) -> str:
+    """Canonical aggregate pack identity: one line per file, 'name<TAB>size<TAB>sha256', sorted by name,
+    concatenated as UTF-8; the SHA-256 of those bytes. Host-path independent and reproducible; sensitive to
+    file names, sizes, contents, and pack composition."""
+    canonical = "".join(f"{name}\t{size}\t{digest}\n" for name, size, digest in sorted(rows, key=lambda row: row[0]))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def detect_quantization(names: list[str]) -> str | None:
     for name in names:
         match = QUANT.search(name)
