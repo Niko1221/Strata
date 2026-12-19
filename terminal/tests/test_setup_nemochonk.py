@@ -978,8 +978,11 @@ class TestNemochonkTui(unittest.TestCase):
             types = json.loads((tok_out / "token_type.json").read_text(encoding="utf-8"))
             tk = ST.Tokenizer(tokens, merges, types, tcfg["pre"], tcfg["special_ids"])
             ids = tk.encode("<s>[INST]hi!", parse_special=True)
-            self.assertEqual(ids[:2], [1, 3])
+            self.assertEqual(ids, [1, 3, 6, 8])
             self.assertEqual(tk.decode(ids), "<s>[INST]hi!")
+            # Multi-token piece absent from vocab must merge by Tekken rank (both _bpe and _bpe_heap)
+            self.assertEqual(tk.encode("<s>[INST]hihi!", parse_special=True), [1, 3, 6, 6, 8])
+            self.assertEqual(tk.encode("hi" * 40, parse_special=False), [6] * 40)
 
 
 if __name__ == "__main__":
