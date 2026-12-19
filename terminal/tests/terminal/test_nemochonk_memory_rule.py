@@ -180,6 +180,27 @@ class Pack(unittest.TestCase):
         finally:
             K._ram_now = old
 
+    def test_an_amd_apu_keeps_the_persons_number_free_of_ram_and_passes_no_vram_cap(self):
+        """rc0235 (coordinator 09:4x): the gfx1151 pool path crashed with --vram-gib (ncx_main.cu:1335); on an APU the card IS the RAM, so the person's 'GPU memory for other apps'
+        is kept free through --ram-gib and no --vram-gib is passed."""
+        for kw in ({"gfx": "gfx1151"}, {"gpu_name": "AMD Radeon 8060S Strix Halo"}, {"unified_gb": 64}):
+            plain = Start(40, 36, (24.0,)).args(cfg("performance", backend="hip", **kw))                                  # RAM short of the experts: the reserve shows in --ram-gib
+            capped = Start(40, 36, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=4096, **kw))
+            self.assertNotIn("--vram-gib", capped, kw)
+            self.assertNotIn("--vram-gib", plain, kw)
+            self.assertAlmostEqual(float(value(plain, "--ram-gib")) - float(value(capped, "--ram-gib")), 4.0, delta=0.01, msg=str(kw))      # 4 GiB more RAM kept free
+        # a discrete AMD card keeps the cap
+        discrete = Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", gfx="gfx1100", vram_reserve_mib=4096))
+        self.assertEqual(float(value(discrete, "--vram-gib")), 20.0)
+        # the detected archs of this PC decide when the config says nothing: all APU -> guard, a discrete card in the mix -> cap
+        from strata_control import qwen4_family
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1151"]):
+            self.assertNotIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1151", "gfx1100"]):
+            self.assertIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=[]):
+            self.assertIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
+
     def test_the_persons_gpu_memory_number_is_the_only_vram_held_back(self):
         for profile in ("performance", "work"):
             a = Start(64, 60, (24.0, 16.0)).args(cfg(profile, vram_reserve_mib=2048))

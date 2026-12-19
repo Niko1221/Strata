@@ -211,6 +211,27 @@ def _card_gib(index: int, amd: bool = False) -> float | None:
         return None
 
 
+AMD_APU_ARCHS = ("gfx1150", "gfx1151")      # Phoenix / Hawk Point-class APUs and Strix Halo: no video memory of their own, the engine's pool lives in system RAM
+
+
+def _amd_apu(cfg: dict) -> bool:
+    """True on a HIP PC whose AMD GPU is an APU (gfx1150 / gfx1151, or a run config that says unified memory): the engine's pool and the system share one memory, so a video-memory cap
+    (`--vram-gib`) means nothing there and crashed the gfx1151 pool path in rc0235 (ncx_main.cu:1335): the person's "GPU memory for other apps" is kept free of RAM instead (`--ram-gib`)."""
+    if str(cfg.get("backend") or "").lower() not in ("hip", "rocm"):
+        return False
+    if cfg.get("unified_gb") or cfg.get("uma") or cfg.get("unified"):
+        return True
+    text = " ".join(str(cfg.get(k) or "") for k in ("gfx", "gpu_arch", "arch_name", "gpu_name"))
+    if any(a in text.lower() for a in AMD_APU_ARCHS) or "strix halo" in text.lower():
+        return True
+    try:
+        from strata_control import qwen4_family
+        found = qwen4_family._hip_archs_detected(None)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(found) and all(a in AMD_APU_ARCHS for a in found)
+
+
 def _gpu_indices(cfg: dict) -> list[int]:
     raw = cfg.get("gpu")
     raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
@@ -268,15 +289,17 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
     for flag in ("--ram-gib", "--vram-gib", "--vram-gib1"):
         if flag not in mine:
             args = _drop(args, flag)
+    apu = bool(reserve_mib) and _amd_apu(cfg)                     # an AMD APU (Strix Halo, gfx1150 / gfx1151): the card IS the RAM: the person's number is kept free of RAM, no --vram-gib cap
     if "--ram-gib" not in args:
         total, avail = _ram_now()
         if total > 0:
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if str(cfg.get("nemochonk_vision_device") or "").lower() == "cpu" else 0.0
-            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ), extra_gib=vision_ram)
+            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
+                                                  extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
-    if reserve_mib and "--vram-gib" not in args:
+    if reserve_mib and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
         amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
         lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib)
