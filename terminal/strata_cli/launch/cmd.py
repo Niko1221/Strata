@@ -224,9 +224,12 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
-    g.add_argument("--clear-set", action="store_true",
-                   help="drop the advanced settings (--set) a saved preset holds, so only the --set values of this command stay (with --save-preset the preset loses them too). "
-                        "The Docker image does this at every start: STRATA_SET is the whole list there, and a name taken out of it is gone")
+    g.add_argument("--env-set", metavar="\"NAME=VALUE ...\"",
+                   help="the advanced settings an environment owns (the Docker image passes STRATA_SET here): saved with the preset as a layer of its own that this option REPLACES whole at every start "
+                        "and that wins over the preset's other settings, so a name left out is gone at the next start and nothing else is touched. An empty text clears the layer")
+    g.add_argument("--unset", metavar="NAME[,NAME]",
+                   help="take these names out of a saved preset's advanced settings and print what was removed (needs --preset; nothing is started), "
+                        "e.g. strata launch --preset docker --unset drafting. A stale setting an older Docker image saved is removed this way")
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
@@ -321,19 +324,6 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
-    if getattr(a, "clear_set", False):
-        # #10202: a preset saves its --set values (--save-preset) and puts them back at every start, so a name taken out of the command line (a wrong
-        # `drafting=DFlash2`, fixed in Docker's STRATA_SET) kept coming back and the engine kept refusing it ("unknown argument: --drafting").
-        # Only the names that came from --set (or the Advanced screen) go: the same table also holds what other flags saved (--pool-cores, --cpu-coexec, Inkling's
-        # --draft and STRATA_INK_* switches, --deterministic, Hy4's --expert-host), and the Docker entry point passes --clear-set at every start.
-        # A preset saved before the origins were recorded cannot tell them apart: everything goes, and the flags of this command put their values back.
-        legacy_flags = sorted(k for k in s.extra if s.set_keys is None and k in S.NON_SET_EXTRA_KEYS)
-        s.extra = {k: v for k, v in s.extra.items() if not S.is_set_key(k, s.set_keys)}
-        s.set_keys = []
-        if legacy_flags:
-            notices.append(S.Notice("warn", f"This preset was saved by an older Strata, which did not record where its advanced settings came from, so {', '.join(legacy_flags)} "
-                                            "could not be told from --set values and were dropped by --clear-set.",
-                                    "Pass the flag again (for example --pool-cores or --draft) to keep it; the preset then records it."))
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
@@ -428,7 +418,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if getattr(a, "expert_skip", None):
         s.expert_skip = a.expert_skip
     if getattr(a, "cpu_coexec", None):
-        s.put_extra("--cpu-coexec", str(a.cpu_coexec), origin="flag")
+        s.extra = {**s.extra, "--cpu-coexec": str(a.cpu_coexec)}
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:
@@ -470,10 +460,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     elif s.api_key:
         s.no_key = False
     if a.set:
-        for key, value in S.settings_from_pairs(a.set).items():
-            s.put_extra(key, value, origin="set")
+        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if getattr(a, "env_set", None) is not None:
+        s.env_extra = S.settings_from_pairs(a.env_set.split())        # #10202: replaced whole: a name left out of STRATA_SET is gone, and `extra` is never touched
     if getattr(a, "draft", None):
-        s.put_extra("--draft", a.draft, origin="flag")
+        s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
         if a.turbo and a.turbo_max:
             raise ValueError("--turbo and --turbo-max cannot be used together: choose one.")
@@ -481,21 +472,21 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if str(s.extra.get("STRATA_INK_TAIL_SKIP") or "") not in ("", word):
             notices.append(S.Notice("warn", f"--{word} is ignored because STRATA_INK_TAIL_SKIP is set with --set.", "The setting you wrote wins."))
         else:
-            s.put_extra("STRATA_INK_TAIL_SKIP", word, origin="flag")
+            s.extra = {**s.extra, "STRATA_INK_TAIL_SKIP": word}
             notices.append(S.Notice("warn", f"--{word} is on: answers differ slightly from exact. It only works for Inkling-2-Mini on NVIDIA and AMD cards.",
                                     "Take the flag away to get exact answers again."))
     if getattr(a, "fast_kernels", False):
         if str(s.extra.get("STRATA_INK_FAST_KERNELS") or "") not in ("", "1"):
             notices.append(S.Notice("warn", "--fast-kernels is ignored because STRATA_INK_FAST_KERNELS is set with --set.", "The setting you wrote wins."))
         else:
-            s.put_extra("STRATA_INK_FAST_KERNELS", "1", origin="flag")
+            s.extra = {**s.extra, "STRATA_INK_FAST_KERNELS": "1"}
             notices.append(S.Notice("warn", "--fast-kernels is on: answers differ slightly from the default. It only works for Inkling-2-Mini on a Radeon AI PRO R9700.",
                                     "Take the flag away to get the default answers again."))
     if getattr(a, "deterministic", False):
         if str(s.extra.get("STRATA_DETERMINISTIC") or "") not in ("", "1"):
             notices.append(S.Notice("warn", "--deterministic is ignored because STRATA_DETERMINISTIC is set with --set.", "The setting you wrote wins."))
         else:
-            s.put_extra("STRATA_DETERMINISTIC", "1", origin="flag")
+            s.extra = {**s.extra, "STRATA_DETERMINISTIC": "1"}
             notices.append(S.Notice("warn", "--deterministic is on: every expert that is not on the graphics card is computed on the graphics card and the prompt does not use CPU experts, "
                                             "so the same prompt gives the same answer on every run. Decode is about 3 percent slower with the model mostly cached.",
                                     "Take the flag away for the default speed."))
@@ -505,7 +496,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             notices.append(S.Notice("warn", f"'{a.pool_cores}' is not a list of logical processor numbers, so --pool-cores is left out.",
                                     "Write it like 2,4,6,8 or 2-14:2. The CPU workers keep their default placement."))
         else:
-            s.put_extra("--pool-cores", text, origin="flag")
+            s.extra = {**s.extra, "--pool-cores": text}
     if a.save_preset:
         s.name = a.save_preset
     return s, notices
@@ -1057,6 +1048,22 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.delete_preset:
             store.delete(a.delete_preset)
             _say(f"Deleted the preset '{a.delete_preset}'. Models and tuning results were not touched.")
+            return 0
+        if getattr(a, "unset", None):
+            # #10202: a stale setting an older Docker image saved into the preset's table stays there (nothing guesses where a name came from): this takes named ones out.
+            if not a.preset:
+                return fail("--unset needs the preset to change: --preset NAME.", 2)
+            saved = store.load(a.preset)
+            names = S.unset_names(a.unset)
+            removed = {n: saved.extra.pop(n) for n in names if n in saved.extra}
+            if removed:
+                store.save(saved, saved.name or a.preset)
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": True, "preset": a.preset, "removed": removed, "not_found": [n for n in names if n not in removed]}))
+            elif removed:
+                _say(f"Removed from the preset '{a.preset}': " + ", ".join(f"{k}={v}" for k, v in removed.items()) + ". Nothing was started.")
+            else:
+                _say(f"The preset '{a.preset}' has no advanced setting called " + ", ".join(names) + ". Nothing was changed.")
             return 0
         if a.stop:
             return _stop_all("launch-" + S.slug(a.preset) if a.preset else None)

@@ -916,7 +916,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         elif "--prompt-cache-spread" not in cfg["args"]:
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
-    extra = s.extra
+    extra = s.effective_extra
     if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
         from strata_control import ling32_fit
         if s.thinking:
@@ -1355,7 +1355,7 @@ class Runner:
         if self.components_dir:
             argv += ["--components-dir", self.components_dir]
         env = self._env()
-        for key, value in self.s.extra.items():              # the engine's own environment settings (device selectors, ...) apply to its test start too
+        for key, value in self.s.effective_extra.items():    # the engine's own environment settings (device selectors, ...) apply to its test start too
             if not key.startswith("--") and value.lower() not in ("off", "unset", "none"):
                 env[key] = value
         p = self._spawn(argv, env=env)
@@ -3160,7 +3160,7 @@ class Runner:
     tune_word: str | None = None
 
     # ---- 0. a server is already running
-    CHOICE_SKIP = ("schema", "name", "tuned_preset", "tuned_at", "last_used", "created", "api_key", "set_keys")     # set_keys: where a name came from, not a choice (an upgrade must not look like a change)
+    CHOICE_SKIP = ("schema", "name", "tuned_preset", "tuned_at", "last_used", "created", "api_key")
 
     def choices(self) -> dict:
         """The choices that make one server different from another (not the bookkeeping, and the key only as a fingerprint)."""
@@ -3879,7 +3879,7 @@ class Runner:
             from strata_control import tune_knobs
             preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
                        "env": hy4_flash.serving_environment(s.mtp == "on" or bool(s.dfly_model))}
-            _, overrides = S.as_argv_changes(s.extra, tune_knobs.BOOL_FLAGS)
+            _, overrides = S.as_argv_changes(s.effective_extra, tune_knobs.BOOL_FLAGS)
             preview["env"] = tune_knobs.apply_to_env(preview["env"], overrides)
             hy4_flash.apply_runtime_defaults(preview, s, self.catalog.computer())
             out["hy4_flash_runtime"] = {k: preview["env"].get(k, "0") for k in hy4_flash.RUNTIME_KEYS}

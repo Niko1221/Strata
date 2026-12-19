@@ -88,7 +88,7 @@ class Entrypoint(unittest.TestCase):
         log = self.wait_for("--show-key")
         line = self.launch_line(log)
         for want in ("--access lan", "--port 8123", "--model IQ3_XXS", "--model-path " + str(self.tmp / "models"), "--context 64k", "--parallel 2",
-                     "--vision on", "--gpu 0,1", "--tune quick", "--set prefill=65536", "--set STRATA_PIN_BY_NEED=1",
+                     "--vision on", "--gpu 0,1", "--tune quick", "--env-set prefill=65536 STRATA_PIN_BY_NEED=1",
                      "--save-preset office", "--api-key-env STRATA_LAUNCH_KEY"):
             self.assertIn(want, line)
         self.assertNotIn("a-long-enough-key", line)                      # the key is passed by environment, never on a command line
@@ -97,31 +97,6 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("launch --stop --preset office", self.log.read_text())
         self.assertIn("stopped", self.log.read_text())
-
-    def test_a_saved_preset_starts_with_clear_set_so_a_name_taken_out_of_strata_set_is_gone(self):
-        """#10202: STRATA_SET is the whole list. The preset saved `drafting=DFlash2` once; the fixed STRATA_SET no longer names it, and the volume must not bring it back."""
-        p = self.start(MODEL="IQ3_XXS", PRESET="docker", STUB_PRESET="1", STRATA_SET="prefill=8192 spec=2")
-        line = self.launch_line(self.wait_for("--show-key"))
-        self.assertIn("--preset docker", line)
-        self.assertIn("--clear-set", line)
-        self.assertIn("--save-preset docker", line, "the preset is written again without the dropped names")
-        self.assertIn("--set prefill=8192", line)
-        self.assertIn("--set spec=2", line)
-        self.assertNotIn("drafting", line)
-        code, _out, err = self.stop(p)
-        self.assertEqual(code, 0, err)
-        # no STRATA_SET at all: the saved values are still cleared (the environment says there are none)
-        self.log.unlink(missing_ok=True)
-        p = self.start(PRESET="docker", STUB_PRESET="1")
-        line = self.launch_line(self.wait_for("--show-key"))
-        self.assertIn("--clear-set", line)
-        self.assertNotIn("--set ", line)
-        self.stop(p)
-        # a first start (no preset yet) has nothing to clear
-        self.log.unlink(missing_ok=True)
-        p = self.start(MODEL="IQ3_XXS", PRESET="docker", STRATA_SET="prefill=8192")
-        self.assertNotIn("--clear-set", self.launch_line(self.wait_for("--show-key")))
-        self.stop(p)
 
     def test_drafting_and_draft_vocab_become_flags(self):
         """#5786: DRAFTING and DRAFT_VOCAB reach strata launch as --drafting / --draft-vocab."""
@@ -384,9 +359,9 @@ exec "$SHIM_PY" "$SHIM" "$@"
 
 @unittest.skipUnless(sys.platform.startswith("linux") and SH is not None, "the container entry point runs in a Linux image (POSIX sh with GNU tools)")
 class EntrypointWithTheRealLauncher(unittest.TestCase):
-    """#10202, release review: the entry point passes `--preset NAME --clear-set --save-preset NAME --set ...` at every start from a saved preset, so a stale name taken
-    out of STRATA_SET must go while what flags saved in the same table (--pool-cores, Inkling's --draft off) stays. Run end to end: the real script, the real argument
-    handling and preset store, a preset made by the CLI (names recorded) and one an earlier Strata wrote (no origins)."""
+    """#10202, release review: STRATA_SET is the preset's environment layer (`--env-set`), replaced whole at every start. Run end to end: the real script, the real argument
+    handling and preset store. A name taken out of STRATA_SET is gone; nothing in the preset's own table (flags, the screens, --set, an 0.2.34 volume's stale value) is touched
+    by it; a stale value an older image saved is taken out by name with `strata launch --unset`."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -415,15 +390,15 @@ class EntrypointWithTheRealLauncher(unittest.TestCase):
     def preset(self) -> dict:
         return json.loads((self.tmp / "presets" / "docker.json").read_text(encoding="utf-8"))
 
-    def make_preset(self, *, legacy: bool) -> None:
-        r = self.strata("launch", "--no-tui", "--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--set", "prefill=8192", "--save-preset", "docker")
+    def make_preset(self, *, old_volume: bool) -> dict:
+        """A preset holding what flags saved (--pool-cores, Inkling's --draft off) and a stale --drafting. An 0.2.34 volume has it in the table (that image wrote STRATA_SET there
+        with --set) and has no environment layer; a new volume has the same table and a layer."""
+        r = self.strata("launch", "--no-tui", "--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--save-preset", "docker")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         saved = self.preset()
-        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off", "--drafting": "DFlash2", "--prefill": "8192"})
-        self.assertEqual(saved["set_keys"], ["--drafting", "--prefill"])
-        if legacy:                                                    # what 0.2.34 wrote: the same table, no origins
-            saved.pop("set_keys")
-            (self.tmp / "presets" / "docker.json").write_text(json.dumps(saved), encoding="utf-8")
+        saved.pop("env_extra", None)
+        (self.tmp / "presets" / "docker.json").write_text(json.dumps(saved), encoding="utf-8")
+        return saved["extra"]
 
     def docker_start(self, **env) -> str:
         env = {**self.env_base, **env, "PRESET": "docker"}
@@ -435,31 +410,34 @@ class EntrypointWithTheRealLauncher(unittest.TestCase):
         p.send_signal(signal.SIGTERM)
         out, err = p.communicate(timeout=60)
         self.assertEqual(p.returncode, 0, out + err)
-        line = next(x for x in self.log.read_text().splitlines() if x.startswith("launch --no-tui"))
-        return line
+        return next(x for x in self.log.read_text().splitlines() if x.startswith("launch --no-tui"))
 
-    def test_a_stale_set_name_goes_and_what_flags_saved_stays(self):
-        self.make_preset(legacy=False)
-        line = self.docker_start(STRATA_SET="prefill=8192 spec=2")          # --drafting=DFlash2 was fixed out of STRATA_SET
-        self.assertIn("--clear-set", line)
-        self.assertNotIn("drafting", line)
-        saved = self.preset()
-        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192", "--spec": "2"})
-        self.assertEqual(saved["set_keys"], ["--prefill", "--spec"])
+    def test_a_name_taken_out_of_strata_set_is_gone_and_the_table_is_never_touched(self):
+        table = self.make_preset(old_volume=False)
+        line = self.docker_start(STRATA_SET="prefill=8192 drafting=DFlash2")
+        self.assertIn("--env-set prefill=8192 drafting=DFlash2", line)
+        self.assertEqual(self.preset()["env_extra"], {"--prefill": "8192", "--drafting": "DFlash2"})
+        self.docker_start(STRATA_SET="prefill=8192")                        # the wrong name is fixed out of STRATA_SET
+        self.assertEqual(self.preset()["env_extra"], {"--prefill": "8192"})
         self.docker_start()                                                  # no STRATA_SET at all
-        self.assertEqual(self.preset()["extra"], {"--pool-cores": "2,4", "--draft": "off"})
+        saved = self.preset()
+        self.assertEqual(saved["env_extra"], {})
+        self.assertEqual(saved["extra"], table, "flags, screens and --set values are exactly as they were")
 
-    def test_a_preset_an_earlier_strata_wrote_loses_the_stale_name_and_says_what_it_could_not_keep(self):
-        self.make_preset(legacy=True)
+    def test_an_old_volume_keeps_every_value_and_the_stale_one_is_removed_by_name(self):
+        table = self.make_preset(old_volume=True)
+        self.assertEqual(table, {"--pool-cores": "2,4", "--draft": "off", "--drafting": "DFlash2"})
         self.docker_start(STRATA_SET="prefill=8192")
         saved = self.preset()
-        self.assertEqual(saved["extra"], {"--prefill": "8192"}, "--drafting is gone; --pool-cores and --draft could not be told from --set values, so they went too")
-        self.assertEqual(saved["set_keys"], ["--prefill"], "the preset records its origins from here on")
-        # the person passes the flags again (a start made by hand), and from then on --clear-set keeps them
-        r = self.strata("launch", "--no-tui", "--preset", "docker", "--pool-cores", "2,4", "--draft", "off", "--save-preset", "docker")
+        self.assertEqual(saved["extra"], table, "the first 0.2.35 start guesses nothing: the table, stale value included, is kept")
+        self.assertEqual(saved["env_extra"], {"--prefill": "8192"})
+        r = self.strata("launch", "--preset", "docker", "--unset", "drafting", "--save-preset", "docker")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Removed from the preset 'docker': --drafting=DFlash2", r.stdout)
         self.docker_start(STRATA_SET="prefill=8192")
-        self.assertEqual(self.preset()["extra"], {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192"})
+        saved = self.preset()
+        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off"})
+        self.assertEqual(saved["env_extra"], {"--prefill": "8192"})
 
 
 if __name__ == "__main__":

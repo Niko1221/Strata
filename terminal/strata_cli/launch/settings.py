@@ -201,7 +201,7 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
-    set_keys: list[str] | None = field(default_factory=list)    # the names in `extra` that came from --set (--clear-set drops these only); None: a preset saved before they were recorded
+    env_extra: dict[str, str] = field(default_factory=dict)    # the environment layer (the Docker image's STRATA_SET): REPLACED whole at every start that passes --env-set, merged over `extra` when the server is built; nothing else writes it
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -214,27 +214,13 @@ class LaunchSettings:
         fastest (only tuned_at is set). Either way the next start must not tune again."""
         return bool(self.tuned_preset or self.tuned_at)
 
-    def put_extra(self, key: str, value: str, *, origin: str) -> None:
-        """Write one name of the Advanced table and say where it came from: "set" (--set, or the Advanced screen) or "flag" (a flag of its own: --pool-cores, --draft,
-        --cpu-coexec, --turbo, --deterministic ...). --clear-set drops only the "set" names, so a flag that writes a name takes it over, and the Advanced screen
-        takes a name over from a flag. A preset saved before the origins were recorded (set_keys None) stays that way."""
-        self.extra = {**self.extra, key: value}
-        if self.set_keys is not None:
-            names = {k for k in self.set_keys if k in self.extra}      # (names a family switch emptied out of the table are forgotten here)
-            (names.add if origin == "set" else names.discard)(key)
-            self.set_keys = sorted(names)
-
-    def drop_extra(self, key: str) -> str | None:
-        """Take a name out of the Advanced table (and its origin). Returns the value it had."""
-        value = self.extra.pop(key, None)
-        if self.set_keys is not None:
-            self.set_keys = [k for k in self.set_keys if k != key and k in self.extra]
-        return value
+    @property
+    def effective_extra(self) -> dict[str, str]:
+        """The advanced settings the server is built from: the table, with the environment layer over it (a name in both takes the environment's value)."""
+        return {**self.extra, **self.env_extra}
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
-        if self.set_keys is not None:                      # only names that are still in the table (a deleted name, a family switch that emptied it)
-            d["set_keys"] = sorted(k for k in self.set_keys if k in self.extra)
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -243,14 +229,14 @@ class LaunchSettings:
     def from_dict(cls, data: dict[str, Any]) -> "LaunchSettings":
         known = {f.name for f in fields(cls)}
         clean = {k: v for k, v in (data or {}).items() if k in known}
-        if data and "set_keys" not in clean:
-            clean["set_keys"] = None                       # a preset saved before --set names were recorded (is_set_key: the legacy rule)
-        elif isinstance(clean.get("set_keys"), list):
-            clean["set_keys"] = [str(k) for k in clean["set_keys"]]
         if isinstance(clean.get("extra"), dict):
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
+        if isinstance(clean.get("env_extra"), dict):
+            clean["env_extra"] = {str(k): str(v) for k, v in clean["env_extra"].items()}
+        else:
+            clean.pop("env_extra", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -761,14 +747,9 @@ def split_setting(text: str) -> tuple[str, str]:
     return "--" + flag, value.strip()
 
 
-#: What flags of their own put into `extra`. A preset saved before the origins were recorded cannot say which of these came from --set (Inkling's `--set draft=on`
-#: looks the same), so --clear-set drops them too and says so; the flag on the command line puts its value back.
-NON_SET_EXTRA_KEYS: frozenset[str] = frozenset({"--pool-cores", "--cpu-coexec", "--draft", "--expert-host", "STRATA_INK_TAIL_SKIP", "STRATA_INK_FAST_KERNELS", "STRATA_DETERMINISTIC"})
-
-
-def is_set_key(key: str, set_keys: list[str] | None) -> bool:
-    """Did this `extra` name come from --set (or the Advanced screen)? Recorded names are exact; a preset without them (saved before) counts every name."""
-    return set_keys is None or key in set_keys
+def unset_names(text: str) -> list[str]:
+    """`drafting,pool-cores STRATA_PIN_BY_NEED` -> ["--drafting", "--pool-cores", "STRATA_PIN_BY_NEED"]: the names the way the table keeps them."""
+    return [split_setting(word)[0] for word in text.replace(",", " ").split()]
 
 
 def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
