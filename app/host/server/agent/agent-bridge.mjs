@@ -14,7 +14,7 @@
  *   - it never implements Stop by killing the Harness (that would cancel every other chat);
  *   - it never holds a secret outside the environment of the agent process it starts.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -2284,15 +2284,33 @@ ${note.text}
     if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
 
+  function removeHarnessSessionDir(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.includes('..') || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return;
+    const sessionsRoot = join(home, 'sessions');
+    if (!existsSync(sessionsRoot)) return;
+    const targetName = `session-${sessionId}`;
+    let entries;
+    try { entries = readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const candidate = join(sessionsRoot, entry.name, targetName);
+      try {
+        if (existsSync(candidate)) rmSync(candidate, { recursive: true, force: true });
+      } catch { /* best-effort cleanup (e.g. Windows file locks) */ }
+    }
+  }
+
   /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
   function forget(chatId) {
     if (chats.get(chatId)?.turn) return;
+    const sessionId = sessionMap[chatId]?.sessionId ?? null;
     chats.get(chatId)?.wake?.close();
     const li = lastLru.indexOf(chatId);
     if (li >= 0) lastLru.splice(li, 1);
     delete sessionMap[chatId];
     chats.delete(chatId);
     persist();
+    if (sessionId) removeHarnessSessionDir(sessionId);
     scheduleIdleReap();
   }
 
