@@ -2032,6 +2032,128 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
         fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
 }
 
+#if !defined(STRATA_USE_HIP)
+// ---- sp-mega: GDP decode step (T = 1) in ONE launch: conv1d+SiLU of q/k/v, the delta-product recurrence and the gated o-norm.
+// One block of 1024 threads per head. Every value is computed with the expressions of k_gdp_conv1d_silu_qkv, k_gdp_recurrence_warp128x8
+// (n_hh = 3, hh_outer = false, neg_exp_a not prebaked) and k_gdp_o_norm_gated, in the same order, and the conv outputs / recurrence outputs
+// make the same bf16 round trip (through shared memory), so the result is bit-identical to the three-launch chain.
+// Requires dk == 128, dv == 64, n_hh == 3, no history recording, 16-byte aligned state.
+__global__ void __launch_bounds__(1024) k_gdp_t1_fused(
+    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
+    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
+    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w,
+    const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
+    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
+    int H, float decay_lower_bound, float eps) {
+    constexpr int DV = 64, NHH = 3;
+    __shared__ __align__(16) __nv_bfloat16 s_q[128];
+    __shared__ __align__(16) __nv_bfloat16 s_k[NHH * 128];
+    __shared__ __align__(16) __nv_bfloat16 s_v[NHH * DV];
+    __shared__ __align__(16) __nv_bfloat16 s_o[DV];
+    __shared__ float s_w[2];
+    const int h = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    constexpr int NQ = 128, NK = NHH * 128, NV = NHH * DV, NCH = NQ + NK + NV;  // 704 conv channels of this head
+    // ---- weights and parameters (no dependence on the previous kernel) ----
+    float w0 = 0.f, w1 = 0.f, w2 = 0.f, w3 = 0.f;
+    const __nv_bfloat16 *in = nullptr;
+    __nv_bfloat16* cst = nullptr;
+    __nv_bfloat16* dst = nullptr;
+    int c = 0;
+    if (tid < NCH) {
+        const __nv_bfloat16* cw;
+        if (tid < NQ) { c = h * NQ + tid; cw = q_w; in = q_in; cst = q_st; dst = s_q + tid; }
+        else if (tid < NQ + NK) { c = h * NK + (tid - NQ); cw = k_w; in = k_in; cst = k_st; dst = s_k + (tid - NQ); }
+        else { c = h * NV + (tid - NQ - NK); cw = v_w; in = v_in; cst = v_st; dst = s_v + (tid - NQ - NK); }
+        const __nv_bfloat16* w = cw + (int64_t)c * 4;
+        w0 = nc_bf16_to_f32_dev(w[0]); w1 = nc_bf16_to_f32_dev(w[1]); w2 = nc_bf16_to_f32_dev(w[2]); w3 = nc_bf16_to_f32_dev(w[3]);
+    }
+    const float neg_exp_a = -expf(A_log[h]);
+    const float bias_h = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+    const int dv0 = wid * 2;
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * DV * 128);
+    float4 s0 = head_state4[(int64_t)dv0 * 32 + lane];  // the recurrent state is written only by this kernel (previous step): safe before the wait
+    float4 s1 = head_state4[(int64_t)(dv0 + 1) * 32 + lane];
+    const float onw_t = tid < DV ? nc_bf16_to_f32_dev(onw[(int64_t)h * DV + tid]) : 0.f;
+    ncpdl::trigger();
+    ncpdl::wait();
+    // ---- conv1d + SiLU, T = 1 ----
+    if (tid < NCH) {
+        __nv_bfloat16* st = cst + (int64_t)c * 3;
+        const float s0c = nc_bf16_to_f32_dev(st[0]), s1c = nc_bf16_to_f32_dev(st[1]), s2c = nc_bf16_to_f32_dev(st[2]);
+        const float x = nc_bf16_to_f32_dev(in[c]);
+        const float y = fmaf(s0c, w0, fmaf(s1c, w1, fmaf(s2c, w2, x * w3)));
+        *dst = nc_f32_to_bf16_dev(d_silu(y));
+        st[0] = nc_f32_to_bf16_dev(s1c);
+        st[1] = nc_f32_to_bf16_dev(s2c);
+        st[2] = nc_f32_to_bf16_dev(x);
+    }
+    __syncthreads();
+    // ---- recurrence (the warp owns dv rows dv0, dv0 + 1) ----
+    {
+        const float d_in = nc_bf16_to_f32_dev(decay_raw[h]) + bias_h;
+        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
+        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
+        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+        #pragma unroll
+        for (int hh = 0; hh < NHH; ++hh) {
+            const int kh_idx = h * NHH + hh;
+            const uint2 kb = reinterpret_cast<const uint2*>(s_k + hh * 128)[lane];
+            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+            const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+            const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+            const float kinv = rsqrtf(ksq + 1e-6f);
+            const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
+            const float kv0 = warp_reduce_sum(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw);
+            const float kv1 = warp_reduce_sum(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw);
+            const float beta_f = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
+            const float2 vf = nc_bf162_to_f32x2_dev(*reinterpret_cast<const uint32_t*>(s_v + hh * DV + dv0));
+            const float d0 = (vf.x - kv0) * beta_f;
+            const float d1 = (vf.y - kv1) * beta_f;
+            s0.x = fmaf(d0, kx, s0.x); s0.y = fmaf(d0, ky, s0.y); s0.z = fmaf(d0, kz, s0.z); s0.w = fmaf(d0, kw, s0.w);
+            s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw, s1.w);
+        }
+        const uint2 qb = reinterpret_cast<const uint2*>(s_q)[lane];
+        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+        const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
+        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
+        const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
+        const float o0 = warp_reduce_sum(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
+        const float o1 = warp_reduce_sum(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
+        if (lane == 0) *reinterpret_cast<uint32_t*>(s_o + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
+        head_state4[(int64_t)dv0 * 32 + lane] = s0;
+        head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+    }
+    __syncthreads();
+    // ---- gated RMS norm of the head's 64 values (the exact k_gdp_o_norm_gated expressions: thread = dv index) ----
+    float g = 0.f;
+    if (tid < DV) {
+        g = nc_bf16_to_f32_dev(s_o[tid]) * d_silu(nc_bf16_to_f32_dev(gate[(int64_t)h * DV + tid]));
+        const float sq = warp_reduce_sum(g * g);
+        if ((tid & 31) == 0) s_w[tid >> 5] = sq;
+    }
+    __syncthreads();
+    if (tid < DV) {
+        const float inv_rms = rsqrtf((s_w[0] + s_w[1]) / (float)DV + eps);
+        out[(int64_t)h * DV + tid] = nc_f32_to_bf16_dev(g * inv_rms * onw_t);
+    }
+}
+
+void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                     const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                     const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
+                     float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream) {
+    ncpdl::launch(k_gdp_t1_fused, dim3(n_heads), dim3(1024), 0, stream, q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
+                  A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps);
+}
+#else
+void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
+#endif
+
 // ============================================================================
 // 5. DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, KV=1, D=256)
 // ============================================================================
