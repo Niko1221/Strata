@@ -332,6 +332,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     # a config that is not converted is on the route its setup chose (the route rule judges a fresh install; it is never applied to a saved start): the one-time move rewrites a q4-lite config, no switch does (0.2.34)
     renv = qwen4_family.saved_route_env(cfg, args)                         # the route this saved config is ON (never the fresh-install rule: a q4-lite config not moved yet still reads pictures with `--vision <file>`)
     main_conv = qwen4_family.is_main_converted_config(cfg, args)
+    if main_conv and be == "sycl" and build in qwen4_family.MODEL_FILES and "--ple-gguf" in args[:-1]:
+        # A profile moved before this repair may have a good generated table but a stale saved override.
+        generated = cfg.get("args") or []
+        if "--ple-gguf" in generated[:-1]:
+            table = Path(generated[generated.index("--ple-gguf") + 1])
+            source = table.parent / qwen4_family.MODEL_FILES[build]
+            slot = args.index("--ple-gguf") + 1
+            args[slot] = str(qwen4_family.recover_sycl_ple(Path(args[slot]), source, be))
     if main_conv and "--kv-grow" not in qwen4_family.main_run_args(be):
         args = _without(args, ("--kv-grow",))                           # AMD-ONE item 6: a config written before 0.2.33 still names --kv-grow on the hip main route (HIP_MAIN_NO_KV_GROW)
     elif main_conv and be == "hip" and "--kv-grow" not in args:

@@ -112,7 +112,7 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
         if F.tier_engine_ready(build, be, components, env=env) is False:
             return None                                      # the installed engine is older than the main route (no strata_on_main): the config keeps running on it as it is until the engine is updated; the move comes after
         ple_word = _flag(args, "--ple-gguf")
-        ple = Path(ple_word) if ple_word else None
+        ple = F.recover_sycl_ple(Path(ple_word) if ple_word else None, strata, be)
         if ple is None or not ple.is_file():
             return None                                      # the PLE table is not beside it: nothing to convert from (the same stop as qwen4_main_prepare_if_needed)
         folder = strata.parent

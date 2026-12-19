@@ -12878,6 +12878,9 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
         warn(note)
         return {**res, "failed": True, "reason": "pictures", "note": note}
     mine = user_args.capture(cfg)                                                    # the person's own options, taken from the old args before they change
+    if be == "sycl" and "--ple-gguf" in mine[:-1]:
+        slot = mine.index("--ple-gguf") + 1
+        mine[slot] = str(qwen4_family.recover_sycl_ple(Path(mine[slot]), strata, be))
     user_args.stamp(out, mine)                                                       # args_written follows the new args: the move is setup's own change, not a hand edit
     try:
         qwen4_move.write_config(cfg_path, out)
@@ -13992,6 +13995,7 @@ def qwen4_main_prepare_if_needed(
             return cfg
     folder = Path(models_folder) if models_folder is not None else strata.parent
     ple = Path(args[args.index("--ple-gguf") + 1]) if "--ple-gguf" in args[:-1] else None
+    ple = qwen4_family.recover_sycl_ple(ple, strata, be)
     if ple is None or not ple.is_file():
         return cfg
     if tok is None:

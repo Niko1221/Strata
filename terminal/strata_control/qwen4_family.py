@@ -488,6 +488,7 @@ DEFAULT_PLE = "Q4"
 FILE_PREFIX = "Qwen4-35B-A3B-"
 MODEL_FILES = {"Compact": "Qwen4-35B-A3B-Compact.strata", "Balanced": "Qwen4-35B-A3B-Balanced.strata", "Ultra": "Qwen4-35B-A3B-Ultra.strata"}
 PLE_FILES = {"Q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "Q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+SYCL_LEGACY_PLE_ROOT = Path("/work/Strata-data/models") / FAMILY
 MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
 VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
 LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
@@ -3387,6 +3388,15 @@ def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path
         except OSError:
             continue
     return None
+
+
+def recover_sycl_ple(ple: Path | None, model: Path, backend: str) -> Path | None:
+    """Use the pinned PLE table next to a host model when an old container path no longer exists."""
+    if (backend == "sycl" and ple is not None and ple.parent == SYCL_LEGACY_PLE_ROOT
+            and ple.name in PLE_FILES.values() and not ple.exists()
+            and model.is_absolute() and model.suffix.lower() == ".strata" and model.is_file()):
+        return find_file(ple.name, model) or ple
+    return ple
 
 
 def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:

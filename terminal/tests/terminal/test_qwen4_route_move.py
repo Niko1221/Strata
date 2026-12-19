@@ -235,6 +235,45 @@ class WhoMoves(Fixture):
 
 
 class TheMove(Fixture):
+    def test_move_repairs_only_missing_legacy_sycl_ple_paths(self):
+        legacy = self.root / "container-models" / self.ple.name
+        self.enterContext(mock.patch.object(F, "SYCL_LEGACY_PLE_ROOT", legacy.parent))
+        with mock.patch.dict(F.FILES, {self.ple.name: (self.ple.stat().st_size, "")}):
+            for args_use_legacy in (False, True):
+                with self.subTest(args_use_legacy=args_use_legacy):
+                    config = self.config(backend="sycl", user_args=["--ple-gguf", str(legacy), "--prefill", "4096"])
+                    if args_use_legacy:
+                        config["args"][config["args"].index("--ple-gguf") + 1] = str(legacy)
+                    self.write(config)
+                    before = self.cfg_path.read_bytes()
+                    with declares(*TIER_ENGINE), self.fake_prepare(vision_ok=False):
+                        self.assertTrue(self.move()["moved"])
+                    self.assertEqual(self.cfg_path.with_suffix(".json.bak").read_bytes(), before)
+                    moved = self.read()
+                    self.assertEqual(moved["user_args"], ["--ple-gguf", str(self.ple), "--prefill", "4096"])
+                    self.assertEqual(moved["args"][moved["args"].index("--ple-gguf") + 1], str(self.ple))
+
+    def test_already_moved_sycl_config_ignores_only_the_missing_legacy_override(self):
+        from serve import server
+
+        self.write(self.config(backend="sycl"))
+        with declares(*TIER_ENGINE), self.fake_prepare(vision_ok=False):
+            self.assertTrue(self.move()["moved"])
+        moved = self.read()
+        legacy = self.root / "container-models" / self.ple.name
+        self.enterContext(mock.patch.object(F, "SYCL_LEGACY_PLE_ROOT", legacy.parent))
+        custom = self.folder / "custom.gguf"
+        custom.write_bytes(b"my table")
+        with mock.patch.dict(F.FILES, {self.ple.name: (self.ple.stat().st_size, "")}), declares(*TIER_ENGINE):
+            for selected, expected in ((legacy, self.ple), (custom, custom)):
+                with self.subTest(selected=selected):
+                    moved["user_args"] = ["--ple-gguf", str(selected)]
+                    self.write(moved)
+                    before = self.cfg_path.read_bytes()
+                    args = server.engine_args(moved, announce=False)
+                    self.assertEqual(args[args.index("--ple-gguf") + 1], str(expected))
+                    self.assertEqual(self.cfg_path.read_bytes(), before)
+
     def test_the_move_converts_from_the_disk_forbids_every_download_and_writes_the_main_config_with_a_bak(self):
         before = self.cfg_path.read_bytes()
         with declares(*TIER_ENGINE), self.fake_prepare():
