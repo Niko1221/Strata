@@ -15,6 +15,7 @@
 // Selected by the arch table (grouped_prefill; GB10 on); NCX_NO_GROUPED=1 / NCX_GROUPED=1 override.
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
+#include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
@@ -276,6 +277,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         return true;
     }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    bool big = false;  // sp-basalt-pp: big-chunk item lists built (ncx_expert_bw_big.inc)
     if (bw) {
         static const uint8_t* s_e8_src[16] = {};
         int bwdev = 0;
@@ -286,18 +288,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             s_e8_src[bwdev] = e8p;
         }
         k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8, g_bw_x2);
-        k_bw_mm<DC_MX, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
-        k_bw_mm<DC_S3, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
-        k_bw_mm<DC_E8P, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
+        big = ncx_bw_big_prepare(d_ids, d_pairs, np, g_bw_x2, st);  // sp-basalt-pp: experts with >= 24 pairs in items of 64 (k_bw_mm_big), the rest below
+        ncx_bw_mm_all(big, false, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.h, g_bw_x2, st);
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
     if (g_probe) g_probe("x_w1");
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
     if (bw) {
         k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8, g_bw_x2);
-        k_bw_mm<DC_MX, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
-        k_bw_mm<DC_S3, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
-        k_bw_mm<DC_E8P, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
+        ncx_bw_mm_all(big, true, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.y, g_bw_x2, st);
     }
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
     if (g_probe) g_probe("x_w2");
