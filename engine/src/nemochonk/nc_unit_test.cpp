@@ -4105,6 +4105,204 @@ static bool test_serve_hold_bounds() {
     return ok;
 }
 
+static bool test_kcopy_mapped_ring_coherence() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] k_copy_bytes_sm mapped host coherence (canMapHostMemory=0)\n");
+        return true;
+    }
+    constexpr size_t N = 2560; // sizeof(StrataGroupPacket)
+    uint8_t* h_in = nullptr;
+    uint8_t* h_out = nullptr;
+    uint8_t* dm_in = nullptr;
+    uint8_t* dm_out = nullptr;
+    uint8_t* d_mid = nullptr;
+    cudaHostAlloc((void**)&h_in,  N, cudaHostAllocMapped);
+    cudaHostAlloc((void**)&h_out, N, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**)&dm_in,  h_in,  0);
+    cudaHostGetDevicePointer((void**)&dm_out, h_out, 0);
+    cudaMalloc((void**)&d_mid, N);
+    cudaStream_t s = nullptr;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+
+    bool ok = true;
+    for (int iter = 0; iter < 128 && ok; ++iter) {
+        const uint8_t pat = static_cast<uint8_t>((iter * 37 + 13) & 0xFF);
+        for (size_t i = 0; i < N; ++i) h_in[i] = static_cast<uint8_t>((pat + i) & 0xFF);
+        nc_copy_bytes_sm(d_mid,  dm_in, N, s); // H2D from reused mapped host address
+        nc_copy_bytes_sm(dm_out, d_mid, N, s); // D2H to reused mapped host address
+        cudaStreamSynchronize(s);
+        for (size_t i = 0; i < N; ++i) {
+            if (h_out[i] != static_cast<uint8_t>((pat + i) & 0xFF)) { ok = false; break; }
+        }
+    }
+    std::printf("[%s] k_copy_bytes_sm mapped H2D/D2H 128-iter reuse coherence: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    cudaStreamDestroy(s);
+    cudaFree(d_mid);
+    cudaFreeHost(h_in);
+    cudaFreeHost(h_out);
+    return ok;
+}
+
+static bool test_bf16_gemv_r2_and_ksplit_parity() {
+    struct Shape { int N; int K; };
+    const Shape shapes[] = {
+        {128, 3072},  // ksplit WPR=8 (DSA weights_proj)
+        {256, 3072},  // ksplit WPR=4 (DSA wk/wv)
+        {512, 3072},  // ksplit WPR=4 (MoE gate)
+        {768, 3072},  // ksplit WPR=4 (MoE down_proj)
+        {3072, 768},  // r2 (MoE up_proj)
+    };
+    std::mt19937 rng(77412);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    bool ok = true;
+    double worst_rel = 0.0;
+
+    for (const auto& sh : shapes) {
+        const int N = sh.N, K = sh.K;
+        const int maxM = 6;
+        std::vector<uint16_t> hA((size_t)maxM * K), hW((size_t)N * K);
+        for (auto& v : hA) v = f32_to_bf16(dist(rng));
+        for (auto& v : hW) v = f32_to_bf16(dist(rng));
+
+        __nv_bfloat16 *dA = nullptr, *dW = nullptr, *dC_bf16 = nullptr;
+        float* dC_f32 = nullptr;
+        cudaMalloc(&dA, hA.size() * 2);
+        cudaMalloc(&dW, hW.size() * 2);
+        cudaMalloc(&dC_bf16, (size_t)maxM * N * 2);
+        cudaMalloc(&dC_f32, (size_t)maxM * N * 4);
+        cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dW, hW.data(), hW.size() * 2, cudaMemcpyHostToDevice);
+
+        for (int M : {1, 2, 3, 4, 5, 6}) {
+            nc_bf16_linear(nullptr, dA, dW, dC_bf16, M, N, K, nullptr);
+            nc_bf16_linear_f32(nullptr, dA, dW, dC_f32, M, N, K, nullptr);
+            cudaDeviceSynchronize();
+
+            std::vector<uint16_t> out_bf16((size_t)M * N);
+            std::vector<float>    out_f32((size_t)M * N);
+            cudaMemcpy(out_bf16.data(), dC_bf16, out_bf16.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(out_f32.data(),  dC_f32,  out_f32.size()  * 4, cudaMemcpyDeviceToHost);
+
+            // Spot-check 16 rows across each M against exact FP64 CPU reference
+            double max_err_f32 = 0.0, norm_ref = 0.0;
+            for (int m = 0; m < M; ++m) {
+                for (int r = 0; r < N; r += std::max(1, N / 16)) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        ref += (double)bf16_to_f32(hA[(size_t)m * K + k]) * (double)bf16_to_f32(hW[(size_t)r * K + k]);
+                    }
+                    const float got_f = out_f32[(size_t)m * N + r];
+                    const float got_b = bf16_to_f32(out_bf16[(size_t)m * N + r]);
+                    const float ref_b = bf16_to_f32(f32_to_bf16((float)ref));
+                    max_err_f32 = std::max(max_err_f32, std::abs((double)got_f - ref));
+                    norm_ref = std::max(norm_ref, std::abs(ref));
+                    if (std::abs(got_b - ref_b) > 0.02f * std::max(1.0f, std::abs(ref_b))) {
+                        std::printf("[FAIL] bf16_gemv M=%d N=%d K=%d r=%d bf16=%f ref=%f\n", M, N, K, r, got_b, ref_b);
+                        ok = false;
+                    }
+                }
+            }
+            const double rel = max_err_f32 / (norm_ref + 1e-6);
+            worst_rel = std::max(worst_rel, rel);
+            if (rel > 1e-4) {
+                std::printf("[FAIL] bf16_gemv_f32 M=%d N=%d K=%d rel=%.2e\n", M, N, K, rel);
+                ok = false;
+            }
+        }
+        cudaFree(dA); cudaFree(dW); cudaFree(dC_bf16); cudaFree(dC_f32);
+    }
+    std::printf("[%s] bf16_gemv r2 + ksplit exact parity (M=1..6, 5 shapes): worst_rel=%.2e\n",
+                ok ? "PASS/CHECK" : "FAIL", worst_rel);
+    return ok;
+}
+
+static bool test_strata_direct_d2h_and_pkt_copy() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
+        std::printf("[SKIP] strata direct D2H + no-fence H2D kcopy (canMapHostMemory=0)\n");
+        return true;
+    }
+    constexpr int MAX_G = 64, T = 4, L = 768;
+    struct Pkt { NcStrataMoeGroup g[MAX_G]; int32_t t[MAX_G]; float w[MAX_G]; };
+    Pkt *h_pkt = nullptr, *dm_pkt = nullptr, *d_pkt = nullptr;
+    cudaHostAlloc((void**)&h_pkt, sizeof(Pkt), cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**)&dm_pkt, h_pkt, 0);
+    cudaMalloc((void**)&d_pkt, sizeof(Pkt));
+
+    __nv_bfloat16 *d_lat = nullptr, *h_latb = nullptr, *dm_latb = nullptr;
+    float *d_latf = nullptr, *d_accum = nullptr, *h_latf = nullptr, *dm_latf = nullptr;
+    NcBlockQ8_1_G64* d_q8 = nullptr;
+    cudaMalloc(&d_lat, (size_t)T * L * 2);
+    cudaMalloc(&d_latf, (size_t)T * L * 4);
+    cudaMalloc(&d_accum, (size_t)T * L * 4);
+    cudaMalloc(&d_q8, (size_t)T * (L / 64) * sizeof(NcBlockQ8_1_G64));
+    cudaHostAlloc((void**)&h_latf, (size_t)T * L * 4, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**)&dm_latf, h_latf, 0);
+    cudaHostAlloc((void**)&h_latb, (size_t)T * L * 2, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**)&dm_latb, h_latb, 0);
+
+    cudaStream_t s = nullptr;
+    cudaEvent_t ev = nullptr;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+
+    bool ok = true;
+    Pkt chk{};
+    std::vector<uint16_t> h_bf16((size_t)T * L);
+    for (int iter = 0; iter < 64 && ok; ++iter) {
+        const int ng = 1 + (iter % 15);
+        const int nt = 1 + ((iter * 3) % 24);
+        for (int i = 0; i < ng; ++i) {
+            h_pkt->g[i] = NcStrataMoeGroup{
+                reinterpret_cast<const uint8_t*>((uintptr_t)(0x10000 + iter * 64 + i * 16)),
+                reinterpret_cast<const uint8_t*>((uintptr_t)(0x90000 + iter * 64 + i * 16)),
+                i * 2, 1 + (i & 3), (uint8_t)(7 + (i & 1)), 9, 0};
+        }
+        for (int i = 0; i < nt; ++i) {
+            h_pkt->t[i] = (iter + i) & 3;
+            h_pkt->w[i] = 0.05f * (float)(1 + ((iter + i) & 7));
+        }
+        nc_copy_bytes_sm(d_pkt, dm_pkt, sizeof(Pkt), s, false);
+        cudaMemcpyAsync(&chk, d_pkt, sizeof(Pkt), cudaMemcpyDeviceToHost, s);
+
+        for (int i = 0; i < T * L; ++i) h_bf16[i] = f32_to_bf16((float)((iter + i) % 19 - 9) * 0.125f);
+        cudaMemcpyAsync(d_lat, h_bf16.data(), h_bf16.size() * 2, cudaMemcpyHostToDevice, s);
+        if ((iter & 1) == 0) {
+            nc_strata_bf16_to_f32_and_fwht128_q8_gpu(d_lat, d_latf, d_q8, T, L, s, true, d_accum, dm_latf, nullptr);
+        } else {
+            nc_strata_bf16_to_f32_and_fwht128_q8_gpu(d_lat, d_latf, d_q8, T, L, s, true, d_accum, nullptr, dm_latb);
+        }
+        cudaEventRecord(ev, s);
+        cudaEventSynchronize(ev);
+
+        for (int i = 0; i < ng; ++i) {
+            if (std::memcmp(&chk.g[i], &h_pkt->g[i], sizeof(NcStrataMoeGroup)) != 0) { ok = false; break; }
+        }
+        for (int i = 0; i < nt && ok; ++i) {
+            if (chk.t[i] != h_pkt->t[i] || chk.w[i] != h_pkt->w[i]) { ok = false; break; }
+        }
+        if ((iter & 1) == 0) {
+            for (int i = 0; i < T * L && ok; ++i) {
+                if (h_latf[i] != bf16_to_f32(h_bf16[i])) { ok = false; break; }
+            }
+        } else {
+            const uint16_t* got_b = reinterpret_cast<const uint16_t*>(h_latb);
+            for (int i = 0; i < T * L && ok; ++i) {
+                if (got_b[i] != h_bf16[i]) { ok = false; break; }
+            }
+        }
+    }
+    std::printf("[%s] strata direct D2H (f32+bf16) + H2D no-fence kcopy 64-iter reuse: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    cudaEventDestroy(ev); cudaStreamDestroy(s);
+    cudaFree(d_pkt); cudaFreeHost(h_pkt);
+    cudaFree(d_lat); cudaFree(d_latf); cudaFree(d_accum); cudaFree(d_q8);
+    cudaFreeHost(h_latf); cudaFreeHost(h_latb);
+    return ok;
+}
+
 static bool test_mxfp4_w1_unaligned_warp_divergence() {
     // Tests k_mxfp4_w1_act_grouped with inter_dim=97.
     // With I=97, blockIdx.x=6 gives rows 96-111; only row 96 (sub_wid=0) is valid.
@@ -4265,6 +4463,9 @@ int main() {
     ok &= test_strata_v3_kernels();
     ok &= test_strata_fused_q8_epilogues();
     ok &= test_serve_hold_bounds();
+    ok &= test_kcopy_mapped_ring_coherence();
+    ok &= test_bf16_gemv_r2_and_ksplit_parity();
+    ok &= test_strata_direct_d2h_and_pkt_copy();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

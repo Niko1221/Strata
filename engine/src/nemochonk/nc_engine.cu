@@ -417,8 +417,10 @@ struct GpuCtx {
     NcStrataMoeGroup*  h_strata_groups = nullptr;
     StrataTaskPacket*  d_strata_task_pkt = nullptr;
     StrataTaskPacket*  h_strata_task_pkt = nullptr;
+    StrataTaskPacket*  dm_strata_task_pkt = nullptr;
     StrataGroupPacket* d_strata_group_pkt = nullptr;
     StrataGroupPacket* h_strata_group_pkt = nullptr;
+    StrataGroupPacket* dm_strata_group_pkt = nullptr;
     uint8_t*           d_draft32k_w = nullptr;
     uint8_t*           d_draft32k_s = nullptr;
     int32_t*           d_draft32k_ids = nullptr;
@@ -635,6 +637,8 @@ struct GpuCtx {
         free_host(h_strata_group_pkt);
         d_strata_lat_q8 = nullptr; d_strata_inter_q8 = nullptr;
         d_strata_groups = nullptr; d_strata_task_pkt = nullptr; d_strata_group_pkt = nullptr;
+        dm_strata_task_pkt = nullptr; dm_strata_group_pkt = nullptr;
+        dm_router_d2h = nullptr; dm_group_pkt = nullptr;
         d_draft32k_w = nullptr; d_draft32k_s = nullptr; d_draft32k_ids = nullptr; draft32k_n = 0;
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
@@ -3420,19 +3424,32 @@ struct NcEngine::Impl {
         const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
         const size_t wts_b = single_d2h ? single_d2h_wts_bytes(T, K) : 0u;
-        int32_t* d_tids = single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids;
-        float*   d_twts = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b) : g.d_topk_wts;
-        float*   d_latf = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b + wts_b) : g.d_latent_in_f32;
-
-        nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
-        nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
-                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
-        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
         const bool strata_tc_g = (T >= 32 && nc_tc_ok(g.sm_version) && (L & 127) == 0 &&
                                   (cfg.expert_hidden_dim & 127) == 0 && g.d_latent_in != nullptr &&
                                   g.d_strata_inter_q8 != nullptr);
+        const bool strata_fused_d2h = single_d2h && (g.dm_router_d2h != nullptr) &&
+                                      m.is_strata_mixed && (g.d_strata_lat_q8 != nullptr) &&
+                                      !strata_tc_g && ((L & 127) == 0);
+        int32_t* d_tids = strata_fused_d2h ? reinterpret_cast<int32_t*>(g.dm_router_d2h)
+                          : (single_d2h ? reinterpret_cast<int32_t*>(g.d_router_d2h) : g.d_topk_ids);
+        float*   d_twts = strata_fused_d2h ? reinterpret_cast<float*>(g.dm_router_d2h + ids_b)
+                          : (single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b) : g.d_topk_wts);
+        float*   d_latf = single_d2h ? reinterpret_cast<float*>(g.d_router_d2h + ids_b + wts_b) : g.d_latent_in_f32;
+        const bool need_host_f32 = (m.host_arena != nullptr);
+        float*   dm_latf = (strata_fused_d2h && need_host_f32)
+                           ? reinterpret_cast<float*>(g.dm_router_d2h + ids_b + wts_b) : nullptr;
+        __nv_bfloat16* dm_lat_bf16 = (strata_fused_d2h && !need_host_f32 && peer.active())
+                                     ? reinterpret_cast<__nv_bfloat16*>(g.dm_router_d2h + ids_b + wts_b) : nullptr;
+
+        nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
+        nc_moe_router_topk(g.d_router_logits, m.router_biases, d_tids, d_twts,
+                           T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream, strata_fused_d2h);
+        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
+        bool accum_zeroed = false;
         if (m.is_strata_mixed && g.d_strata_lat_q8 != nullptr && !strata_tc_g && (L & 127) == 0) {
-            nc_strata_bf16_to_f32_and_fwht128_q8_gpu(g.d_latent_in, d_latf, g.d_strata_lat_q8, T, L, g.stream);
+            nc_strata_bf16_to_f32_and_fwht128_q8_gpu(g.d_latent_in, d_latf, g.d_strata_lat_q8, T, L, g.stream, true,
+                                                     g.d_latent_accum, dm_latf, dm_lat_bf16);
+            accum_zeroed = true;
         } else {
             uint8_t* lat_q8_out = (T <= 6 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
             nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out, L);
@@ -3441,7 +3458,9 @@ struct NcEngine::Impl {
             }
         }
 
-        if (single_d2h) {
+        if (strata_fused_d2h) {
+            // topk ids/wts and latent f32 (when needed) were written directly to mapped host memory above.
+        } else if (single_d2h) {
             if (g.dm_router_d2h)   // STRATA_NC_KCOPY
                 nc_copy_bytes_sm(g.dm_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float), g.stream);
             else
@@ -3458,7 +3477,9 @@ struct NcEngine::Impl {
 #else
         cudaEventRecordWithFlags(g.ev_router, g.stream, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
 #endif
-        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        if (!accum_zeroed) {
+            cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+        }
     }
 
     // Queue shared FFN (independent of router output; runs on GPU while CPU syncs ev_router!)
@@ -3610,9 +3631,14 @@ struct NcEngine::Impl {
                 plan.n_gpu_tasks = gcnt;
                 plan.n_peer_tasks = pcnt;
                 if (gcnt > 0) {
-                    cudaMemcpyAsync(g.d_strata_task_pkt + pkt_slot, hsp,
-                                    (size_t)gcnt * sizeof(NcStrataMoeTask),
-                                    cudaMemcpyHostToDevice, g.stream);
+                    if (g.dm_strata_task_pkt) {
+                        nc_copy_bytes_sm(g.d_strata_task_pkt + pkt_slot, g.dm_strata_task_pkt + pkt_slot,
+                                         (size_t)gcnt * sizeof(NcStrataMoeTask), g.stream, false);
+                    } else {
+                        cudaMemcpyAsync(g.d_strata_task_pkt + pkt_slot, hsp,
+                                        (size_t)gcnt * sizeof(NcStrataMoeTask),
+                                        cudaMemcpyHostToDevice, g.stream);
+                    }
                 }
             } else {
                 const bool can_grp_pkt = (T <= GpuCtx::SINGLE_D2H_MAX_T && T * K <= StrataGroupPacket::MAX_TASKS && g.h_strata_group_pkt != nullptr);
@@ -3628,10 +3654,16 @@ struct NcEngine::Impl {
                         cudaSetDevice(g.dev_id);
                     }
                 }
-                for (int e = 0; e < E; ++e) {
-                    gpu_buckets[(size_t)e].clear();
-                    if (peer.active()) peer_buckets[(size_t)e].clear();
-                    cpu_buckets[(size_t)e].clear();
+                const bool sparse_touch = (T <= 6 && T * K <= 64);
+                int touched[64];
+                int n_touched = 0;
+                bool any_cpu_miss = false;
+                if (!sparse_touch) {
+                    for (int e = 0; e < E; ++e) {
+                        gpu_buckets[(size_t)e].clear();
+                        if (peer.active()) peer_buckets[(size_t)e].clear();
+                        cpu_buckets[(size_t)e].clear();
+                    }
                 }
                 for (int t = 0; t < T; ++t) {
                     for (int k = 0; k < K; ++k) {
@@ -3644,23 +3676,35 @@ struct NcEngine::Impl {
                         if (slot >= 0) {
                             stats.vram_expert_hits++;
                             m.slot_last_use[(size_t)slot] = ++m.lru_clock;
-                            gpu_buckets[(size_t)e].push_back({t, wt});
+                            auto& gb = gpu_buckets[(size_t)e];
+                            if (sparse_touch && gb.empty()) touched[n_touched++] = e;
+                            gb.push_back({t, wt});
                         } else if (peer.active() && m.strata_peer_off[(size_t)e] != SIZE_MAX) {
                             stats.peer_expert_hits++;
-                            peer_buckets[(size_t)e].push_back({t, wt});
+                            auto& pb = peer_buckets[(size_t)e];
+                            if (sparse_touch && pb.empty()) touched[n_touched++] = e;
+                            pb.push_back({t, wt});
                         } else {
                             stats.cpu_expert_misses++;
-                            cpu_buckets[(size_t)e].push_back({t, wt});
+                            any_cpu_miss = true;
+                            auto& cb = cpu_buckets[(size_t)e];
+                            if (sparse_touch && cb.empty()) touched[n_touched++] = e;
+                            cb.push_back({t, wt});
                             if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
                                 m.expert_hits[(size_t)e]++;
                             }
                         }
                     }
                 }
-                if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
+                if (sparse_touch && n_touched > 1) {
+                    std::sort(touched, touched + n_touched);
+                }
+                if (any_cpu_miss && promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0) {
                     std::vector<std::pair<uint32_t, int>> hot;
                     const uint32_t min_h = (T >= 32) ? std::max<uint32_t>(2, (uint32_t)promote_thresh) : (uint32_t)promote_thresh;
-                    for (int e = 0; e < E; ++e) {
+                    const int scan_n = sparse_touch ? n_touched : E;
+                    for (int si = 0; si < scan_n; ++si) {
+                        const int e = sparse_touch ? touched[si] : si;
                         if (!cpu_buckets[(size_t)e].empty() && m.expert_to_slot[(size_t)e] < 0 &&
                             m.strata_peer_off[(size_t)e] == SIZE_MAX &&
                             m.expert_hits[(size_t)e] >= min_h) {
@@ -3707,11 +3751,13 @@ struct NcEngine::Impl {
                 const bool use_pcie_cold_strata = plan.strata_use_tc_g && (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0;
                 int tok_off = 0, grp_cnt = 0;
                 int p_tok_off = 0, p_grp_cnt = 0;
-                for (int e = 0; e < E; ++e) {
+                const int scan_n = sparse_touch ? n_touched : E;
+                for (int si = 0; si < scan_n; ++si) {
+                    const int e = sparse_touch ? touched[si] : si;
                     const uint8_t c1 = m.strata_w1_code[(size_t)e];
                     const uint8_t c2 = m.strata_w2_code[(size_t)e];
                     const size_t dn_off = (size_t)m.strata_dn_off[(size_t)e];
-                    const auto& gb = gpu_buckets[(size_t)e];
+                    auto& gb = gpu_buckets[(size_t)e];
                     if (!gb.empty()) {
                         const int slot = m.expert_to_slot[(size_t)e];
                         const uint8_t* base = m.d_expert_pool + m.strata_slot_off[(size_t)slot];
@@ -3725,9 +3771,10 @@ struct NcEngine::Impl {
                             }
                             tok_off += c;
                         }
+                        gb.clear();
                     }
                     if (peer.active()) {
-                        const auto& pb = peer_buckets[(size_t)e];
+                        auto& pb = peer_buckets[(size_t)e];
                         if (!pb.empty()) {
                             const uint8_t* base = m.d_peer_expert_pool + m.strata_peer_off[(size_t)e];
                             if (c1 != NC_STRATA_CODE_MXFP4) plan.strata_peer_any_w1_fwht = true;
@@ -3741,12 +3788,14 @@ struct NcEngine::Impl {
                                 }
                                 p_tok_off += c;
                             }
+                            pb.clear();
                         }
                     }
-                    const auto& cb = cpu_buckets[(size_t)e];
+                    auto& cb = cpu_buckets[(size_t)e];
                     if (!cb.empty()) {
                         if (use_pcie_cold_strata && cb.size() >= 2u) {
                             plan.cold_pcie.push_back({e, cb});
+                            cb.clear();
                             continue;
                         }
                         const uint8_t* base = m.host_arena.get() + m.strata_host_off[(size_t)e];
@@ -3768,6 +3817,7 @@ struct NcEngine::Impl {
                             }
                             plan.cpu_groups.push_back(cg);
                         }
+                        cb.clear();
                     }
                 }
                 plan.n_gpu_tasks = tok_off;
@@ -3775,7 +3825,11 @@ struct NcEngine::Impl {
                 plan.n_peer_tasks = p_tok_off;
                 plan.n_peer_groups = p_grp_cnt;
                 if (grp_cnt > 0) {
-                    if (hsg) {
+                    if (hsg && g.dm_strata_group_pkt) {
+                        nc_copy_bytes_sm(g.d_strata_group_pkt + plan.grp_pkt_slot,
+                                         g.dm_strata_group_pkt + plan.grp_pkt_slot,
+                                         sizeof(StrataGroupPacket), g.stream, false);
+                    } else if (hsg) {
                         cudaMemcpyAsync(g.d_strata_group_pkt + plan.grp_pkt_slot, hsg,
                                         sizeof(StrataGroupPacket), cudaMemcpyHostToDevice, g.stream);
                     } else {
@@ -4070,7 +4124,7 @@ struct NcEngine::Impl {
             if (grp_cnt > 0) {
                 if (hgp && g.dm_group_pkt) {   // STRATA_NC_KCOPY
                     nc_copy_bytes_sm(g.d_group_pkt + plan.grp_pkt_slot, g.dm_group_pkt + (hgp - g.h_group_pkt),
-                                     sizeof(GpuGroupPacket), g.stream);
+                                     sizeof(GpuGroupPacket), g.stream, false);
                 } else if (hgp) {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
                                     cudaMemcpyHostToDevice, g.stream);
@@ -4105,7 +4159,14 @@ struct NcEngine::Impl {
             }
             if (m.is_strata_mixed) {
                 uint16_t* dst_bf16 = reinterpret_cast<uint16_t*>(peer.h_latent_in_ring[islot]);
-                nc_f32_to_bf16_cpu(h_latf, dst_bf16, (size_t)n_lat);
+                const bool host_has_bf16 = single_d2h && (g.dm_router_d2h != nullptr) &&
+                                           (g.d_strata_lat_q8 != nullptr) && ((L & 127) == 0) &&
+                                           (m.host_arena == nullptr);
+                if (host_has_bf16) {
+                    std::memcpy(dst_bf16, h_latf, (size_t)n_lat * sizeof(uint16_t));
+                } else {
+                    nc_f32_to_bf16_cpu(h_latf, dst_bf16, (size_t)n_lat);
+                }
                 cudaMemsetAsync(peer.d_latent_accum, 0, (size_t)n_lat * sizeof(float), peer.stream);
                 cudaMemcpyAsync(peer.d_latent_in, peer.h_latent_in_ring[islot], (size_t)n_lat * sizeof(__nv_bfloat16),
                                 cudaMemcpyHostToDevice, peer.stream);
@@ -5366,6 +5427,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
             if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
         }
+        cudaDeviceProp kcopy_prop{};
+        const bool can_map_host = (cudaGetDeviceProperties(&kcopy_prop, g.dev_id) == cudaSuccess && kcopy_prop.canMapHostMemory != 0);
+        const char* kc_env = std::getenv("STRATA_NC_KCOPY");
+#if defined(STRATA_USE_HIP)
+        const bool kcopy = (kc_env != nullptr && std::atoi(kc_env) > 0 && can_map_host);
+#else
+        const bool kcopy = ((kc_env == nullptr) ? can_map_host : (std::atoi(kc_env) > 0 && can_map_host));
+#endif
         if (need_strata_scratch) {
             if (!(g.d_strata_lat_q8    = g.dev_alloc<NcBlockQ8_1_G64>((size_t)Tmax * (size_t)(L / 64), err))) return false;
             if (!(g.d_strata_inter_q8  = g.dev_alloc<NcBlockQ8_1_G64>((size_t)Tmax * K * (size_t)(I / 64), err))) return false;
@@ -5373,8 +5442,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_strata_task_pkt  = g.dev_alloc<StrataTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
             if (!(g.d_strata_group_pkt = g.dev_alloc<StrataGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
             NC_CUDA_CHECK(cudaMallocHost(&g.h_strata_groups, (size_t)Tmax * K * sizeof(NcStrataMoeGroup)));
-            NC_CUDA_CHECK(cudaMallocHost(&g.h_strata_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(StrataTaskPacket)));
-            NC_CUDA_CHECK(cudaMallocHost(&g.h_strata_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(StrataGroupPacket)));
+            if (kcopy) {
+                NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_strata_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(StrataTaskPacket), cudaHostAllocMapped));
+                NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.dm_strata_task_pkt, (void*)g.h_strata_task_pkt, 0));
+                NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_strata_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(StrataGroupPacket), cudaHostAllocMapped));
+                NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.dm_strata_group_pkt, (void*)g.h_strata_group_pkt, 0));
+            } else {
+                NC_CUDA_CHECK(cudaMallocHost(&g.h_strata_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(StrataTaskPacket)));
+                NC_CUDA_CHECK(cudaMallocHost(&g.h_strata_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(StrataGroupPacket)));
+            }
         }
 
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
@@ -5392,9 +5468,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                               + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
         if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
-        static const bool kcopy = std::getenv("STRATA_NC_KCOPY") && std::atoi(std::getenv("STRATA_NC_KCOPY")) > 0;
         if (kcopy) {
-            std::fprintf(stderr, "[nc] STRATA_NC_KCOPY: router D2H and group packet H2D copied by a kernel, not the copy engine\n");
+            if (kc_env != nullptr) {
+                std::fprintf(stderr, "[nc] STRATA_NC_KCOPY: router D2H and group packet H2D copied by a kernel, not the copy engine\n");
+            }
             NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_router_d2h, sd2h_cap, cudaHostAllocMapped));
             NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.dm_router_d2h, (void*)g.h_router_d2h, 0));
         } else
@@ -6927,8 +7004,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     int req_depth = depth;
     // A rejected draft is rolled back from the recorded GDP history, and that history outlives a reset.
     // Without every layer's buffers there is nothing recorded to roll back to, so no verify may run.
-    const bool hist_ok = std::all_of(impl_->gdp_states.begin(), impl_->gdp_states.end(),
-                                     [](const GdpState& s) { return s.ssm_hist != nullptr; });
+    const bool hist_ok = std::all_of(impl_->gdp_states.begin(), impl_->gdp_states.end(), [](const GdpState& s) {
+        return s.q_conv_hist != nullptr && s.k_conv_hist != nullptr &&
+               s.v_conv_hist != nullptr && s.ssm_hist != nullptr;
+    });
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
         if (req_depth == 0) {
@@ -6938,7 +7017,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
-    if ((!hist_ok || !impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+    if (!hist_ok || ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup)) {
         int nxt = 0;
         if (sp) {
             std::vector<float> lg;

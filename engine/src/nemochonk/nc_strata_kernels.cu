@@ -445,11 +445,26 @@ k_fwht128_quant_q8_1_groups(const NcStrataMoeGroup* __restrict__ groups, int n_g
     }
 }
 
-// Fused BF16 -> FP32 + FWHT128/Q8_1 (eliminates standalone k_fwht128_quant_q8_1 launch in MoE router prep, bit-exact).
+__device__ __forceinline__ float4 strata_ld_cv_f4(const float4* ptr) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(ptr) : "memory");
+    return v;
+#else
+    const volatile float* p = reinterpret_cast<const volatile float*>(ptr);
+    return make_float4(p[0], p[1], p[2], p[3]);
+#endif
+}
+
+// Fused BF16 -> FP32 + FWHT128/Q8_1 + optional zeroing of latent_accum + optional mapped host D2H write (bit-exact).
 __global__ void __launch_bounds__(128, 4)
 k_strata_bf16_to_f32_and_fwht128_q8(const __nv_bfloat16* __restrict__ x,
                                     float* __restrict__ out_f32,
                                     NcBlockQ8_1_G64* __restrict__ out_q8,
+                                    float* __restrict__ zero_accum,
+                                    float* __restrict__ out_f32_host,
+                                    __nv_bfloat16* __restrict__ out_bf16_host,
                                     int n_blocks128,
                                     bool do_fwht128) {
     const int blk  = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -459,7 +474,18 @@ k_strata_bf16_to_f32_and_fwht128_q8(const __nv_bfloat16* __restrict__ x,
     const uint2 xb = reinterpret_cast<const uint2*>(x + (int64_t)blk * 128)[lane];
     const float2 v01 = strata_bf162_to_f32x2(xb.x);
     const float2 v23 = strata_bf162_to_f32x2(xb.y);
-    reinterpret_cast<float4*>(out_f32 + (int64_t)blk * 128)[lane] = make_float4(v01.x, v01.y, v23.x, v23.y);
+    const float4 f4 = make_float4(v01.x, v01.y, v23.x, v23.y);
+    reinterpret_cast<float4*>(out_f32 + (int64_t)blk * 128)[lane] = f4;
+    if (out_f32_host != nullptr) {
+        reinterpret_cast<float4*>(out_f32_host + (int64_t)blk * 128)[lane] = f4;
+        __threadfence_system();
+    } else if (out_bf16_host != nullptr) {
+        reinterpret_cast<uint2*>(out_bf16_host + (int64_t)blk * 128)[lane] = xb;
+        __threadfence_system();
+    }
+    if (zero_accum != nullptr) {
+        reinterpret_cast<float4*>(zero_accum + (int64_t)blk * 128)[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 
     float y0 = v01.x, y1 = v01.y, y2 = v23.x, y3 = v23.y;
     if (do_fwht128) {
@@ -501,8 +527,8 @@ k_s8k_gemv_dp4a_m1_r2(const uint8_t* __restrict__ weights,
         ld_s8_8bytes(b1 + 6 + g * 64 + in_g, w1a, w1b);
 
         const NcBlockQ8_1_G64* xbp = x_q8 + s * 4 + g;
-        const int2 x8 = *reinterpret_cast<const int2*>(xbp->qs + in_g);
-        const float xd = xbp->d;
+        const int2 x8 = __ldg(reinterpret_cast<const int2*>(xbp->qs + in_g));
+        const float xd = __ldg(&xbp->d);
         int i0 = STRATA_DP4A(w0a, x8.x, 0);
         i0     = STRATA_DP4A(w0b, x8.y, i0);
         int i1 = STRATA_DP4A(w1a, x8.x, 0);
@@ -561,8 +587,8 @@ k_s8k_gemv_dp4a_m_r2(const uint8_t* __restrict__ weights,
         #pragma unroll
         for (int m = 0; m < M_EXACT; ++m) {
             const NcBlockQ8_1_G64* xbp = x_q8 + (int64_t)m * x_stride_g64 + g64_idx;
-            const int2 x8 = *reinterpret_cast<const int2*>(xbp->qs + in_g);
-            const float xd = xbp->d;
+            const int2 x8 = __ldg(reinterpret_cast<const int2*>(xbp->qs + in_g));
+            const float xd = __ldg(&xbp->d);
             int i0 = STRATA_DP4A(w0a, x8.x, 0);
             i0     = STRATA_DP4A(w0b, x8.y, i0);
             int i1 = STRATA_DP4A(w1a, x8.x, 0);
@@ -1198,8 +1224,8 @@ __device__ __forceinline__ void dot_e8p_2rows_warp32_smem(const uint8_t* __restr
         const int w1a = swar_apply_signs4(m1.x, sgn1);
         const int w1b = swar_apply_signs4(m1.y, sgn1 >> 4);
         const NcBlockQ8_1_G64* xbp = x_q8 + s * 4 + g;
-        const int2 x8 = *reinterpret_cast<const int2*>(xbp->qs + in_g);
-        const float xd = xbp->d;
+        const int2 x8 = __ldg(reinterpret_cast<const int2*>(xbp->qs + in_g));
+        const float xd = __ldg(&xbp->d);
         int i0 = STRATA_DP4A(w0a, x8.x, 0);
         i0     = STRATA_DP4A(w0b, x8.y, i0);
         int i1 = STRATA_DP4A(w1a, x8.x, 0);
@@ -2047,21 +2073,19 @@ k_strata_wait_add_rmsnorm_q8(
 
     if (L <= 1024 && (L & 127) == 0) {
         const int n_w = L >> 7;
-        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float sumsq = 0.0f;
         if (wid < n_w) {
             const int base = wid * 128;
-            x0 = a_row[base + lane + 0];
-            x1 = a_row[base + lane + 32];
-            x2 = a_row[base + lane + 64];
-            x3 = a_row[base + lane + 96];
+            xv = reinterpret_cast<const float4*>(a_row + base)[lane];
             if (p_row != nullptr) {
-                x0 += p_row[base + lane + 0];
-                x1 += p_row[base + lane + 32];
-                x2 += p_row[base + lane + 64];
-                x3 += p_row[base + lane + 96];
+                const float4 pv = strata_ld_cv_f4(reinterpret_cast<const float4*>(p_row + base) + lane);
+                xv.x += pv.x;
+                xv.y += pv.y;
+                xv.z += pv.z;
+                xv.w += pv.w;
             }
-            sumsq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, x3 * x3)));
+            sumsq = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w)));
         }
         sumsq = warp_sum32(sumsq);
         if (lane == 0) s_warp[wid] = sumsq;
@@ -2076,24 +2100,20 @@ k_strata_wait_add_rmsnorm_q8(
 
         if (wid < n_w) {
             const int base = wid * 128;
-            const __nv_bfloat16 b0 = __float2bfloat16(x0 * inv_rms * __bfloat162float(norm_w[base + lane + 0]));
-            const __nv_bfloat16 b1 = __float2bfloat16(x1 * inv_rms * __bfloat162float(norm_w[base + lane + 32]));
-            const __nv_bfloat16 b2 = __float2bfloat16(x2 * inv_rms * __bfloat162float(norm_w[base + lane + 64]));
-            const __nv_bfloat16 b3 = __float2bfloat16(x3 * inv_rms * __bfloat162float(norm_w[base + lane + 96]));
-            dst[base + lane + 0]  = b0;
-            dst[base + lane + 32] = b1;
-            dst[base + lane + 64] = b2;
-            dst[base + lane + 96] = b3;
+            const uint2 nw = reinterpret_cast<const uint2*>(norm_w + base)[lane];
+            const float2 w01 = strata_bf162_to_f32x2(nw.x);
+            const float2 w23 = strata_bf162_to_f32x2(nw.y);
+            uint2 ob;
+            ob.x = strata_f32x2_to_bf162_bits(xv.x * inv_rms * w01.x, xv.y * inv_rms * w01.y);
+            ob.y = strata_f32x2_to_bf162_bits(xv.z * inv_rms * w23.x, xv.w * inv_rms * w23.y);
+            reinterpret_cast<uint2*>(dst + base)[lane] = ob;
 
             if (out_q8 != nullptr) {
-                float v0 = __bfloat162float(b0);
-                float v1 = __bfloat162float(b1);
-                float v2 = __bfloat162float(b2);
-                float v3 = __bfloat162float(b3);
-                if (do_fwht128) warp_fwht128_4(lane, v0, v1, v2, v3);
-                const int blk = t * n_w + wid;
-                quantize_half64_to_q8_1(lane, v0, v1, out_q8[blk * 2 + 0]);
-                quantize_half64_to_q8_1(lane, v2, v3, out_q8[blk * 2 + 1]);
+                const float2 y01 = strata_bf162_to_f32x2(ob.x);
+                const float2 y23 = strata_bf162_to_f32x2(ob.y);
+                float y0 = y01.x, y1 = y01.y, y2 = y23.x, y3 = y23.y;
+                if (do_fwht128) warp_fwht128_4_contig(lane, y0, y1, y2, y3);
+                quantize_half64_contig_to_q8_1(lane, y0, y1, y2, y3, out_q8 + (int64_t)(t * n_w + wid) * 2);
             }
         }
         return;
@@ -2746,10 +2766,13 @@ void nc_fwht128_quant_q8_1_bf16_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out
 }
 
 void nc_strata_bf16_to_f32_and_fwht128_q8_gpu(const __nv_bfloat16* x, float* out_f32, NcBlockQ8_1_G64* out_q8,
-                                              int T, int K, cudaStream_t stream, bool do_fwht128) {
+                                              int T, int K, cudaStream_t stream, bool do_fwht128,
+                                              float* zero_accum, float* out_f32_host,
+                                              __nv_bfloat16* out_bf16_host) {
     const int n_blk128 = T * (K >> 7);
     const int grid = (n_blk128 + 3) / 4;
-    k_strata_bf16_to_f32_and_fwht128_q8<<<grid, 128, 0, stream>>>(x, out_f32, out_q8, n_blk128, do_fwht128);
+    k_strata_bf16_to_f32_and_fwht128_q8<<<grid, 128, 0, stream>>>(
+        x, out_f32, out_q8, zero_accum, out_f32_host, out_bf16_host, n_blk128, do_fwht128);
 }
 
 void nc_fwht128_quant_q8_1_f32_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K,
@@ -2924,6 +2947,19 @@ void nc_strata_moe_grouped_gpu(const NcStrataMoeGroup* d_groups, int n_groups, i
 
         auto* inter_bf16      = reinterpret_cast<__nv_bfloat16*>(inter_f32);
         auto* inter_fwht_bf16 = inter_bf16 + (size_t)total_tasks * (size_t)inter_dim;
+#if !defined(STRATA_USE_HIP)
+        {
+            static uint32_t s_tc_carveout_mask = 0u;
+            int cur_dev = 0;
+            if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 32 &&
+                ((s_tc_carveout_mask & (1u << cur_dev)) == 0u)) {
+                (void)cudaFuncSetAttribute(k_strata_tc_w1_grouped, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                (void)cudaFuncSetAttribute(k_strata_tc_w2_grouped, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                (void)cudaGetLastError();
+                s_tc_carveout_mask |= (1u << cur_dev);
+            }
+        }
+#endif
         dim3 g1((inter_dim + 63) / 64, n_groups);
         k_strata_tc_w1_grouped<<<g1, 128, 0, stream>>>(
             d_groups, n_groups, d_tok_ids, latent_bf16, lat_fwht_bf16, inter_bf16,

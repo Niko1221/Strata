@@ -73,7 +73,8 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
                 const volatile uint32_t* d_wait_timed_out = nullptr);
 // Small copy done by one block of SMs instead of the copy engine (one side in mapped host memory). STRATA_NC_KCOPY.
-void nc_copy_bytes_sm(void* dst, const void* src, size_t n, cudaStream_t stream);
+// Set fence_sys=true when dst is host-mapped (D2H); false when dst is local GPU VRAM (H2D).
+void nc_copy_bytes_sm(void* dst, const void* src, size_t n, cudaStream_t stream, bool fence_sys = true);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
@@ -272,7 +273,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream);
+                        bool bias_in_score_space, cudaStream_t stream,
+                        bool fence_sys = false);
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
@@ -380,7 +382,10 @@ void nc_strata_upload_e8p_table(const uint8_t* h_table, int dev_id);
 void nc_fwht128_quant_q8_1_bf16_gpu(const __nv_bfloat16* x, NcBlockQ8_1_G64* out, int T, int K,
                                     cudaStream_t stream, bool do_fwht128 = true);
 void nc_strata_bf16_to_f32_and_fwht128_q8_gpu(const __nv_bfloat16* x, float* out_f32, NcBlockQ8_1_G64* out_q8,
-                                              int T, int K, cudaStream_t stream, bool do_fwht128 = true);
+                                              int T, int K, cudaStream_t stream, bool do_fwht128 = true,
+                                              float* zero_accum = nullptr,
+                                              float* out_f32_host = nullptr,
+                                              __nv_bfloat16* out_bf16_host = nullptr);
 void nc_fwht128_quant_q8_1_f32_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K,
                                    cudaStream_t stream, bool do_fwht128 = true);
 void nc_s8k_dequant_fwht128_bf16_gpu(const uint8_t* src, __nv_bfloat16* dst, int N, int K,
