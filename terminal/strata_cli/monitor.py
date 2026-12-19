@@ -188,6 +188,10 @@ class MonitorApp(App):
         """Six views, and a seventh (Connect) when `strata launch` opened the monitor: arrows, number keys and the tab line all use this."""
         return nav.count(self.connect_enabled)
 
+    def _shown_connection(self) -> str:
+        """The address the views show in their heading. The launch-aware monitor shows the LAN address when one was printed."""
+        return getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", ""))
+
     def _paint(self, size=None) -> None:
         size = self.screen.size if size is None else size
         if self.view >= len(VIEWS):          # the Connect view belongs to the launch-aware monitor (strata_cli/launch/monitor_ext.py)
@@ -202,14 +206,14 @@ class MonitorApp(App):
             from strata_cli import overview
             display = overview.render(
                 self.metrics_model, width=max(30, min(size.width - self.margin, 100 if self.margin > 2 else 1000)), height=max(8, size.height - 2 - extra),
-                connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                connection=self._shown_connection(),
                 connection_state=self.connection_state, frozen=self.frozen, glyphs=self.glyph_choice,
                 color=self.color_choice != "never", theme=self.theme_choice, connect=self.connect_enabled,
                 bullet=(self.classic or {}).get("bullet", "●"))
         elif self.view == 0 and size.width >= 78 and size.height >= 23:
             display = render_dashboard(
                 snapshot, width=max(30, size.width - self.margin), height=max(8, size.height - 2 - extra),
-                history=self.history, connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                history=self.history, connection=self._shown_connection(),
                 connection_state=self.connection_state, frozen=self.frozen,
                 filter_text=self.filter_text, glyphs=self.text_glyphs,
                 color=self.color_choice != "never", theme=self.theme_choice, connect=self.connect_enabled)
@@ -218,7 +222,7 @@ class MonitorApp(App):
             display = render_detail_dashboard(
                 snapshot, VIEWS[self.view], width=max(30, size.width - self.margin),
                 height=max(8, size.height - 2 - extra), history=self.history,
-                connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                connection=self._shown_connection(),
                 connection_state=self.connection_state, frozen=self.frozen,
                 filter_text=self.filter_text, glyphs=self.text_glyphs,
                 color=self.color_choice != "never", theme=self.theme_choice,
@@ -228,7 +232,7 @@ class MonitorApp(App):
                                   width=max(30, size.width - self.margin), height=max(8, size.height - 2 - extra),
                                   selected=self.selected, frozen=self.frozen,
                                   filter_text=self.filter_text, glyphs=self.text_glyphs,
-                                  connection=getattr(self.endpoint, "base_url", getattr(self.endpoint, "root", "")),
+                                  connection=self._shown_connection(),
                                   serving_pane=self.serving_pane,
                                   detail=self.detail, connection_state=self.connection_state, connect=self.connect_enabled)
             display = Text(content, no_wrap=True, overflow="crop")
