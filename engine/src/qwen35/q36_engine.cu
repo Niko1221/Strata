@@ -33,6 +33,9 @@
 #include "strata/core/volta_forever.hpp"
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
+#if defined(STRATA_PHOTON) && !defined(__HIPCC__)
+#include "q36_photon.cuh"
+#endif
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
@@ -1636,6 +1639,25 @@ struct Engine {
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
     std::vector<float*> ksc, vsc;          // --kv int8 / fp4 only: K / V scales per layer (else null)
+    // PHOTON-Hopfield hierarchical KV + host-pinned leaf offload + VRAM hot-leaf cache
+    bool photon_on = false, photon_offload = false;
+    float photon_open_req = -1.0f;
+    bool photon_offload_req = false;
+    int photon_cache_req = 0;
+    float photon_open = 0.12f;
+    int photon_max_blks = 0, photon_max_open = 0, photon_cache_slots = 0;
+    std::vector<__half*> ak, av;
+    std::vector<float*> alw;
+    std::vector<void*> ck, cv;
+    std::vector<float*> cks, cvs;
+    std::vector<int32_t*> ctag;
+    __half **d_ak_tab = nullptr, **d_av_tab = nullptr;
+    float **d_alw_tab = nullptr, **d_cks_tab = nullptr, **d_cvs_tab = nullptr;
+    void **d_ck_tab = nullptr, **d_cv_tab = nullptr;
+    int32_t **d_ctag_tab = nullptr;
+    float *ph_scores = nullptr, *ph_pacc = nullptr, *ph_pm = nullptr, *ph_pl = nullptr;
+    int32_t *ph_open_blks = nullptr;
+    uint8_t *ph_opened_mask = nullptr;
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1752,6 +1774,11 @@ struct Engine {
     struct Sess {
         std::vector<float*> conv, S, kc, vc;
         std::vector<float*> ksc, vsc;       // --kv int8 / fp4: the K / V scales, per layer (null otherwise)
+        std::vector<__half*> ak, av;
+        std::vector<float*> alw;
+        std::vector<void*> ck, cv;
+        std::vector<float*> cks, cvs;
+        std::vector<int32_t*> ctag;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1888,9 +1915,16 @@ struct Engine {
     /// A K / V cache of `n` cells-worth of elements at the chosen width (--kv).  fp32 goes through dalloc, so the
     /// default path allocates exactly what it always did.
     float* kv_alloc(size_t elems, size_t head_dim) const {
+        const size_t b = elems / head_dim * kv_row_bytes(head_dim, kv_mode);
+        if (photon_offload) {
+            void *hp = nullptr, *dp = nullptr;
+            CK(cudaHostAlloc(&hp, b, cudaHostAllocMapped));
+            std::memset(hp, 0, b);
+            CK(cudaHostGetDevicePointer(&dp, hp, 0));
+            return (float*) dp;
+        }
         if (kv_mode == KV_FP32) return dalloc(elems);
         void* p = nullptr;
-        const size_t b = elems / head_dim * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
         CK(cudaMalloc(&p, b));
         CK(cudaMemset(p, 0, b));
         return (float*) p;
@@ -1899,7 +1933,49 @@ struct Engine {
     float* kv_alloc_scale(size_t n_head_kv, size_t head_dim) const {
         const size_t b = kv_scale_bytes(head_dim, kv_mode);
         if (b == 0) return nullptr;
-        return (float*) dalloc_t<char>((size_t) n_head_kv * ctx * b);
+        const size_t bytes = (size_t) n_head_kv * ctx * b;
+        if (photon_offload) {
+            void *hp = nullptr, *dp = nullptr;
+            CK(cudaHostAlloc(&hp, bytes, cudaHostAllocMapped));
+            std::memset(hp, 0, bytes);
+            CK(cudaHostGetDevicePointer(&dp, hp, 0));
+            return (float*) dp;
+        }
+        return (float*) dalloc_t<char>(bytes);
+    }
+    void photon_alloc_layer(Sess& ss, bool is_attn) const {
+        const auto& g = m->g;
+        if (!is_attn || !photon_on) {
+            ss.ak.push_back(nullptr); ss.av.push_back(nullptr); ss.alw.push_back(nullptr);
+            ss.ck.push_back(nullptr); ss.cv.push_back(nullptr);
+            ss.cks.push_back(nullptr); ss.cvs.push_back(nullptr); ss.ctag.push_back(nullptr);
+            return;
+        }
+        const size_t an = (size_t) g.n_head_kv * photon_max_blks * 2 * g.head_dim;
+        const size_t wn = (size_t) g.n_head_kv * photon_max_blks * 2;
+        ss.ak.push_back(dalloc_t<__half>(an));
+        ss.av.push_back(dalloc_t<__half>(an));
+        ss.alw.push_back(dalloc(wn));
+        if (photon_offload && photon_cache_slots > 0) {
+            const size_t c_cells = (size_t) g.n_head_kv * photon_cache_slots * 64;
+            const size_t cb = c_cells * kv_row_bytes((size_t) g.head_dim, kv_mode);
+            void *pk = nullptr, *pv = nullptr;
+            CK(cudaMalloc(&pk, cb)); CK(cudaMemset(pk, 0, cb));
+            CK(cudaMalloc(&pv, cb)); CK(cudaMemset(pv, 0, cb));
+            ss.ck.push_back(pk); ss.cv.push_back(pv);
+            if (kv_mode == KV_INT8) {
+                ss.cks.push_back(dalloc(c_cells));
+                ss.cvs.push_back(dalloc(c_cells));
+            } else {
+                ss.cks.push_back(nullptr); ss.cvs.push_back(nullptr);
+            }
+            int32_t* tg = dalloc_t<int32_t>((size_t) g.n_head_kv * photon_cache_slots);
+            CK(cudaMemset(tg, 0xff, (size_t) g.n_head_kv * photon_cache_slots * sizeof(int32_t)));
+            ss.ctag.push_back(tg);
+        } else {
+            ss.ck.push_back(nullptr); ss.cv.push_back(nullptr);
+            ss.cks.push_back(nullptr); ss.cvs.push_back(nullptr); ss.ctag.push_back(nullptr);
+        }
     }
 
     void alloc_session(Sess& ss) const {
@@ -1914,6 +1990,7 @@ struct Engine {
                 ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
                 ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
                 ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                photon_alloc_layer(ss, true);
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -1921,6 +1998,7 @@ struct Engine {
                 ss.vc.push_back(nullptr);
                 ss.ksc.push_back(nullptr);
                 ss.vsc.push_back(nullptr);
+                photon_alloc_layer(ss, false);
             }
         }
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
@@ -1930,6 +2008,7 @@ struct Engine {
             ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
             ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
             ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+            photon_alloc_layer(ss, true);
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -1945,6 +2024,8 @@ struct Engine {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
         ksc = ss.ksc; vsc = ss.vsc;
+        ak = ss.ak; av = ss.av; alw = ss.alw;
+        ck = ss.ck; cv = ss.cv; cks = ss.cks; cvs = ss.cvs; ctag = ss.ctag;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -2119,6 +2200,40 @@ struct Engine {
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
+#if defined(STRATA_PHOTON) && !defined(__HIPCC__)
+        if (photon_open_req >= 0.0f) {
+            if (kv_mode != KV_Q4 && g.head_dim == q36_photon::kHD && (g.n_head / g.n_head_kv) <= q36_photon::kGq) {
+                photon_on = true;
+                photon_open = photon_open_req;
+                if (photon_offload_req) {
+                    photon_offload = true;
+                    int cs = photon_cache_req;
+                    if (cs <= 0) photon_cache_slots = 0;
+                    else {
+                        int p2 = 1;
+                        while (p2 * 2 <= cs) p2 *= 2;
+                        photon_cache_slots = p2;
+                    }
+                }
+                photon_max_blks = (ctx + 63) / 64;
+                photon_max_open = std::min(photon_max_blks, std::max(8, (int) std::ceil(photon_max_blks * std::max(0.01f, photon_open)) + 4));
+                const size_t kv_rows = (size_t) g.n_head_kv * std::min<int64_t>((int64_t) T, 64);
+                ph_scores = dalloc(kv_rows * (size_t) photon_max_blks);
+                ph_open_blks = dalloc_t<int32_t>(kv_rows * (size_t) photon_max_open);
+                ph_opened_mask = dalloc_t<uint8_t>(kv_rows * (size_t) photon_max_blks);
+                ph_pacc = dalloc((size_t) att_rows * q36_photon::kSplits * g.head_dim);
+                ph_pm = dalloc((size_t) att_rows * q36_photon::kSplits);
+                ph_pl = dalloc((size_t) att_rows * q36_photon::kSplits);
+                std::fprintf(stderr,
+                             "strata-q36: PHOTON-Hopfield enabled (open=%.2f, offload=%d, cache_slots=%d, max_blks=%d, max_open=%d, splits=%d)\n",
+                             photon_open, (int) photon_offload, photon_cache_slots, photon_max_blks, photon_max_open, q36_photon::kSplits);
+            }
+        }
+#else
+        if (photon_open_req >= 0.0f) {
+            std::fprintf(stderr, "strata-q36: --photon-open ignored (built without -DSTRATA_PHOTON=ON)\n");
+        }
+#endif
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -2143,7 +2258,9 @@ struct Engine {
             // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t kv_tok_1 = kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode);
+            const size_t kv_tok_1 = photon_offload
+                ? ((size_t) g.n_head_kv * g.head_dim * 2 * 2 * 2 * n_attn / 64 + (size_t) n_attn * 16)
+                : kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode);
             const size_t per = kv_tok_1 * (size_t) ctx +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
@@ -2201,6 +2318,30 @@ struct Engine {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
                 CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
                               cudaMemcpyHostToDevice));
+            }
+            if (photon_on) {
+                std::vector<__half*> hak(ns * (size_t) n_sess), hav(ns * (size_t) n_sess);
+                std::vector<float*> halw(ns * (size_t) n_sess), hcks(ns * (size_t) n_sess), hcvs(ns * (size_t) n_sess);
+                std::vector<void*> hck(ns * (size_t) n_sess), hcv(ns * (size_t) n_sess);
+                std::vector<int32_t*> hctag(ns * (size_t) n_sess);
+                for (size_t li = 0; li < ns; ++li)
+                    for (int s_ = 0; s_ < n_sess; ++s_) {
+                        hak[li * n_sess + s_] = sess[(size_t) s_].ak[li];
+                        hav[li * n_sess + s_] = sess[(size_t) s_].av[li];
+                        halw[li * n_sess + s_] = sess[(size_t) s_].alw[li];
+                        hck[li * n_sess + s_] = sess[(size_t) s_].ck[li];
+                        hcv[li * n_sess + s_] = sess[(size_t) s_].cv[li];
+                        hcks[li * n_sess + s_] = sess[(size_t) s_].cks[li];
+                        hcvs[li * n_sess + s_] = sess[(size_t) s_].cvs[li];
+                        hctag[li * n_sess + s_] = sess[(size_t) s_].ctag[li];
+                    }
+                auto up = [](auto** dst, const auto& vec) {
+                    using T_ = typename std::decay_t<decltype(vec)>::value_type;
+                    CK(cudaMalloc((void**) dst, vec.size() * sizeof(T_)));
+                    CK(cudaMemcpy((void*) *dst, vec.data(), vec.size() * sizeof(T_), cudaMemcpyHostToDevice));
+                };
+                up(&d_ak_tab, hak); up(&d_av_tab, hav); up(&d_alw_tab, halw);
+                up(&d_ck_tab, hck); up(&d_cv_tab, hcv); up(&d_cks_tab, hcks); up(&d_cvs_tab, hcvs); up(&d_ctag_tab, hctag);
             }
             d_rcell = dalloc_t<int32_t>(kVerify);
             d_rslot = dalloc_t<int32_t>(kVerify);
@@ -2265,6 +2406,10 @@ struct Engine {
         for (size_t l = 0; l < conv.size(); ++l) {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
+        }
+        if (photon_offload && photon_cache_slots > 0) {
+            for (size_t l = 0; l < ctag.size(); ++l)
+                if (ctag[l]) CK(cudaMemsetAsync(ctag[l], 0xff, (size_t) g.n_head_kv * photon_cache_slots * sizeof(int32_t), st));
         }
         CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
         CK(cudaStreamSynchronize(st));
@@ -2798,6 +2943,37 @@ struct Engine {
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
                                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
+#if defined(STRATA_PHOTON) && !defined(__HIPCC__)
+            if (photon_on) {
+                q36_photon::PhotonRowSel prs{};
+                if (rows_mode) {
+                    prs.cell = rs.cell; prs.slot = rs.slot;
+                    prs.kc = (const void* const*) rs.kc; prs.vc = (const void* const*) rs.vc;
+                    prs.ksc = rs.ksc; prs.vsc = rs.vsc;
+                    prs.ak = d_ak_tab + li * n_sess; prs.av = d_av_tab + li * n_sess; prs.alw = d_alw_tab + li * n_sess;
+                    prs.ctag = d_ctag_tab ? d_ctag_tab + li * n_sess : nullptr;
+                }
+                if (kv_mode == KV_FP32)
+                    q36_photon::k_photon_update_atoms<0><<<dim3(T, HKV), 256, 0, st>>>(
+                        rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                        nullptr, nullptr, rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                        rows_mode ? nullptr : alw[li], rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                        dpos, ctx, photon_max_blks, prs);
+                else if (kv_mode == KV_FP16)
+                    q36_photon::k_photon_update_atoms<1><<<dim3(T, HKV), 256, 0, st>>>(
+                        rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                        nullptr, nullptr, rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                        rows_mode ? nullptr : alw[li], rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                        dpos, ctx, photon_max_blks, prs);
+                else if (kv_mode == KV_INT8)
+                    q36_photon::k_photon_update_atoms<2><<<dim3(T, HKV), 256, 0, st>>>(
+                        rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                        rows_mode ? nullptr : ksc[li], rows_mode ? nullptr : vsc[li],
+                        rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                        rows_mode ? nullptr : alw[li], rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                        dpos, ctx, photon_max_blks, prs);
+            }
+#endif
             if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
@@ -2813,9 +2989,9 @@ struct Engine {
                     k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
                 } else if (kv_mode == KV_FP16) {
                     CK(cudaMemcpy2DAsync(k16, (size_t) P * HD * 2, kc[li], (size_t) ctx * HD * 2, (size_t) P * HD * 2, HKV,
-                                         cudaMemcpyDeviceToDevice, st));
+                                         cudaMemcpyDefault, st));
                     CK(cudaMemcpy2DAsync(v16, (size_t) P * HD * 2, vc[li], (size_t) ctx * HD * 2, (size_t) P * HD * 2, HKV,
-                                         cudaMemcpyDeviceToDevice, st));
+                                         cudaMemcpyDefault, st));
                 } else if (kv_mode == KV_INT8) {
                     k_kv_i8_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>((int8_t*) kc[li], (int8_t*) vc[li],
                                                                                     ksc[li], vsc[li], k16, v16, ctx, P, HD, HKV);
@@ -2863,6 +3039,83 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+#if defined(STRATA_PHOTON) && !defined(__HIPCC__)
+                    if (photon_on) {
+                        q36_photon::PhotonRowSel prs{};
+                        if (rows_mode) {
+                            prs.cell = rs.cell; prs.slot = rs.slot;
+                            prs.kc = (const void* const*) rs.kc; prs.vc = (const void* const*) rs.vc;
+                            prs.ksc = rs.ksc; prs.vsc = rs.vsc;
+                            prs.ak = d_ak_tab + li * n_sess; prs.av = d_av_tab + li * n_sess; prs.alw = d_alw_tab + li * n_sess;
+                            prs.ck = d_ck_tab ? d_ck_tab + li * n_sess : nullptr;
+                            prs.cv = d_cv_tab ? d_cv_tab + li * n_sess : nullptr;
+                            prs.cks = d_cks_tab ? d_cks_tab + li * n_sess : nullptr;
+                            prs.cvs = d_cvs_tab ? d_cvs_tab + li * n_sess : nullptr;
+                            prs.ctag = d_ctag_tab ? d_ctag_tab + li * n_sess : nullptr;
+                        }
+                        const float sm_scale = 1.0f / sqrtf((float) HD);
+                        if (photon_open > 0.0f && photon_open < 0.999f) {
+                            const int n_tiles = 64;
+                            q36_photon::k_photon_route_scores<<<dim3(n_tiles, nt * HKV), 256, 0, st>>>(
+                                q, rows_mode ? nullptr : ak[li], rows_mode ? nullptr : alw[li],
+                                dpos, t0, H, HKV, photon_max_blks, sm_scale, n_tiles, ph_scores, prs);
+                            q36_photon::k_photon_select_topk<<<nt * HKV, 256, 0, st>>>(
+                                ph_scores, dpos, t0, HKV, photon_max_blks, photon_max_open, photon_open,
+                                ph_open_blks, ph_opened_mask, prs);
+                        }
+                        if (photon_offload && photon_cache_slots > 0) {
+                            const int max_fetch = 2 + (photon_open > 0.0f ? photon_max_open : 0);
+                            if (kv_mode == KV_FP32)
+                                q36_photon::k_photon_cache_fetch<0><<<dim3(max_fetch, nt * HKV), 256, 0, st>>>(
+                                    rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                    nullptr, nullptr, rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                    nullptr, nullptr, rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                    dpos, t0, HKV, ctx, photon_max_open, photon_open, ph_open_blks, prs);
+                            else if (kv_mode == KV_FP16)
+                                q36_photon::k_photon_cache_fetch<1><<<dim3(max_fetch, nt * HKV), 256, 0, st>>>(
+                                    rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                    nullptr, nullptr, rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                    nullptr, nullptr, rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                    dpos, t0, HKV, ctx, photon_max_open, photon_open, ph_open_blks, prs);
+                            else if (kv_mode == KV_INT8)
+                                q36_photon::k_photon_cache_fetch<2><<<dim3(max_fetch, nt * HKV), 256, 0, st>>>(
+                                    rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                    rows_mode ? nullptr : ksc[li], rows_mode ? nullptr : vsc[li],
+                                    rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                    rows_mode ? nullptr : cks[li], rows_mode ? nullptr : cvs[li],
+                                    rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                    dpos, t0, HKV, ctx, photon_max_open, photon_open, ph_open_blks, prs);
+                        }
+                        if (kv_mode == KV_FP32)
+                            q36_photon::k_photon_attn_part<0><<<dim3(q36_photon::kSplits, nt * HKV), 256, 0, st>>>(
+                                q, rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                nullptr, nullptr, rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                nullptr, nullptr, rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                                rows_mode ? nullptr : alw[li], dpos, t0, H, HKV, ctx, photon_max_blks, photon_max_open,
+                                sm_scale, photon_open, ph_open_blks, ph_opened_mask, ph_pacc, ph_pm, ph_pl, prs);
+                        else if (kv_mode == KV_FP16)
+                            q36_photon::k_photon_attn_part<1><<<dim3(q36_photon::kSplits, nt * HKV), 256, 0, st>>>(
+                                q, rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                nullptr, nullptr, rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                nullptr, nullptr, rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                                rows_mode ? nullptr : alw[li], dpos, t0, H, HKV, ctx, photon_max_blks, photon_max_open,
+                                sm_scale, photon_open, ph_open_blks, ph_opened_mask, ph_pacc, ph_pm, ph_pl, prs);
+                        else if (kv_mode == KV_INT8)
+                            q36_photon::k_photon_attn_part<2><<<dim3(q36_photon::kSplits, nt * HKV), 256, 0, st>>>(
+                                q, rows_mode ? nullptr : (const void*) kc[li], rows_mode ? nullptr : (const void*) vc[li],
+                                rows_mode ? nullptr : ksc[li], rows_mode ? nullptr : vsc[li],
+                                rows_mode ? nullptr : ck[li], rows_mode ? nullptr : cv[li],
+                                rows_mode ? nullptr : cks[li], rows_mode ? nullptr : cvs[li],
+                                rows_mode ? nullptr : ctag[li], photon_cache_slots,
+                                rows_mode ? nullptr : ak[li], rows_mode ? nullptr : av[li],
+                                rows_mode ? nullptr : alw[li], dpos, t0, H, HKV, ctx, photon_max_blks, photon_max_open,
+                                sm_scale, photon_open, ph_open_blks, ph_opened_mask, ph_pacc, ph_pm, ph_pl, prs);
+                        q36_photon::k_photon_attn_merge<<<nt * H, HD, 0, st>>>(ph_pacc, ph_pm, ph_pl, gate, t0, H, att);
+                    } else
+#endif
+                    {
                     // --kv picks the reader that matches the store (fp32 is the original kernel)
                     if (kv_mode == KV_FP32)
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
@@ -2887,6 +3140,7 @@ struct Engine {
                                                                                dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
                                                                                n_chunk, pacc, pm, pl, rs);
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+                    }
                 }
             }
             mm(L.wo, att, y, T);
@@ -3924,14 +4178,26 @@ struct Engine {
             }
             if (a.kc[l] && a.pos > 0) {
                 CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
+                                     cudaMemcpyDefault, st));
                 CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
-                if (sb > 0 && b.ksc[l]) {   // the scales are [KV head][cell][sb bytes]: the same 2D copy
+                                     cudaMemcpyDefault, st));
+                if (sb > 0 && b.ksc[l]) {
                     CK(cudaMemcpy2DAsync(b.ksc[l], (size_t) ctx * sb, a.ksc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
-                                         (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                                         (size_t) g.n_head_kv, cudaMemcpyDefault, st));
                     CK(cudaMemcpy2DAsync(b.vsc[l], (size_t) ctx * sb, a.vsc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
-                                         (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                                         (size_t) g.n_head_kv, cudaMemcpyDefault, st));
+                }
+                if (photon_on && b.ak[l]) {
+                    const size_t nblk = (size_t) (a.pos / 64);
+                    if (nblk > 0) {
+                        const size_t arow = (size_t) photon_max_blks * 2 * g.head_dim * 2;
+                        const size_t wrow = (size_t) photon_max_blks * 2 * 4;
+                        CK(cudaMemcpy2DAsync(b.ak[l], arow, a.ak[l], arow, nblk * 2 * g.head_dim * 2, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpy2DAsync(b.av[l], arow, a.av[l], arow, nblk * 2 * g.head_dim * 2, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpy2DAsync(b.alw[l], wrow, a.alw[l], wrow, nblk * 2 * 4, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                    }
+                    if (b.ctag[l] && photon_cache_slots > 0)
+                        CK(cudaMemsetAsync(b.ctag[l], 0xff, (size_t) g.n_head_kv * photon_cache_slots * sizeof(int32_t), st));
                 }
             }
         }
@@ -5345,6 +5611,9 @@ int strata::qwen35::run(int argc, char** argv) {
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
+    float photon_open_arg = -1.0f;
+    bool photon_offload_arg = false;
+    int photon_cache_arg = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -5402,6 +5671,19 @@ int strata::qwen35::run(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--photon-open" || a.rfind("--photon-open=", 0) == 0) {
+            const std::string v = a == "--photon-open" ? next() : a.substr(14);
+            photon_open_arg = (float) std::atof(v.c_str());
+            if (photon_open_arg < 0.0f || photon_open_arg > 1.0f) {
+                std::fprintf(stderr, "strata-q36: --photon-open takes 0.0 .. 1.0 (not %s)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--photon-offload") photon_offload_arg = true;
+        else if (a == "--photon-cache-slots" || a.rfind("--photon-cache-slots=", 0) == 0) {
+            const std::string v = a == "--photon-cache-slots" ? next() : a.substr(21);
+            photon_cache_arg = std::atoi(v.c_str());
+        }
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -5412,6 +5694,7 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "       [--photon-open R] [--photon-offload] [--photon-cache-slots N]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -5519,6 +5802,9 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
+    E.photon_open_req = photon_open_arg;
+    E.photon_offload_req = photon_offload_arg;
+    E.photon_cache_req = photon_cache_arg;
     E.init(m, ctx, chunk, batch, vision);
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
