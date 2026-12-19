@@ -24593,7 +24593,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
-                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    // The 5th field marks the path (the SAVED line's append-field pattern): the
+                    // streaming restore says so; the whole-image line stays today's exact exchange.
+                    std::printf("RESTORED %zu %zu %.1f%s\n", live.size(), bytes, ms(),
+                                streaming ? " stream" : "");
                 }
                 std::fflush(stdout);
                 continue;
