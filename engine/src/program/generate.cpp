@@ -27522,6 +27522,16 @@ int main(int argc, char** argv) {
                 } else {
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
+                    // STRATA_SESSION_STREAM (default on; "0"/"off" = the whole-image parity oracle):
+                    // the streaming restore writes the K/V one layer at a time as it lands, under an
+                    // abort-to-watermark mark (spec §2).  The staging ring is the gate: the hatch off,
+                    // or a failed allocation, falls to the whole-image path — the line says which.
+                    const bool streaming = session_stream_staging() != nullptr;
+                    bool pool_writes = false;   // the mark captured; device writes may have begun
+                    strata::core::SessionRestoreMark mark;
+                    bool failed = false;
+                    std::string fail_why;
+                    strata::core::SessionError fail_kind = strata::core::SessionError::invalid;
                     try {
                         // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
                         // state and K/V part), checked as the file is parsed and before each array is allocated; the
@@ -27566,58 +27576,194 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         strata::core::SessionStatus st;
-                        if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
-                            refuse(err, st.error);
-                            continue;
+                        if (streaming) {
+                            // The stage-group map: the file's flat layer order is the stage order —
+                            // each stage's QSA layers, its draft at the group end — the same order
+                            // conversation_snapshot_restore_split writes them in.
+                            std::vector<std::pair<size_t, size_t>> groups;   // (first layer, count incl. draft)
+                            size_t at = 0;
+                            for (size_t k = 0; k < sessions.size(); ++k) {
+                                const size_t layers = (size_t) std::max<int64_t>(sessions[k]->qsa_alloc, 0);
+                                groups.push_back({at, layers + (draft_of[k] ? 1 : 0)});
+                                at += layers + (draft_of[k] ? 1 : 0);
+                            }
+                            const size_t total = at;
+                            size_t synced_stage = (size_t) -1;   // the stage whose device is quiesced
+                            size_t delivered = 0;
+                            int64_t upto = 0;
+                            auto layer_cb = [&](const strata::core::ConversationKv& kv, uint64_t j) {
+                                if (!pool_writes) {
+                                    // Small parts first (spec §1): validated against the runtime before
+                                    // the first pool cell is touched — a malformed checkpoint fails here,
+                                    // not after a write.
+                                    if (!strata::core::conversation_snapshot_validate_split_meta(
+                                            image, sessions, draft_of, session_draft, g, err)) {
+                                        fail_why = err;
+                                        fail_kind = strata::core::SessionError::invalid;
+                                        return false;
+                                    }
+                                    upto = (int64_t) image.live.ids.size();
+                                    if (!kvg_ensure(upto + 256, adapt_quiesce)) {
+                                        fail_why = kvg.on
+                                                      ? "the K/V cannot grow to the saved conversation: no VRAM is left"
+                                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left";
+                                        fail_kind = strata::core::SessionError::memory;
+                                        return false;
+                                    }
+                                    conversations.take_reuse();   // the retained K/V described the outgoing session
+                                    live_ok = false;
+                                    if (ss.shared_kv && ss.shared_kv->arena && !image.live.ids.empty()) {
+                                        strata::core::shared_kv_truncate(ss, 0, nullptr);
+                                        for (size_t i = 0; i < stages.size(); ++i)
+                                            if (stages[i]->ss.shared_kv)
+                                                strata::core::shared_kv_truncate(stages[i]->ss, 0, nullptr);
+                                        const int64_t ps = ss.shared_kv->arena->page_size;
+                                        const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
+                                        if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true,
+                                                                  /*allow_evict_main=*/false)) {
+                                            release_main_shared_kv();
+                                            fail_why = shared_kv_format_oom(need_p);
+                                            fail_kind = strata::core::SessionError::memory;
+                                            return false;
+                                        }
+                                    }
+                                    // The mark: AFTER the switch's own eviction, BEFORE the first pool
+                                    // write (spec §2) — an abort does not resurrect the outgoing
+                                    // conversation; it was leaving anyway.
+                                    mark = strata::core::session_restore_mark_capture(sessions);
+                                    pool_writes = true;
+                                }
+                                if (j >= total) {
+                                    fail_why = "session file: the K/V layer count does not match this runtime";
+                                    fail_kind = strata::core::SessionError::invalid;
+                                    return false;
+                                }
+                                // the stage this layer belongs to (the groups are few; a scan beats a map)
+                                size_t k = 0;
+                                while (k + 1 < groups.size() && j >= groups[k].first + groups[k].second) ++k;
+                                const size_t local = (size_t) j - groups[k].first;
+                                const strata::core::OnDevice on(devices[k]);   // the carve's own card
+                                if (synced_stage != k) {
+                                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                                        fail_why = "session restore: the device did not quiesce";
+                                        fail_kind = strata::core::SessionError::io;
+                                        return false;
+                                    }
+                                    synced_stage = k;
+                                }
+                                const size_t layers = groups[k].second - (draft_of[k] ? 1 : 0);
+                                const bool ok = local < layers
+                                                  ? strata::core::conversation_kv_restore(
+                                                        kv, sessions[k]->qsa_states[(size_t) sessions[k]->qsa_ord0 + local],
+                                                        g, upto, true, err)
+                                                  : strata::core::conversation_kv_restore(kv, *session_draft, g, upto,
+                                                                                          false, err);
+                                if (!ok) {
+                                    fail_why = err;
+                                    fail_kind = strata::core::SessionError::io;
+                                    return false;
+                                }
+                                ++delivered;
+                                if (local + 1 == groups[k].second) {
+                                    // the stage's running state at its group end (restore_split's order)
+                                    const auto& ck = k == 0 ? image.live : image.live.stage_parts[k - 1];
+                                    if (!strata::core::conversation_checkpoint_restore(ck, *sessions[k], g, err)) {
+                                        fail_why = err;
+                                        fail_kind = strata::core::SessionError::io;
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            };
+                            if (!strata::core::session_file_read_streaming(path, id, image, layer_cb, bytes, err,
+                                                                            limits, &st)) {
+                                failed = true;
+                                if (fail_why.empty()) {   // the reader's own failure, not the callback's
+                                    fail_why = err.empty() ? "the session file could not be read" : err;
+                                    fail_kind = st.error;
+                                }
+                            } else if (delivered != total) {
+                                // the file carries fewer layers than this runtime carves: the pools would
+                                // decode from a hole — the mark returns them to the switch's boundary.
+                                failed = true;
+                                fail_why = "session file: the K/V layer count does not match this runtime";
+                                fail_kind = strata::core::SessionError::invalid;
+                            }
+                        } else {
+                            if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
+                                failed = true;
+                                fail_why = err;
+                                fail_kind = st.error;
+                            }
                         }
                     } catch (const std::bad_alloc&) {
-                        refuse("not enough RAM to read the session", strata::core::SessionError::memory);
+                        failed = true;
+                        fail_why = "not enough RAM to read the session";
+                        fail_kind = strata::core::SessionError::memory;
+                    }
+                    if (failed) {
+                        if (pool_writes) {
+                            std::string aerr;
+                            if (!strata::core::session_restore_mark_abort(mark, sessions, aerr)) {
+                                // The FATAL class, shrunk to the one case the watermark itself could
+                                // not be restored (spec §2) — the engine's exit message stays.
+                                std::fprintf(stderr, "strata serve: session restore %s: the abort failed: %s\n",
+                                             path.c_str(), aerr.c_str());
+                                std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
+                                            fail_why.c_str());
+                                std::fflush(stdout);
+                                return 1;
+                            }
+                        }
+                        refuse(fail_why, fail_kind);
                         continue;
                     }
                     const double read_ms = ms();
-                    // the whole image against this engine, still without any device write
-                    blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate_split(image, sessions, draft_of,
-                                                                            session_draft, g, err)) {
-                        refuse(err);
-                        continue;
-                    }
-                    // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
-                    if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
-                        refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
-                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
-                               strata::core::SessionError::memory);
-                        continue;
-                    }
-                    conversations.take_reuse();   // retained K/V described the outgoing session
-                    live_ok = false;
-                    if (any_shared_kv() && !image.live.ids.empty()) {
-                        truncate_main_shared_kv(0, nullptr);
-                        const int64_t ps = shared_kv_page_size();
-                        const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
-                        if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
-                            release_main_shared_kv();
-                            refuse(shared_kv_format_oom(need_p), strata::core::SessionError::memory);
+                    if (!streaming) {
+                        // the whole image against this engine, still without any device write
+                        blocking("validate", bytes);
+                        if (!strata::core::conversation_snapshot_validate_split(image, sessions, draft_of,
+                                                                                session_draft, g, err)) {
+                            refuse(err);
                             continue;
                         }
-                    }
-                    // host -> device in synchronous copies of the whole state: one bounded allowance
-                    blocking("transfer", bytes);
-                    sample_main_kv_stream(false);
-                    const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
-                        [&] { sample_main_kv_stream(false); });
-                    if (strata::core::conversation_snapshot_restore_split(image, sessions, draft_of, devices,
-                                                                          session_draft, g, err) !=
-                        strata::core::ConversationRestore::restored) {
-                        // validated above: a failure here is a transfer failure, after device writes began - never
-                        // decode from a partial state; the server starts the engine again
-                        std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
-                                     err.c_str());
-                        std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
-                                    err.c_str());
-                        std::fflush(stdout);
-                        return 1;
-                    }
+                        // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
+                        if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                            refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
+                                          : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
+                                   strata::core::SessionError::memory);
+                            continue;
+                        }
+                        conversations.take_reuse();   // retained K/V described the outgoing session
+                        live_ok = false;
+                        if (any_shared_kv() && !image.live.ids.empty()) {
+                            truncate_main_shared_kv(0, nullptr);
+                            const int64_t ps = shared_kv_page_size();
+                            const int64_t need_p = ((int64_t) image.live.ids.size() + ps - 1) / ps;
+                            if (!evict_idle_shared_kv(need_p, -1, -1, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                                release_main_shared_kv();
+                                refuse(shared_kv_format_oom(need_p), strata::core::SessionError::memory);
+                                continue;
+                            }
+                        }
+                        // host -> device in synchronous copies of the whole state: one bounded allowance
+                        blocking("transfer", bytes);
+                        sample_main_kv_stream(false);
+                        const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
+                            [&] { sample_main_kv_stream(false); });
+                        if (strata::core::conversation_snapshot_restore_split(image, sessions, draft_of, devices,
+                                                                              session_draft, g, err) !=
+                            strata::core::ConversationRestore::restored) {
+                            // validated above: a failure here is a transfer failure, after device writes began - never
+                            // decode from a partial state; the server starts the engine again
+                            std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
+                                         err.c_str());
+                            std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
+                                        err.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                    }   // !streaming: the whole-image validate/ensure/evict/transfer envelope
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
