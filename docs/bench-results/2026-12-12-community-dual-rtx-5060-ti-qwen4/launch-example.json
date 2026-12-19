@@ -1,0 +1,8 @@
+{
+  "exe": "/BENCH/build/strata",
+  "cwd": "/BENCH",
+  "model_name": "qwen4-35b-a3b-balanced",
+  "tokenizer": "/BENCH/pack-native-ready/tokenizer",
+  "gpu": [0, 1], "layer_split": "auto",
+  "args": ["--pack", "/BENCH/pack-native-ready", "--native", "/BENCH/trunk40.gguf", "--native-dense-gguf", "/BENCH/trunk40.gguf", "--ple-gguf", "/BENCH/weights/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "--expert-profile", "/BENCH/expert-profile.bin", "--expert-cache", "auto", "--prefill", "auto", "--max-context", "65536", "--kv", "int8", "--kv-resident", "32768", "--spec", "3", "--vram-reserve-mib", "700", "--mtp", "/BENCH/mtp-rt"]
+}
