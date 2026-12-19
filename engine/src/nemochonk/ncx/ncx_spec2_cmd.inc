@@ -87,6 +87,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
     S.cfg.use_pred = !no_pred;
     double tp = 0, ts = 0;
     uint64_t ntp = 0, nts = 0, same = 0, cmp = 0, full_same = 0;
+    double sum_td = 0, sum_tv = 0; uint64_t sum_cyc = 0, sum_em = 0, sum_pl = 0;
     int done = 0;
     for (size_t pi = (size_t)first; pi < j.arr.size() && done < max_prompts; ++pi, ++done) {
         std::vector<int> ids;
@@ -121,6 +122,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         tp += dp; ts += ds; ntp += o1.size(); nts += o2.size(); same += k; cmp += std::max(o1.size(), o2.size());
         if (o1 == o2) ++full_same;
         const auto& st = S.st;
+        sum_td += st.t_draft; sum_tv += st.t_verify; sum_cyc += st.cycles; sum_em += st.emitted; sum_pl += st.plain;
         std::printf("SPEC2 %-18s plain %3zu tok %.3fs (%.1f t/s) | spec %3zu tok %.3fs (%.1f t/s) x%.2f | identical %s (prefix %zu/%zu) | cycles %llu tau %.2f plain-cycles %llu | "
                     "pred used %llu %llu/%llu | look used %llu %llu/%llu (tries %llu found %llu long-enough %llu meanL %.1f) | mtp used %llu %llu/%llu\n",
                     id.c_str(), o1.size(), dp, o1.size() / (dp), o2.size(), ds, o2.size() / (ds), (o2.size() / (ds)) / (o1.size() / (dp)),
@@ -134,5 +136,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
                 (unsigned long long)full_same, done);
     for (int t = 1; t <= 8; ++t) if (S.cn[t]) std::printf("T%d=%.2f(%d) ", t, S.cw[t], S.cn[t]);
     std::printf("\n");
+    std::printf("SPEC2 CYCLES %llu (plain %llu), tau %.2f, draft %.2f ms/cycle, verify %.2f ms/cycle\n", (unsigned long long)sum_cyc, (unsigned long long)sum_pl,
+                sum_cyc ? (double)sum_em / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_td / (double)sum_cyc : 0.0, sum_cyc ? 1e3 * sum_tv / (double)sum_cyc : 0.0);
     return full_same == (uint64_t)done ? 0 : 3;
 }

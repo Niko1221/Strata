@@ -245,6 +245,13 @@ struct Engine {
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
+    bool spec_on = std::getenv("NCX_SPEC_TAIL") == nullptr || std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;
+    // sp-moe: NCX_TL=1 timeline of the mixer / routed chains of a decode layer (GPU events: fork, mixer end on the 2nd stream, routed end, layer end)
+    bool tl_on = std::getenv("NCX_TL") != nullptr;
+    std::vector<cudaEvent_t> tl_ev;
+    std::vector<char> tl_rec;
+    double tl_acc[4] = {0, 0, 0, 0};
+    long tl_n = 0;
     std::vector<ncx::ExpDesc> h_tab_all;
     std::vector<char> tab_dirty;
 #if defined(STRATA_USE_HIP)
@@ -273,6 +280,7 @@ struct Engine {
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
+    double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool want_golden = false;
     bool want_hist = false;
@@ -318,7 +326,7 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -711,7 +719,7 @@ struct Engine {
         p.scratch = sc / GIB;
         const double budget = (cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib);
         p.budget = budget;
-        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan;
+        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
         const double avail = budget - fixed - acfg.reserve_gib;
         if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
         else {
@@ -847,8 +855,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
     cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
-    d_amax_id = dalloc<int32_t>(8);
-    d_amax_val = dalloc<float>(8);
+    d_amax_id = dalloc<int32_t>(64);
+    d_amax_val = dalloc<float>(64);
     d_e8p = dalloc<uint8_t>(2048);
     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
 
@@ -1078,7 +1086,7 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)(vision_gib_plan * 1073741824.0);
+    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
     const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -1428,7 +1436,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on;  // nc-fastmtp: off while drafting, so an expert is computed by the same kernel in a window and in a plain step
     const double ht_a = prof ? now_s() : 0;
-    if (phase != 3) {
+    if (phase != 3 && phase != 5) {
         pp.early = early_on && d_tab_all && decode_like && !peer && !pool_heat && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
@@ -1439,6 +1447,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
         }
         if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
+        if (phase == 4) {  // speculative first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
+            ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+            return;
+        }
         if (pp.early) CK(cudaEventSynchronize(ev_ids));
         else CK(cudaStreamSynchronize(st));
     } else {
@@ -1629,6 +1641,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
     }
     if (decode_like) tab_flush(l.moe_slot);
+    if (phase == 5) {
+        pp.redo = !cjobs.empty() || !missing.empty();
+        if (!pp.redo) return;  // nothing missed: the combine queued in phase 4 is the result
+    }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
 
@@ -1764,12 +1780,27 @@ void Engine::forward(const int* ids, int T) {
     static long ht_cnt = 0;
     double ht_t[8] = {};
     auto hts = [&](int i) { if (ht_on && T == 1) ht_t[i] = now_s(); };
+    auto tl = [&](const Layer& l, int i) {
+        if (!tl_on || T != 1) return;
+        const size_t li = (size_t)(&l - L.data());
+        if (tl_ev.empty()) { tl_ev.resize(L.size() * 4); for (auto& e : tl_ev) CK(cudaEventCreate(&e)); tl_rec.assign(L.size(), 0); }
+        CK(cudaEventRecord(tl_ev[li * 4 + (size_t)i], st));
+        tl_rec[li] = 1;
+    };
+    auto moe_tail = [&](Layer& l, bool fr_) {
+        if (fr_) nc_rmsnorm_up_fused(d_zroute, ones768, l.up, d_routed_out, H, EPS, st);
+        else if (!(dbgp & 16)) {
+            nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+        }
+    };
     auto run_layer = [&](Layer& l) {
         hts(0);
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && (!tier.full || overlap_in_graphs);
         const bool defer_pool = l.ffn == 2 && !tier.full && pool_overlap && !ov && T <= 8 && taps_dir.empty() && !sub_cb && !peer;
+        const bool spec_tail = spec_on && ov && !tier.full && early_on && d_tab_all && !pool_heat && taps_dir.empty();
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
         if (pfw) {
@@ -1797,28 +1828,35 @@ void Engine::forward(const int* ids, int T) {
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
             if (fr) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
-                if (ov) CK(cudaEventRecord(ev_fork, st));
+                if (ov) { CK(cudaEventRecord(ev_fork, st)); tl(l, 0); }
                 nc_route_down_fused(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, d_router, d_latent, NEXP, LAT, EPS, st);
                 if (ov) {
                     CK(cudaEventRecord(ev_rd, st));
-                    std::swap(st, st2);
-                    CK(cudaStreamWaitEvent(st, ev_fork, 0));
-                    rd_wait = true;
-                    mixer_body(l);
-                    rd_wait = false;
-                    CK(cudaEventRecord(ev_join, st));
-                    std::swap(st, st2);
+                    if (!spec_tail) {  // spec_tail: the mixer is queued after the routed chain (below), so the GPU starts the routed chain without waiting for the host to launch the mixer
+                        std::swap(st, st2);
+                        CK(cudaStreamWaitEvent(st, ev_fork, 0));
+                        rd_wait = true;
+                        mixer_body(l);
+                        rd_wait = false;
+                        CK(cudaEventRecord(ev_join, st));
+                        tl(l, 1);
+                        std::swap(st, st2);
+                    }
                 }
                 nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             } else {
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
             if (ov) {
                 CK(cudaEventRecord(ev_fork, st));
-                std::swap(st, st2);
-                CK(cudaStreamWaitEvent(st, ev_fork, 0));
-                mixer_body(l);
-                CK(cudaEventRecord(ev_join, st));
-                std::swap(st, st2);
+                tl(l, 0);
+                if (!spec_tail) {
+                    std::swap(st, st2);
+                    CK(cudaStreamWaitEvent(st, ev_fork, 0));
+                    mixer_body(l);
+                    CK(cudaEventRecord(ev_join, st));
+                    tl(l, 1);
+                    std::swap(st, st2);
+                }
             }
             if (!(dbgp & 16)) {
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
@@ -1839,23 +1877,35 @@ void Engine::forward(const int* ids, int T) {
             } else if (defer_pool) {
                 run_moe_pool(l, T, 1);
                 hts(1);
+            } else if (spec_tail) {
+                // sp-moe: the routed tail (combine, norm, up projection) is queued right behind the early expert launch, BEFORE the host has looked at the ids; a layer whose ids
+                // show a miss repeats combine + tail after the miss work. The mixer runs on the 2nd stream meanwhile, so the routed chain is no longer the critical path.
+                run_moe_pool(l, T, 4);
+                moe_tail(l, fr);
+                {  // the mixer, on the 2nd stream, queued only now
+                    std::swap(st, st2);
+                    CK(cudaStreamWaitEvent(st, ev_fork, 0));
+                    if (fr) rd_wait = true;
+                    mixer_body(l);
+                    rd_wait = false;
+                    CK(cudaEventRecord(ev_join, st));
+                    tl(l, 1);
+                    std::swap(st, st2);
+                }
+                run_moe_pool(l, T, 5);
+                if (pp.redo) moe_tail(l, fr);
             } else {
                 run_moe_pool(l, T);
             }
             if (!defer_pool) {
                 pmark("moe_experts");
                 if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
-                if (!peer) {  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
-                    if (fr) nc_rmsnorm_up_fused(d_zroute, ones768, l.up, d_routed_out, H, EPS, st);
-                    else if (!(dbgp & 16)) {
-                    nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-                    nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
-                    }
-                }
+                if (!peer && !spec_tail) moe_tail(l, fr);  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
                 pmark("moe_norm_up");
                 if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
             }
         }
+        if (ov) tl(l, 2);
         if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
         else if (l.mixer) mixer_body(l);
         hts(2);
@@ -1897,6 +1947,7 @@ void Engine::forward(const int* ids, int T) {
             if (ht_cnt % 1792 == 0) std::fprintf(stderr, "[ht] per MoE layer (us, host clock): start->pool1 %.0f, mixer enqueue %.0f, shared enqueue %.0f, wait+classify %.0f, phase2 launch %.0f, tail %.0f\n", 1e6 * ht_acc[0] / ht_cnt, 1e6 * ht_acc[1] / ht_cnt, 1e6 * ht_acc[2] / ht_cnt, 1e6 * ht_acc[3] / ht_cnt, 1e6 * ht_acc[4] / ht_cnt, 1e6 * ht_acc[5] / ht_cnt);
         }
         if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
+        if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
@@ -1963,6 +2014,23 @@ void Engine::forward(const int* ids, int T) {
     pmark("lastnorm");
     pflush();
     pos += T;
+    if (tl_on && T == 1 && !tl_ev.empty()) {
+        CK(cudaStreamSynchronize(st));
+        CK(cudaStreamSynchronize(st2));
+        double mix = 0, rt = 0, tot = 0, mx = 0;
+        int nlay = 0;
+        for (size_t li = 0; li < L.size(); ++li) {
+            if (!tl_rec[li]) continue;
+            tl_rec[li] = 0;
+            float a = 0, b = 0, c = 0;
+            CK(cudaEventElapsedTime(&a, tl_ev[li * 4 + 0], tl_ev[li * 4 + 1]));
+            CK(cudaEventElapsedTime(&b, tl_ev[li * 4 + 0], tl_ev[li * 4 + 2]));
+            CK(cudaEventElapsedTime(&c, tl_ev[li * 4 + 0], tl_ev[li * 4 + 3]));
+            mix += a; rt += b; tot += c; mx += std::max(a, b); ++nlay;
+        }
+        tl_acc[0] += mix; tl_acc[1] += rt; tl_acc[2] += tot; tl_acc[3] += mx; ++tl_n;
+        if (tl_n % 64 == 0) std::fprintf(stderr, "[tl] per token over %d overlapped layers (ms): mixer chain %.3f, routed chain %.3f, max of the two %.3f, fork->layer end %.3f; the routed chain is exposed by %.3f ms (max - mixer)\n", nlay, tl_acc[0] / tl_n, tl_acc[1] / tl_n, tl_acc[3] / tl_n, tl_acc[2] / tl_n, (tl_acc[3] - tl_acc[0]) / tl_n);
+    }
     if (fwd_time && T == 1) {
         static double acc = 0, gacc = 0;
         static int n = 0;
@@ -2251,12 +2319,13 @@ int main(int argc, char** argv) {
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
     }
+    if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.40 ? 1 : 0);
+        g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         NcxVision vision_enc;

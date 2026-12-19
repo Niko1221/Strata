@@ -24,6 +24,18 @@
 #define NCX_CPU_PAUSE() std::this_thread::yield()
 #endif
 
+namespace ncx {
+// sp-itl: bounded spin -> yield -> short sleeps. The pool's waits (phase-1 -> phase-2 of a unit, the caller waiting for the last item) used to spin on
+// _mm_pause forever: when other processes use the cores the thread that owns the awaited item can be descheduled while 15 spinners burn the cores
+// (near-livelock seen on boxia). Uncontended waits last a few microseconds and never leave the first stage.
+static inline void wait_backoff(unsigned& n) {
+    ++n;
+    if (n < 256) NCX_CPU_PAUSE();
+    else if (n < 1024) std::this_thread::yield();
+    else std::this_thread::sleep_for(std::chrono::microseconds(30));
+}
+}  // namespace ncx
+
 namespace ncx::cpux {
 
 void Tables::build(const uint8_t* e8p) {
@@ -299,7 +311,7 @@ struct NcxCpuExpertPool::Impl {
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
-            while (p1_left[u].load(std::memory_order_acquire) != 0) NCX_CPU_PAUSE();
+            for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
             w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
@@ -345,7 +357,7 @@ struct NcxCpuExpertPool::Impl {
     bool pending = false;  // a submitted batch not yet waited for
     void finish() {
         work();
-        while (done.load(std::memory_order_acquire) != total_items) NCX_CPU_PAUSE();
+        for (unsigned w = 0; done.load(std::memory_order_acquire) != total_items;) wait_backoff(w);
         ctr.store(CLOSED, std::memory_order_relaxed);
         pending = false;
     }
