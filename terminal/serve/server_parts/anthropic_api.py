@@ -2,7 +2,7 @@
 so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
-import json
+from serve.server_parts.base import _json_loads
 
 
 def anthropic_collect(events) -> dict:
@@ -26,7 +26,7 @@ def anthropic_collect(events) -> dict:
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
             b = blocks[-1]
             try:
-                b["input"] = json.loads(b.pop("_json") or "{}")
+                b["input"] = _json_loads(b.pop("_json") or "{}")
             except ValueError:                     # a call the output ended inside (#211): it has no input to give
                 blocks.pop()
         elif name == "message_delta":
