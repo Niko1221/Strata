@@ -2174,6 +2174,64 @@ void stream_v3_cascade(uint8_t seed) {
     rebuilt.kv = std::move(collected);
     check(same_conv(rebuilt, c1), "stream v3 cascade: the stream lands on gen 1");
     check(read == whole_bytes, "stream v3 cascade: the coverage matches the demoted oracle");
+
+    // corruption injections: a byte flip INSIDE generation 2's region (above gen 1's trailer, below
+    // gen 2's — the zone bytes themselves, not the trailer record) fails gen 2's digest and the
+    // cascade lands on generation 1; a cut inside gen 2's region removes its trailer and the
+    // validator lists only gen 1.  Both agree with the whole-image oracle.
+    {
+        const std::vector<uint8_t> bytes = slurp_bin(p);
+        const uint64_t g1end = cps.back().trailer_offset + 128;
+        const uint64_t mid = (g1end + committed2) / 2;
+        auto flipped = bytes;
+        flipped[(size_t) mid] ^= 0xFF;
+        const fs::path q2 = uniq("stream-zoneflip");
+        write_file(q2, flipped);
+        SavedConversation whole2, small2;
+        std::vector<ConversationKv> collected2;
+        size_t whole_bytes2 = 0, read2 = 0;
+        SessionStatus st2;
+        std::string serr2;
+        check(session_file_read(q2.string(), id, whole2, whole_bytes2, error, base) &&
+              same_conv(whole2, c1),
+              "stream v3 cascade: a zone flip demotes the oracle to gen 1");
+        check(session_file_read_streaming(q2.string(), id, small2,
+                [&](const ConversationKv& kv, uint64_t j) {
+                    collected2.push_back(kv);
+                    return true;
+                },
+                read2, serr2, base, &st2) &&
+              read2 == whole_bytes2,
+              "stream v3 cascade: the streaming reader demotes the same way");
+        SavedConversation rebuilt2 = small2;
+        rebuilt2.kv = std::move(collected2);
+        check(same_conv(rebuilt2, c1), "stream v3 cascade: the zone flip lands on gen 1");
+    }
+    {
+        const std::vector<uint8_t> bytes = slurp_bin(p);
+        const uint64_t g1end = cps.back().trailer_offset + 128;
+        const uint64_t cut = (g1end + committed2) / 2;
+        const fs::path q3 = uniq("stream-cut");
+        write_file(q3, std::vector<uint8_t>(bytes.begin(), bytes.begin() + (size_t) cut));
+        SavedConversation whole3, small3;
+        std::vector<ConversationKv> collected3;
+        size_t whole_bytes3 = 0, read3 = 0;
+        SessionStatus st3;
+        std::string serr3;
+        check(session_file_read(q3.string(), id, whole3, whole_bytes3, error, base) &&
+              same_conv(whole3, c1) &&
+              session_file_read_streaming(q3.string(), id, small3,
+                      [&](const ConversationKv& kv, uint64_t j) {
+                          collected3.push_back(kv);
+                          return true;
+                      },
+                      read3, serr3, base, &st3) &&
+              read3 == whole_bytes3,
+              "stream v3 cascade: a cut within gen 2 cascades both readers to gen 1");
+        SavedConversation rebuilt3 = small3;
+        rebuilt3.kv = std::move(collected3);
+        check(same_conv(rebuilt3, c1), "stream v3 cascade: the cut lands on gen 1");
+    }
 }
 
 // The streaming reader's refusals on a single-generation v3 file: the aborting callback, the
