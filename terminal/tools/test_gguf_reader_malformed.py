@@ -172,5 +172,32 @@ class ReaderCompatibility(unittest.TestCase):
         self.refused(header(1) + gstr(b'w') + struct.pack('<I', 2**32 - 1) + bytes(12))
 
 
+class StrataQuantGeometry(unittest.TestCase):
+    setUp = MalformedHeader.setUp
+    tearDown = MalformedHeader.tearDown
+
+    def test_gyro_and_q1_tensor_sizes_are_known(self):
+        import gguf_reader
+        self.assertEqual(gguf_reader.GGML_TYPES[41], "Q1_0")
+        for type_id, elements, payload in ((34, 256, 54), (35, 256, 66), (41, 128, 18)):
+            with self.subTest(type_id=type_id):
+                raw = pad(header(1) + tensor(b'w', elements, type_id, 0), payload)
+                self.path.write_bytes(raw)
+                g = GGUFFile(self.path)
+                self.assertEqual(g.tensors[0].expected_bytes(), payload)
+                self.assertTrue(S.whole_shard(self.path))
+                S.check_shards([self.path])
+
+    def test_setup_refuses_a_truncated_gyro_tensor_payload(self):
+        for type_id, elements in ((34, 256), (35, 256)):
+            with self.subTest(type_id=type_id):
+                self.path.write_bytes(pad(header(1) + tensor(b'w', elements, type_id, 0), 0))
+                self.assertFalse(S.whole_shard(self.path))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                    S.check_shards([self.path])
+                self.assertIn(self.path.name + ' is short:', out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

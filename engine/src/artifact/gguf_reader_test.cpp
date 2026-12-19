@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -68,6 +69,13 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 
 int main() {
     std::printf("gguf_reader_test\n");
+    for (const auto& [type, elements, bytes] : {std::tuple<uint32_t, int, int>{34, 256, 54},
+                                               std::tuple<uint32_t, int, int>{35, 256, 66},
+                                               std::tuple<uint32_t, int, int>{41, 128, 18}}) {
+        int el = 0, by = 0;
+        check(strata::block_geometry(type, el, by) && el == elements && by == bytes,
+              (std::string("block geometry: type ") + std::to_string(type)).c_str());
+    }
     {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_k.weight"});
         std::string err;

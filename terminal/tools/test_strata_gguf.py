@@ -152,7 +152,7 @@ class Tables(unittest.TestCase):
             if t.name in GR.BLOCK_GEOMETRY:
                 self.assertEqual(GR.BLOCK_GEOMETRY[t.name], (bs, ts), t.name)
         for tid, nm in GR.GGML_TYPES.items():
-            if nm in SG.GGMLQuantizationType.__members__ and tid not in (41,):
+            if nm in SG.GGMLQuantizationType.__members__:
                 self.assertEqual(int(SG.GGMLQuantizationType[nm]), tid, nm)
 
     def test_the_type_table_matches_gguf_py(self):
