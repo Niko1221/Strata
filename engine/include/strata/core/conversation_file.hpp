@@ -430,11 +430,12 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // validation, the same hash — but the payload's K/V is delivered one layer at a time to `kv_layer`
 // (file order, the draft row last) instead of materializing the whole image, and the one preflight
 // asks the bounded peak (session_read_streaming_peak_bytes) instead of the whole file. `small`
-// receives everything but the K/V (its kv stays empty); the callback restores each layer as it
-// lands and returning false aborts the stream — the image is then incomplete by contract and
-// `small` must not be used. A null callback assembles the whole image instead (the parity-oracle
-// mode). Format v3 (the append log — what the fleet writes with --session-save-append) streams
-// through the same entry: the candidate cascade and the verification walk decide demotion BEFORE
+// receives everything but the K/V (its kv stays empty), and the small parts are in place BEFORE
+// the first callback fires — the callback may validate them against the runtime (the handler does,
+// before the first pool write); the callback restores each layer as it lands and returning false
+// aborts the stream — the image is then incomplete by contract and `small` must not be used. A
+// null callback assembles the whole image instead (the parity-oracle mode). Format v3 (the append
+// log — what the fleet writes with --session-save-append) streams through the same entry: the candidate cascade and the verification walk decide demotion BEFORE
 // any callback fires, the bounded ask is per candidate attempt, and the verified K/V window bytes
 // are re-read per layer for assembly. limits.admit is REQUIRED: a bounded path without a bounded
 // gate is not bounded (a missing admit refuses rather than materializes).
