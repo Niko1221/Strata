@@ -230,6 +230,11 @@ inline ArchConfig arch_table(ArchClass c) {
             // explicit VRAM headroom: the pool is planned against the WDDM budget of the process (src/core/device.cu); with the default 0.375 GiB reserve it takes all of it and
             // the desktop / another program growing evicts our pages. 1.5 GiB of reserve: R9700 Compact decode 75.15 (0.375) / 75.21 (1.0) / 74.58 (2.0) tok/s, hit rate 0.988 / 0.987 / 0.984
             k.reserve_gib = 1.5;
+            // sp-rdna4 12-19: lossless DMTP-5 drafting pays on this bandwidth-bound card: a 2-row verify window costs 15.9 ms against 12.9 ms for one row (the trunk is read once), so one
+            // draft per cycle (BW-big policy: gate 0, dcut 1.01) at tau 1.58 gives spec2 plain 72.6 -> 101.5 tok/s (x1.40), outputs identical 4/4; the default gate / dcut gave x1.18.
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 1.01f;
             k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
             k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
