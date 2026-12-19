@@ -13,6 +13,7 @@
 // forward.hpp.  Batching, sampling options and session reuse are not implemented yet.
 
 #include "forward.hpp"
+#include "muse_glimmer_cuda.hpp"
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
@@ -135,8 +136,11 @@ private:
 
 void usage() {
     std::printf("usage: strata-muse-glimmer --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
+                "                          [--device N | --gpus N] [--list-devices]\n"
                 "  the Muse-Glimmer (muse-glimmer) reference path: the prompt's ids run through the model one at a\n"
-                "  time, then N tokens (default 0, greedy).  --model may name any shard of a split model.\n");
+                "  time, then N tokens (default 0, greedy).  --model may name any shard of a split model.\n"
+                "  --device/--gpus N runs on CUDA device N (0 first; a CUDA build only); the default is the CPU\n"
+                "  reference.  --list-devices shows the CUDA devices this build sees.\n");
 }
 
 }  // namespace
@@ -144,7 +148,7 @@ void usage() {
 int run(int argc, char** argv) {
     std::string model_path, dump;
     std::vector<int64_t> tokens;
-    int64_t max_new = 0;
+    int64_t max_new = 0, device = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -173,6 +177,18 @@ int run(int argc, char** argv) {
             max_new = std::atoll(next("--n"));
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
+        } else if (a == "--device" || a == "--gpus" || a == "--gpu") {
+            device = std::atoll(next("--device"));
+        } else if (a == "--list-devices") {
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+            const std::vector<CudaDevice> devices = cuda_devices();
+            for (const CudaDevice& d : devices)
+                std::printf("device %d: %s (sm_%d%d)\n", d.index, d.name.c_str(), d.compute_major, d.compute_minor);
+            if (devices.empty()) std::printf("no CUDA device is visible\n");
+#else
+            std::printf("this build has no CUDA path (the CPU reference only)\n");
+#endif
+            return 0;
         } else if (a == "--help" || a == "-h") {
             usage();
             return 0;
@@ -208,7 +224,24 @@ int run(int argc, char** argv) {
                      (long long) cfg.g.n_ff, (long long) cfg.sliding_window, (long long) cfg.g.n_qsa_layers(),
                      (long long) cfg.g.n_vocab);
         GgufWeights weights(model);
-        Model m(cfg, weights);
+        std::unique_ptr<Runner> backend;
+        if (device >= 0) {
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+            backend = make_cuda_model(cfg, weights, (int) device, err);
+            if (!backend) {
+                std::fprintf(stderr, "strata-muse-glimmer: CUDA device %lld is not usable: %s\n",
+                             (long long) device, err.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "strata-muse-glimmer: running on CUDA device %lld\n", (long long) device);
+#else
+            std::fprintf(stderr, "strata-muse-glimmer: --device needs a CUDA build; this build has the CPU reference only\n");
+            return 2;
+#endif
+        } else {
+            backend = std::make_unique<Model>(cfg, weights);
+        }
+        Runner& m = *backend;
         std::vector<float> logits;
         for (int64_t t : tokens)
             if (!m.step(t, logits, err)) {

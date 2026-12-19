@@ -14,6 +14,7 @@
 //     (attends); the window and the rope base really change the answer; the head's softcap and scale
 //     against a hand computation; a missing tensor is refused, naming it.
 #include "forward.hpp"
+#include "muse_glimmer_cuda.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -376,7 +378,8 @@ std::vector<Tensor> fixture_tensors(const MapWeights& W) {
     return ts;
 }
 
-bool run_tokens(Model& m, const std::vector<int64_t>& toks, std::vector<float>& last, std::string& err) {
+bool run_tokens(strata::muse_glimmer::Runner& m, const std::vector<int64_t>& toks, std::vector<float>& last,
+                std::string& err) {
     for (int64_t t : toks)
         if (!m.step(t, last, err)) return false;
     return true;
@@ -616,6 +619,52 @@ int main(int argc, char** argv) {
         check(!ok && err.find("blk.2.ffn_down.weight") != std::string::npos,
               "a missing tensor is refused, naming it: " + err);
     }
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+    {
+        // ---- GPU parity: the same tiny model on every visible CUDA device against the CPU reference ----
+        const std::vector<strata::muse_glimmer::CudaDevice> devices = strata::muse_glimmer::cuda_devices();
+        check(!devices.empty(), "a CUDA device is visible to this build");
+        int only = -1;
+        if (const char* e = std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) only = std::atoi(e);
+        for (const strata::muse_glimmer::CudaDevice& dev : devices) {
+            if (only >= 0 && dev.index != only) continue;
+            const std::string label = "CUDA device " + std::to_string(dev.index) + " (" + dev.name + ", sm_" +
+                                      std::to_string(dev.compute_major) + std::to_string(dev.compute_minor) + ")";
+            Config cfg = tiny_config(d.path);
+            MapWeights W;
+            fill_from_layout(W, cfg.g);
+            const std::vector<int64_t> toks = {3, 1, 4, 2, 5, 0, 6};
+            Model cpu(cfg, W);
+            std::vector<float> want;
+            std::string err;
+            const bool ran_cpu = run_tokens(cpu, toks, want, err);
+            std::unique_ptr<strata::muse_glimmer::Runner> gpu =
+                strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err);
+            if (!gpu) {
+                check(false, label + ": " + err);
+                continue;
+            }
+            std::vector<float> got;
+            const bool ran_gpu = run_tokens(*gpu, toks, got, err);
+            const bool same_size = ran_cpu && ran_gpu && want.size() == got.size();
+            double worst = 0.0;
+            if (same_size)
+                for (size_t i = 0; i < want.size(); ++i) {
+                    const double scale = std::max(1.0, std::max(std::fabs((double) want[i]), std::fabs((double) got[i])));
+                    worst = std::max(worst, std::fabs((double) want[i] - (double) got[i]) / scale);
+                }
+            char num[32];
+            std::snprintf(num, sizeof num, "%.3g", worst);
+            check(same_size && worst < 5e-4,
+                  label + ": worst relative logit difference against the CPU reference " + num +
+                      (same_size ? std::string() : ": " + err));
+            std::unique_ptr<strata::muse_glimmer::Runner> gpu2 =
+                strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err);
+            std::vector<float> again;
+            check(gpu2 && run_tokens(*gpu2, toks, again, err) && again == got, label + ": deterministic");
+        }
+    }
+#endif
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

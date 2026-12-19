@@ -114,8 +114,20 @@ inline bool attends(const core::ModelGeometry& g, int64_t layer, int64_t query, 
 /// The family's runner entry point (src/muse_glimmer/muse_glimmer_main.cpp): the whole command line.
 int run(int argc, char** argv);
 
+/// The step contract of a Muse-Glimmer backend: the CPU reference Model below, and the CUDA model of a
+/// CUDA build (src/muse_glimmer/muse_glimmer_gpu.cu, STRATA_HAVE_MUSE_GLIMMER_CUDA).  The runner drives one
+/// through a pointer; both give the same tokens the same logits, to float rounding.
+class Runner {
+public:
+    virtual ~Runner() = default;
+    virtual const Config& config() const = 0;
+    virtual void reset() = 0;
+    virtual bool step(int64_t token, std::vector<float>& logits, std::string& err) = 0;
+    virtual int64_t position() const = 0;
+};
+
 /// The forward's recurrent state: one decode step at a time, positions 0.. in order.
-class Model {
+class Model final : public Runner {
 public:
     Model(Config config, const WeightSource& weights) : cfg_(std::move(config)), w_(weights) {
         const core::ModelGeometry& g = cfg_.g;
@@ -135,17 +147,17 @@ public:
         cap_ = 0;
     }
 
-    const Config& config() const { return cfg_; }
+    const Config& config() const override { return cfg_; }
 
     /// Forgets every token: the KV cache of every layer.
-    void reset() {
+    void reset() override {
         pos_ = 0;
         for (auto& c : kv_) std::fill(c.begin(), c.end(), 0.0f);
     }
 
     /// Runs token `token` at the current position and fills `logits` (n_vocab).  False with `err` when
     /// the metadata or a tensor cannot be read.
-    bool step(int64_t token, std::vector<float>& logits, std::string& err) {
+    bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab) {
@@ -232,7 +244,7 @@ public:
     }
 
     /// The number of tokens run so far.
-    int64_t position() const { return pos_; }
+    int64_t position() const override { return pos_; }
 
 private:
     static constexpr int64_t kInitialContext = 16;

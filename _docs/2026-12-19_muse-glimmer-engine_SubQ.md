@@ -113,9 +113,9 @@ npx tsc --noEmit (app/host)
 - The block details the header does not pin (RoPE pairing, gate activation, post-norm
   placement, softcap/scale order) are documented interpretations, tested as implemented, not
   against the reference model.
-- No GPU kernels for the family: `forward.hpp` is CPU-only.  `strata.exe`'s main entry
-  (`engine/src/program/generate.cpp`, owned by another agent) does not dispatch to the family;
-  the runner is the separate `strata-muse-glimmer` executable.
+- `strata.exe`'s main entry (`engine/src/program/generate.cpp`, owned by another agent) does not
+  dispatch to the family; the runner is the separate `strata-muse-glimmer` executable (its CUDA
+  path included, selected by --device/--gpus).
 - The terminal lists the family as unavailable (no serving path); `install_plan` refuses it with
   a plain ToolError rather than offering an install.
 - The engine build configured with CUDA 13.5 / sm_86;120, but no CUDA source exists for this
@@ -126,5 +126,44 @@ npx tsc --noEmit (app/host)
 1. Wire `strata::muse_glimmer::run` into `generate.cpp`'s family dispatch (its owner).
 2. Run the real IQ2_XXS file on a machine with ~24 GB free memory; compare a few logits with a
    llama.cpp-style reference to settle the interpretation points above.
-3. Add the CUDA kernels (attention with the window mask, quantized GEMV) on the family's path.
+3. Add quantized GEMV kernels (the real file's rows are dequantized on the host today).
 4. Turn on the catalog entry (`available`) once a serving path is distributed.
+
+
+## Follow-up (same day): the Muse-Glimmer CUDA forward
+
+Owner follow-up: the CUDA 13.5 / C++20 implementation was missing.  Added, in this agent's own area only:
+
+- `engine/src/muse_glimmer/muse_glimmer_gpu.cu` (new): the CUDA forward.  Kernels: `k_rms_norm`
+  (line 68), `k_gemv` (80), `k_rope` (91, the same half-split formula as the CPU reference, the angle
+  in double), `k_attention` (111, one warp a query head, GQA, online softmax, causal over
+  [lo, pos] where lo is the window's first position on a sliding layer and 0 on a full one),
+  `k_gate_sigmoid_mul` (152), `k_swiglu` (158), `k_add` (163), `k_head_finalize` (168, softcap 20 then
+  logit_scale); `class CudaModel` (178), `cuda_devices` (401), `make_cuda_model` (424).
+- `engine/src/muse_glimmer/muse_glimmer_cuda.hpp` (new): the CudaDevice list and the factory,
+  under `STRATA_HAVE_MUSE_GLIMMER_CUDA`.
+- `engine/src/muse_glimmer/forward.hpp`: the `Runner` interface (the CPU `Model` and the CUDA
+  model share it).
+- `engine/src/muse_glimmer/muse_glimmer_main.cpp`: `--device` / `--gpus` (the CUDA device, 0 first)
+  and `--list-devices`; the CPU reference stays the default.
+- `engine/tests/muse_glimmer/muse_glimmer_test.cpp`: per-card parity against the CPU reference
+  (STRATA_MUSE_GLIMMER_DEVICE selects one card; the worst relative logit difference is printed per
+  card) and a determinism check per card.
+- `engine/CMakeLists.txt`: inside the family's own appended block, `strata_muse_glimmer_cuda`
+  (`CUDA_STANDARD 20`, never in the HIP gfx906 configuration), linked to the runner and the test.
+  Nothing of another agent's block was changed.
+
+Validation, configured with `CMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5/bin/nvcc.exe`,
+`CMAKE_CUDA_ARCHITECTURES=86;120`, Ninja, `-j 5`, in `H:\Strata\muse-glimmer-build`:
+
+- `muse_glimmer_test`: 32 checks, ALL PASSED (27 CPU + 5 CUDA).  Parity over 7 tokens on the tiny model:
+  RTX 5060 Ti (device 0, sm_120) worst relative logit difference **2.74e-09**; RTX 3080 (device 1,
+  sm_86) **2.79e-09**; each card deterministic.  With STRATA_MUSE_GLIMMER_DEVICE=1: 30 checks, only
+  device 1, ALL PASSED.
+- `strata-muse-glimmer --model <tiny> --tokens 3,1,4 --n 3` gives `gen: 6 6 7` on the CPU and on
+  both `--device 0` and `--gpus 1`; `--list-devices` prints both cards (sm_120, sm_86).
+- The .cu compiles for both sm_86 and sm_120 with nvcc 13.5 (warnings only: C4244 int64->int in the
+  launch arguments, C4819 from CUDA's own headers).
+
+Not verified: the real 21 GB model (a card-path weight is materialized as F32, so this CUDA path is for
+smaller models until quantized kernels exist); no real-model logits were compared.
