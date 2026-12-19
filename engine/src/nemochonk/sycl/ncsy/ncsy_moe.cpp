@@ -122,6 +122,15 @@ void Engine::moe_layer(int lid, int Tn) {
         std::vector<std::vector<int>> rounds;
         rounds.push_back(res);
         for (size_t i = 0; i < mis.size(); i += kBank) rounds.push_back(std::vector<int>(mis.begin() + i, mis.begin() + std::min(mis.size(), i + kBank)));
+        bool i8all = use_x && i8pf;  // int8 XMX expert GEMMs (64-row tiles) when every expert of the chunk is E8P / S3_K / MXFP4
+        if (i8all)
+            for (const auto& rd : rounds)
+                for (int e : rd) {
+                    const ExpertEntry* en = &ents[slot * 512 + e];
+                    for (int c : {en->w1_code, en->w2_code})
+                        if (c != C_E8P && c != C_S3K && c != C_MXFP4) i8all = false;
+                }
+        const int tile_rows = i8all ? 64 : (use_x ? 32 : 8);
         std::vector<int32_t> rows_all, pos_all;
         std::vector<uint8_t> rf1, rf2;
         std::vector<Tile> t1, t2;
@@ -146,8 +155,8 @@ void Engine::moe_layer(int lid, int Tn) {
                 const uint8_t f1 = ((en->flags & 1) && en->w1_code != C_MXFP4) ? 1 : 0;
                 const uint8_t f2 = ((en->flags & 2) && en->w2_code != C_MXFP4) ? 1 : 0;
                 for (int p : byexp[e]) { rows_all.push_back(p / 10); pos_all.push_back(p); rf1.push_back(f1); rf2.push_back(f2); }
-                for (int m0 = 0; m0 < R; m0 += use_x ? 32 : 8) {
-                    const int nr = std::min(use_x ? 32 : 8, R - m0);
+                for (int m0 = 0; m0 < R; m0 += tile_rows) {
+                    const int nr = std::min(tile_rows, R - m0);
                     t1.push_back(Tile{slab, en->w1_code, row0 + m0, nr, 0});
                     t2.push_back(Tile{slab + en->w2_off, en->w2_code, row0 + m0, nr, 0});
                 }
@@ -169,16 +178,27 @@ void Engine::moe_layer(int lid, int Tn) {
         gather_rows(q, zin, rows_d, xall, Rall, 768);
         fwht128_flagged(q, xall, Rall, 6, rf1_d);
         if (use_x) to_half(q, xall, xall_h, static_cast<size_t>(Rall) * 768);
+        const bool i8e = i8all;
+        if (i8e) quant_rows64(q, xall, xq_all, sx_all, Rall, 768);  // quantized once, shared by every expert tile of the chunk
         std::vector<sycl::event> ev_round(rounds.size()), ev_copy_round(rounds.size());
         auto launch_round = [&](size_t r) {
             const int rs = r_rs[r], nr = r_re[r] - r_rs[r];
             if (nr == 0) return;
             if (r > 0) q.ext_oneapi_submit_barrier({ev_copy_round[r]});
-            if (use_x) gemm_grouped_xmx(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall_h, y1, nullptr, e8p);
+            const bool ri8 = i8e;
+            static const int i8abl = std::getenv("NCSY_I8ABL") ? std::atoi(std::getenv("NCSY_I8ABL")) : 0;  // timing experiments only (wrong output)
+            if (ri8 && i8abl == 2) {}
+            else if (ri8) gemm_grouped_i8(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+            else if (use_x) gemm_grouped_xmx(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall_h, y1, nullptr, e8p);
             else gemm_grouped(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall, y1, nullptr, e8p);
-            relu2(q, y1 + static_cast<size_t>(rs) * 4096, static_cast<size_t>(nr) * 4096);
-            fwht128_flagged(q, y1 + static_cast<size_t>(rs) * 4096, nr, 32, rf2_d + rs);
-            if (use_x) {
+            if (!ri8) {
+                relu2(q, y1 + static_cast<size_t>(rs) * 4096, static_cast<size_t>(nr) * 4096);
+                fwht128_flagged(q, y1 + static_cast<size_t>(rs) * 4096, nr, 32, rf2_d + rs);
+            }
+            if (ri8) {
+                if (i8abl != 1) relu2_fwht_quant(q, y1 + static_cast<size_t>(rs) * 4096, y1q + static_cast<size_t>(rs) * 4096, y1s + static_cast<size_t>(rs) * 64, nr, 4096, rf2_d + rs);
+                if (i8abl != 2) gemm_grouped_i8(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+            } else if (use_x) {
                 to_half(q, y1 + static_cast<size_t>(rs) * 4096, y1_h + static_cast<size_t>(rs) * 4096, static_cast<size_t>(nr) * 4096);
                 gemm_grouped_xmx(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1_h, eo, pos_d, e8p);
             } else gemm_grouped(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1, eo, pos_d, e8p);
