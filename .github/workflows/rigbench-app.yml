@@ -1,0 +1,92 @@
+name: RigBench app
+
+# Builds the RigBench desktop app (tools/rigbench) for macOS (Apple silicon) and Windows, checks that each build starts
+# its pages (--selftest, no window), and keeps the files as build artifacts. On main, the builds also go to the
+# prerelease "rigbench-latest" so there is one download link for each system.
+
+on:
+  push:
+    branches: [main]
+    paths: [tools/rigbench/**, tools/test_rigbench.py, .github/workflows/rigbench-app.yml]
+  pull_request:
+    paths: [tools/rigbench/**, tools/test_rigbench.py, .github/workflows/rigbench-app.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    # the tests that use this computer as a stand-in for the (Linux) server run here
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      - name: Tests
+        working-directory: tools
+        run: python -m pytest -q test_rigbench.py
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            file: RigBench-macos-arm64.zip
+          - os: windows-latest
+            file: RigBench-windows-x64.zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the build tools
+        run: python -m pip install pyinstaller pillow pywebview keyring pytest
+      - name: Tests
+        working-directory: tools
+        run: python -m pytest -q test_rigbench.py
+      - name: Build
+        run: pyinstaller --noconfirm --distpath dist --workpath build tools/rigbench/packaging/rigbench.spec
+      - name: Check the build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          dist/RigBench.app/Contents/MacOS/RigBench --selftest
+          ditto -c -k --sequesterRsrc --keepParent dist/RigBench.app "${{ matrix.file }}"
+      - name: Check the build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\RigBench\RigBench.exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+          Compress-Archive -Path dist\RigBench -DestinationPath "${{ matrix.file }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, test-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Update the rigbench-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view rigbench-latest >/dev/null 2>&1 || gh release create rigbench-latest --prerelease \
+            --target "$GITHUB_SHA" --title "RigBench desktop app (latest)" \
+            --notes "The RigBench desktop app built from the latest main. See tools/rigbench/README.md."
+          gh release upload rigbench-latest files/*.zip --clobber
