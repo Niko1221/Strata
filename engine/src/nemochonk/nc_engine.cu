@@ -1176,6 +1176,8 @@ struct NcEngine::Impl {
     struct RamConv {
         std::vector<int> tokens;
         std::vector<std::vector<uint8_t>> k, v, idx;  // per DSA cache (dsa_idx)
+        std::vector<int> mtp_tokens;
+        std::vector<uint8_t> mtp_k, mtp_v, mtp_idx;   // MTP DSA cache when mtp.loaded
         std::vector<PrefixCheckpoint> cps;
         uint64_t last_use = 0;
         size_t bytes = 0;
@@ -1191,10 +1193,11 @@ struct NcEngine::Impl {
         return b;
     }
     static void ram_recount(RamConv& c) {
-        size_t b = c.tokens.size() * sizeof(int);
+        size_t b = (c.tokens.size() + c.mtp_tokens.size()) * sizeof(int);
         for (const auto& x : c.k) b += x.size();
         for (const auto& x : c.v) b += x.size();
         for (const auto& x : c.idx) b += x.size();
+        b += c.mtp_k.size() + c.mtp_v.size() + c.mtp_idx.size();
         for (const auto& cp : c.cps) b += ram_cp_bytes(cp);
         c.bytes = b;
     }
@@ -1252,14 +1255,62 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // Copy rows [r0, r1) of the MTP DSA cache between VRAM and `c`.
+    bool ram_copy_mtp_rows(RamConv& c, int r0, int r1, bool to_host, size_t kv_row_b, size_t idx_row_b, std::string& err) {
+        if (!mtp.loaded || r1 <= r0) return true;
+        if (to_host) {
+            c.mtp_k.resize((size_t)r1 * kv_row_b);
+            c.mtp_v.resize((size_t)r1 * kv_row_b);
+            c.mtp_idx.resize((size_t)r1 * idx_row_b);
+        } else if (c.mtp_k.size() < (size_t)r1 * kv_row_b || c.mtp_v.size() < (size_t)r1 * kv_row_b ||
+                   c.mtp_idx.size() < (size_t)r1 * idx_row_b) {
+            err = "conversation cache: MTP entry shorter than checkpoint";
+            return false;
+        }
+        auto& g = gpus[(size_t)mtp.gpu_slot];
+        if (cudaSetDevice(g.dev_id) != cudaSuccess) { err = "conversation cache: MTP cudaSetDevice failed"; return false; }
+        const size_t ko = (size_t)r0 * kv_row_b, kn = (size_t)(r1 - r0) * kv_row_b;
+        const size_t io = (size_t)r0 * idx_row_b, in = (size_t)(r1 - r0) * idx_row_b;
+        uint8_t* dk = static_cast<uint8_t*>(mtp.cache.k_cache) + ko;
+        uint8_t* dv = static_cast<uint8_t*>(mtp.cache.v_cache) + ko;
+        uint8_t* di = reinterpret_cast<uint8_t*>(mtp.cache.idx_k_cache) + io;
+        uint8_t* hk = c.mtp_k.data() + ko;
+        uint8_t* hv = c.mtp_v.data() + ko;
+        uint8_t* hi = c.mtp_idx.data() + io;
+        cudaError_t e = to_host
+            ? cudaMemcpyAsync(hk, dk, kn, cudaMemcpyDeviceToHost, g.stream)
+            : cudaMemcpyAsync(dk, hk, kn, cudaMemcpyHostToDevice, g.stream);
+        if (e == cudaSuccess) e = to_host
+            ? cudaMemcpyAsync(hv, dv, kn, cudaMemcpyDeviceToHost, g.stream)
+            : cudaMemcpyAsync(dv, hv, kn, cudaMemcpyHostToDevice, g.stream);
+        if (e == cudaSuccess) e = to_host
+            ? cudaMemcpyAsync(hi, di, in, cudaMemcpyDeviceToHost, g.stream)
+            : cudaMemcpyAsync(di, hi, in, cudaMemcpyHostToDevice, g.stream);
+        if (e == cudaSuccess) e = cudaStreamSynchronize(g.stream);
+        if (e != cudaSuccess) { err = std::string("conversation cache MTP copy: ") + cudaGetErrorString(e); return false; }
+        return true;
+    }
+
+    static int vec_lcp(const std::vector<int>& a, const std::vector<int>& b) {
+        const int n = std::min((int)a.size(), (int)b.size());
+        int l = 0;
+        while (l < n && a[(size_t)l] == b[(size_t)l]) ++l;
+        return l;
+    }
+
     // Called with every new VRAM checkpoint `cp` (the DSA rows [0, cp.pos) are resident and match cp.tokens).
     void ram_save(const PrefixCheckpoint& cp, const NcConfig& cfg, const NcEngineOpts& opts) {
-        if (opts.conv_cache_mib <= 0 || mtp.loaded || cp.pos <= 0 || cp.pos < opts.conv_cache_min_tokens || (int)cp.tokens.size() != cp.pos) return;
+        if (opts.conv_cache_mib <= 0 || cp.pos <= 0 || cp.pos < opts.conv_cache_min_tokens || (int)cp.tokens.size() != cp.pos) return;
         for (int t : cp.tokens) if (t < 0) return;
+        if (mtp.loaded) {
+            if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return;
+            for (int t : cp.mtp_tokens) if (t < 0) return;
+        }
         const size_t budget = (size_t)opts.conv_cache_mib * 1048576u;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, opts.kv_type);
         const size_t idx_row_b = (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
         const int P = cp.pos;
+        const int MP = mtp.loaded ? cp.mtp_pos : 0;
         const auto t0 = std::chrono::steady_clock::now();
 
         int bi = -1, blcp = 0;
@@ -1287,6 +1338,25 @@ struct NcEngine::Impl {
                 copied = P - blcp;
                 c.tokens = cp.tokens;
             }
+            if (mtp.loaded) {
+                const int ml = vec_lcp(c.mtp_tokens, cp.mtp_tokens);
+                if (ml < (int)c.mtp_tokens.size()) {
+                    c.mtp_k.resize((size_t)ml * kv_row_b);
+                    c.mtp_v.resize((size_t)ml * kv_row_b);
+                    c.mtp_idx.resize((size_t)ml * idx_row_b);
+                    c.mtp_tokens.resize((size_t)ml);
+                    c.cps.erase(std::remove_if(c.cps.begin(), c.cps.end(), [&](const PrefixCheckpoint& x) { return x.mtp_pos > ml; }),
+                                c.cps.end());
+                }
+                if (MP > ml) {
+                    if (!ram_copy_mtp_rows(c, ml, MP, true, kv_row_b, idx_row_b, err)) {
+                        std::fprintf(stderr, "[nc] conversation cache: save failed (%s), entry dropped\n", err.c_str());
+                        ram_convs.erase(ram_convs.begin() + bi);
+                        return;
+                    }
+                    c.mtp_tokens = cp.mtp_tokens;
+                }
+            }
         } else if (bi >= 0 && blcp >= 256 &&
                    (int)ram_convs[(size_t)bi].tokens.size() - blcp <= 32768 &&
                    2 * ((int)ram_convs[(size_t)bi].tokens.size() - blcp) <= blcp) {
@@ -1299,20 +1369,32 @@ struct NcEngine::Impl {
             for (auto& x : c.v) x.resize((size_t)blcp * kv_row_b);
             for (auto& x : c.idx) x.resize((size_t)blcp * idx_row_b);
             c.tokens.resize((size_t)blcp);
-            c.cps.erase(std::remove_if(c.cps.begin(), c.cps.end(), [&](const PrefixCheckpoint& x) { return x.pos > blcp; }),
-                        c.cps.end());
-            if (!ram_copy_rows(c, blcp, P, true, kv_row_b, idx_row_b, err)) {
+            int ml = 0;
+            if (mtp.loaded) {
+                ml = vec_lcp(c.mtp_tokens, cp.mtp_tokens);
+                c.mtp_k.resize((size_t)ml * kv_row_b);
+                c.mtp_v.resize((size_t)ml * kv_row_b);
+                c.mtp_idx.resize((size_t)ml * idx_row_b);
+                c.mtp_tokens.resize((size_t)ml);
+            }
+            c.cps.erase(std::remove_if(c.cps.begin(), c.cps.end(), [&](const PrefixCheckpoint& x) {
+                return x.pos > blcp || (mtp.loaded && x.mtp_pos > ml);
+            }), c.cps.end());
+            if (!ram_copy_rows(c, blcp, P, true, kv_row_b, idx_row_b, err) ||
+                (mtp.loaded && !ram_copy_mtp_rows(c, ml, MP, true, kv_row_b, idx_row_b, err))) {
                 std::fprintf(stderr, "[nc] conversation cache: save failed (%s), entry dropped\n", err.c_str());
                 ram_convs.erase(ram_convs.begin() + bi);
                 return;
             }
             copied = P - blcp;
             c.tokens = cp.tokens;
+            if (mtp.loaded) c.mtp_tokens = cp.mtp_tokens;
         } else {
             // A new conversation, or a branch of a cached one that keeps its own long tail (a sub-agent sharing
             // the system prompt, an edited earlier turn): the common rows are copied host-side, the rest from VRAM.
             RamConv nc;
             int r0 = 0;
+            int mr0 = 0;
             if (bi >= 0 && blcp >= 256) {
                 const RamConv& src = ram_convs[(size_t)bi];
                 const size_t n_dsa = src.k.size();
@@ -1322,11 +1404,23 @@ struct NcEngine::Impl {
                     nc.v[d].assign(src.v[d].begin(), src.v[d].begin() + (size_t)blcp * kv_row_b);
                     nc.idx[d].assign(src.idx[d].begin(), src.idx[d].begin() + (size_t)blcp * idx_row_b);
                 }
-                for (const auto& sc : src.cps) if (sc.pos <= blcp) nc.cps.push_back(sc);
+                if (mtp.loaded) {
+                    mr0 = vec_lcp(src.mtp_tokens, cp.mtp_tokens);
+                    if (mr0 > 0) {
+                        nc.mtp_k.assign(src.mtp_k.begin(), src.mtp_k.begin() + (size_t)mr0 * kv_row_b);
+                        nc.mtp_v.assign(src.mtp_v.begin(), src.mtp_v.begin() + (size_t)mr0 * kv_row_b);
+                        nc.mtp_idx.assign(src.mtp_idx.begin(), src.mtp_idx.begin() + (size_t)mr0 * idx_row_b);
+                    }
+                }
+                for (const auto& sc : src.cps) {
+                    if (sc.pos <= blcp && (!mtp.loaded || sc.mtp_pos <= mr0)) nc.cps.push_back(sc);
+                }
                 r0 = blcp;
             }
             nc.tokens = cp.tokens;
-            if (!ram_copy_rows(nc, r0, P, true, kv_row_b, idx_row_b, err)) {
+            if (mtp.loaded) nc.mtp_tokens = cp.mtp_tokens;
+            if (!ram_copy_rows(nc, r0, P, true, kv_row_b, idx_row_b, err) ||
+                (mtp.loaded && !ram_copy_mtp_rows(nc, mr0, MP, true, kv_row_b, idx_row_b, err))) {
                 std::fprintf(stderr, "[nc] conversation cache: save failed (%s)\n", err.c_str());
                 return;
             }
@@ -1380,8 +1474,8 @@ struct NcEngine::Impl {
     // Before the VRAM checkpoint search: when a RAM checkpoint matches `ids` further than every VRAM checkpoint,
     // copy its rows back (only those VRAM does not already hold) and add the checkpoint to the VRAM ring.
     void ram_restore(const int* ids, int max_match, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
-        if (opts.conv_cache_mib <= 0 || mtp.loaded || ram_convs.empty()) return;
-        const int vi = prefix_kv.find_best_checkpoint_idx(ids, max_match, false, checkpoints);
+        if (opts.conv_cache_mib <= 0 || ram_convs.empty()) return;
+        const int vi = prefix_kv.find_best_checkpoint_idx(ids, max_match, mtp.loaded, checkpoints);
         int best = vi >= 0 ? checkpoints[(size_t)vi].pos : 0;
         int ci = -1, cpi = -1;
         for (size_t i = 0; i < ram_convs.size(); ++i) {
@@ -1392,21 +1486,33 @@ struct NcEngine::Impl {
             if (l <= best) continue;
             const auto& cps = ram_convs[i].cps;
             for (size_t j = 0; j < cps.size(); ++j) {
-                if (cps[j].pos > best && cps[j].pos <= l) { best = cps[j].pos; ci = (int)i; cpi = (int)j; }
+                if (cps[j].pos <= best || cps[j].pos > l) continue;
+                if (mtp.loaded) {
+                    const int mp = cps[j].mtp_pos;
+                    if (mp < 0 || (int)cps[j].mtp_tokens.size() != mp || (int)ram_convs[i].mtp_tokens.size() < mp) continue;
+                    if (!std::equal(cps[j].mtp_tokens.begin(), cps[j].mtp_tokens.end(), ram_convs[i].mtp_tokens.begin())) continue;
+                }
+                best = cps[j].pos; ci = (int)i; cpi = (int)j;
             }
         }
         if (ci < 0) return;
         RamConv& c = ram_convs[(size_t)ci];
         const PrefixCheckpoint& cp = c.cps[(size_t)cpi];
         const int P = cp.pos;
+        const int MP = mtp.loaded ? cp.mtp_pos : 0;
         const auto t0 = std::chrono::steady_clock::now();
         int r0 = 0;
         {
             const int n = std::min((int)prefix_kv.kv_tokens.size(), P);
             while (r0 < n && prefix_kv.kv_tokens[(size_t)r0] == c.tokens[(size_t)r0]) ++r0;
         }
+        int mr0 = 0;
+        if (mtp.loaded && MP > 0) {
+            const int mn = std::min((int)prefix_kv.mtp_kv_tokens.size(), MP);
+            while (mr0 < mn && prefix_kv.mtp_kv_tokens[(size_t)mr0] == cp.mtp_tokens[(size_t)mr0]) ++mr0;
+        }
         std::string err;
-        if (!ensure_kv_mapped(P, cfg, opts, stats, err)) {
+        if (!ensure_kv_mapped(std::max(P, MP), cfg, opts, stats, err)) {
             std::fprintf(stderr, "[nc] conversation cache: restore skipped (%s)\n", err.c_str());
             return;
         }
@@ -1419,6 +1525,14 @@ struct NcEngine::Impl {
                 return;
             }
             prefix_kv.on_trunk_write(r0, c.tokens.data() + r0, P - r0, checkpoints);
+        }
+        if (mtp.loaded && mr0 < MP) {
+            if (!ram_copy_mtp_rows(c, mr0, MP, false, kv_row_b, idx_row_b, err)) {
+                std::fprintf(stderr, "[nc] conversation cache: MTP restore failed (%s)\n", err.c_str());
+                prefix_kv.on_mtp_write(mr0, nullptr, MP - mr0, false, checkpoints);
+                return;
+            }
+            prefix_kv.on_mtp_write(mr0, cp.mtp_tokens.data() + mr0, MP - mr0, false, checkpoints);
         }
         PrefixCheckpoint copy = cp;
         bool replaced = false;

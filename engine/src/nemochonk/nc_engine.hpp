@@ -379,8 +379,8 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
-    // Host-RAM conversation cache budget in MiB (0 = off; also 0 with MTP, whose KV it does not keep).
-    int conversation_cache_mib() const { return opts_.load_mtp ? 0 : opts_.conv_cache_mib; }
+    // Host-RAM conversation cache budget in MiB (0 = off; covers trunk DSA and MTP KV when loaded).
+    int conversation_cache_mib() const { return opts_.conv_cache_mib; }
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
