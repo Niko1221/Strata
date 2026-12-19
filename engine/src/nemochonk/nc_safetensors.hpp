@@ -187,10 +187,21 @@ struct SafetensorsDir {
 #else
         FILE* f = std::fopen(shard_paths[(size_t)loc.shard_idx].c_str(), "rb");
         if (!f) { err = "fopen failed"; return false; }
-        if (_fseeki64(f, (long long)loc.abs_offset, SEEK_SET) != 0) { std::fclose(f); err = "seek failed"; return false; }
-        size_t got = std::fread(dst, 1, expected_bytes, f);
+        // Windows fread is intermittently short on huge shards (AV/cache churn):
+        // resume from where we stopped, with bounded retries on zero-progress.
+        size_t done = 0;
+        int zero_attempts = 0;
+        while (done < expected_bytes) {
+            if (_fseeki64(f, (long long)(loc.abs_offset + done), SEEK_SET) != 0) { std::fclose(f); err = "seek failed"; return false; }
+            size_t got = std::fread(static_cast<uint8_t*>(dst) + done, 1, expected_bytes - done, f);
+            if (got == 0) {
+                if (++zero_attempts > 16) { std::fclose(f); err = "short fread"; return false; }
+                continue;
+            }
+            zero_attempts = 0;
+            done += got;
+        }
         std::fclose(f);
-        if (got != expected_bytes) { err = "short fread"; return false; }
         return true;
 #endif
     }
