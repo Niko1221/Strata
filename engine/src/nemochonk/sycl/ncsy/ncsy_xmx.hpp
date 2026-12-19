@@ -27,7 +27,7 @@ inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_
         const int nsb = K >> 8;
         const uint8_t* bp = W + (static_cast<size_t>(n) * nsb + (k0 >> 8)) * BS;
         const int t0 = k0 & 255;
-        const float eff = rd_half(bp) * (static_cast<float>(bp[2 + (t0 >> 6)]) * (1.0f / 255.0f));
+        const float eff = rd_half(bp) * (div255(bp[2 + (t0 >> 6)]));
         const uint8_t* pl = bp + 6;
         if constexpr (CODE == C_S8K) {
 #pragma unroll
@@ -35,19 +35,17 @@ inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_
         } else if constexpr (CODE == C_S3K) {
             const uint32_t L = static_cast<uint32_t>(pl[(t0 >> 2)]) | (static_cast<uint32_t>(pl[(t0 >> 2) + 1]) << 8) | (static_cast<uint32_t>(pl[(t0 >> 2) + 2]) << 16) | (static_cast<uint32_t>(pl[(t0 >> 2) + 3]) << 24);
             const uint32_t H = static_cast<uint32_t>(pl[64 + (t0 >> 3)]) | (static_cast<uint32_t>(pl[64 + (t0 >> 3) + 1]) << 8);
-            const float off = -3.5f * eff;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 const uint32_t q0 = ((L >> (4 * p)) & 3u) | (((H >> (2 * p)) & 1u) << 2);
                 const uint32_t q1 = ((L >> (4 * p + 2)) & 3u) | (((H >> (2 * p + 1)) & 1u) << 2);
-                o[p] = pack2h(sycl::fma(static_cast<float>(q0), eff, off), sycl::fma(static_cast<float>(q1), eff, off));
+                o[p] = pack2h(eff * (static_cast<float>(q0) - 3.5f), eff * (static_cast<float>(q1) - 3.5f));
             }
         } else if constexpr (CODE == C_S4K) {
-            const float off = -7.5f * eff;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 const uint32_t b = pl[(t0 >> 1) + p];
-                o[p] = pack2h(sycl::fma(static_cast<float>(b & 15u), eff, off), sycl::fma(static_cast<float>(b >> 4), eff, off));
+                o[p] = pack2h(eff * (static_cast<float>(b & 15u) - 7.5f), eff * (static_cast<float>(b >> 4) - 7.5f));
             }
         } else if constexpr (CODE == C_E8P) {
             // two 8-weight blocks: index byte, sign byte, 8 magnitude bytes from the table

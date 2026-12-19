@@ -260,6 +260,7 @@ struct Engine {
 #else
     bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
 #endif
+    bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -605,6 +606,7 @@ struct Engine {
     int pf_blocks = 188;
     size_t pf_min = 0;
     int pf_mode = 0;
+    bool pf_env_mode = false, pf_env_blocks = false;
     bool pf_pending = false;
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
@@ -847,11 +849,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));
     use_pf = std::getenv("NCX_PF") ? std::atoi(std::getenv("NCX_PF")) != 0 : (arch.cls == ncx::ArchClass::BW_BIG);
-    if (use_pf && !std::getenv("NCX_PF_MODE")) pf_mode = 2;
-    if (use_pf && !std::getenv("NCX_PF_BLOCKS")) pf_blocks = 48;
-    if (const char* v = std::getenv("NCX_PF_BLOCKS")) pf_blocks = std::max(1, std::atoi(v));
+    if (use_pf && !std::getenv("NCX_PF_MODE")) pf_mode = 3;  // 1 = this layer's shared experts, 2 = the next GDP layer's w_in (PRO 6000, 400-token decode: PF off 198.2, mode 2 214.2, mode 3 217.6-221.9)
+    if (use_pf && !std::getenv("NCX_PF_BLOCKS")) pf_blocks = std::max(8, arch.sm_count * 11 / 50);  // 0.22 blocks per SM: 188 SMs -> 41 (PRO 6000 sweep: b16 143, b24 175, b32 210, b40 221.9, b44 221.8, b48 217.6, b56 212.3, b64 204.5)
+    if (const char* v = std::getenv("NCX_PF_BLOCKS")) { pf_blocks = std::max(1, std::atoi(v)); pf_env_blocks = true; }
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
-    if (const char* v = std::getenv("NCX_PF_MODE")) pf_mode = std::atoi(v);
+    if (const char* v = std::getenv("NCX_PF_MODE")) { pf_mode = std::atoi(v); pf_env_mode = true; }
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
     cublasSetStream(cb, st);
@@ -1281,6 +1283,11 @@ void Engine::setup_experts() {
             // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
             const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
             ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
+#if defined(_WIN32)
+            // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
+            // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
+            if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
+#endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         uint64_t off = 0;
@@ -1643,6 +1650,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         std::vector<int> grp;
         std::vector<char> protect((size_t)tier.nslots, 0);
         const bool hot = decode_like;
+        // sp-moe: with the early launch the resident experts already run on `st`; the miss copies go to the copy stream NOW (the copy engine at full rate beside the resident kernels and the
+        // mixer) and the miss kernels wait for them by event. The slots of this layer's resident experts are protected (their kernels read them concurrently).
+        const bool cc = hot && pp.early && miss_stc;
+        if (cc) for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         const int cap = hot ? tier.nhot : tier.nscratch;
         while (i < missing.size() && (int)grp.size() < cap) {
             const int e = missing[i++];
@@ -1651,7 +1662,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (s < 0) { --i; break; }
             protect[(size_t)s] = 1;
             if (tier.slot_g[(size_t)s] >= 0) tier.res[(size_t)tier.slot_g[(size_t)s]] = -1;
-            fetch_expert(g, s);
+            fetch_expert(g, s, cc ? stc : st);
             tier.res[(size_t)g] = s;
             if (hot) tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
@@ -1661,6 +1672,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             grp.push_back(e);
         }
         if (grp.empty()) { std::fprintf(stderr, "expert pool deadlock\n"); std::exit(7); }
+        if (cc) {
+            CK(cudaEventRecord(ev_copy, stc));
+            CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        }
         run_group(grp);
         if (!hot) {  // scratch slots are not kept: forget them so the next batch may reuse them
             for (int e : grp) {
@@ -1850,19 +1865,23 @@ void Engine::forward(const int* ids, int T) {
             CK(cudaEventRecord(ev_pf, st));
             CK(cudaStreamWaitEvent(stp, ev_pf, 0));
             const size_t li = (size_t)(&l - L.data());
+            const int pfm = pf_mode;  // mode 3 / 0.22 blocks per SM in both memory modes (pool proxy, PRO 6000 at a 30 GiB cap: b32 195.2, b37 204.0, b41 203.7, b48 198.0, mode 2 b48 198.2, PF off 182.5)
+            const int pfb = pf_blocks;
             // pf_mode bits: 1 = this layer's shared expert (needed after the mixer + routed chains, ~100 us from now, while the DRAM is idle),
             // 2 = the next GDP layer's input matrix + scales, 4 = the first 96 MiB of the LM head from the last layer, 16 = every range of the next layer
-            if ((pf_mode & 1) && l.ffn == 2) {
-                ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pf_blocks, stp);
-                ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pf_blocks, stp);
+            if ((pfm & 1) && l.ffn == 2) {
+                ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
+                ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
             }
-            if ((pf_mode & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pf_blocks, stp);
-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pf_blocks, stp);
+            if ((pfm & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
+                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pfb, stp);
+                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pfb, stp);
             }
-            if ((pf_mode & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pf_blocks, stp);
-            if ((pf_mode & 16) && li + 1 < L.size())
-                for (auto& r : L[li + 1].pf) if (r.second >= pf_min) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pf_blocks, stp);
+            if ((pfm & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pfb, stp);
+            if ((pfm & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
+                for (auto& r : L[li + 1].pf) if (r.second < ((size_t)8 << 20)) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pfb, stp);
+            if ((pfm & 16) && li + 1 < L.size())
+                for (auto& r : L[li + 1].pf) if (r.second >= pf_min) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pfb, stp);
             CK(cudaEventRecord(ev_pfj, stp));
         }
         // shortcut-MoE routed branch reads the PRE-mixer residual

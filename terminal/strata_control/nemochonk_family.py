@@ -147,6 +147,11 @@ SHIPPED_BACKENDS = {
 BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
 #: The Metal kernel library is Metal 4 (AIR v28): it loads on macOS 26 and later; 27 is the oldest release that was tested (27.3, 27.4).  An older Mac is not offered NemoChonk.
 METAL_MIN_MACOS = 27
+#: What a Mac can give the Metal engine (rc0235 measurement, m1002 M5 Max 128 GiB / m1001 M4 32 GiB, 12-19): Metal's recommendedMaxWorkingSetSize is 0.78 to 0.84 of the RAM and the engine's whole pack (Ultra 47.2 GiB,
+#: Compact 35.5 GiB) plus the drafter, KV and scratch (peak 54 to 57 GiB for Ultra, 42 to 45 GiB for Compact) has to sit under it; the engine maps each pack section as ONE Metal buffer (Ultra's expert section is
+#: 42.2 GiB, Compact's 30.7 GiB) and maxBufferLength is 0.585 to 0.63 of the RAM.  So a Mac's pool is at most this fraction of its RAM less this headroom: Ultra from 96 GB, Compact from 64 GB.
+METAL_WORKING_SET_FRACTION = 0.75
+METAL_HEADROOM_GIB = 3.0
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
                      "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows), a DGX Spark or an Apple Silicon Mac.")
 

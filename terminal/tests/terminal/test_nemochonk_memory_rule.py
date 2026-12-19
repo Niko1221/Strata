@@ -11,6 +11,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -50,7 +51,7 @@ class Start:
     def args(self, c, mine=None, environ=None):
         old = (K._ram_now, K._card_gib)
         K._ram_now = lambda: (self.total, self.avail)
-        K._card_gib = lambda i: self.cards[i] if i < len(self.cards) else None
+        K._card_gib = lambda i, amd=False: self.cards[i] if i < len(self.cards) else None
         try:
             c = dict(c)
             if mine:
@@ -145,6 +146,60 @@ class Pack(unittest.TestCase):
         self.assertGreater(float(value(perf, "--ram-gib")), float(value(work, "--ram-gib")))
         strip = lambda a: [x for i, x in enumerate(a) if x != "--ram-gib" and (i == 0 or a[i - 1] != "--ram-gib")]
         self.assertEqual(strip(perf), strip(work))
+
+    def test_an_amd_card_is_read_through_the_amd_reader_not_nvml(self):
+        """rc0235 boxia finding: _card_gib read NVML only, so on an AMD card the person's 'GPU memory for other apps' never became --vram-gib."""
+        import types
+        calls = []
+
+        class Reader:
+            def __init__(self, ok, total): self._ok, self._total = ok, total
+            def ok(self): return self._ok
+            def read(self): return {"mem_total": self._total}
+
+        def fake_gpu_reader(index=0, amd=False):
+            calls.append(("gpu_reader", amd))
+            return Reader(bool(amd), 20 << 30) if amd else Reader(False, 0)             # NVML has nothing on an AMD PC
+
+        def fake_monitor_reader(index=0, amd=False):
+            calls.append(("monitor_reader", amd))
+            return fake_gpu_reader(index, amd)
+
+        with mock.patch.dict(sys.modules, {"serve.telemetry": types.SimpleNamespace(gpu_reader=fake_gpu_reader, monitor_reader=fake_monitor_reader)}):
+            self.assertIsNone(K._card_gib(0))
+            self.assertEqual(K._card_gib(0, True), 20.0)
+        old = K._ram_now
+        K._ram_now = lambda: (64.0, 60.0)
+        try:
+            with mock.patch.dict(sys.modules, {"serve.telemetry": types.SimpleNamespace(gpu_reader=fake_gpu_reader, monitor_reader=fake_monitor_reader)}):
+                c = dict(cfg("performance", vram_reserve_mib=4096, backend="hip"))
+                a = K.engine_args(c)
+                self.assertEqual(float(value(a, "--vram-gib")), 16.0)                      # 20 GiB card less 4 GiB
+                c = dict(cfg("performance", vram_reserve_mib=4096, backend="cuda"))
+                self.assertNotIn("--vram-gib", K.engine_args(c))                           # NVML only: nothing to read in this fake
+        finally:
+            K._ram_now = old
+
+    def test_an_amd_apu_keeps_the_persons_number_free_of_ram_and_passes_no_vram_cap(self):
+        """rc0235 (coordinator 09:4x): the gfx1151 pool path crashed with --vram-gib (ncx_main.cu:1335); on an APU the card IS the RAM, so the person's 'GPU memory for other apps'
+        is kept free through --ram-gib and no --vram-gib is passed."""
+        for kw in ({"gfx": "gfx1151"}, {"gpu_name": "AMD Radeon 8060S Strix Halo"}, {"unified_gb": 64}):
+            plain = Start(40, 36, (24.0,)).args(cfg("performance", backend="hip", **kw))                                  # RAM short of the experts: the reserve shows in --ram-gib
+            capped = Start(40, 36, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=4096, **kw))
+            self.assertNotIn("--vram-gib", capped, kw)
+            self.assertNotIn("--vram-gib", plain, kw)
+            self.assertAlmostEqual(float(value(plain, "--ram-gib")) - float(value(capped, "--ram-gib")), 4.0, delta=0.01, msg=str(kw))      # 4 GiB more RAM kept free
+        # a discrete AMD card keeps the cap
+        discrete = Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", gfx="gfx1100", vram_reserve_mib=4096))
+        self.assertEqual(float(value(discrete, "--vram-gib")), 20.0)
+        # the detected archs of this PC decide when the config says nothing: all APU -> guard, a discrete card in the mix -> cap
+        from strata_control import qwen4_family
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1151"]):
+            self.assertNotIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1151", "gfx1100"]):
+            self.assertIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=[]):
+            self.assertIn("--vram-gib", Start(64, 60, (24.0,)).args(cfg("performance", backend="hip", vram_reserve_mib=2048)))
 
     def test_the_persons_gpu_memory_number_is_the_only_vram_held_back(self):
         for profile in ("performance", "work"):
@@ -255,7 +310,25 @@ class Plan(unittest.TestCase):
         p = N.plan("Ultra", [], 128.0, unified=True, profile="performance", ram_available_gib=120.0)
         self.assertEqual(p["tier"], "vram")
         self.assertAlmostEqual(N.pool_gib(128.0, reserve_gib=2.0, available_gib=120.0), 118.0)
-        self.assertAlmostEqual(N.pool_gib(128.0, True, reserve_gib=8.0), 117.0)                  # a Mac: no 75 % share of ours
+        self.assertAlmostEqual(N.pool_gib(128.0, True, reserve_gib=8.0), 93.0)                   # a Mac: at most 0.75 of the RAM less 3 GiB (Metal's working set and buffer limits, measured on m1002)
+        self.assertAlmostEqual(N.pool_gib(64.0, True, reserve_gib=2.0, available_gib=60.0), 45.0)
+        self.assertAlmostEqual(N.pool_gib(96.0, True, reserve_gib=2.0, available_gib=90.0), 69.0)
+        self.assertAlmostEqual(N.pool_gib(64.0, False, reserve_gib=2.0, available_gib=60.0), 58.0)     # not a Mac: the free RAM less the reserve
+
+    def test_a_mac_runs_ultra_from_96_gb_and_compact_from_64_gb(self):
+        def row(build, ram):
+            return N.plan(build, [], float(ram), ctx=131072, vision=False, dmtp5="on", unified=True, mac=True, backend="metal", ram_available_gib=ram - 6.0)
+        self.assertFalse(row("Compact", 48)["fits"])
+        self.assertTrue(row("Compact", 64)["fits"])
+        self.assertFalse(row("Ultra", 64)["fits"])                                               # the pack alone is 98 % of a 64 GB Mac's Metal working set; the expert section is one 42 GiB Metal buffer
+        self.assertTrue(row("Ultra", 96)["fits"])
+        self.assertTrue(row("Ultra", 128)["fits"])
+        self.assertEqual(N.recommend([], 64.0, unified=True, mac=True, backend="metal", ram_available_gib=58.0), "Compact")
+        self.assertEqual(N.recommend([], 96.0, unified=True, mac=True, backend="metal", ram_available_gib=90.0), "Ultra")
+        # the callers (strata_mcp.nemochonk_fit_row, setup.install_nemochonk) pass unified/mac only: the Mac rule must still apply
+        self.assertEqual(N.recommend([], 64.0, unified=True, mac=True, ram_available_gib=58.0), "Compact")
+        self.assertEqual(N.recommend([], 48.0, unified=True, mac=True, ram_available_gib=42.0), "Compact")
+        self.assertEqual(N.recommend([], 96.0, unified=True, mac=True, ram_available_gib=90.0), "Ultra")
 
     def test_launch_plan_writes_the_flags(self):
         p = N.launch_plan("Ultra", [card(0, 24.0)], 64.0, profile="performance", ram_available_gib=60.0)
