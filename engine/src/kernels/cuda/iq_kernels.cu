@@ -7035,6 +7035,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+#if defined(__HIPCC__)
+    constexpr bool kSub16Prefetch = true;    // measured on gfx1031
+#else
+    constexpr bool kSub16Prefetch = false;   // not measured on NVIDIA, where it adds registers (sm_86: 73 -> 82 to 78 -> 97)
+#endif
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16) ||
                                      (R97_SUB8 && (TD == 10 || TD == 11 || TD == 21 || TD == 23 || TD == 42) && n_items == 16));
@@ -7173,6 +7178,57 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         case 3: pass8(std::integral_constant<int, 3>{}); break;
                         default: pass8(std::integral_constant<int, 4>{}); break;
                     }
+                }
+            }
+            continue;
+        }
+        if constexpr (kSub16Prefetch && kCanSub16 && (TD == 10 || TD == 11)) if (use_sub16 && n_items == 16) {
+            // A 16-item row (Q2_K / Q3_K down of an n_ff 512 expert) is one item per lane, so the 4 passes below
+            // were 4 serialized DRAM round trips.  Load all 4 passes' items first, then the same per-row arithmetic
+            // (0 + apply, subwarp_sum<16>, one write per row): bitwise the same outputs.
+            const int sub_row = tid >> 4, t16 = tid & 15;
+            const int kbx = t16 / F::ipb, iqs = F::step * (t16 % F::ipb);
+            typename Split<TD>::W rw[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = min((int) blockIdx.x * LDS_RB + p * 16 + sub_row, nrow - 1);
+                rw[p] = Split<TD>::template load<kStageSplit>(blob + L.down_off + (size_t) r * L.d_row, kbx, iqs, sgrid);
+            }
+            auto pass16p = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+                    float s[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        s[j] = 0.0f;
+                        s[j] += Split<TD>::apply(rw[p], sh + (size_t) j * hb + kbx * (F::qk / 32), iqs);
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float v = subwarp_sum<16>(s[j]);
+                        if (t16 == 0 && r < nrow) out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = v;
+                    }
+                }
+            };
+            if constexpr (LNT == 8) {
+                switch (cn) {
+                    case 1: pass16p(std::integral_constant<int, 1>{}); break;
+                    case 2: pass16p(std::integral_constant<int, 2>{}); break;
+                    case 3: pass16p(std::integral_constant<int, 3>{}); break;
+                    case 4: pass16p(std::integral_constant<int, 4>{}); break;
+                    case 5: pass16p(std::integral_constant<int, 5>{}); break;
+                    case 6: pass16p(std::integral_constant<int, 6>{}); break;
+                    case 7: pass16p(std::integral_constant<int, 7>{}); break;
+                    default: pass16p(std::integral_constant<int, 8>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass16p(std::integral_constant<int, 1>{}); break;
+                    case 2: pass16p(std::integral_constant<int, 2>{}); break;
+                    case 3: pass16p(std::integral_constant<int, 3>{}); break;
+                    default: pass16p(std::integral_constant<int, 4>{}); break;
                 }
             }
             continue;
