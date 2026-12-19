@@ -46,16 +46,15 @@ function isPullItem(item, context) {
   return Boolean(context.payload.pull_request || item.pull_request);
 }
 
-// issues: opened/edited/reopened, pull_request_target: opened/edited/reopened
-async function intake({ github, context, core }) {
+// Runs the intake rules for one item (issue or pull request). The event handlers and the scheduled
+// pull-request scan both come here.
+async function intakeItem(github, context, core, item, { isPull, action }) {
   const { owner, repo } = context.repo;
-  const item = itemFromPayload(context);
   if (!item || (item.user && item.user.type === 'Bot')) return;
-  if (MAINTAINER.has(item.author_association) && context.payload.action === 'opened') {
+  if (MAINTAINER.has(item.author_association) && action === 'opened') {
     // Maintainer items are not nagged on creation.
     return;
   }
-  const isPull = isPullItem(item, context);
   const labels = labelNames(item);
   const hasLabel = labels.includes(LABEL);
   const res = check.checkItem({ isPull, title: item.title, body: item.body, labels, mode: 'intake' });
@@ -68,11 +67,29 @@ async function intake({ github, context, core }) {
     }
     return;
   }
-  if (context.payload.action === 'edited' && !hasLabel) return; // edits only matter for items already flagged
-  if (hasLabel) return;                                        // one note only
+  if (action === 'edited' && !hasLabel) return; // edits only matter for items already flagged
+  if (hasLabel) return;                         // one note only
   await ensureLabel(github, context);
   await github.rest.issues.addLabels({ owner, repo, issue_number: item.number, labels: [LABEL] });
   await github.rest.issues.createComment({ owner, repo, issue_number: item.number, body: check.intakeComment(isPull, res.missing) });
+}
+
+// issues: opened/edited/reopened
+async function intake({ github, context, core }) {
+  const item = itemFromPayload(context);
+  await intakeItem(github, context, core, item, { isPull: isPullItem(item, context), action: context.payload.action });
+}
+
+// schedule: pull requests no longer use pull_request_target (GitHub blocks that event on public
+// repositories by default), so this scan applies the same rules to every open pull request. The
+// labels and the note are idempotent, so a pull request is nagged at most once.
+async function intakePullRequests({ github, context, core }) {
+  const { owner, repo } = context.repo;
+  const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+  core.info(prs.length + ' open pull requests');
+  for (const pr of prs) {
+    await intakeItem(github, context, core, pr, { isPull: true, action: 'scheduled' });
+  }
 }
 
 // issue_comment created, body starts with /reopen
@@ -161,4 +178,4 @@ async function sweep({ github, context, core }) {
   }
 }
 
-module.exports = { intake, reopen, sweep, LABEL, STALE_DAYS };
+module.exports = { intake, intakePullRequests, reopen, sweep, LABEL, STALE_DAYS };
