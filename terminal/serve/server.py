@@ -2562,6 +2562,9 @@ class StrataEngine:
                                 note_progress()
                                 yield None
                     except ValueError as e:
+                        # #10279: the prompt was read, but the slot could not grow. Leave the retry to the client.
+                        if self._ctl_erred and str(e).startswith("STRATA_SLOT_KV_ELASTIC: out of VRAM growing slot "):
+                            raise GpuBusy(str(e), retry_after=5) from e
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.

@@ -24896,6 +24896,7 @@ int main(int argc, char** argv) {
             const strata::core::SharedKvAdmission admission(shared_admit ? admit_max_new : 0,
                                                             shared_admit && strata::core::prefix_cow_enabled());
             const bool clone_admission = admission.clone;
+            const bool defer_admission = clone_admission || (slot_kv_elastic && admit_slot >= 0 && admit_max_new > 1);
             // Active slots can grow between pieces after a successful co-read. Only this
             // lead may reclaim its own new followers under chunk or handoff pressure.
             const uint64_t reclaim_co_after = clone_admission ? slot_cache_clock : UINT64_MAX;
@@ -28190,21 +28191,21 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             bool solo_shared_kv_oom = false;
-            // BGEN samples at most one token. Preflight is not a reservation:
-            // another slot can grow before the copy. Hold T and its logits
-            // until the handoff succeeds, before publishing DONE and BADM.
+            // BGEN samples at most one token. Shared K/V can fill after preflight
+            // and elastic K/V can run out of VRAM during copy_to_slot. Hold T,
+            // its logits and DONE until the handoff succeeds.
             int32_t pending_token = -1;
             std::vector<float> pending_logits;
             auto emit_token = [&](int32_t token) {
-                if (clone_admission) pending_token = token;
+                if (defer_admission) pending_token = token;
                 else std::printf("T %d\n", (int) token);
             };
             auto emit_lp_line = [&](const strata::core::Verifier& v, int t, int32_t token) {
                 static std::vector<float> scratch;
-                auto& row = clone_admission ? pending_logits : scratch;
+                auto& row = defer_admission ? pending_logits : scratch;
                 row.resize((size_t) v.vocab());
                 if (!v.copy_logits(t, row.data())) row.clear();
-                if (!clone_admission) print_lp_line(row, token, req_logprobs, req_allowed);
+                if (!defer_admission) print_lp_line(row, token, req_logprobs, req_allowed);
             };
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             // STRATA_FOLLOW=<file> (token forcing, measurement only, off by default; tools/force_check.py): one line per request in the order the
@@ -31181,7 +31182,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             auto publish_done = [&]() {
-                if (clone_admission && produced_n == 1) {
+                if (defer_admission && produced_n == 1) {
                     std::printf("T %d\n", (int) pending_token);
                     if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
                 }
@@ -31197,7 +31198,7 @@ int main(int argc, char** argv) {
                             (long long) (sp.chain_experts_streamed() - streamed0));
                 std::fflush(stdout);
             };
-            if (!clone_admission) publish_done();
+            if (!defer_admission) publish_done();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -31219,7 +31220,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     release_slot_shared_kv(admit_slot);
-                    if (clone_admission) {
+                    if (defer_admission) {
                         BSlot& failed = bs[(size_t) admit_slot];
                         failed.partial = false;
                         if (ckpt_pool.on())
@@ -31228,6 +31229,7 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.empty() ? "batch admission failed" : err.c_str());
                         std::fflush(stdout);
                         if (drive.d.failed || cudaPeekAtLastError() != cudaSuccess) return 1;
+                        if (slot_kv_elastic && !in_prompt_read) shrink_slot_kv(admit_slot, slot_kv_init);
                         err.clear();
                         continue;
                     }
@@ -31425,7 +31427,7 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                if (clone_admission) publish_done();
+                if (defer_admission) publish_done();
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
