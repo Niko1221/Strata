@@ -308,6 +308,7 @@ class Attempt:
     decision: str | None = None          # keep | reject | inconclusive
     reason: str = ""
     created_at: float = field(default_factory=time.time)
+    note: str | None = None
 
 
 class TimeSkipRun:
@@ -447,10 +448,7 @@ class TimeSkipRun:
                 copy_tree(self._source_of(self.selected_checkpoint), attempt_dir)
                 note = revise(attempt_dir, self.prompt, index)
                 attempt = Attempt(index=index, prompt=self.prompt, path=str(attempt_dir),
-                                  checkpoint=self.selected_checkpoint,
-                                  checks=[])
-                if note:
-                    attempt.reason = note
+                                  checkpoint=self.selected_checkpoint, note=note)
                 self.attempts.append(attempt)
                 self.save()
                 self._check_cancel()
@@ -587,7 +585,10 @@ class TimeSkipRun:
             "baseline": baseline.id if baseline else None,
             "improvements": improvements,
             "regressions": regressions,
-            "attempts": [{"index": a.index, "decision": a.decision, "reason": a.reason} for a in self.attempts],
+            "attempts": [
+                {"index": a.index, "decision": a.decision, "reason": a.reason, "note": a.note}
+                for a in self.attempts
+            ],
             "checks": {"baseline": base_checks, "retained": kept_checks},
             "needs_user_review": outcome in ("inconclusive", "conflict"),
         }
