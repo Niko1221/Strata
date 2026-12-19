@@ -238,8 +238,9 @@ class DraftingDefault(unittest.TestCase):
     def test_the_family_default(self):
         self.assertFalse(F.DEFAULT_DMTP5)                                   # the unknown-card answer and the app's mirror stay off
         self.assertTrue(F.default_dmtp5("cuda", RTX5090))
-        self.assertTrue(F.default_dmtp5("hip", R9700))
-        self.assertTrue(F.default_dmtp5("rocm", R9700))
+        self.assertFalse(F.default_dmtp5("hip", R9700))                     # RDNA4 drafts when asked, not by default in 0.2.35.1 (no gain as shipped)
+        self.assertFalse(F.default_dmtp5("rocm", R9700))
+        self.assertEqual(F.DRAFT_DEFAULT_ARCHES, ("bw_big",))
         self.assertFalse(F.default_dmtp5("cuda", RTX5090, resident=0.39))   # the engine drafts from 40 % of the experts in VRAM
         self.assertTrue(F.default_dmtp5("cuda", RTX5090, resident=0.40))
         for backend, c in (("cuda", RTX3090), ("cuda", RTX4090), ("cuda", RTX5080), ("hip", RX7900), ("sycl", B70), ("sycl", RTX5090), ("cuda", None)):
@@ -249,7 +250,7 @@ class DraftingDefault(unittest.TestCase):
         self.assertTrue(F.default_dmtp5("metal"))                           # the Mac: unchanged
 
     def test_the_plan_default_per_card(self):
-        for c, build, want in ((RTX5090, "Compact", True), (RTX5090, "Ultra", True), (PRO6000, "Ultra", True), (R9700, "Compact", True), (R9700, "Ultra", True),
+        for c, build, want in ((RTX5090, "Compact", True), (RTX5090, "Ultra", True), (PRO6000, "Ultra", True), (R9700, "Compact", False), (R9700, "Ultra", False),
                                (RX9070_16, "Compact", False), (RTX5080, "Compact", False), (RTX3090, "Compact", False), (RTX4090, "Compact", False), (RX7900, "Compact", False)):
             p = N.plan(build, [c["vram_gb"]], 128, card=c, backend="hip" if "gfx" in c["arch"] else "cuda")
             self.assertEqual(p["dmtp5"], want, (c["name"], build))
@@ -334,7 +335,8 @@ class DraftingDefault(unittest.TestCase):
 
     def test_default_drafting_helper(self):
         self.assertTrue(N.default_drafting("Compact", [RTX5090], 128.0))
-        self.assertTrue(N.default_drafting("Ultra", [R9700], 128.0, backend="hip"))
+        self.assertFalse(N.default_drafting("Ultra", [R9700], 128.0, backend="hip"))
+        self.assertTrue(N.plan("Compact", [31.9], 128, card=R9700, backend="hip", dmtp5="on")["dmtp5"])         # asked for on an R9700: on
         self.assertFalse(N.default_drafting("Compact", [RTX3090], 128.0))
         self.assertFalse(N.default_drafting("Compact", [RX9070_16], 128.0, backend="hip"))
         self.assertFalse(N.default_drafting("Compact", [], 128.0, backend="hip", unified=True))

@@ -322,8 +322,8 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
     def test_the_runner_default_follows_the_card_class(self):
         cases = (([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", PACK]}, True),
                  ([{"name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "arch": "120", "vram_gb": 95.0}], "nvidia", {"args": []}, True),
-                 ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", {"backend": "hip"}, True),
-                 ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", None, True),                 # no installed config yet: the card's make
+                 ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", {"backend": "hip"}, False),    # RDNA4: on when asked, not by default (0.2.35.1)
+                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", None, True),                 # no installed config yet: the card's make
                  ([{"name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], "nvidia", {"args": []}, False),
                  ([{"name": "NVIDIA GeForce RTX 4090", "arch": "89", "vram_gb": 23.5}], "nvidia", {"args": []}, False),
                  ([{"name": "NVIDIA GeForce RTX 5080", "arch": "120", "vram_gb": 15.5}], "nvidia", {"args": []}, False),

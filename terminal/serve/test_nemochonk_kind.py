@@ -246,7 +246,7 @@ class DraftingDefaultNote(unittest.TestCase):
     def test_the_line(self):
         from strata_control import nemochonk_family as F
         self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX5090), F.DRAFT_NOT_DOWNLOADED_WORDS)
-        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, self.R9700), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, self.R9700), "")                      # RDNA4: not a default in 0.2.35.1
         self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX3090), "")                           # a card that does not draft: plain is the default, nothing to say
         self.assertEqual(self.note({"args": self.PACK_ARGS}, None), "")                                   # the card cannot be read
         self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "sycl"}, None), "")

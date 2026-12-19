@@ -258,7 +258,10 @@ DEFAULT_DMTP5_METAL = True
 #: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
 #: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
 DRAFT_DEFAULT_BACKENDS = ("cuda", "hip")
-DRAFT_ARCHES = ("bw_big", "rdna4")
+DRAFT_ARCHES = ("bw_big", "rdna4")              # the classes whose engine drafts with DMTP-5: `--mtp on` is taken there
+#: the classes that draft BY DEFAULT: BW_BIG only in 0.2.35.1.  RDNA4 waits (live-qa-winmac 12-19, R9700 through the app with the live HIP row: no gain as shipped, 78.4-79.7 off vs
+#: 79.5-81.3 tok/s on; the engine drafted with the shard only with NCX_SPEC_MTP=1, +8 %): an R9700 drafts when asked (`--mtp on`) and gets the default once a measured start shows the gain.
+DRAFT_DEFAULT_ARCHES = ("bw_big",)
 DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
 DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
 DRAFT_MIN_RESIDENT = 0.40                        # ncx_main.cu: serve drafts when at least 40 % of the experts are in the VRAM pool
@@ -324,7 +327,7 @@ def default_dmtp5(backend: str | None = None, card: dict | None = None, unified:
         return DEFAULT_DMTP5_METAL
     if b == "rocm":
         b = "hip"
-    if b not in DRAFT_DEFAULT_BACKENDS or unified or draft_arch(card, b) is None:
+    if b not in DRAFT_DEFAULT_BACKENDS or unified or draft_arch(card, b) not in DRAFT_DEFAULT_ARCHES:
         return DEFAULT_DMTP5
     try:
         return resident is None or float(resident) >= DRAFT_MIN_RESIDENT
