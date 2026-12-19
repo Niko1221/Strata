@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { tr } from '../lib/i18n';
+import { tr, localeTag } from '../lib/i18n';
 import type { ChatMessage } from '../lib/types';
 import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
-import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
+import { formatStepDuration, groupConsecutiveSteps, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
+import { clockTime, cx } from '../lib/format';
 import { Icon } from './ui';
 
 /**
@@ -13,10 +14,13 @@ export function ReasoningBlock({
   message,
   workSteps,
   totalDurationMs,
+  readable,
 }: {
   message: ChatMessage;
   workSteps?: WorkLogStep[];
   totalDurationMs?: number;
+  /** Readable work log (Settings > Reading & focus): step times, grouped steps and slow marks. */
+  readable?: boolean;
 }) {
   const text = message.reasoning ?? '';
   const body = useRef<HTMLDivElement>(null);
@@ -42,8 +46,10 @@ export function ReasoningBlock({
   const actionSteps = hasMeaningfulWorkSteps(workSteps)
     ? (workSteps ?? []).filter(s => s.kind !== 'start' && s.kind !== 'done' && s.kind !== 'think' && !/^(?:read|reading) your message$/i.test(s.title.trim()))
     : [];
+  // Readable work log: fold runs of the same kind into one counted row, so a long sequence reads as a line.
+  const displaySteps = readable ? groupConsecutiveSteps(actionSteps) : actionSteps;
 
-  return <details className="rz" open={open} data-live={thinking || undefined} data-streaming={message.streaming || undefined} onToggle={e => setOpen(e.currentTarget.open)}>
+  return <details className="rz" open={open} data-live={thinking || undefined} data-streaming={message.streaming || undefined} data-readable={readable || undefined} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>
       <span className="rz__icon" aria-hidden="true"><Icon name="thinking" size={13}/></span>
       <span className="rz__label">{label}</span>
@@ -56,12 +62,14 @@ export function ReasoningBlock({
     <div className="rz__panel">
       {open && actionSteps.length > 0 ? (
         <ol className="rz__steplist">
-          {tr(actionSteps.map(step => (
+          {tr(displaySteps.map(step => (
             <li key={step.key} className="rz__stepitem">
               <Icon name={step.icon} size={12}/>
-              <span>{tr(step.title)}</span>
+              <span className="rz__steptitle">{tr(step.title)}</span>
+              {readable && step.count !== undefined && step.count > 1 ? <span className="rz__stepcount">×{step.count}</span> : null}
               {step.badge ? <code className="rz__stepbadge">{tr(step.badge)}</code> : null}
-              {step.durationMs ? <span className="rz__stepdur">{formatStepDuration(step.durationMs)}</span> : null}
+              {readable && step.at !== undefined ? <span className="rz__stepat" title={new Date(step.at).toLocaleString(localeTag())}>{clockTime(step.at)}</span> : null}
+              {step.durationMs ? <span className={cx('rz__stepdur', readable && step.slow && 'rz__stepdur--slow')}>{formatStepDuration(step.durationMs)}</span> : null}
             </li>
           )))}
         </ol>

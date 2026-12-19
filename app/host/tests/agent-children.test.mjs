@@ -67,6 +67,102 @@ test('only a helper request that needs the person becomes a card, and its id nam
   assert.equal(activityOf('pwsh'), 'Running a command');
 });
 
+test('a helper step says what it is doing while it runs and what it did once the result arrives', () => {
+  const cp = new ChildProjector({ id: 'verb-1', name: 'Reader', now: () => 1000 });
+  cp.consume(ev('tool/call', { callId: 'k1', name: 'read', arguments: '{"file_path":"a.txt"}' }));
+  const running = cp.agent().steps.at(-1);
+  assert.equal(running.verb, 'Reading a file', 'while the tool runs, the step says what it is doing');
+  assert.equal(running.callId, undefined, 'the internal call id never reaches the chat');
+  cp.consume(ev('tool/result', { message: { toolCallId: 'k1', content: [{ type: 'text', text: 'x' }] } }));
+  const done = cp.agent().steps.at(-1);
+  assert.equal(done.verb, 'Read a file', 'once the result arrives, the step says what it did');
+});
+
+test('todo_write gives the helper row its roadmap, the newest list replaces it, and it survives unrelated events', () => {
+  const cp = new ChildProjector({ id: 'td', name: 'Planner', now: () => 1000 });
+  assert.equal(cp.agent().todos, undefined);
+  cp.consume(ev('tool/call', { callId: 't1', name: 'todo_write', arguments: JSON.stringify({ todos: [
+    { content: 'Read the code', status: 'completed' },
+    { title: 'Write the fix', status: 'in_progress' },
+    { content: 'Run the tests', status: 'bogus' },
+    { content: '   ', status: 'pending' },
+    {},
+  ] }) }));
+  assert.deepEqual(cp.agent().todos, [
+    { content: 'Read the code', status: 'completed' },
+    { content: 'Write the fix', status: 'in_progress' },
+    { content: 'Run the tests', status: 'pending' },
+  ]);
+  cp.consume(ev('tool/result', { message: { toolCallId: 't1', content: [{ type: 'text', text: 'ok' }] } }));
+  cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Working on it' } } });
+  assert.equal(cp.agent().todos.length, 3, 'unrelated events keep the list');
+  cp.consume(ev('tool/call', { callId: 't2', name: 'todo_write', arguments: JSON.stringify({ todos: [{ content: 'Only this', status: 'pending' }] }) }));
+  assert.deepEqual(cp.agent().todos, [{ content: 'Only this', status: 'pending' }], 'a newer list replaces the old one');
+  cp.consume(ev('tool/call', { callId: 't3', name: 'todo_write', arguments: JSON.stringify({ todos: [] }) }));
+  assert.equal(cp.agent().todos, undefined, 'an empty list leaves no todos key');
+});
+
+test('a helper keeps the last 12 to-dos and clips each to 160 characters', () => {
+  const cp = new ChildProjector({ id: 'cap', name: 'Many', now: () => 1000 });
+  const todos = Array.from({ length: 15 }, (_, i) => ({ content: `Task ${i + 1} ` + 'x'.repeat(200), status: 'pending' }));
+  cp.consume(ev('tool/call', { callId: 't1', name: 'todo_write', arguments: JSON.stringify({ todos }) }));
+  const list = cp.agent().todos;
+  assert.equal(list.length, 12);
+  assert.match(list[0].content, /^Task 4 /);
+  assert.ok(list.at(-1).content.startsWith('Task 15 '));
+  assert.ok(list.every(todo => todo.content.length <= 160));
+});
+
+test('tps appears while a helper works with two usage samples, falls back to its average, and is gone once it finishes', () => {
+  let t = 1000;
+  const cp = new ChildProjector({ id: 'sp', name: 'Fast', now: () => t });
+  cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Go' } } });
+  assert.equal(cp.agent().tps, undefined, 'working with no tokens yet');
+  t = 2000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 40, outputTokens: 10 } } } });
+  t = 3000;
+  assert.equal(cp.agent().tps, 5, 'one sample: average generated tokens since it first worked (10 tokens / 2 s, input ignored)');
+  t = 3000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 0, outputTokens: 50 } } } });
+  t = 3000;
+  assert.equal(cp.agent().tps, 50, 'two samples one second apart: (60 - 10) generated tokens / 1 s');
+  t = 4000; cp.consume(ev('turn/end', { reason: { kind: 'completed' } }));
+  assert.equal(cp.agent().tps, undefined, 'a finished helper shows no live speed');
+  assert.equal('tps' in cp.agent(), false);
+});
+
+test('helper speed counts generated tokens only, carries outputTokens on its frame, and restarts its average on a new turn', () => {
+  let t = 1000;
+  const cp = new ChildProjector({ id: 'out', name: 'Output', now: () => t });
+  cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Go' } } });
+  t = 2000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 500, outputTokens: 0 } } } });
+  t = 3000;
+  assert.equal(cp.agent().tps, undefined, 'input tokens alone do not count as speed');
+  assert.equal(cp.agent().outputTokens, 0);
+  assert.equal(cp.agent().tokens, 500);
+  t = 4000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 100, outputTokens: 20 } } } });
+  t = 5000;
+  const first = cp.agent();
+  assert.equal(first.outputTokens, 20, 'the frame carries generated tokens');
+  assert.equal(first.tokens, 620, 'tokens still includes input and output');
+  assert.equal(first.tps, 10, '20 generated tokens between the two samples, 2 s apart');
+  t = 6000; cp.consume(ev('turn/end', { reason: { kind: 'completed' } }));
+  assert.equal(cp.agent().tps, undefined, 'finished turn has no live speed');
+  assert.equal(cp.agent().outputTokens, 20);
+  t = 100000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'Again' } } });
+  t = 102000; cp.consume({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 999, outputTokens: 30 } } } });
+  const second = cp.agent();
+  assert.equal(second.outputTokens, 50);
+  assert.equal(second.tps, 15, 'the new turn averages 30 generated tokens over its own 2 s, not lifetime output');
+});
+
+test('runningTool is true between a tool call and its result, and false after', () => {
+  const cp = new ChildProjector({ id: 'rt', name: 'Runner', now: () => 1000 });
+  assert.equal(cp.agent().runningTool, false);
+  cp.consume(ev('tool/call', { callId: 'k1', name: 'read', arguments: '{"file_path":"a"}' }));
+  assert.equal(cp.agent().runningTool, true);
+  cp.consume(ev('tool/result', { message: { toolCallId: 'k1', content: [{ type: 'text', text: 'x' }] } }));
+  assert.equal(cp.agent().runningTool, false);
+});
+
 test('goal wording: plain, never a code', () => {
   assert.match(plainBlocker({ code: 'round-limit' }), /most steps/);
   assert.match(goalEnding({ phase: 'complete' }), /complete/);
