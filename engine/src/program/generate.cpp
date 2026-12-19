@@ -4159,13 +4159,16 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // XFER (kfd_quiet.hpp): on an integrated gfx11 (every GPU node of the KFD topology a gfx1103 / gfx1150 / gfx1151: the class is
-    // read from the topology files, since the device properties need HIP up) the same setting by default, so that no pageable
-    // source of a copy (the check's vectors at load, the lent refill's blobs without a registered arena) becomes a userptr the
-    // kernel can move under a running dispatch.  A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
+    // read from the topology files, since the device properties need HIP up) and on a discrete RDNA2 card (#9873: every GPU node a
+    // gfx1030 / gfx1031 / gfx1032) the same setting by default, so that no pageable source of a copy (the check's vectors at load,
+    // the lent refill's blobs without a registered arena) becomes a userptr the kernel can move under a running dispatch, and on
+    // RDNA2 so that tens of GB of expert complement do not exhaust the IOMMU through KFD SVM DMA mappings in Translated mode.
+    // A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
     {
-        const bool cls = strata::core::kfd_quiet::nodes_in_class(strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes"));
+        const auto nodes = strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes");
+        const bool cls = strata::core::kfd_quiet::nodes_in_class(nodes) || strata::core::kfd_quiet::nodes_in_rdna2_class(nodes);
         if (const char* v = strata::core::kfd_quiet::xfer_value(cls, std::getenv("STRATA_KFD_QUIET"), std::getenv("STRATA_KFD_QUIET_XFER"),
-                                                               std::getenv("GPU_PINNED_MIN_XFER_SIZE"))) {
+                                                                std::getenv("GPU_PINNED_MIN_XFER_SIZE"))) {
             setenv("GPU_PINNED_MIN_XFER_SIZE", v, 0);
             if (std::getenv("STRATA_TRACE") != nullptr)
                 std::fprintf(stderr, "strata trace: kfd quiet: GPU_PINNED_MIN_XFER_SIZE=%s (pageable copies staged by the runtime)\n", v);

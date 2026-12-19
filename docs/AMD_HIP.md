@@ -405,6 +405,19 @@ Merge the field into the existing config (this is not a complete run config), ch
 engine, and remove it to go back. If the engine runs in a systemd unit, limit it with `MemoryMax`, never `MemoryHigh`:
 `MemoryHigh` counts the page cache that `--mmap-experts` reads from.
 
+**RX 6000 cards (gfx103x) with a large CPU expert complement (#9873).** On a discrete RDNA2 card the engine maps tens of GB
+of host memory through KFD SVM for the experts that stay in RAM. With the IOMMU in Translated mode the kernel's DMA address
+allocator can exhaust itself: `kfd_svm: svm_range_dma_map_dev: failed -12 dma_map_page` repeats tens of thousands of times,
+followed by segfaults and, in the reported case, a kernel oops and a frozen machine. The engine now sets
+`GPU_PINNED_MIN_XFER_SIZE` by default on discrete gfx103x under Linux (pageable copies go through the runtime's staging buffers
+instead of becoming userptr mappings), which keeps most fresh copies off the SVM DMA-map path; the registered expert arena
+itself is still a userptr by design. If the flood still appears, boot with `iommu=pt` (IOMMU Passthrough): it was clean for a
+full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). `HSA_USERPTR_FOR_PAGED_MEM=0`
+is the in-process fallback; it cost about 8-11% decode throughput on that machine (44.7 against 48.7-50.1 tok/s) with
+`iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine; gfx1032 has no other report yet. If you see
+the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`, and whether `iommu=pt` or
+`HSA_USERPTR_FOR_PAGED_MEM=0` cleared it.
+
 ## RDNA4 (gfx1201)
 
 The RX 9070 / 9070 XT and the Radeon AI PRO R9700 run the same kernels as gfx1100: wave32, 64 KiB of LDS per workgroup, the
