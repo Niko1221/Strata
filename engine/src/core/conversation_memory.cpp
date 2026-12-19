@@ -297,6 +297,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
     r.limit = total.value_or(0);
     r.current = total && *total >= *available ? *total - *available : 0;
     for (const CgroupScan::Limit& l : cg.limits) {
+        const bool excludes_own = !inactive_only && total && l.limit < *total && own_mapped;
         const uint64_t credit = cache_credit_for_limit(l.credit, l.limit, total, inactive_only, own_mapped);
         const uint64_t used = l.current - credit;   // credit <= current
         const uint64_t room = l.limit > used ? l.limit - used : 0;
@@ -306,6 +307,8 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
             r.limit = l.limit;
             r.current = l.current;
             r.credit = credit;
+            r.own_mapped_excluded = excludes_own;
+            r.current_from_cgroup = true;
         }
     }
     if (explicit_limit != 0) {
@@ -321,6 +324,8 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
             r.limit = explicit_limit;
             r.current = used;
             r.credit = credit;
+            r.own_mapped_excluded = false;
+            r.current_from_cgroup = cg.root_current.has_value();
         }
     }
     return r;

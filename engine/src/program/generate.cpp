@@ -7318,6 +7318,8 @@ int main(int argc, char** argv) {
     };
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
+    bool ple_is_mapped = false;        // true when ple_table is open with PleIo::Mmap (--ple-io mmap or --ple-io ram)
+    bool ple_is_faulted = false;       // true when --ple-io ram pre-faulted the mapped table pages into RssFile
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
@@ -7546,6 +7548,8 @@ int main(int argc, char** argv) {
 #endif
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
+        ple_is_mapped = (pio.mode == strata::kernels::PleIo::Mmap);
+        ple_is_faulted = ple_is_mapped && pio.lock;
         if (pio.lock)
             std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
@@ -16849,7 +16853,9 @@ int main(int argc, char** argv) {
         // its whole prompt again, Reused 0 on 12 of 12).  An explicit value, 0 included, is never touched.
         if (o.conversation_cache_mib < 0) {
             if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0) {
-                auto cache_room = strata::core::available_host_bytes();
+                auto cache_reading = strata::core::sample_host_memory();
+                auto cache_room = cache_reading ? std::optional<uint64_t>(cache_reading->available) : std::nullopt;
+                bool ple_unlocked_for_cache = false;
                 // #4518: the residency policy locked the PLE table before it knew what the rest of the load would take; if the lock is what
                 // leaves the automatic cache too little (or none), the lock is given back (the pages stay cached, the OS may reclaim them)
                 // and the cache is sized again.  --ple-io ram asked for by hand and --conversation-cache-mib N are never touched.
@@ -16858,10 +16864,26 @@ int main(int argc, char** argv) {
                     const auto before = cache_room;
                     if (ple_table.unlock()) {
                         strata::core::set_locked_own_file_bytes(0);
-                        cache_room = strata::core::available_host_bytes();
+                        ple_unlocked_for_cache = true;
+                        cache_reading = strata::core::sample_host_memory();
+                        cache_room = cache_reading ? std::optional<uint64_t>(cache_reading->available) : std::nullopt;
                         std::fprintf(stderr, "strata serve: PLE table lock given back: the lock left %.1f GiB of RAM for the conversation cache, "
                                              "%.1f GiB without it (the table stays cached; --conversation-cache-mib N and --ple-io ram are kept as asked)\n",
                                      before ? (double) *before / (1ull << 30) : 0.0, cache_room ? (double) *cache_room / (1ull << 30) : 0.0);
+                    }
+                }
+                const uint64_t unlocked_ple_bytes =
+                    (ple_is_mapped && !ple_table.locked() && !ple_unlocked_for_cache) ? ple_table.table_bytes() : 0;
+                if (cache_reading && unlocked_ple_bytes > 0) {
+                    const uint64_t adjusted = strata::core::conversation_cache_room_for_unlocked_ple(
+                        *cache_reading, unlocked_ple_bytes, ple_is_faulted);
+                    if (adjusted < cache_reading->available) {
+                        std::fprintf(stderr, "strata serve: conversation cache sizing reserves %.1f GiB for the unlocked mapped PLE table "
+                                             "(%.1f GiB available -> %.1f GiB left for automatic cache sizing)\n",
+                                     (double) (cache_reading->available - adjusted) / (1ull << 30),
+                                     (double) cache_reading->available / (1ull << 30),
+                                     (double) adjusted / (1ull << 30));
+                        cache_room = adjusted;
                     }
                 }
                 o.conversation_cache_mib = strata::core::auto_conversation_cache_mib(cache_room, o.conversation_cache_min_free_mib);
@@ -16874,6 +16896,25 @@ int main(int argc, char** argv) {
                                          "(--conversation-cache-mib N asks for one anyway)\n");
             } else {
                 o.conversation_cache_mib = 0;
+            }
+        } else if (o.serve && o.prompt_cache > 0 && o.conversation_cache_slots > 0 && o.conversation_cache_mib > 0) {
+            const uint64_t unlocked_ple_bytes = (ple_is_mapped && !ple_table.locked()) ? ple_table.table_bytes() : 0;
+            if (unlocked_ple_bytes > 0) {
+                const auto cache_reading = strata::core::sample_host_memory();
+                if (strata::core::explicit_conversation_cache_crowds_unlocked_ple(
+                        cache_reading, o.conversation_cache_mib, unlocked_ple_bytes, ple_is_faulted)) {
+                    const uint64_t room_after_ple = strata::core::conversation_cache_room_for_unlocked_ple(
+                        *cache_reading, unlocked_ple_bytes, ple_is_faulted);
+                    std::fprintf(stderr, "strata serve: WARNING: explicit --conversation-cache-mib %lld (%.1f GiB) exceeds %.1f GiB "
+                                         "left after reserving %.1f GiB for the unlocked mapped PLE table (%.1f GiB available): "
+                                         "filling the cache may evict PLE pages to disk; keeping %lld MiB as asked\n",
+                                 (long long) o.conversation_cache_mib,
+                                 (double) o.conversation_cache_mib / 1024.0,
+                                 (double) room_after_ple / (1ull << 30),
+                                 (double) (cache_reading->available - room_after_ple) / (1ull << 30),
+                                 (double) cache_reading->available / (1ull << 30),
+                                 (long long) o.conversation_cache_mib);
+                }
             }
         }
         strata::core::ConversationCache conversations(
