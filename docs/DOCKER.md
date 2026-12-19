@@ -145,6 +145,7 @@ screens; leave out what you do not care about.
 | `CONTEXT` | how much text it remembers at once: `32k`, `64k`, `128k`, `256k` or a number | the largest that fits |
 | `PARALLEL` | requests answered at the same time, 1 to 8 | fitted to the card |
 | `VISION` | `off`, `on` (the model reads pictures), `gpu`, `cpu`; the picture-reader file (about 0.9 GB) is downloaded with the model | `off` |
+| `VISION_TOKENS` | maximum image tokens per picture when the separate picture reader is on, for example `1024` for small print. More tokens take longer to read | keep the reader budget |
 | `KV` | conversation memory format: `int8`, `q4_0` (half the memory), `k8v4`, `fp16` | `int8` |
 | `DRAFTING` | which drafter guesses ahead: `auto` (uses a drafter that is already in `/data`; a start never downloads one), `mtp` or `dflash2` (named: downloaded once, at the start that asks for it), `off` | `auto` |
 | `LOOP` | Loop (2 steps), Qwen4-35B-A3B only: `on` runs the model's recurrent-depth pass twice per word (the Loop file, 147 MB, is downloaded once); `off` turns it off and clears an earlier `on` from the saved preset. Another family ignores it (one line in the log). Left out: the preset keeps what it has, Off on a first start | `off` |

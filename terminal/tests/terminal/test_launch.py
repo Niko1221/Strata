@@ -315,6 +315,17 @@ class RunConfig(unittest.TestCase):
         self.assertEqual(cfg["env"], {"STRATA_PIN_BY_NEED": "1"})
         self.assertEqual(self.BASE["args"][-1], "auto")               # the installed config is never edited
 
+    def test_picture_budget_changes_the_launch_copy_and_keeps_other_reader_settings(self):
+        vision = {"exe": "strata-vision", "mmproj": "reader.gguf", "model": "model.gguf", "gpu": False, "max_tokens": 300}
+        base = {**self.Q4_BASE, "vision": vision}
+        s = S.LaunchSettings(family="qwen4-35b-a3b", vision="cpu", vision_tokens=1024)
+        cfg = derive_config(base, s, bool_flags=frozenset())
+        self.assertEqual(cfg["vision"], {**vision, "max_tokens": 1024})
+        self.assertEqual(base["vision"]["max_tokens"], 300)
+        self.assertEqual(derive_config(base, s.copy(vision_tokens=None), bool_flags=frozenset())["vision"], vision)
+        self.assertEqual(derive_config(base, s.copy(vision="off"), bool_flags=frozenset())["vision"], vision)
+        self.assertNotIn("vision", derive_config(self.Q4_BASE, s, bool_flags=frozenset()))
+
     def test_mtp_off_leaves_the_draft_layer_out_of_this_launch_only(self):
         base = {**self.BASE, "args": [*self.BASE["args"], "--spec", "4", "--spec-min-p", "0.5", "--mtp", "/m/rt"]}
         cfg = derive_config(base, S.LaunchSettings(mtp="off"), bool_flags=frozenset())
@@ -999,6 +1010,23 @@ class FlagsCommand(unittest.TestCase):
         code, out, _ = run_cli(["--help"])
         self.assertIn("launch", out)
         self.assertIn("connect", out)
+
+    def test_picture_budget_is_optional_and_reaches_setup_from_a_saved_preset(self):
+        plain = self.plan("--model", "iq3_xxs")
+        self.assertNotIn("vision_tokens", plain["settings"])
+        self.assertNotIn("--vision-tokens", plain["flags"])
+        chosen = self.plan("--model", "iq3_xxs", "--vision", "cpu", "--vision-tokens", "1024")
+        self.assertEqual(chosen["settings"]["vision_tokens"], 1024)
+        self.assertIn("--vision-tokens 1024", chosen["flags"])
+        preset = store.save(S.LaunchSettings.from_dict(chosen["settings"]), "Pictures")
+        self.assertEqual(self.plan("--preset", preset.name)["settings"]["vision_tokens"], 1024)
+        args = Runner(store.load(preset.name), catalog=catalog(HW_12)).setup_args()
+        self.assertEqual(args[args.index("--vision-tokens") + 1], "1024")
+        for value in ("0", "-1", "1.5", "text"):
+            with self.subTest(value=value):
+                code, _, err = run_cli(["launch", "--plan", "--vision-tokens", value])
+                self.assertEqual(code, 2)
+                self.assertIn("positive number of image tokens", err)
 
     def test_mtp_flag_is_listed_planned_and_copyable(self):
         code, out, err = run_cli(["launch", "--help"])

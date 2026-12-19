@@ -19,6 +19,7 @@ services:
       CONTEXT: ${CONTEXT:-32k}
       PARALLEL: ${PARALLEL:-}
       VISION: ${VISION:-off}
+      VISION_TOKENS: ${VISION_TOKENS:-}
       TUNE: ${TUNE:-skip}
       API_KEY: ${API_KEY:-}
     volumes:
