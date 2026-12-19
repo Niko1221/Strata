@@ -4,7 +4,6 @@
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
-#include "gemm_r9700.inc"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -17,6 +16,11 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+// After <cuda_runtime.h>: gemm_r9700.inc uses the CUDA names (cudaGetDevice, cudaSuccess, cudaStream_t, the
+// <<<>>> launch), and in a HIP build those come from platform/hip_compat/strata_hip.h, which <cuda_runtime.h>
+// pulls in.  Included before it, the R9700 GEMM does not compile in any HIP build (the gfx803 wave64 build
+// caught it; the gfx903/gfx1030 ones have the same order).
+#include "gemm_r9700.inc"
 #if !defined(__HIPCC__)
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -137,7 +141,7 @@ __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restr
 }  // namespace
 
 void gemm_set_f16_range(bool on) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on_g, &v, sizeof v) != cudaSuccess) {
         std::fprintf(stderr, "prefill gemm: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -148,7 +152,7 @@ void gemm_set_f16_range(bool on) {
 #endif
 }
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     unsigned bits[2] = {0, 0}; unsigned long long o[2] = {0, 0};
     if (cudaMemcpyFromSymbol(bits, g_f16_range_max_g, sizeof bits) != cudaSuccess ||
         cudaMemcpyFromSymbol(o, g_f16_range_over_g, sizeof o) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -794,6 +798,9 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 }  // namespace
 
 bool prompt_f16() {
+#if defined(STRATA_HIP_GFX906)      // set_act_f16() is a no-op in the wave64 build: the FP16 activation
+    return false;                   // image is never written, so the plan must not expect it even when
+#endif                              // STRATA_HIP_PROMPT_F16=1 asks for it (it would read BF16 as FP16)
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
     static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on
@@ -2205,7 +2212,9 @@ bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, 
 bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+#if defined(STRATA_HIPBLASLT_AVAILABLE)   // try_hipblaslt_bf16_out is compiled only with hipBLASLt (see the guard above)
     if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                      CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,

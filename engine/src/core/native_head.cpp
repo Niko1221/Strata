@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <vector>
 
+static std::vector<void*> g_head_q8_raw;
 namespace strata::core {
 
 namespace {
@@ -267,7 +268,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
         }
         if (status == cudaSuccess)
-            status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
+            // gfx803 port: the scratch must fit the VERIFY WINDOW's columns (up to kVerifyMaxT), not
+            // just 1 - the single-pass head path runs the MMVQ with ncols = the window's T, and a
+            // 1-column scratch over-ran by ~9 KB at T=5 (a latent fault the VRAM layout used to hide).
+            status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 8));
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr)
             status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
@@ -311,6 +315,78 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             }
 #endif  // STRATA_RTX30_CUDA
         }
+#if !defined(STRATA_GPU_METAL)
+        // gfx803 port (STRATA_HEAD_Q8_0=1): convert the Q6_K head to Q8_0 in VRAM. The Q8_0 MMVQ's
+        // dequant is ~1 op/weight vs Q6_K's ~5, and the head is per-row ncols=1: measured 2.12 vs
+        // 3.06 ms per logits row on an RX 580 (bench_dense.cu). +120 MB VRAM, higher precision
+        // (8 bpw vs 6.6), one conversion pass at load.
+        const char* hq8 = std::getenv("STRATA_HEAD_Q8_0");
+        if (type_ == 14 && hq8 != nullptr && hq8[0] == L"2"[0] && host == nullptr) {
+            // discriminator mode: occupy +120 MiB WITHOUT converting (isolate the layout shift)
+            void* keep = nullptr;
+            if (cudaMalloc(&keep, (size_t) 540344320) == cudaSuccess) {
+                (void) keep;   // intentionally leaked for the process lifetime
+                std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=2: +120 MiB shift-only (the Q6_K head stays)\n");
+            } else { (void) cudaGetLastError(); }
+        }
+        if (type_ == 14 && hq8 != nullptr && hq8[0] == L"1"[0] && host == nullptr) {
+            const long long q8_blocks = (long long) n_in / 32 * (long long) n_out;
+            void* q8 = nullptr;
+            int dcur = -1; cudaGetDevice(&dcur);
+            std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: converting on device %d (q8 %.1f MiB)\n", dcur, (double) q8_blocks * 34 / 1048576.0);
+            fflush(stderr);
+            // +1 page: the Q8_0 size is EXACTLY page-aligned for this geometry (64 x 34 x 248320 =
+            // 131,920 pages), so any over-read past the buffer's end lands in the unmapped next page
+            // and faults. The Q6_K head's size was not page-aligned, which is why the Q6_K head never
+            // faulted. The pad keeps every over-read inside the allocation.
+            // the Q8_0 size is page-exact for this geometry, and the buffer sits at the top of the
+            // device VA: any over-read past its end lands in the UNMAPPED next chunk and faults the
+            // context. Allocate 2 MB extra and hand the kernel a 2 MB-aligned pointer: every
+            // over-read lands inside this allocation's own tail. (gfx803 port)
+            void* q8raw = nullptr;
+            const size_t q8_bytes = (size_t) q8_blocks * 34;
+            if (cudaMalloc(&q8raw, q8_bytes + (2ull << 20)) == cudaSuccess) {
+                q8 = (void*) (((uintptr_t) q8raw + (2ull << 20) - 1) & ~((uintptr_t) (2ull << 20) - 1));
+                g_head_q8_raw.push_back(q8raw);
+                std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: q8 allocated at %p, launching the conversion\n", q8);
+                fflush(stderr);
+                strata::kernels::native_q6_k_to_q8_0(weights, q8, (int) n_in, (int) n_out, nullptr);
+                std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: launched, syncing\n");
+                fflush(stderr);
+                if (cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess) {
+                    // the Q6_K buffer stays ALLOCATED on purpose: several MMVQ kernels over-read their
+                    // row blocks, and freeing the head's old buffer unmaps VA that the shifted layout
+                    // turns into a page fault during the window-capture replay. ~417 MiB of filler.
+                    weights = q8;
+                    bytes_ = (uint64_t) q8_blocks * 34;
+                    type_ = 8;
+                    std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: the output head was converted Q6_K -> Q8_0 at load (+%.1f MiB VRAM)\n",
+                                 (double) ((long long) q8_blocks * 34 - (long long) bytes) / 1048576.0);
+                if (const char* dump = std::getenv("STRATA_HEAD_Q8_DUMP")) {   // gfx803 port: the fault hunt
+                    std::FILE* df = std::fopen(dump, "wb");
+                    if (df) {
+                        void* hbuf = nullptr;
+                        if (cudaHostAlloc(&hbuf, (size_t) q8_blocks * 34, cudaHostAllocDefault) == cudaSuccess) {
+                            if (cudaMemcpy(hbuf, q8, (size_t) q8_blocks * 34, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                std::fwrite(hbuf, 1, (size_t) q8_blocks * 34, df);
+                                std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: the converted head dumped to %s\n", dump);
+                            }
+                            cudaFreeHost(hbuf);
+                        }
+                        std::fclose(df);
+                    }
+                }
+                } else {
+                    (void) cudaGetLastError();
+                    cudaFree(q8);
+                    std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: the conversion failed; the Q6_K head stays\n");
+                }
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: the Q8_0 allocation failed; the Q6_K head stays\n");
+            }
+        }
+#endif
         if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: what the head holds and where
             namespace mf = strata::core::manifest;
             mf::instance().tensors("head", strata::gguf_type_name((uint32_t) type_), 1, bytes);

@@ -800,8 +800,33 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     }
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
-    int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
-    if (head_rows != vocab_ || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
+    // native_mmvq_weight_bytes() returns an ALLOCATION size: the row bytes for n_out rows PLUS a 4 KiB
+    // tail that keeps the MMVQ kernels' over-read of the last row block inside mapped memory (added for
+    // gfx803 in 66d348274, native_mmvq.cu:3909). The check below compared that total against a PER-ROW
+    // STRIDE, which no head can satisfy once the tail exists: at Q6_K / hidden 2048 it asked for 5776 a
+    // row where the row is 1680, and derived 248322 rows from a 248320-row allocation, so it reported
+    // "the target head and drafter have different hidden or vocabulary sizes" and sent everyone looking
+    // at vocabularies. Take the difference of two calls to get the stride - the tail cancels - and drop
+    // the tail from the allocation before deriving the row count.
+    const int64_t one_row = (int64_t) kernels::native_mmvq_weight_bytes(head->type(), N_, 1);
+    const int64_t want_row = (int64_t) kernels::native_mmvq_weight_bytes(head->type(), N_, 2) - one_row;
+    const int64_t alloc_tail = one_row - want_row;
+    const int64_t head_payload = head->weight_bytes() > (uint64_t) alloc_tail
+                                     ? (int64_t) (head->weight_bytes() - (uint64_t) alloc_tail) : 0;
+    int64_t head_rows = row_bytes > 0 ? (int64_t) (head_payload / (uint64_t) row_bytes) : 0;
+    if (head_rows != vocab_ || want_row != row_bytes) {
+        // Which half of the disjunction failed is not guessable from the outside and the two have
+        // different fixes, so say: the head's quant type, the row count derived from its allocation,
+        // the vocabulary the pack declares, and the row bytes the head has against what the df2 GEMM
+        // computes for (type, hidden). RESULTS 39 §5: the suspect is the row-bytes half, because a
+        // converted/padded head allocation is not an exact multiple of the row size.
+        std::fprintf(stderr, "strata dflash2: head check failed - head type %d, head allocation %llu B / "
+                             "row %lld B = %lld rows, pack vocab_ %lld; df2 GEMM wants %lld B a row at "
+                             "hidden %lld (rows match: %s, row bytes match: %s)%s\n",
+                     (int) head->type(), (unsigned long long) head->weight_bytes(), (long long) row_bytes,
+                     (long long) head_rows, (long long) vocab_, (long long) want_row, (long long) N_,
+                     head_rows == vocab_ ? "yes" : "NO", want_row == row_bytes ? "yes" : "NO",
+                     head_native ? ", head=native" : "");
         err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
         return false;
     }

@@ -843,6 +843,18 @@ private:
     const strata::spec::TreePlan* active_tree_ = nullptr;
     const strata::spec::TreePlan16* active_tree16_ = nullptr;
     bool has_active_tree() const { return active_tree_ != nullptr || active_tree16_ != nullptr; }
+
+    /// A CHAIN-SHAPED plan is the LINEAR window: parent[t] = t-1 and the causal masks are the linear window's, so
+    /// it must use the linear graphs, row groups, PLE rows and step fill, and only its accept / commit
+    /// bookkeeping differs (walk_tree_greedy / commit_tree). Every window and launch decision therefore asks
+    /// this, never "is there a plan": a chain that captured into the linear slot but launched from the tree slot
+    /// is a null graph exec, which is the "verify: launch: invalid argument" increment 1 measured.
+    /// A TreePlan16 (the DFlash2 wide tree) has no chain form: run_tree16 routes a linear prefix to run() before
+    /// it ever sets the slot, so anything in it is a tree.
+    bool as_tree(int T) const {
+        if (active_tree16_ != nullptr) return true;
+        return active_tree_ != nullptr && !active_tree_->is_linear_prefix(T);
+    }
     bool tree_rec_ = false;
     bool tree_seq_gdn_ = false;
     static constexpr int kTreeCap = strata::spec::TreePlan16::kMaxT;

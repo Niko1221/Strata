@@ -3028,8 +3028,9 @@ __global__ void __launch_bounds__(S) gdn_out_norm_loop_kernel(const float* __res
         } else {
             // STRATA_GDN_NOY=1: nothing reads the FP32 result (403 MB per 16K chunk).  The FP16 value is what the
             // compiler makes of hf(v) next to the store: v_fma_mixlo_f16, the product rounded to FP16 once
-#if defined(__gfx900__)
-            // gfx900 has no v_fma_mix (gfx906+): the FP32 product rounded to FP16, which may differ in the last bit
+#if defined(__gfx900__) || defined(__gfx801__) || defined(__gfx802__) || defined(__gfx803__) || defined(__gfx810__)
+            // gfx900 and the gfx8 family (Polaris, gfx803) have no v_fma_mix (gfx906+): the FP32 product rounded to
+            // FP16, which may differ in the last bit
             y16[o16] = hf(bp * sg);
 #else
             unsigned r;
@@ -4919,8 +4920,8 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     check("kv_append");
 }
 void set_act_f16(bool on) {
-#if !defined(__HIPCC__)
-    (void) on;   // CUDA: the activation image is always BF16
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    (void) on;   // CUDA, and the wave64 HIP build: the activation image is always BF16
     return;
 #else
     const int v = on ? 1 : 0;
@@ -4931,7 +4932,7 @@ void set_act_f16(bool on) {
 #endif
 }
 void set_f16_range(bool on) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on, &v, sizeof v) != cudaSuccess) {
         std::fprintf(stderr, "prefill: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -4942,7 +4943,7 @@ void set_f16_range(bool on) {
 #endif
 }
 bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     (void) max_abs; (void) over; (void) reset;
     return false;
 #else

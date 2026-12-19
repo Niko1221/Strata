@@ -1607,6 +1607,7 @@ BUILD_ABOUT = {
     "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-Q3_K_XXS": "ISTA-DASLab's GSQ-RCO Q3_K_XXS GGUF of the model, 3.00 bits per weight (community-supported, added locally for this box): a K-quant expert mix (Q2_K/Q2_0/Q3_K/Q4_K); the MTP layer is in the file; the n-gram PLE table is the shared shard 2",
     "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-made): ISTA's IQ3_XXS with fewer refusals; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ2_S-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-made): ISTA's IQ2_S with fewer refusals, for 12 to 16 GB cards; has its own draft layer; prepared for the engine at install",
@@ -1717,6 +1718,20 @@ GGUF_QUANTS = {
     # GSQ-RCO-IQ3_S (ISTA's largest build, 3.50 bpw): gate/up IQ3_S 27, IQ3_XXS 7, IQ2_XXS 2, IQ2_S 2, IQ2_XS 1, IQ1_M 1; down IQ3_S 37, IQ3_XXS 2, IQ2_S 1; output Q6_K; no IQ1_S.  Every type is one of the
     # IQ2_S / IQ3_XXS files' (no new type pair for the kernels).  trunk_view = the header's trunk data 16,116,150,784 B + 11,012,928 B of header (as for the other two: an estimate until the first install measures it);
     # vram_min_gib / extra_gb scale from the IQ3_XXS measurement (15.2 GiB engine VRAM with all 10,240 experts; IQ3_S holds about 1.1 GiB more expert bytes).
+    # GSQ-RCO-Q3_K_XXS: ISTA's 3.00 bpw build (the allocation file: "Target bpw 3.00 (measured 2.9994)").
+    # Routed experts are Q2_K 87 / Q2_0 24 / Q3_K 8 / Q4_K 4 - a DIFFERENT type set from the i-quant builds,
+    # so this entry is only usable on a build whose expert kernels take them: verified on this box with
+    # `strata --expert-support <gu>,<down>,2048,512` for all six (gu,down) pairs the file uses -> all
+    # "supported".  No mtp_patch: this variant was never republished, so there is no old file to upgrade
+    # (the Q2_K_XL entry is the precedent for omitting it).  trunk_view is MEASURED, not estimated:
+    # 13,973,740,864 B, the output of tools/qwen4_split_gguf.py on this shard 1.  shard1's sha256 is left
+    # None on purpose - the table's own contract says None means "not pinned yet: any size is taken".
+    "GSQ-RCO-Q3_K_XXS": {"title": "GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.00 bits per weight, K-quant experts, with the MTP layer in the file", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
+                         "trunk_view": 13_973_740_864, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00,
+                         "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                         "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, None),
+                         "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf"},
     "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                       "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
@@ -2023,7 +2038,7 @@ def gguf_run_args(backend=None, *, env: dict | None = None, archs=None, platform
     base = list(HALO_GGUF_RUN_ARGS) if halo_q4_active(backend or "cuda", env=env, archs=archs) else list(GGUF_RUN_ARGS)
     return _with_kv_grow(base) if gguf_kv_grow(backend, platform, archs=archs) else base
 GGUF_PLAIN_SPEC = ["--spec", "2"]
-GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
+GGUF_SPEC_MIN_P = "0.7"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
 GGUF_SPEC_DEFAULT_K = 3
 
 

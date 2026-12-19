@@ -5028,6 +5028,65 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<IQ4NLBlock, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+// ---- gfx803 port: Q6_K -> Q8_0 head conversion (STRATA_HEAD_Q8_0=1) ----
+// One warp per Q6_K block: each lane extracts 8 of the block's 256 weights through the SAME bit
+// walk q6_q8_dot uses (load_int_b2 on ql/qh, the vil|vih-32 code, the signed per-16 scale), so the
+// dequant values are exactly what the Q6_K dot would read. The warp's 256 values land in shared,
+// then the warp re-quantizes them into 8 q8_0 blocks with the engine's convention (amax/127,
+// round-half-away, fp16 scale). The output.head then runs native_q8_0_mmvq: ~1 op/weight dequant
+// instead of Q6_K's ~5, weights-bound and flat across the verify window's columns.
+__global__ void native_q6_k_to_q8_0_kernel(const Q6KBlock* __restrict__ w, Q80Block* __restrict__ out,
+                                           long long total_blocks) {
+    const int warps_per_block = (int) blockDim.y;               // dim3(32, 8): the warp = threadIdx.y
+    const long long blk = (long long) blockIdx.x * warps_per_block + (int) threadIdx.y;
+    if (blk >= total_blocks) return;
+    const Q6KBlock* wb = w + blk;
+    const int lane = (int) threadIdx.x;                          // dim3(32, 8): threadIdx.x = the lane
+    __shared__ float smv[256];
+    const int vl = load_int_b2(wb->ql, lane);
+    const int vh = load_int_b2(wb->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    const int bq8_offset = 4 * (lane / 16) + (lane % 16) / 8;
+    const int scale_offset = 8 * (lane / 16) + (lane % 16) / 4;
+    for (int i = 0; i < 2; ++i) {
+        const int sc = wb->scales[scale_offset + 4 * i];
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const float df = __half2float(wb->d);
+        for (int b = 0; b < 4; ++b) {
+            const int code = (int) (int8_t) ((vi >> (8 * b)) & 0xFF);   // the 6-bit code - 32, signed
+            const int value_index = (bq8_offset + 2 * i) * 32 + 4 * (lane % 8) + b;
+            smv[value_index] = df * (float) sc * (float) code;
+        }
+    }
+    __syncthreads();
+    for (int q = 0; q < 8; ++q) {                       // 8 q8_0 blocks of 32 values
+        const int base = 32 * q;
+        float amax = fabsf(smv[base + lane]);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float s = amax > 0.f ? amax / 127.f : 0.f;
+        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const float t = smv[base + lane] * inv;
+        const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+        int v = (int) r;
+        v = v < -127 ? -127 : (v > 127 ? 127 : v);
+        Q80Block* ob = out + blk * 8 + q;
+        if (lane == 0) ob->d = __float2half(s);
+        ob->qs[lane] = (int8_t) v;
+    }
+}
+
+void native_q6_k_to_q8_0(const void* q6k, void* q8_0, int n_in, int n_out, void* stream) {
+    const long long total_blocks = (long long) n_out * (n_in / 256);
+    const int warps_per_block = 8;
+    const long long blocks = (total_blocks + warps_per_block - 1) / warps_per_block;
+    native_q6_k_to_q8_0_kernel<<<(unsigned) blocks, dim3(32, warps_per_block), 0,
+                                 static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q6KBlock*>(q6k), static_cast<Q80Block*>(q8_0), total_blocks);
+    launch_check();
+}
+
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
@@ -5059,7 +5118,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     if (row_bytes > std::numeric_limits<std::size_t>::max() / std::size_t(n_out)) {
         throw std::length_error("native MMVQ weight byte count overflows size_t");
     }
-    return row_bytes * std::size_t(n_out);
+    // gfx803 port: +4 KiB tail. Some MMVQ kernels over-read the last row block within padded/coalesced
+    // loads; whether that lands in mapped memory depends on the neighbouring allocations, so a VRAM
+    // layout shift (e.g. the Q8_0 head conversion) can surface it as a random page fault.
+    return row_bytes * std::size_t(n_out) + 4096;
 }
 
 static int dense_i8_tc_min_t() {

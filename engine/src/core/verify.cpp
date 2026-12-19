@@ -2818,7 +2818,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++gg.n;
                     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)                    // no deferred-GDN kernels in the wave64 build: take the plain path
+                    bool deferred = false;
+#else
                     bool deferred = batch_gdn_deferred_on() && keep_rows;
+#endif
                     for (int t = tb; deferred && t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -2835,8 +2839,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             dg.first[dg.n] = t;
                             dg.ntok[dg.n++] = 1;
                         }
+#if !defined(STRATA_HIP_GFX906)
                         strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
                             (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
+#endif
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -3103,7 +3109,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             run_ntok[n_runs] = t - first;
                             ++n_runs;
                         }
-                        if (ok && n_runs > 0) {
+#if !defined(STRATA_HIP_GFX906)                   // the wave64 build has no grouped indexer append (the kernel is
+                        if (ok && n_runs > 0) {   // CUDA-only): fall through to the unbatched path, return and all
                             for (int r0 = 0; r0 < n_runs; r0 += QsaIndexerAppendGroups::kMax) {
                                 QsaIndexerAppendGroups groups{};
                                 const int r1 = std::min(n_runs, r0 + QsaIndexerAppendGroups::kMax);
@@ -3120,6 +3127,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             }
                             return;
                         }
+#endif
                     }
 #endif
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -3483,7 +3491,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         run_ntok[n_runs] = t - first;
                         ++n_runs;
                     }
-                    if (ok && n_runs > 0) {
+#if !defined(STRATA_HIP_GFX906)                   // the wave64 build has no grouped Q8 append (CUDA-only kernel):
+                    if (ok && n_runs > 0) {            // appended_q8_groups stays false, so the plain path below runs
                         for (int r0 = 0; r0 < n_runs; r0 += kKvAppendMaxGroups) {
                             KvAppendQ8Groups groups{};
                             const int r1 = std::min(n_runs, r0 + kKvAppendMaxGroups);
@@ -3501,6 +3510,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         appended_q8_groups = true;
                     }
+#endif
                 }
 #endif
                 if (appended_q8_groups) {
@@ -4813,7 +4823,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_ != nullptr && head_->loaded() && !std::getenv("STRATA_HEAD_SKIP")) {
             try {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
                 if (!single_pass_head) {
@@ -4832,7 +4842,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                         (int) n_vocab_, (int) HT, cs);
                     } else {
-                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        // gfx803 port: the Q8_0 multi kernel faults at the odd column counts (5+) on
+                        // this part (the 5-token window died on an RX 580); chunk at 4. The xq_ columns
+                        // are (N/32)*36 bytes apart and hl is n_vocab-strided, so the chunked calls
+                        // write the same layout as the single call would.
+                        const int hcap = (head_->type() == 8) ? 4 : HT;
+                        for (int hc = 0; hc < HT; hc += hcap) {
+                            const int hn = (hc + hcap <= HT) ? hcap : HT - hc;
+                            native_mmvq(head_->type(), head_->weights(),
+                                        xq_ + (size_t) hc * (size_t)(N / 32) * 36,
+                                        hl + (size_t) hc * (size_t) n_vocab_,
+                                        (int) N, (int) n_vocab_, hn, cs);
+                        }
                     }
                 }
             } catch (const std::exception& e) {
@@ -4848,7 +4869,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     rec_bitplane = true;
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    // gfx803 port: the Q8_0 multi kernel faults at the odd column counts (5+) on this
+                    // part (the 5-token window's capture replay died on an RX 580); chunk at 4. The
+                    // xq_ columns are (N/32)*36 bytes apart and the logits are n_vocab-strided, so the
+                    // chunked calls write the same layout as the single call would.
+                    const int hcap = (head_->type() == 8) ? 4 : T;
+                    for (int hc = 0; hc < T; hc += hcap) {
+                        const int hn = (hc + hcap <= T) ? hcap : T - hc;
+                        native_mmvq(head_->type(), head_->weights(),
+                                    xq_ + (size_t) hc * (size_t)(N / 32) * 36,
+                                    head_logits_ + (size_t) hc * (size_t) n_vocab_,
+                                    (int) N, (int) n_vocab_, hn, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
@@ -4986,7 +5018,13 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    const bool is_tree = has_active_tree();
+    // A CHAIN-SHAPED plan is not a tree: parent[t] = t-1 and the causal masks are the linear window's, so the
+    // window must be RECORDED as the linear one (same steps, same GDN route, same graph) and only the accept /
+    // commit bookkeeping differs (walk_tree_greedy / commit_tree). Recording a chain through the tree kernels is
+    // what increment 1 measured as broken: their step fill sets kStepNKv = pos0 (a chain needs pos0 + t + 1, as
+    // qsa_step_fill derives) and qsa_tree_append_ancestors then double-counts the window's own rows. Real trees
+    // (a fork) still take the tree path.
+    const bool is_tree = as_tree(T);
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5030,7 +5068,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order. The wave64 (gfx906) backend takes it too: the CUDA listing below resolves names only from CUDA 12.3, so under HIP 5.7 it printed "type0" for everything.
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
@@ -5069,7 +5107,7 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "\n%s\n", seq.c_str());
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -5383,19 +5421,28 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
         }
-    } else if (active_tree_ != nullptr) {
+    } else if (as_tree(T)) {
+        // A CHAIN-SHAPED plan is the linear window: its steps come from the one writer that derives all four
+        // fields (qsa_step_fill, n_kv = pos+1, width from n_kv) instead of the tree's hand-rolled fill, which
+        // sets kStepNKv = pos0 and is only meaningful for a fork (where the window's own rows arrive through
+        // qsa_tree_append_ancestors). Recording a chain with the tree's steps is what made the launch of the
+        // first tree window fail ("verify: launch: invalid argument") and, before that, the output degenerate.
+        const bool chain = active_tree_->is_linear_prefix(T);
         strata::spec::pack_tree_dfs_ops(active_tree_->parent, T, h_tree_parent_ + kTreeCap);
         for (int t = 0; t < T; ++t) {
             h_tok_[t] = tokens[t];
             h_tree_parent_[t] = active_tree_->parent[t];
             h_tree_anc_[t] = active_tree_->anc_mask[t];
             int32_t* const st = h_step_ + t * kStepCount;
+            if (chain) qsa_step_fill(st, pos0 + t, s);
+            else {
             st[kStepPos] = (int32_t) (pos0 + t);
             st[kStepNKv] = (int32_t) pos0;
             st[kStepNBid] = (int32_t) (pos0 / s.idx_block);
             const int64_t wh = std::min<int64_t>(qsa_selection_width(pos0, s),
                                                  cap_ - (int64_t) (active_tree_->depth[t] + 1));
             st[kStepWidth] = (int32_t) std::max<int64_t>(0, wh);
+            }
             const int32_t pos_t = (int32_t) (pos0 + active_tree_->depth[t]);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
@@ -5705,7 +5752,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err)) return false;
-    if (has_active_tree()) {
+    if (as_tree(T)) {
         if (!capture_commit_tree(err)) return false;
     } else {
         if (!capture_commit(err)) return false;
@@ -5728,8 +5775,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
-        if (has_active_tree()) {
-            const int32_t* tpar = active_tree16_ ? active_tree16_->parent : active_tree_->parent;
+        if (as_tree(T)) {
+            const int32_t* tpar = active_tree16_ != nullptr ? active_tree16_->parent : active_tree_->parent;
             for (int u = 0; u < T; ++u) {
                 const int p1 = tpar[u];
                 int32_t prev[2];
@@ -5759,7 +5806,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
-    bool& graph_launched = has_active_tree()
+    bool& graph_launched = as_tree(T)
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -5826,14 +5873,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+        const int G_launch = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        cudaGraphExec_t run_exec = has_active_tree()
+        cudaGraphExec_t run_exec = as_tree(T)
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
@@ -5848,14 +5895,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+        const int G_launch = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        cudaGraphExec_t run_exec = has_active_tree()
+        cudaGraphExec_t run_exec = as_tree(T)
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
@@ -5905,7 +5952,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int G = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
+    const int G = as_tree(T) ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
 #ifdef STRATA_WITH_LOOP
     const auto run_plan = cvis != nullptr ? cvis->steps
@@ -6540,21 +6587,28 @@ bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0,
         err = "verify: run_tree T out of range [2, 8]";
         return false;
     }
-    if (next_ != nullptr || lb_ > 0) {
-        err = "verify: run_tree requires a single-GPU verifier";
-        return false;
-    }
-    if (ss_->ple.ready() &&
-        ((ss_->ple.w.key_bf16 == nullptr && ss_->ple.w.key_native_data == nullptr) ||
-         ss_->ple.w.value_bf16 == nullptr)) {
-        err = "verify: run_tree requires BF16 or native PLE key and BF16 value weights";
-        return false;
+    // A layer split is legal for a tree: every stage allocates its own tree buffers (init(): d_tree_parent_,
+    // d_tree_anc_, step_tree_attn_) and record_window fills each stage's from that stage's active_tree_. So the
+    // plan has to be installed on EVERY stage of the chain before run() recurses into it - installing it on the
+    // first stage only would leave the later stages recording the LINEAR masks, i.e. silently wrong rows on the
+    // half of the layers that sits on the second card (which is why this used to refuse a split outright).
+    Verifier* chain[8];
+    int nchain = 0;
+    for (Verifier* v = this; v != nullptr && nchain < 8; v = v->next_) chain[nchain++] = v;
+    for (int i = 0; i < nchain; ++i) {
+        const SessionState& s = *chain[i]->ss_;
+        if (s.ple.ready() &&
+            ((s.ple.w.key_bf16 == nullptr && s.ple.w.key_native_data == nullptr) || s.ple.w.value_bf16 == nullptr)) {
+            err = "verify: run_tree requires BF16 or native PLE key and BF16 value weights";
+            return false;
+        }
     }
     struct Guard {
-        const strata::spec::TreePlan*& slot;
-        ~Guard() { slot = nullptr; }
-    } g{active_tree_};
-    active_tree_ = &tree;
+        Verifier** c;
+        int n;
+        ~Guard() { for (int i = 0; i < n; ++i) c[i]->active_tree_ = nullptr; }
+    } g{chain, nchain};
+    for (int i = 0; i < nchain; ++i) chain[i]->active_tree_ = &tree;
     return run(T, tree.tok, pos0, pool, user, out, err);
 #endif
 }

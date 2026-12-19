@@ -944,6 +944,12 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(expdec_bench EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)
     target_include_directories(expdec_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(expdec_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # the same harness at the q4_lite geometry the RX 580 build serves (n_embd 2048, n_ff 512, top-8, windows to T=8):
+    # the expert kernels a decode window actually runs, per phase, in GB/s and in % of the card's DRAM peak
+    add_executable(expdec_bench_q4 EXCLUDE_FROM_ALL src/kernels/expdec_bench.cpp)
+    target_include_directories(expdec_bench_q4 PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(expdec_bench_q4 PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_compile_definitions(expdec_bench_q4 PRIVATE STRATA_BENCH_EMBD=2048 STRATA_BENCH_FF=512 STRATA_BENCH_TOP=8 STRATA_BENCH_MAXT=8)
     if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
       # Unsloth UD-Q4_K_XL's three expert pairs (and Q8_0 alone, its embedding) on synthetic ggml-quantized weights
       # at 2560/640: GPU and CPU experts against the float reference, GPU dequantizers against to_float.

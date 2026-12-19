@@ -409,6 +409,50 @@ __global__ void down_pair_kernel(const uint8_t* __restrict__ blob_base, const in
     out[o + 1] = s1;
 }
 
+/// `down_quad_kernel`, gfx803 port: ONE WARP PER FOUR ROWS of one hit. `down_pair_kernel` loops
+/// `c = lane; c < FF/32; c += 32` and FF/32 is 16 here, so lanes 16..31 never execute - HALF OF EVERY
+/// WAVE IDLES. Four consecutive down rows are 4 x 128 B contiguous in the blob, so a quad warp covers
+/// all 64 chunks with two iterations per lane and every lane busy. Measured standalone on an RX 580
+/// (bench_moe.cu, cap=28): 0.103 ms vs 0.165 ms per layer-window, 80.5 vs 50.1 GB/s.
+__global__ void down_quad_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
+                                 const int32_t* __restrict__ dst_index, long long blob_bytes,
+                                 const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
+                                 float* __restrict__ out, int n_hits) {
+    const int warps_per_block = (int) (blockDim.x >> 5);
+    const long long quad = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
+    const long long total = (long long) n_hits * (H / 4);
+    if (quad >= total) return;
+    const int h = (int) (quad / (H / 4));
+    const int r = 4 * (int) (quad % (H / 4));
+    const int lane = threadIdx.x & 31;
+
+    const uint8_t* blob = blob_base + (size_t) slot_index[h] * (size_t) blob_bytes;
+    const uint8_t* xrow = h_q8_0 + (size_t) h * (size_t) (FF / 32) * 34;
+    const float* xs = h_scales ? h_scales + (size_t) h * (size_t) (FF / 32) : nullptr;
+    const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;   // 4 x ROW_D contiguous
+    const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int c = lane; c < 4 * (FF / 32); c += 32) {                // 4*16 = 64 chunks, two per lane
+        const int row = c >> 4;                                     // 16 chunks per ROW_D row
+        const int q = c & 15;
+        const uint8_t* xb = xrow + (size_t) q * 34;
+        const float dx = xs ? xs[q] : f16_ld(xb);
+        int X[8], m[8];
+        const int hx = load_x_chunk(xb, X);
+        expand_codes(*(const uint2*) (codes + (size_t) c * 8), m);
+        const float dw = f16_ld(scales + (size_t) row * SC_D * 2 + (size_t) (q >> 1) * 2);
+        const float v = dw * dx * (float) (chunk_s(m, X) - hx);
+        if (row == 0) a0 += v; else if (row == 1) a1 += v; else if (row == 2) a2 += v; else a3 += v;
+    }
+    const float s0 = warp_sum(a0), s1 = warp_sum(a1), s2 = warp_sum(a2), s3 = warp_sum(a3);
+    if (lane != 0) return;
+    const size_t o = (size_t) dst_index[h] * H + (size_t) r;
+    out[o] = s0;
+    out[o + 1] = s1;
+    out[o + 2] = s2;
+    out[o + 3] = s3;
+}
+
 // The CPU subtracts the weight bias after its eight FMA accumulators have been reduced. Moving the
 // subtraction into each integer dot, as the legacy kernel does, changes rounding even with equal scales.
 __global__ void activation_correction_kernel(const uint8_t* q8, const float* scales, float* hx, int chunks) {
@@ -632,9 +676,15 @@ void launch_hit_down(bool fast, const uint8_t* blob_base, const int32_t* slot_in
                      const int32_t* d_count, cudaStream_t cs) {
     const int warps = THREADS / 32;
     if (fast) {
-        const long long pairs = cap * (long long) (H / 2);
-        down_pair_kernel<<<(unsigned) ((pairs + warps - 1) / warps), THREADS, 0, cs>>>(
-            blob_base, slot_index, dst_index, blob_bytes, h_q8_0, h_scales, out, (int) cap, d_count);
+        if ((H & 3) == 0) {   // gfx803: the quad warp keeps every lane busy (see down_quad_kernel)
+            const long long quads = cap * (long long) (H / 4);
+            down_quad_kernel<<<(unsigned) ((quads + warps - 1) / warps), THREADS, 0, cs>>>(
+                blob_base, slot_index, dst_index, blob_bytes, h_q8_0, h_scales, out, cap);
+        } else {
+            const long long pairs = cap * (long long) (H / 2);
+            down_pair_kernel<<<(unsigned) ((pairs + warps - 1) / warps), THREADS, 0, cs>>>(
+                blob_base, slot_index, dst_index, blob_bytes, h_q8_0, h_scales, out, (int) cap, d_count);
+        }
     } else {
         const long long rows = cap * (long long) H;
         down_kernel<<<(unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs>>>(

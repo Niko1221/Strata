@@ -48,7 +48,21 @@ namespace K = strata::kernels;
 
 namespace {
 
-constexpr int kEmbd = 2560, kFf = 640, kTop = 10, kMaxT = 4;
+// The geometry is a build definition, so the same harness can measure another model's shape without a fork
+// (STRATA_BENCH_EMBD / _FF / _TOP / _MAXT; the defaults are the 2560/640 top-10 model).
+#ifndef STRATA_BENCH_EMBD
+#define STRATA_BENCH_EMBD 2560
+#endif
+#ifndef STRATA_BENCH_FF
+#define STRATA_BENCH_FF 640
+#endif
+#ifndef STRATA_BENCH_TOP
+#define STRATA_BENCH_TOP 10
+#endif
+#ifndef STRATA_BENCH_MAXT
+#define STRATA_BENCH_MAXT 4
+#endif
+constexpr int kEmbd = STRATA_BENCH_EMBD, kFf = STRATA_BENCH_FF, kTop = STRATA_BENCH_TOP, kMaxT = STRATA_BENCH_MAXT;
 constexpr int kMaxEntries = kMaxT * kTop;
 
 struct Pair { int gu, d; };

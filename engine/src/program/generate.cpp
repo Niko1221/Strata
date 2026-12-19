@@ -32313,6 +32313,16 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        // STRATA_MTREE (the tree programme, increment 1): verify each window as a TREE instead of a linear chain.
+        // Increment 1 builds a chain-shaped plan (parent[i] = i-1), which must emit exactly the tokens the linear
+        // loop does - a zero-behaviour-change walk through run_tree / commit_tree / walk_tree_greedy and the GDN
+        // route, before any branching is added. The GDN choice is baked into the captured graphs, so it is made
+        // here, before the first capture. It needs a single-stage verifier: run_tree refuses a layer split.
+        static const int mtree = [] { const char* e = std::getenv("STRATA_MTREE"); return e != nullptr ? std::atoi(e) : 0; }();
+        if (mtree > 0) {
+            ver.set_tree_seq_gdn(true);
+            std::fprintf(stderr, "strata generate: STRATA_MTREE=%d: windows are verified as trees (increment 1: chain-shaped, GDN sequential)\n", mtree);
+        }
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
@@ -33173,6 +33183,20 @@ int main(int argc, char** argv) {
                     if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                     window[(size_t) i] = d;
                 }
+            }
+            // STRATA_MTREE: the chain-shaped plan for this window (see the note where set_tree_seq_gdn is set).
+            // Every field is the linear window's own value, so the tree walk must reproduce the linear `a` exactly.
+            if (mtree > 0 && !round_is_tree && !first_window && T >= 2 && T <= strata::spec::TreePlan::kMaxT) {
+                cur_tree = {};
+                cur_tree.T = T;
+                for (int i = 0; i < T; ++i) {
+                    cur_tree.tok[i] = window[(size_t) i];
+                    cur_tree.parent[i] = i - 1;
+                    cur_tree.depth[i] = i;
+                    cur_tree.anc_mask[i] = (uint32_t) ((1u << i) - 1u);
+                    cur_tree.reach[i] = 1.0f;
+                }
+                round_is_tree = true;
             }
             drive.d.layers = 0;
             drive.d.experts = 0;

@@ -7467,6 +7467,8 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
         if (bytes == 0) continue;
         const OnDevice on(devices[c]);
         cudaStream_t s = nullptr;
+        { int dcur = -1; cudaGetDevice(&dcur);
+          std::fprintf(stderr, "expert cache alloc: dev %d %llu bytes (slots x blob)\n", dcur, (unsigned long long) bytes); }
         if (cudaMalloc(&card_mem[c], bytes) != cudaSuccess ||
             cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
             cudaGetLastError();
@@ -7475,6 +7477,7 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
             return false;
         }
         card_stream[c] = s;
+        { std::fprintf(stderr, "expert cache alloc: dev %d ptr %p bytes %llu\n", (int) devices[c], card_mem[c], (unsigned long long) bytes); }
         uint64_t off = 0;
         for (int64_t l = 0; l < layers; ++l) {
             if (card_of_layer[(size_t) l] != (int) c) continue;
