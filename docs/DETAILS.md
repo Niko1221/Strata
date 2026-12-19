@@ -862,8 +862,12 @@ A request that continues a chat reads only the part after what the engine alread
 checkpoints in RAM (up to 6, about 118 MB each, taken at the start of each new assistant turn and every 16K prompt tokens). A
 checkpoint is used only when the prompt starts with exactly its tokens and pictures. The oldest checkpoint, in practice
 the end of the system prompt that every chat of a client shares, is kept for good, so a new chat that shares the prefix
-starts after it. A prompt of 2,048 tokens or more is also checkpointed at the end of its system prompt. Claude Code stamps its
-system prompt with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
+starts after it. A system prompt of 2,048 tokens or more (`--prompt-cache-root`) is also checkpointed at its end. Where the
+template writes its own header as the first system turn (Qwen4), that end is after the system turns that follow the header,
+and the header turn (it holds the tools) is checkpointed as well when it is that long. There the threshold counts from the
+start of the prompt for the header's checkpoint, and from the header's checkpoint for the system prompt's: a system prompt
+shorter than the threshold after the tools adds no checkpoint, and a new chat reads it again. Claude Code stamps its system prompt
+with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
 
 | Option | Effect |
 | --- | --- |
