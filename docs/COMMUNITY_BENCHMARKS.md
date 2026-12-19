@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: NVIDIA RTX 5060 Ti 16 GB (sm_120), Ryzen 9 5900X, 64 GB DDR4, Windows 10](bench-results/2026-12-08-community-rtx-5060-ti-16gb-qwen4-uncensored-q4-k-m/README.md):
+  official Strata `0.2.29` (`strata-q4-lite` `0.1.77`), one card, `Qwen4-35B-A3B-Uncensored` `Q4_K_M` (OpenUncensored, converted by hand), `--kv int8`, MTP K=3, `262,144`-token context with `--kv-resident 32768`; `strata bench run` custom track: decode 136.8 / 127.7 / 129.7 tok/s (short / 4K / 16K), prompt 2,617.9 / 2,725.1 tok/s at 4K / 16K, sanity 8/12 (the four failures are correct JSON inside a Markdown fence); own sweep to a 258,905-token prompt (2,196 tok/s prefill, 91–96 tok/s decode, needles 3/3) and a same-PC llama.cpp comparison (reported in #8826 by `@johnstamly`).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
