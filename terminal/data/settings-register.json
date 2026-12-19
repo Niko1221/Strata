@@ -2232,13 +2232,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11528,
+     "line": 11470,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -2249,11 +2249,11 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
-   "status": "research",
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
    "owner": "program",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "1: the prompt path takes its own buffers instead of a loan of cache slots also with one request, on Windows and with an explicit --prefill N, when every expert fits and the free VRAM covers them; 0: never (the loan stays)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50832,6 +50832,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/OLDER_GPUS.md:242)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NOBORROW_KEEP_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 11484,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "3072",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "37822ff57d",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "37822ff57d",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "",
+   "note": "MiB kept free beside the prompt path's own buffers when AUTO NO-BORROW takes them (default 3072; with STRATA_AUTO_NOBORROW=1)",
    "retire_after": "",
    "retired_in": ""
   },

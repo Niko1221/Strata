@@ -11445,6 +11445,69 @@ int main(int argc, char** argv) {
                          (long long) (g.n_layers * g.n_expert));
         }
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // AUTO NO-BORROW as a step both sizings below take: the shared (profile-ordered) slots and the per-layer sized slots that
+    // the #8211 defaults turn on for a heterogeneous native pack.  It used to live in the first only, so a mixed-type pack
+    // (GSQ-RCO IQ3_XXS) with STRATA_NV8211 / STRATA_SM86_PERF on lent its cache again - and the per-layer slots' refill
+    // after each prompt measured ~0.5 s on an RTX 3090 (23K prompt: wait copy 3 -> 502 ms).
+    auto auto_noborrow = [&](bool all_fit, bool shared) {
+            // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
+            // buffers, and every lent slot's expert was read again from the host during each chunk.  When the card holds EVERY
+            // expert of the profile and still has room for the path's own buffers (the chunk the loan would have used, 8192)
+            // plus kNoBorrowKeepMib, the loan only costs time: the buffers are allocated instead, the chunk stays what it was, and
+            // the arithmetic is the same (QUAL-PAR2: 12/12 identical, KL 0).  A card that cannot hold all experts keeps the loan -
+            // its cache is worth more than the buffers (a 16 GB A4000 lost 2.5x on a long prompt and ran out of memory with them).
+            // Not with an explicit --prefill N, a split, helper caches, STRATA_PREFILL_BORROW=1 or STRATA_AUTO_NOBORROW=0.
+            // STRATA_AUTO_NOBORROW=1 also asks for it with one request at a time, on Windows and with an explicit --prefill N (that chunk): a
+            // single-card model that holds every expert with room to spare (GSQ-RCO IQ3_XXS on a 24 GB card: 10,240 slots in 11.3 GiB, 6.4 GiB
+            // free) paid the loan's refill on every prompt (0.1-0.5 s), for buffers the free memory already had.  STRATA_NOBORROW_KEEP_MIB
+            // sets the memory kept free beside them (default 3072; 1024 is the WDDM reserve's order on a 24 GB card).
+            // ONE-ENG: the .strata (Q4S) main route as well, one user and its --prefill N chunk kept: with the loan, every lent slot's
+            // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
+            // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.  The shared slots
+            // only (shared): where it was measured.
+            // Windows: the .strata single-user case, or the switch (the batch case was never measured there; 0.2.10 left it Linux-only).
+            static const char* const e_force = std::getenv("STRATA_AUTO_NOBORROW");
+            const bool nb_force = e_force != nullptr && e_force[0] == '1';
+            const bool q4s_solo = shared && q4s_layout() && o.serve && o.batch < 2;
+#if defined(_WIN32)
+            const bool nb_batch = false;
+#else
+            const bool nb_batch = o.prefill_auto && o.batch >= 2;
+#endif
+            const bool nb_asked = nb_force && (o.prefill_auto || o.prefill_chunk > 0);
+            if (auto_cache && pf_borrow && (nb_batch || q4s_solo || nb_asked) && !multi_gpu && stages.empty() &&
+                all_fit &&
+                std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+                const char* e2 = std::getenv("STRATA_PREFILL_BORROW");
+                if (!(e_force != nullptr && e_force[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
+                    const char* ek = std::getenv("STRATA_NOBORROW_KEEP_MIB");
+                    constexpr int64_t kNoBorrowChunk = 8192;
+                    const int64_t kNoBorrowKeepMib = ek != nullptr && ek[0] != '\0' ? std::max<int64_t>(0, std::atoll(ek)) : 3072;
+                    uint64_t used_b = 0;
+                    for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+                    const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // an explicit --prefill N stays
+                                                                                 : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
+                    const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
+                    const size_t fb = strata::core::device_free_bytes();
+                    const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
+                    const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
+                    std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
+                                         "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
+                                 (long long) own_mib, (long long) chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
+                                 (long long) kNoBorrowKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
+                    if (fits) {
+                        o.no_prefill_borrow = true;
+                        pf_borrow = false;
+                        o.prefill_auto = false;
+                        o.prefill_chunk = chunk;
+                    }
+                }
+            }
+    };
+#else
+    auto auto_noborrow = [](bool, bool) {};
+#endif
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -11469,6 +11532,7 @@ int main(int argc, char** argv) {
                                  "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
+            auto_noborrow(q == g.n_expert, false);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
@@ -11505,51 +11569,7 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
-        // buffers, and every lent slot's expert was read again from the host during each chunk.  When the card holds EVERY
-        // expert of the profile and still has room for the path's own buffers (the chunk the loan would have used, 8192)
-        // plus kNoBorrowKeepMib, the loan only costs time: the buffers are allocated instead, the chunk stays what it was, and
-        // the arithmetic is the same (QUAL-PAR2: 12/12 identical, KL 0).  A card that cannot hold all experts keeps the loan -
-        // its cache is worth more than the buffers (a 16 GB A4000 lost 2.5x on a long prompt and ran out of memory with them).
-        // Not with an explicit --prefill N, a split, helper caches, STRATA_PREFILL_BORROW=1 or STRATA_AUTO_NOBORROW=0.
-        // ONE-ENG: the .strata (Q4S) main route as well, one user and its --prefill N chunk kept: with the loan, every lent slot's
-        // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
-        // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
-        // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
-        const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
-#if defined(_WIN32)
-        const bool nb_batch = false;
-#else
-        const bool nb_batch = o.prefill_auto && o.batch >= 2;
-#endif
-        if (auto_cache && pf_borrow && (nb_batch || q4s_solo) && !multi_gpu && stages.empty() && !profile.empty() &&
-            sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
-            const char* e1 = std::getenv("STRATA_AUTO_NOBORROW");
-            const char* e2 = std::getenv("STRATA_PREFILL_BORROW");
-            if (!(e1 != nullptr && e1[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
-                constexpr int64_t kNoBorrowChunk = 8192, kNoBorrowKeepMib = 3072;
-                uint64_t used_b = 0;
-                for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-                const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // q4s_solo with --prefill N: N stays
-                                                                             : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
-                const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
-                const size_t fb = strata::core::device_free_bytes();
-                const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-                const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
-                std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
-                                     "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
-                             (long long) own_mib, (long long) chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
-                             (long long) kNoBorrowKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
-                if (fits) {
-                    o.no_prefill_borrow = true;
-                    pf_borrow = false;
-                    o.prefill_auto = false;
-                    o.prefill_chunk = chunk;
-                }
-            }
-        }
-#endif
+        auto_noborrow(!profile.empty() && sized_slots.size() == profile.size(), true);
     }
 #if !defined(STRATA_GPU_METAL)
     // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
