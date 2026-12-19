@@ -63,16 +63,21 @@ class Units(unittest.TestCase):
         self.assertEqual(counts, sorted(counts))
 
     def test_render_reads_the_server_record(self):
-        m = {"engine": {"model": 'a "b"', "max_context": 1000},
+        m = {"engine": {"model": 'a "b"', "max_context": 1000, "drafting": "dflash2"},
              "live": {"state": "generating", "queued": 2, "prompt_tokens": 400, "generated": 100},
              "totals": {"requests": 3, "prompt_tokens": 900, "reused": 600, "output_tokens": 50,
                         "drafts_offered": 40, "drafts_accepted": 30}}
-        got = parse(render(m, Latencies().snapshot()))
+        text = render(m, Latencies().snapshot())
+        lines = text.splitlines()
+        self.assertIn("# HELP vllm:spec_decode_num_draft_tokens_total Speculative draft tokens offered.", lines)
+        self.assertIn("# HELP vllm:spec_decode_num_accepted_tokens_total Speculative draft tokens accepted.", lines)
+        got = parse(text)
         lab = 'model_name="a \\"b\\""'
         self.assertEqual(got[("vllm:num_requests_running", lab)], 1)
         self.assertEqual(got[("vllm:num_requests_waiting", lab)], 2)
         self.assertEqual(got[("vllm:kv_cache_usage_perc", lab)], 0.5)
         self.assertEqual(got[("vllm:prefix_cache_hits_total", lab)], 600)
+        self.assertEqual(got[("vllm:spec_decode_num_draft_tokens_total", lab)], 40)
         self.assertEqual(got[("vllm:spec_decode_num_accepted_tokens_total", lab)], 30)
         self.assertEqual(got[("vllm:time_to_first_token_seconds_count", lab)], 0)
 
