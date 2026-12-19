@@ -18,9 +18,16 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/prefill/dense_fp4_tc.hpp"
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+#ifdef STRATA_RTX30_CUDA
+#include "gemm_ampere_i8.cuh"
+#endif  // STRATA_RTX30_CUDA
 #include "gemm_mxfp8.cuh"
 #endif
 
@@ -871,7 +878,13 @@ Gemm::~Gemm() {
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+#ifdef STRATA_RTX30_CUDA
+    delete static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+#endif  // STRATA_RTX30_CUDA
 #endif
+#ifdef STRATA_RTX30_CUDA
+    if (q81_buf_) cudaFree(q81_buf_);
+#endif  // STRATA_RTX30_CUDA
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (tc_w_) cudaFree(tc_w_);
     if (tc_x_) cudaFree(tc_x_);
@@ -908,9 +921,24 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+#ifdef STRATA_RTX30_CUDA
+void Gemm::invalidate_x_cache() {
+    ++x_epoch_;
+    q81_x_ = nullptr;
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (ampere_i8_state_) {
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
+    }
+#endif
+}
+
+#endif  // STRATA_RTX30_CUDA
 void Gemm::set_stream(void* stream, void* side_override) {
     stream_ = stream;
     side_stream_override_ = side_override;
+#ifdef STRATA_RTX30_CUDA
+    invalidate_x_cache();
+#endif  // STRATA_RTX30_CUDA
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (handle_ != nullptr) {
         auto h = (cublasHandle_t) handle_;
@@ -926,6 +954,9 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
+#ifdef STRATA_RTX30_CUDA
+    invalidate_x_cache();
+#endif  // STRATA_RTX30_CUDA
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -938,6 +969,11 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     if (mxfp8_state_) {
         static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->rebind_ws(workspace_, ws_bytes);
     }
+#ifdef STRATA_RTX30_CUDA
+    if (ampere_i8_state_) {
+        static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->rebind_ws(workspace_, ws_bytes);
+    }
+#endif  // STRATA_RTX30_CUDA
 #endif
 }
 
@@ -1408,6 +1444,31 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             return;
         }
     }
+#ifdef STRATA_RTX30_CUDA
+    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+        int a86_dev = 0;
+        if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
+            auto* as = static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+            if (as == nullptr) {
+                as = new strata::prefill::ampere_i8::State();
+                ampere_i8_state_ = as;
+            }
+            if (as->init(workspace_, ws_bytes_)) {
+                const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                bool ok = false;
+                if (dm == strata::prefill::ampere_i8::DenseMode::Int8) {
+                    ok = as->run_i8(X, !x_f16, x_epoch_, nullptr, W, true, Y, T, N, K, ldy, beta,
+                                    (cudaStream_t) stream_);
+                } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc ||
+                           dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+                    ok = as->run_f16acc((cublasHandle_t) handle_, X, !x_f16, W, true, Y, T, N, K, ldy, beta,
+                                        (cudaStream_t) stream_);
+                }
+                if (ok) return;
+            }
+        }
+    }
+#endif  // STRATA_RTX30_CUDA
 #endif
 #if defined(__HIPCC__)
     if (!x_f16 && N >= 8192 && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM_BF16", true) &&
@@ -1770,6 +1831,116 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (dctx.used_scratch && dctx.side_free)
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
+#ifdef STRATA_RTX30_CUDA
+    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+        int a86_dev = 0;
+        if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::core::rtx30_q4_fast(a86_dev)) {
+            // Block-32 Q8_1 dense_i8_tc path with shared Q8_1 activation reuse within the same HC step
+            // (STRATA_RTX30_Q4_PF_DENSE_MODE=block32):
+            static const bool use_b32 = [] {
+                const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
+                return v != nullptr && std::strcmp(v, "block32") == 0;
+            }();
+            if (use_b32 && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
+                const size_t need_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
+                constexpr size_t kMaxQ81Cache = 80ull << 20;   // fits T=32K, K=2048 (72 MiB) & T=16K, K=4096 (72 MiB)!
+                if (need_bytes > 0 && need_bytes <= kMaxQ81Cache) {
+                    const bool hit = (q81_buf_ != nullptr && q81_x_ == X && q81_T_ == T && q81_K_ == K &&
+                                      q81_epoch_ == x_epoch_ && q81_stream_ == stream_);
+                    bool q81_ok = hit;
+                    if (!hit) {
+                        if (need_bytes > q81_cap_) {
+                            if (q81_buf_) {
+                                (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                                cudaFree(q81_buf_);
+                                q81_buf_ = nullptr;
+                                q81_cap_ = 0;
+                            }
+                            const size_t alloc = (need_bytes + 65535u) & ~(size_t) 65535u;
+                            if (cudaMalloc(&q81_buf_, alloc) == cudaSuccess) {
+                                q81_cap_ = alloc;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        if (q81_buf_ != nullptr && q81_cap_ >= need_bytes) {
+                            const auto qst = strata::kernels::dense_i8_tc_prefill_quantize_x(
+                                X, T, K, q81_buf_, q81_cap_, stream_);
+                            if (qst == strata::kernels::DenseI8PrefillStatus::Submitted) {
+                                q81_x_ = X;
+                                q81_T_ = T;
+                                q81_K_ = K;
+                                q81_epoch_ = x_epoch_;
+                                q81_stream_ = stream_;
+                                q81_ok = true;
+                            } else if (qst == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                                std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_quantize_x CUDA launch error\n");
+                                std::exit(1);
+                            }
+                        }
+                    }
+                    if (q81_ok) {
+                        const auto st = strata::kernels::dense_i8_tc_prefill_from_q8(
+                            q81_buf_, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N, beta, stream_);
+                        if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+                        if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                            std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_from_q8 CUDA launch error\n");
+                            std::exit(1);
+                        }
+                    }
+                }
+                const size_t scratch_bytes = scratch_elems_ > 0 ? (size_t) scratch_elems_ * sizeof(uint16_t) : 0u;
+                if (need_bytes > 0 && scratch_bytes >= need_bytes) {
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    const auto st = strata::kernels::dense_i8_tc_prefill_ex(
+                        X, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N, beta,
+                        scratch_, scratch_bytes, stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+                    if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                        std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_ex CUDA launch error\n");
+                        std::exit(1);
+                    }
+                }
+            }
+            if (strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
+                auto* as = static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
+                if (as == nullptr) {
+                    as = new strata::prefill::ampere_i8::State();
+                    ampere_i8_state_ = as;
+                }
+                if (as->init(workspace_, ws_bytes_)) {
+                    const auto dm = strata::prefill::ampere_i8::parse_dense_mode();
+                    bool ok = false;
+                    if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
+                        dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
+                        if (ggml_type == 8 && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                            ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                        } else if (N * K <= scratch_elems_) {
+                            if (side_scratch_)
+                                (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                            ok = as->run_i8(X, false, x_epoch_, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                            if (side_scratch_)
+                                (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                        }
+                    } else if (dm == strata::prefill::ampere_i8::DenseMode::F16Acc && N * K <= scratch_elems_) {
+                        if (side_scratch_)
+                            (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        ok = as->run_f16acc((cublasHandle_t) handle_, X, false, scratch_, false, Y, T, N, K, ldy, beta,
+                                            (cudaStream_t) stream_);
+                        if (side_scratch_)
+                            (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                    }
+                    if (ok) return;
+                }
+            }
+        }
+    }
+#endif  // STRATA_RTX30_CUDA
 #endif
 #if !defined(STRATA_USE_HIP) || defined(__HIPCC__)
     // R9700 (gfx1201, STRATA_R9700_Q4=1): unlock bit-exact FP16 dense weight cache (keeps >= 4 GiB free VRAM for 128K KV/verify!).
@@ -1815,13 +1986,45 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if defined(__HIPCC__)
             const bool r97_w16 = strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_CACHE", true);
             w16_budget_ = (w16_auto_default_().load() || r97_w16) ? (16ll << 30) : 0;
-#else
-            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
-#endif
+#ifdef STRATA_RTX30_CUDA
             w16_reserve_ = kW16AutoReserve;
+#endif  // STRATA_RTX30_CUDA
+#else
+#ifdef STRATA_RTX30_CUDA
+            int rtx30_dev = 0;
+            const bool rtx30_w16 = (cudaGetDevice(&rtx30_dev) == cudaSuccess) &&
+                                   strata::core::rtx30_q4_active(rtx30_dev);
+            if (w16_auto_default_().load()) {
+                w16_budget_ = 16ll << 30;
+                w16_reserve_ = kW16AutoReserve;
+            } else if (rtx30_w16) {
+                // Bit-exact FP16 dense weight cache on sm_86 when free VRAM stays >= 3 GiB (zero stolen expert slots).
+                w16_budget_ = 6ll << 30;
+                w16_reserve_ = 3ll << 30;
+            } else {
+                w16_budget_ = 0;
+                w16_reserve_ = kW16AutoReserve;
+            }
+#else  // not STRATA_RTX30_CUDA: the base text
+            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+#endif  // STRATA_RTX30_CUDA
+#endif
+#ifdef STRATA_RTX30_CUDA
+#else  // not STRATA_RTX30_CUDA: the base text
+            w16_reserve_ = kW16AutoReserve;
+#endif  // STRATA_RTX30_CUDA
         }
     }
+#ifdef STRATA_RTX30_CUDA
+#if defined(__HIPCC__)
+    const bool w16_fits = true;   // the scratch-size condition below is an RTX 30 (STRATA_RTX30_Q4) rule only: every other path keeps its old condition
+#else
+    const bool w16_fits = !strata::core::rtx30_q4_active() || N * K <= scratch_elems_;
+#endif
+    if (w16_budget_ > 0 && !side_scratch_ && w16_fits) {
+#else  // not STRATA_RTX30_CUDA: the base text
     if (w16_budget_ > 0 && !side_scratch_) {
+#endif  // STRATA_RTX30_CUDA
         const int64_t bytes = N * K * 2;
 #if defined(__HIPCC__)
         static const bool r97_w16_bf16_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);

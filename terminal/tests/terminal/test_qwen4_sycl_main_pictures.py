@@ -86,7 +86,7 @@ class RuleWithAnInstalledEngine(unittest.TestCase):
     def test_the_reader_of_the_main_route_runs_on_the_cpu_on_intel(self):
         self.assertEqual(F.main_reader_kind("sycl"), "cpu")
         self.assertEqual(F.main_reader_kind("cuda"), "gpu")
-        self.assertEqual(F.main_reader_kind("hip"), "gpu")
+        self.assertEqual(F.main_reader_kind("hip"), "cpu")              # 0.2.34 X3: AMD reads on the CPU on the main route (test_amd_main_cpu_reader)
         self.assertEqual(F.main_reader_kind(None), "gpu")
 
     def test_the_update_hint_is_for_amd_only(self):
@@ -291,16 +291,17 @@ class PackagerWord(unittest.TestCase):
 
     def test_the_packagers_build_the_reader_and_keep_the_word(self):
         pack = PACKAGING
-        for name in ("build_sycl_port_windows.py", "build_sycl_windows.py"):
+        for name in ("build_sycl_windows.py",):          # (the strata-q4-lite port packagers are gone since 0.2.34)
             text = (pack / name).read_text(encoding="utf-8")
             self.assertIn("vision_cpu.build(", text, name)
             self.assertIn('"--include", "strata-vision.exe"', text, name)
             self.assertIn("--no-reader", text, name)
-        for name in ("build_sycl_port_linux.sh", "build_sycl_linux.sh"):
+        for name in ("build_sycl_linux.sh",):
             text = (pack / name).read_text(encoding="utf-8")
             self.assertIn("tools/packaging/vision_cpu.py", text, name)
             self.assertIn("READER", text, name)
-        self.assertIn("READER_FEATURE", (pack / "build_sycl_port_windows.py").read_text(encoding="utf-8"))
+        for gone in ("build_sycl_port_windows.py", "build_sycl_port_linux.sh"):
+            self.assertFalse((pack / gone).exists(), gone)
 
     def test_the_cpu_reader_flags_have_no_gpu_backend(self):
         import vision_cpu

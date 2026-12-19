@@ -1,0 +1,93 @@
+// 0.2.35 release review: ncx (the engine of Strata's own packs) reads `--vision FILE --vision-mode cpu|gpu` and not `--mmproj`; --mmproj stays for a community GGUF (the PR engine). The run config keys
+// nemochonk_vision / nemochonk_vision_device say the same (serve rebuilds the flags from them). And the app writes reasoning_effort `max`, never `xhigh` (serve maps only some words), but still reads xhigh.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  nemochonkIsPack, nemochonkPictureArgs, nemochonkVisionSync, nemochonkNormalized, nemochonkVisionShard, withoutNemochonkVision, nemochonkEffortPatch, nemochonkEffortWord, nemochonkEffortChoice,
+} from '../server/nemochonk.mjs';
+import { withoutNativeStrataVision, nativeStrataVisionShard } from '../server/native-strata.mjs';
+import { checkRunConfig } from '../server/run-config-check.mjs';
+
+const root = join(import.meta.dirname, '..');
+const src = path => readFileSync(join(root, path), 'utf8');
+const card = vram_gb => ({ vram_gb, usable: true });
+const V = '/m/NemoChonk-Nano-95B-A7B-Vision.strata';
+const pack = (extra = [], over = {}) => ({ arch: 'nemochonk', exe: 'component:strata-nemochonk', args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072', ...extra], ...over });
+const gguf = (extra = []) => ({ arch: 'nemochonk', exe: 'component:strata-nemochonk', args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf', '--ctx', '131072', ...extra] });
+const value = (args, flag) => args[args.indexOf(flag) + 1];
+
+test('a .strata pack is told --vision FILE --vision-mode cpu|gpu, a GGUF --mmproj FILE', () => {
+  assert.equal(nemochonkIsPack(pack()), true);
+  assert.equal(nemochonkIsPack(gguf()), false);
+  assert.equal(nemochonkIsPack({ args: ['--ctx', '1'] }), false);
+  assert.deepEqual(nemochonkPictureArgs(pack(), V, 'cpu'), ['--vision', V, '--vision-mode', 'cpu']);
+  assert.deepEqual(nemochonkPictureArgs(pack(), V, 'gpu'), ['--vision', V, '--vision-mode', 'gpu']);
+  assert.deepEqual(nemochonkPictureArgs(pack(), V, null), ['--vision', V]);
+  assert.deepEqual(nemochonkPictureArgs(gguf(), '/m/mmproj-x.gguf', 'cpu'), ['--mmproj', '/m/mmproj-x.gguf']);
+  const control = src('server/native-control.mjs');
+  assert.match(control, /\.\.\.\(isNemochonk\(config\)\?nemochonkPictureArgs\(config,got\.mmproj,device\):\['--vision',got\.mmproj\]\)/, 'a fetched shard is written in the engine\'s own form');
+  assert.doesNotMatch(control, /isNemochonk\(config\)\?'--mmproj':'--vision'/, 'no longer --mmproj for a pack');
+  assert.match(control, /nemochonk_vision:got\.mmproj,nemochonk_vision_device:device/, 'the keys follow');
+});
+
+test('a start with pictures on: --mmproj of an older Strata becomes --vision, the mode follows the 24 GB rule or the saved word, the keys agree', () => {
+  const old = pack(['--mmproj', V]);
+  for (const [vram, want] of [[8, 'cpu'], [12, 'cpu'], [16, 'cpu'], [20, 'cpu'], [24, 'gpu'], [32, 'gpu']]) {
+    const s = nemochonkVisionSync(old, card(vram));
+    assert.equal(value(s.args, '--vision'), V, `${vram}`);
+    assert.equal(value(s.args, '--vision-mode'), want, `${vram}`);
+    assert.ok(!s.args.includes('--mmproj'), 'ncx reads no --mmproj');
+    assert.equal(s.nemochonk_vision, V);
+    assert.equal(s.nemochonk_vision_device, want);
+    assert.deepEqual(s.args.slice(0, 4), ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072'], 'the rest of the arguments stay');
+  }
+  // the person's choice (saved in the key) wins, and an old --vision-mode is replaced, never doubled
+  const chosen = nemochonkVisionSync(pack(['--vision', V, '--vision-mode', 'gpu'], { nemochonk_vision_device: 'cpu' }), card(32));
+  assert.deepEqual(chosen.args.slice(4), ['--vision', V, '--vision-mode', 'cpu']);
+  assert.equal(chosen.args.filter(a => a === '--vision-mode').length, 1);
+  assert.equal(chosen.nemochonk_vision_device, 'cpu');
+  // unified memory is a "24 GB or more" PC
+  assert.equal(nemochonkVisionSync(old, { vram_gb: 4, uma: true }).nemochonk_vision_device, 'gpu');
+  // the key alone names the shard (no flag in the args): the keys are filled, the args are not made up
+  const keyOnly = nemochonkVisionSync(pack([], { nemochonk_vision: V }), card(8));
+  assert.equal(keyOnly.nemochonk_vision_device, 'cpu');
+  assert.deepEqual(keyOnly.args, pack().args);
+  // a GGUF keeps the PR engine's --mmproj and gets no --vision-mode
+  const g = nemochonkVisionSync(gguf(['--mmproj', '/m/mmproj-x.gguf']), card(8));
+  assert.deepEqual(g.args.slice(4), ['--mmproj', '/m/mmproj-x.gguf']);
+  assert.ok(!g.args.includes('--vision') && !g.args.includes('--vision-mode'));
+  // no shard, nothing
+  assert.deepEqual(nemochonkVisionSync(pack(), card(8)), {});
+  assert.match(src('server/native-control.mjs'), /isNemochonk\(cfg\)&&!noReader&&args\.vision!=='no'&&!\(args\.vision===undefined&&config\.ui_vision_enabled===false\)\)\{Object\.assign\(cfg,nemochonkVisionSync\(cfg,nemochonkPicturesCard\(snapshot\.hardware\)\)\);\}/);
+});
+
+test('a --vision FILE is the picture shard (a --mmproj FILE of a GGUF too), and Read pictures off takes the mode with it', () => {
+  assert.equal(nemochonkVisionShard(pack(['--vision', V, '--vision-mode', 'cpu'])), V);
+  assert.equal(nativeStrataVisionShard(pack(['--vision', V])), V);
+  assert.equal(nemochonkVisionShard(gguf(['--mmproj', '/m/mmproj-x.gguf'])), '/m/mmproj-x.gguf');
+  assert.deepEqual(withoutNemochonkVision(pack(['--vision', V, '--vision-mode', 'cpu', '--kv', 'q8_0']).args), ['--model', '/m/NemoChonk-Nano-95B-A7B-Ultra.strata', '--ctx', '131072', '--kv', 'q8_0']);
+  assert.deepEqual(withoutNativeStrataVision(pack(), ['--vision', V, '--vision-mode', 'gpu', '--x']), ['--x']);
+  assert.deepEqual(withoutNemochonkVision(['--mmproj', 'm', '--vision-mode', 'cpu']), []);
+});
+
+test('reasoning_effort is written max, never xhigh; xhigh is still accepted when read', () => {
+  assert.deepEqual(nemochonkEffortPatch('max'), { reasoning_effort: 'max' });
+  for (const choice of ['off', 'low', 'high', 'max', 'xhigh', undefined]) assert.notEqual(nemochonkEffortPatch(choice).reasoning_effort, 'xhigh', String(choice));
+  assert.equal(nemochonkEffortWord('xhigh'), 'max', 'a request carries max');
+  assert.equal(nemochonkEffortChoice({ reasoning_effort: 'xhigh' }), 'max', 'xhigh in a file is read as Max');
+  assert.equal(nemochonkNormalized({ arch: 'nemochonk', reasoning_effort: 'xhigh' }).reasoning_effort, 'max');
+  assert.equal(nemochonkNormalized({ arch: 'nemochonk', reasoning_effort: 'XHigh' }).reasoning_effort, 'max');
+  assert.equal(nemochonkNormalized({ arch: 'nemochonk', reasoning_effort: 'maximum' }).reasoning_effort, 'max');
+  for (const w of ['low', 'high', 'none', 'off', 'medium']) assert.equal(nemochonkNormalized({ reasoning_effort: w }).reasoning_effort, w, 'other words stay');
+  const same = { arch: 'nemochonk' };
+  assert.equal(nemochonkNormalized(same), same, 'nothing to do: the same object');
+  // the checker still takes xhigh
+  const base = { exe: 'component:strata-nemochonk', arch: 'nemochonk', tokenizer: 't', args: ['--model', 'm.strata'] };
+  for (const w of ['xhigh', 'max', 'high', 'low', 'none']) assert.equal(checkRunConfig(JSON.stringify({ ...base, reasoning_effort: w })).ok, true, w);
+  // a start and a save of a NemoChonk file write max
+  const control = src('server/native-control.mjs');
+  assert.match(control, /if\(isNemochonk\(cfg\)\)Object\.assign\(cfg,nemochonkNormalized\(cfg\)\);/, 'a start');
+  assert.match(control, /if\(isNemochonk\(next\)\)next=nemochonkNormalized\(next\);copyFileSync\(path,path\+'\.bak'\)/, 'a save of the settings');
+});

@@ -81,7 +81,9 @@ export const QWEN4_DEFAULT_EFFORT_MENU = 'High';   // the model's own default (q
 export const QWEN4_EFFORT_CHOICES: { value: string; label: string }[] = [{ value: 'off', label: 'Off' }, { value: 'low', label: 'Low' }, { value: 'high', label: 'High' }, { value: 'xhigh', label: 'X-High' }];
 /** Which native-engine setting rows a model shows: the thinking default, the draft layer and the expert skip of Ling (`isLing`), the effort and the draft layer of Qwen4 (`isQwen4`), and Loop (2 steps) only
  *  for Qwen4 with Strata's own quantization (`ownQuant4`); every other row is shown to everyone. Every other family sees none of these. */
-export function nativeFieldShown(id: string, who: { isLing: boolean; isQwen4: boolean; ownQuant4: boolean }): boolean {
+export function nativeFieldShown(id: string, who: { isLing: boolean; isQwen4: boolean; ownQuant4: boolean; isNemo?: boolean }): boolean {
+  if (id === 'nemo_effort') return who.isNemo === true;        // NemoChonk-Nano-95B-A7B's Effort by default (low / high / max, Off); its draft layer reuses ling_mtp
+  if (id === 'ling_mtp') return who.isLing || who.isNemo === true;
   if (id === 'thinking' || id === 'ling_mtp' || id === 'ling_skip') return who.isLing;
   if (id === 'effort' || id === 'q4_mtp') return who.isQwen4;
   if (id === 'q4_loop') return who.isQwen4 && who.ownQuant4;
@@ -99,27 +101,7 @@ export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other p
 export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
 export const qwen4RamReserveHint = (profile?: string | null): string => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
 
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: NVIDIA and Intel always run the tiers on the main engine (one engine, owner 2026-12-14; 0 changes nothing there), AMD keeps strata-q4-lite; 1 puts an AMD tier on the main engine, 0 keeps strata-q4-lite. */
-export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
-export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
-export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
-  id: 'qwen4_on_main',
-  label: 'Use main strata engine',
-  group: 'Serving',
-  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Only AMD needs it: on NVIDIA, Intel and Mac every tier runs on the main strata engine (one engine, 0.2.32).',
-  default: 'off' as const,
-  env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
-});
-export const qwen4OnMainChoice = (env?: Record<string, string> | null): boolean => {
-  const raw = env?.[QWEN4_ON_MAIN_ENV];
-  return raw !== undefined && raw !== null && String(raw).trim() !== '' && !['0', 'false', 'off', 'no'].includes(String(raw).trim().toLowerCase());
-};
-export function qwen4OnMainPatch(on: boolean, prevEnv?: Record<string, string> | null): Record<string, string> {
-  const next = { ...(prevEnv ?? {}) };
-  if (on) next[QWEN4_ON_MAIN_ENV] = '1';
-  else delete next[QWEN4_ON_MAIN_ENV];
-  return next;
-}
+/** STRATA_QWEN4_ON_MAIN is retired (0.2.34): every Qwen4 .strata tier runs on the main `strata` engine on every backend (AMD too: no package holds strata-q4-lite), so the app has no switch for it. */
 
 /** What choosing a word table really adds to the download, for its option's words: Control's download_extra_gb (the chosen table INSTEAD of the build's own, each counted only when it is not on
  *  the disk), never below 0.  withWordTable moves the total by the same figure, so the option and the total always agree. */
