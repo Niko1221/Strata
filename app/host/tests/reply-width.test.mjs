@@ -24,7 +24,10 @@ test('the store keeps it with the other reading prefs, applies it to the page ro
   const s = src('lib/store.ts');
   assert.match(s, /replyWidth: 'comfortable',\n/);
   assert.match(s, /replyWidth: validReplyWidth\(parsed\.replyWidth\),/, 'an old or damaged saved value falls back');
-  assert.match(s, /root\.dataset\.measure = state\.replyWidth;/);
+  assert.match(s, /function activeReplyWidth\(\) \{[\s\S]*?effectiveReplyWidth\(state\.replyWidth, chat\?\.preferences\?\.replyWidth, state\.replyWidthToggle\)/);
+  assert.match(s, /function applyMeasure\(\) \{\n  if \(typeof document === 'undefined'\) return;\n  document\.documentElement\.dataset\.measure = activeReplyWidth\(\);/);
+  assert.match(s, /if \('sessions' in next \|\| 'activeSession' in next \|\| 'replyWidth' in next \|\| 'replyWidthToggle' in next\) applyMeasure\(\);/);
+  assert.match(s, /applyPrefs\(\) \{[\s\S]*?\n  applyMeasure\(\);/);
   assert.match(s, /replyWidth: state\.replyWidth,\n/, 'saved with the prefs');
   assert.match(s, /replyWidth: PREFS_DEFAULTS\.replyWidth,/, 'Reset appearance puts it back');
   assert.match(s, /export function setReplyWidth\(replyWidth: ReplyWidth\) \{\n  set\(\{ replyWidth: validReplyWidth\(replyWidth\) \}\);\n  savePrefs\(\);/);
