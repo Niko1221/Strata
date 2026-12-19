@@ -448,7 +448,12 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // any callback fires, the bounded ask is per candidate attempt, and the verified K/V window bytes
 // are re-read per layer for assembly. limits.admit is REQUIRED: a bounded path without a bounded
 // gate is not bounded (a missing admit refuses rather than materializes).
-uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits);
+// What the streaming preflight is asked for a file of `file_size`: the small parts' conservative
+// bound + the largest single layer + the read buffer, CAPPED at the file's own size plus that
+// buffer (the reader never holds more than the file's content + buffer; the file-independent
+// worst-case bound would otherwise charge a small file more than the whole-image path).  Open
+// bounds fail closed (UINT64_MAX) — the cap never rescues an open limit.
+uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits, uint64_t file_size);
 bool session_file_read_streaming(const std::string& path, const SessionFileIdentity& id,
                                  SavedConversation& small,
                                  const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,

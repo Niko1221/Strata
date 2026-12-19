@@ -2422,9 +2422,10 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
         if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
         SessionHeaderV3 hv;
         if (!header_parse_v3(h, id, hv, error)) { st.error = SessionError::invalid; return false; }
-        {   // ONE bounded ask per candidate attempt (the plan: not the whole-file peak)
+        {   // ONE bounded ask per candidate attempt (the plan: not the whole-file peak).  The cap is
+                // the chain's coverage — the reader walks up to `covered`, never past it.
             std::string why;
-            if (!limits.admit(session_read_streaming_peak_bytes(limits), why)) {
+            if (!limits.admit(session_read_streaming_peak_bytes(limits, covered), why)) {
                 st.error = SessionError::memory;
                 error = "session file: " + path + ": " + why;
                 return false;
@@ -3033,12 +3034,21 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 
 // The bounded preflight's ask for the streaming path (spec 2026-12-18 §1/§3): the small parts'
 // conservative bound + the largest single K/V layer + the read buffer and framing slack —
-// everything a streaming parse holds at once. Any open bound (UINT64_MAX) or overflow makes the
-// peak UINT64_MAX: the admit fails closed, the save preflight's rule ("unknown sizes: the
-// preflight refuses rather than guesses"). Conservative on purpose — the small-parts bound assumes
-// every record is at its cap; the engine's real limits are closed, and the number only gates
-// admission.
-uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits) {
+// everything a streaming parse holds at once — CAPPED at the file's own size plus that buffer.
+// Any open bound (UINT64_MAX) or overflow makes the peak UINT64_MAX: the admit fails closed, the
+// save preflight's rule ("unknown sizes: the preflight refuses rather than guesses"). Conservative
+// on purpose — the small-parts bound assumes every record is at its cap; the engine's real limits
+// are closed, and the number only gates admission.
+//
+// The cap (the review's finding): the worst-case bound is FILE-INDEPENDENT — it assumes every
+// record is at its cap, so a 324 MiB file and a 1.24 GB file both asked 789 MiB, MORE than the
+// whole-image path's file-sized need, and the streaming path refused the small files it exists to
+// serve.  But the reader never holds more than the file's content plus the read buffer: the small
+// parts and the one assembled layer are both subsets of the file.  Capping at file_size + buffer +
+// slack is a true bound on the host peak, so a small file's restore is charged the file (like the
+// whole-image path) and a large file keeps the bounded ask (the chain's benefit: the whole-image
+// need would be the file itself).
+uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits, uint64_t file_size) {
     const uint64_t open = UINT64_MAX;
     auto add = [open](uint64_t a, uint64_t b) -> uint64_t { return a > open - b ? open : a + b; };
     auto mul = [open](uint64_t a, uint64_t b) -> uint64_t {
@@ -3078,7 +3088,14 @@ uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits) {
     uint64_t peak = add(mul(per_record, records), max_layer);
     if (peak == open) return open;
     peak = add(peak, (16ull << 20) + (1ull << 20));   // the read buffer + framing slack
-    return peak == open ? open : peak;
+    if (peak == open) return open;
+    // The file-size cap: the reader never holds more than the file's content plus the read buffer
+    // (the small parts and the one assembled layer are both subsets of the file), so the
+    // file-independent worst-case bound is capped at the file's own scale.  Open bounds fail
+    // closed above — the cap never rescues an open limit.
+    const uint64_t capped = add(file_size, (16ull << 20) + (1ull << 20));
+    if (capped == open) return open;
+    return peak < capped ? peak : capped;
 }
 
 namespace {
@@ -3110,7 +3127,7 @@ bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, Sa
     }
     {
         std::string why;
-        if (!limits.admit(session_read_streaming_peak_bytes(limits), why)) {
+        if (!limits.admit(session_read_streaming_peak_bytes(limits, size), why)) {
             st.error = SessionError::memory;
             error = "session file: " + path + ": " + why;
             return false;
