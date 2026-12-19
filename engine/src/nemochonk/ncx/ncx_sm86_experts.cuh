@@ -190,6 +190,7 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c1 == DC_S3) init_s3_lut(lut);
     if (warp < COLS / 128) {
@@ -312,6 +313,7 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     __shared__ __align__(16) uint32_t lut[4096];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c2 == DC_S3) init_s3_lut(lut);
     const int8_t* ap = aq + (size_t)p * 8192;
