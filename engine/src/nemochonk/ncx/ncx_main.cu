@@ -665,7 +665,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));
-    use_pf = std::getenv("NCX_PF") ? std::atoi(std::getenv("NCX_PF")) != 0 : false;
+    use_pf = std::getenv("NCX_PF") ? std::atoi(std::getenv("NCX_PF")) != 0 : (arch.cls == ncx::ArchClass::BW_BIG);
+    if (use_pf && !std::getenv("NCX_PF_MODE")) pf_mode = 2;
+    if (use_pf && !std::getenv("NCX_PF_BLOCKS")) pf_blocks = 48;
     if (const char* v = std::getenv("NCX_PF_BLOCKS")) pf_blocks = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("NCX_PF_MIN_MB")) pf_min = (size_t)std::atoi(v) << 20;
     if (const char* v = std::getenv("NCX_PF_MODE")) pf_mode = std::atoi(v);
@@ -1502,18 +1504,19 @@ void Engine::forward(const int* ids, int T) {
             CK(cudaEventRecord(ev_pf, st));
             CK(cudaStreamWaitEvent(stp, ev_pf, 0));
             const size_t li = (size_t)(&l - L.data());
-            if (pf_mode == 1) {  // this layer's shared expert (needed after the mixer + routed chains, ~100 us from now): warmed while the DRAM is idle
-                if (l.ffn == 2) {
-                    ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pf_blocks, stp);
-                    ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pf_blocks, stp);
-                }
-            } else if (pf_mode == 2) {  // the next layer's big GDP input matrix
-                if (li + 1 < L.size() && L[li + 1].mixer == 1) ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pf_blocks, stp);
-            } else if (li + 1 < L.size()) {
-                for (auto& r : L[li + 1].pf) if (r.second >= pf_min) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pf_blocks, stp);
-            } else if (lm_head.q) {
-                ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pf_blocks, stp);  // the head follows: warm the first 96 MiB of it
+            // pf_mode bits: 1 = this layer's shared expert (needed after the mixer + routed chains, ~100 us from now, while the DRAM is idle),
+            // 2 = the next GDP layer's input matrix + scales, 4 = the first 96 MiB of the LM head from the last layer, 16 = every range of the next layer
+            if ((pf_mode & 1) && l.ffn == 2) {
+                ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pf_blocks, stp);
+                ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pf_blocks, stp);
             }
+            if ((pf_mode & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
+                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pf_blocks, stp);
+                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pf_blocks, stp);
+            }
+            if ((pf_mode & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pf_blocks, stp);
+            if ((pf_mode & 16) && li + 1 < L.size())
+                for (auto& r : L[li + 1].pf) if (r.second >= pf_min) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pf_blocks, stp);
             CK(cudaEventRecord(ev_pfj, stp));
         }
         // shortcut-MoE routed branch reads the PRE-mixer residual

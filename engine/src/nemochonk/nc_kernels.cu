@@ -3223,10 +3223,75 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
     }
 }
 
+// sp-trunk: one WARP per token (E <= 512: 16 candidates per lane, no __syncthreads). The winner of each round is the same as in the block version
+// ((key, id) is a total order), the weights are summed in the same order, so ids and weights are bit-identical; ~3 us instead of ~10 us for K = 10.
+__global__ void __launch_bounds__(32) k_moe_router_topk_warp(const float* __restrict__ logits, const float* __restrict__ biases,
+                                                             int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights, int E, int K,
+                                                             float routed_scale, bool bias_in_score_space) {
+    ncpdl::trigger();
+    ncpdl::wait();
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* l_row = logits + (int64_t)t * E;
+    float ky[16], sc[16];
+    int32_t id[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + 32 * j;
+        id[j] = (e < E) ? e : 0x7FFFFFFF;
+        ky[j] = -FLT_MAX;
+        sc[j] = 0.0f;
+        if (e < E) {
+            const float lg = l_row[e];
+            sc[j] = nc_safe_sigmoid(lg);
+            float b = biases ? biases[e] : 0.0f;
+            if (nc_f32_isnan_bits(b)) b = 0.0f;
+            ky[j] = nc_sanitize_router_key(bias_in_score_space ? (sc[j] + b) : (lg + b));
+        }
+    }
+    float sum_w = 0.0f;
+    float out_w[16];
+    int32_t* ids = topk_ids + (int64_t)t * K;
+    float* wts = topk_weights + (int64_t)t * K;
+    for (int k = 0; k < K; ++k) {
+        float bv = ky[0];
+        int32_t bi = id[0];
+        float bs = sc[0];
+        #pragma unroll
+        for (int j = 1; j < 16; ++j)
+            if (better_pair(ky[j], id[j], bv, bi)) { bv = ky[j]; bi = id[j]; bs = sc[j]; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        const bool valid_win = (bi >= 0 && bi < E);
+        const float safe_ws = valid_win ? bs : 0.0f;
+        sum_w += safe_ws;
+        if (lane == 0) ids[k] = valid_win ? bi : 0;
+        if (k < 16 && lane == 0) out_w[k & 15] = safe_ws;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (id[j] == bi) { id[j] = 0x7FFFFFFF; ky[j] = -FLT_MAX; sc[j] = 0.0f; }
+    }
+    if (lane == 0) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        for (int k = 0; k < K; ++k) wts[k] = out_w[k & 15] * inv;
+    }
+}
+
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream) {
+    static const bool warp_ok = std::getenv("NCX_TOPK_WARP") != nullptr;  // measured slower than the block kernel on the PRO 6000 (147 vs 151.6 tok/s): opt-in
+    if (warp_ok && E <= 512 && K <= 16) {
+        ncpdl::launch(k_moe_router_topk_warp, dim3(T), dim3(32), 0, stream,
+            router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space);
+        return;
+    }
     ncpdl::launch(k_moe_router_topk_par, dim3(T), dim3(256), 0, stream,
         router_logits, router_biases, topk_ids, topk_weights,
         E, K, routed_scale, bias_in_score_space);
