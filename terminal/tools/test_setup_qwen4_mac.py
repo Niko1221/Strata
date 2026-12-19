@@ -345,7 +345,7 @@ class Chain(unittest.TestCase):
 class Install(unittest.TestCase):
     """install_qwen4 for a .strata tier with the Mac backend, end to end with the outside world replaced."""
 
-    def run_install(self, *, fail=None, mtp_file=True, reader=True, **kw):
+    def run_install(self, *, fail=None, mtp_file=True, reader=True, local_source=False, **kw):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.FILES, TINY):
             root = Path(d)
             ram = kw.pop("ram", 64)
@@ -358,13 +358,19 @@ class Install(unittest.TestCase):
             eng.mkdir()
             if reader:
                 (eng / setup.VEXE).write_bytes(b"strata-vision")                              # the picture reader program of the engine package
-            (root / "models" / "qwen4-35b-a3b").mkdir(parents=True)
+            model_folder = root / "models" / F.FAMILY
+            model_folder.mkdir(parents=True)
             for name in seed:
-                (root / "models" / "qwen4-35b-a3b" / name).write_bytes(BLOB)
+                (model_folder / name).write_bytes(BLOB)
+            if local_source:
+                a.gguf_dir = str(model_folder)
             toks = tok_files(root)
+            fetch_local = setup.qwen4_fetch
 
             def fake_fetch(a_, name, folder, own):
                 fetched.append(name)
+                if own:
+                    return fetch_local(a_, name, folder, own)
                 p = Path(folder) / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(BLOB)
@@ -382,6 +388,20 @@ class Install(unittest.TestCase):
             with mock.patch.multiple(setup, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
             return rc, written, says, fetched, ran, root
+
+    def test_a_local_tier_uses_the_ple_already_on_disk(self):
+        q8 = F.ple_file("Q8")
+        options = dict(model="Compact", seed=(F.build_file("Compact"), q8), local_source=True,
+                       mtp_file=False, mtp="off", vision="no")
+        rc, written, _, fetched, ran, _ = self.run_install(**options)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fetched, [F.build_file("Compact"), q8])
+        args = written["cfg"]["args"]
+        self.assertEqual(Path(args[args.index("--ple-gguf") + 1]).name, q8)
+        self.assertTrue(any("--ple-gguf" in cmd and Path(cmd[cmd.index("--ple-gguf") + 1]).name == q8
+                            for cmd in ran))
+        with self.assertRaises(SystemExit):
+            self.run_install(ple="q4", **options)
 
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
         seed = (F.build_file("Compact"), F.ple_file("Q4"))

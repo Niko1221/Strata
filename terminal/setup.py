@@ -13638,6 +13638,11 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     adv = qwen4_fit.advise(None, ram_gib, unified=True, ctx=ctx, build=model, ple=ple_asked, vision=False, mtp=mtp_mode != "off", loop=loop_on, backend="metal", kv=kv)
     ple = ple_asked or adv["ple"]
     say()
+    if own and not ple_asked and not qwen4_have(a, folder / qwen4_family.ple_file(ple)):
+        local = qwen4_family.local_files(folder)
+        ple, ple_note = qwen4_family.ple_on_disk(ple, None, local.__contains__)
+        if ple_note:
+            ok(ple_note)
     for w in adv["warnings"]:
         warn(w)
     local_native = None
