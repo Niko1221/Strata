@@ -1180,6 +1180,164 @@ int main() {
     }
 #endif
 
+    // ---- the streaming read (spec 2026-12-18-session-streaming-design.md §1) ----------------
+    {
+        // The sample's real bounds: state arrays 4099/77/301/64/8, ids 1000x4, one image key;
+        // three K/V layers — layer 0's k spans several 16 MiB segments, layer 1 has no k_scale,
+        // layer 2 is the draft row (pooled_rows 0, no pooled part).
+        SessionReadLimits lim;
+        lim.max_tokens = 1000;
+        lim.max_checkpoints = 2;
+        lim.max_kv_layers = 3;
+        lim.max_stages = 1;
+        lim.max_state_bytes = {4099, 77, 301, 64, 8};
+        lim.max_stage_state_bytes = {{999, 7, 11, 3, 2}};
+        lim.max_kv_bytes.assign(3, {18ull << 20, 8192, 1024, 1024, 8192});
+        struct FakeAdmit {
+            int calls = 0;
+            uint64_t last_need = 0;
+            uint64_t budget = UINT64_MAX;
+            bool operator()(uint64_t need, std::string& why) {
+                ++calls;
+                last_need = need;
+                if (need > budget) {
+                    why = "fake admission: need " + std::to_string(need);
+                    return false;
+                }
+                return true;
+            }
+        } fake;
+        lim.admit = [&fake](uint64_t need, std::string& why) { return fake(need, why); };
+
+        // parity: the streaming read + the collected layers reassemble the written image exactly
+        SavedConversation small;
+        std::vector<ConversationKv> collected;
+        std::vector<uint64_t> order;
+        size_t read = 0;
+        SessionStatus status;
+        std::string serr;
+        check(session_file_read_streaming(good.string(), id, small,
+                [&](const ConversationKv& kv, uint64_t j) {
+                    collected.push_back(kv);
+                    order.push_back(j);
+                    return true;
+                },
+                read, serr, lim, &status),
+              "streaming: the sample reads");
+        check(serr.empty() && status.error == SessionError::none, "streaming: no error");
+        check(read == fs::file_size(good), "streaming: the size reports");
+        check(fake.calls == 1, "streaming: ONE admission for the bounded peak");
+        check(fake.last_need != 0 && fake.last_need != UINT64_MAX, "streaming: the need is closed");
+        check(small.kv.empty(), "streaming: the image carries no whole-image kv");
+        check(order.size() == 3 && order[0] == 0 && order[1] == 1 && order[2] == 2,
+              "streaming: the layers arrive in file order");
+        SavedConversation rebuilt = small;
+        rebuilt.kv = std::move(collected);
+        check(same(original, rebuilt), "streaming: the reassembled image is identical");
+
+        // the callback aborts the stream: layer 1 refuses, the read fails, layer 2 never arrives
+        SavedConversation small2;
+        std::vector<ConversationKv> got2;
+        size_t read2 = 0;
+        SessionStatus st2;
+        std::string serr2;
+        check(!session_file_read_streaming(good.string(), id, small2,
+                [&](const ConversationKv& kv, uint64_t j) {
+                    got2.push_back(kv);
+                    return j == 0;   // accept layer 0, refuse layer 1
+                },
+                read2, serr2, lim, &st2),
+              "streaming: a refusing callback fails the read");
+        check(got2.size() == 2, "streaming: the abort stops at the refusing layer");
+
+        // small parts first: a refusal in the live record delivers no layer at all
+        SessionReadLimits lim0 = lim;
+        lim0.max_tokens = 0;
+        int layers0 = 0;
+        SavedConversation small3;
+        size_t read3 = 0;
+        SessionStatus st3;
+        std::string serr3;
+        check(!session_file_read_streaming(good.string(), id, small3,
+                [&](const ConversationKv&, uint64_t) { ++layers0; return true; },
+                read3, serr3, lim0, &st3),
+              "streaming: a small-parts refusal fails the read");
+        check(layers0 == 0, "streaming: small parts first — no layer was delivered");
+
+        // the bounded admission refuses below the need, before any parse
+        FakeAdmit tight;
+        tight.budget = 1024;
+        lim.admit = [&tight](uint64_t need, std::string& why) { return tight(need, why); };
+        SavedConversation small4;
+        size_t read4 = 0;
+        SessionStatus st4;
+        int layers4 = 0;
+        std::string serr4;
+        check(!session_file_read_streaming(good.string(), id, small4,
+                [&](const ConversationKv&, uint64_t) { ++layers4; return true; },
+                read4, serr4, lim, &st4),
+              "streaming: a refused admission fails the read");
+        check(tight.calls == 1 && layers4 == 0 && st4.error == SessionError::memory,
+              "streaming: the refusal is the admission's, before any parse");
+
+        // open bounds fail closed: the peak is UINT64_MAX and the admit is asked exactly that
+        SessionReadLimits openlim;   // every bound open
+        FakeAdmit openfake;
+        openfake.budget = 1;
+        openlim.admit = [&openfake](uint64_t need, std::string& why) { return openfake(need, why); };
+        SavedConversation small5;
+        size_t read5 = 0;
+        SessionStatus st5;
+        std::string serr5;
+        check(!session_file_read_streaming(good.string(), id, small5,
+                [&](const ConversationKv&, uint64_t) { return true; },
+                read5, serr5, openlim, &st5),
+              "streaming: open bounds fail closed");
+        check(openfake.calls == 1 && openfake.last_need == UINT64_MAX,
+              "streaming: the open peak is UINT64_MAX, asked once");
+
+        // a missing admit refuses rather than materializes
+        SessionReadLimits noadmit = lim;
+        noadmit.admit = nullptr;
+        SavedConversation small6;
+        size_t read6 = 0;
+        SessionStatus st6;
+        std::string serr6;
+        check(!session_file_read_streaming(good.string(), id, small6,
+                [&](const ConversationKv&, uint64_t) { return true; },
+                read6, serr6, noadmit, &st6),
+              "streaming: a missing admit refuses");
+        check(st6.error == SessionError::memory, "streaming: the missing admit is a memory refusal");
+
+        // a genuine v3 header refuses the streaming path with the format named (the whole-image
+        // path serves v3 until the v3 walker streams)
+        {
+            const fs::path v3 = dir / "v3-shaped.bin";
+            std::vector<char> b(64 + 4096 + 16, 0);
+            std::memcpy(b.data(), "STRSESS\x01", 8);   // the magic carries the format generation byte
+            const uint32_t version = 3;
+            std::memcpy(b.data() + 8, &version, 4);
+            const uint32_t hsize = 64;
+            std::memcpy(b.data() + 12, &hsize, 4);
+            const uint64_t model = id.model, config = id.config;
+            std::memcpy(b.data() + 16, &model, 8);
+            std::memcpy(b.data() + 24, &config, 8);
+            const uint64_t root = session_hash64(b.data(), 32, 0);
+            std::memcpy(b.data() + 32, &root, 8);
+            spit(v3, b);
+            SavedConversation small7;
+            size_t read7 = 0;
+            SessionStatus st7;
+            std::string serr7;
+            check(!session_file_read_streaming(v3.string(), id, small7,
+                    [&](const ConversationKv&, uint64_t) { return true; },
+                    read7, serr7, lim, &st7),
+                  "streaming: a v3-shaped file refuses");
+            check(st7.error == SessionError::invalid && serr7.find("v3") != std::string::npos,
+                  "streaming: the refusal names the format");
+        }
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

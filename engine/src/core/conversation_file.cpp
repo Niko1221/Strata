@@ -1153,7 +1153,12 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c, uint64_t expected_parts,
     return true;
 }
 
-bool get_payload(In& in, SavedConversation& s) {
+// The optional `kv_hook` is the streaming mode (spec 2026-12-18-session-streaming-design.md §1):
+// the same parse sequence, but each K/V layer is delivered to the hook as its buffers land and
+// RELEASED before the next — the image's kv stays empty and the parse's peak is one layer, not the
+// file. The whole-image path (no hook) is byte-for-byte the parse it always was.
+bool get_payload(In& in, SavedConversation& s,
+                 const std::function<bool(const ConversationKv&, uint64_t)>& kv_hook = {}) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
     if (in.limits.geometry && *in.limits.geometry != s.geometry)
@@ -1188,16 +1193,32 @@ bool get_payload(In& in, SavedConversation& s) {
     for (auto& c : s.checkpoints)
         if (!get_checkpoint(in, c, s.stage_table.size(), in.limits.max_state_bytes)) return false;
     if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
-    s.kv.resize((size_t) n);
-    for (auto& k : s.kv) {
-        in.kv_layer = (size_t) (&k - s.kv.data());
-        int64_t format = 0;
-        if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
-            !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
-        if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
-        k.format = (int) format;
-        if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
-            !in.buffer(k.pooled, 4)) return false;
+    if (kv_hook) {
+        ConversationKv tmp;
+        for (uint64_t j = 0; j < n; ++j) {
+            in.kv_layer = (size_t) j;
+            int64_t format = 0;
+            if (!in.i64(format) || !in.i64(tmp.cells) || !in.i64(tmp.heads) || !in.i64(tmp.head_dim) ||
+                !in.i64(tmp.page_size) || !in.i64(tmp.pooled_rows) || !in.i64(tmp.idx_dim)) return false;
+            if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
+            tmp.format = (int) format;
+            if (!in.buffer(tmp.k, 0) || !in.buffer(tmp.v, 1) || !in.buffer(tmp.k_scale, 2) ||
+                !in.buffer(tmp.v_scale, 3) || !in.buffer(tmp.pooled, 4)) return false;
+            if (!kv_hook(tmp, j)) return false;   // the consumer aborted the stream
+            tmp = ConversationKv{};               // released before the next layer: the bound holds
+        }
+    } else {
+        s.kv.resize((size_t) n);
+        for (auto& k : s.kv) {
+            in.kv_layer = (size_t) (&k - s.kv.data());
+            int64_t format = 0;
+            if (!in.i64(format) || !in.i64(k.cells) || !in.i64(k.heads) || !in.i64(k.head_dim) ||
+                !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
+            if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
+            k.format = (int) format;
+            if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
+                !in.buffer(k.pooled, 4)) return false;
+        }
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -2748,6 +2769,216 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
         ok = read_impl(path, id, image, bytes, error, limits, st);
     } catch (const std::bad_alloc&) {
         error = "session file: out of memory while reading " + path;
+        st.error = SessionError::memory;
+        ok = false;
+    }
+    if (status) *status = st;
+    return ok;
+}
+
+// The bounded preflight's ask for the streaming path (spec 2026-12-18 §1/§3): the small parts'
+// conservative bound + the largest single K/V layer + the read buffer and framing slack —
+// everything a streaming parse holds at once. Any open bound (UINT64_MAX) or overflow makes the
+// peak UINT64_MAX: the admit fails closed, the save preflight's rule ("unknown sizes: the
+// preflight refuses rather than guesses"). Conservative on purpose — the small-parts bound assumes
+// every record is at its cap; the engine's real limits are closed, and the number only gates
+// admission.
+uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits) {
+    const uint64_t open = UINT64_MAX;
+    auto add = [open](uint64_t a, uint64_t b) -> uint64_t { return a > open - b ? open : a + b; };
+    auto mul = [open](uint64_t a, uint64_t b) -> uint64_t {
+        if (a == 0 || b == 0) return 0;
+        return a > open / b ? open : a * b;
+    };
+    // the largest single layer (five parts)
+    if (limits.max_kv_bytes.empty()) return open;
+    uint64_t max_layer = 0;
+    for (const auto& layer : limits.max_kv_bytes) {
+        uint64_t sum = 0;
+        for (uint64_t b : layer) {
+            if (b == open) return open;
+            sum = add(sum, b);
+            if (sum == open) return open;
+        }
+        if (sum > max_layer) max_layer = sum;
+    }
+    // the small parts: per-array caps (the wider of the main and the stage-part caps) + ids/imgs
+    // (4 + 16 B per token), times the record count (live + checkpoints x (1 + stage parts))
+    uint64_t per_record = 0;
+    for (size_t a = 0; a < 5; ++a) {
+        uint64_t cap = limits.max_state_bytes[a];
+        for (const auto& part : limits.max_stage_state_bytes)
+            if (a < part.size() && part[a] > cap) cap = part[a];
+        if (cap == open) return open;
+        per_record = add(per_record, cap);
+        if (per_record == open) return open;
+    }
+    if (limits.max_tokens == open || limits.max_checkpoints == open || limits.max_stages == open)
+        return open;
+    if (limits.max_tokens > (open - 20) / 20) return open;
+    per_record = add(per_record, limits.max_tokens * 20);
+    if (per_record == open) return open;
+    const uint64_t records = add(1, mul(limits.max_checkpoints, 1 + limits.max_stages));
+    if (records == open) return open;
+    uint64_t peak = add(mul(per_record, records), max_layer);
+    if (peak == open) return open;
+    peak = add(peak, (16ull << 20) + (1ull << 20));   // the read buffer + framing slack
+    return peak == open ? open : peak;
+}
+
+namespace {
+
+// The streaming read's body: read_impl's validation sequence verbatim up to the payload, then the
+// parse with the layer hook. The v3 branch refuses here (the whole-image path serves the append
+// log until the v3 walker streams — the framing map exists; the per-layer assembly follows).
+bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& small,
+                      const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,
+                      size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    error.clear();
+    st = {};
+    st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
+    RawFile raw;
+    uint64_t size = 0;
+    if (!raw.open_session(path, size)) {
+        st.error = raw.refused() ? SessionError::invalid : raw.kind();
+        error = "session file: " + path + ": " + raw.error();
+        return false;
+    }
+    if (size < kHeader + kTrailer) {
+        error = "session file: size " + std::to_string(size) + " is below the minimum";
+        return false;
+    }
+    const uint64_t max_size = session_read_max_file_bytes(limits);
+    if (size > max_size || size > (uint64_t) std::numeric_limits<size_t>::max()) {
+        error = "session file: size " + std::to_string(size) + " exceeds this engine's limit" +
+                (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
+        return false;
+    }
+    FileSource f(raw);
+    if (!f.ok()) {
+        st.error = SessionError::memory;
+        error = "session file: " + f.error();
+        return false;
+    }
+    if (limits.progress) f.progress.emplace(limits.progress);
+    f.expected = size;
+    uint8_t h[kHeader];
+    if (!f.read(h, kHeader)) {
+        st.error = f.kind();
+        error = "session file: header read error: " + f.error();
+        return false;
+    }
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4);
+    std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8);
+    std::memcpy(&config, h + 24, 8);
+    std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&r0, h + 40, 8);
+    std::memcpy(&r1, h + 48, 8);
+    std::memcpy(&hh, h + 56, 8);
+    if (std::memcmp(h, kMagic, 8) != 0) {
+        error = "session file: not a Strata session file (magic)";
+        return false;
+    }
+    if (version == kVersion3) {
+        uint64_t root32 = 0;
+        std::memcpy(&root32, h + 32, 8);
+        if (root32 == session_hash64(h, 32, 0)) {
+            st.error = SessionError::invalid;
+            error = "session file: " + path +
+                    ": format v3 (the append log) is not streamed yet — the whole-image path serves it";
+            return false;
+        }
+        // version 3 in a v2-shaped header: falls through to the "unsupported version" refusal below
+    }
+    if (hh != session_hash64(h, 56, 0)) {
+        error = "session file: header checksum mismatch";
+        return false;
+    }
+    if (version != kVersion) {
+        error = "session file: unsupported version " + std::to_string(version);
+        return false;
+    }
+    if (hsize != kHeader || r0 || r1) {
+        error = "session file: invalid header fields";
+        return false;
+    }
+    if (model != id.model) {
+        error = "session file: saved with another model (model fingerprint differs)";
+        return false;
+    }
+    if (config != id.config) {
+        error = "session file: saved with another engine configuration (config fingerprint differs)";
+        return false;
+    }
+    if (payload > size || size - kHeader - kTrailer != payload) {
+        error = "session file: size " + std::to_string(size) + " does not match the header (" +
+                std::to_string(kHeader + payload + kTrailer) + ")";
+        return false;
+    }
+    // The bounded preflight: asked ONCE, before any payload allocation — the streaming parse's
+    // peak does not accumulate (one layer at a time, spec §3). A bounded path without a bounded
+    // gate is not bounded: a missing admit refuses rather than materializes.
+    if (!limits.admit) {
+        st.error = SessionError::memory;
+        error = "session file: " + path + ": streaming requires the RAM preflight (limits.admit)";
+        return false;
+    }
+    {
+        std::string why;
+        if (!limits.admit(session_read_streaming_peak_bytes(limits), why)) {
+            st.error = SessionError::memory;
+            error = "session file: " + path + ": " + why;
+            return false;
+        }
+    }
+    SavedConversation parsed;
+    In in{&f, SessionHasher(0), payload, error, limits};
+    if (!get_payload(in, parsed, kv_layer)) {
+        st.error = in.kind;
+        return false;
+    }
+    if (in.left) {
+        error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes";
+        return false;
+    }
+    uint8_t t[kTrailer];
+    if (!f.read(t, kTrailer)) {
+        st.error = f.kind();
+        error = "session file: trailer read error: " + f.error();
+        return false;
+    }
+    uint64_t ph = 0;
+    std::memcpy(&ph, t, 8);
+    if (ph != in.hash.digest()) {
+        error = "session file: payload checksum mismatch";
+        return false;
+    }
+    if (std::memcmp(t + 8, kEnd, 8) != 0) {
+        error = "session file: bad end marker";
+        return false;
+    }
+    small = std::move(parsed);
+    bytes = (size_t) size;
+    st.error = SessionError::none;
+    return true;
+}
+
+} // namespace
+
+bool session_file_read_streaming(const std::string& path, const SessionFileIdentity& id,
+                                 SavedConversation& small,
+                                 const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,
+                                 size_t& bytes, std::string& error, const SessionReadLimits& limits,
+                                 SessionStatus* status) {
+    SessionStatus st;
+    bool ok = false;
+    try {
+        ok = read_stream_impl(path, id, small, kv_layer, bytes, error, limits, st);
+    } catch (const std::bad_alloc&) {
+        error = "session file: out of memory while streaming " + path;
         st.error = SessionError::memory;
         ok = false;
     }
