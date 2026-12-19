@@ -456,6 +456,7 @@ class Context:
     automatic: bool = False                       # a read of the feed nobody asked for by name (netpolicy rule 4b: the refusal note)
     gate: object | None = None                    # strata_control.engine_update.ModelGate: what to do when a model is loaded (None: refuse before anything is downloaded)
     memory_check: Callable | None = None          # (run config) -> (free GB, needed GB) when memory is short for a test load, else None (#5400; tests)
+    app_image: Path | None = None                 # optional local Linux AppImage to match against the signed feed
 
     def say(self, phase: str, message: str, **extra) -> None:
         self.emit({"event": "phase", "phase": phase, "message": message, **extra})
@@ -2499,6 +2500,13 @@ def app_public_key(environ=None) -> str | None:
         return None
 
 
+def _app_image_matches_entry(path: Path, entry: dict) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size == entry["size"] and ec._sha256(path) == entry["sha256"]
+    except OSError:
+        return False
+
+
 def decide_app(feed: feedmod.Feed, ctx: Context) -> dict:
     report = {"installed": ctx.app_version, "offered": None, "status": "not-in-feed", "notes": "", "download_bytes": 0}
     if feed.app is None:
@@ -2508,10 +2516,15 @@ def decide_app(feed: feedmod.Feed, ctx: Context) -> dict:
         report["status"] = "none-for-this-pc"
         return report
     report.update({"offered": feed.app.version, "notes": feed.app.notes, "download_bytes": entry["size"]})
-    if not ctx.app_version:
+    installed = ctx.app_version
+    if not installed and ctx.app_image is not None and ctx.hardware["platform"].startswith("linux-"):
+        if _app_image_matches_entry(ctx.app_image, entry):
+            installed = feed.app.version
+    report["installed"] = installed
+    if not installed:
         report["status"] = "unknown-installed"
     else:
-        report["status"] = "available" if feedmod.app_version_key(feed.app.version) > feedmod.app_version_key(ctx.app_version) else "current"
+        report["status"] = "available" if feedmod.app_version_key(feed.app.version) > feedmod.app_version_key(installed) else "current"
     return report
 
 

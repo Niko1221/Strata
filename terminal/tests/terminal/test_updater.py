@@ -736,6 +736,26 @@ class OtherComponents(UpdaterCase):
         self.assertEqual(self.archive_requests(), [])
         self.assertTrue(all(r[1].startswith(("/strata-feed", "/app/")) for r in self.server.requests))
 
+    @unittest.skipUnless(sys.platform == "linux", "the AppImage is a Linux artifact")
+    def test_app_check_compares_the_explicit_image_contents_to_the_signed_feed(self):
+        _, installer = self.build_with_app(version="0.2.32")
+        image = self.root / "Strata-0.2.30-linux-x86_64.AppImage"
+        image.write_bytes(installer)
+        default = updater.check(self.ctx(app_version=None))["app"]
+        self.assertEqual((default["installed"], default["status"]), (None, "unknown-installed"))
+        current = updater.check(self.ctx(app_version=None, app_image=image))["app"]
+        self.assertEqual((current["installed"], current["status"]), ("0.2.32", "current"))
+        override = updater.check(self.ctx(app_version="0.2.30", app_image=image))["app"]
+        self.assertEqual((override["installed"], override["status"]), ("0.2.30", "available"))
+
+        image.write_bytes(installer[:-1] + bytes([installer[-1] ^ 1]))
+        wrong_bytes = updater.check(self.ctx(app_version=None, app_image=image))["app"]
+        self.assertEqual((wrong_bytes["installed"], wrong_bytes["status"]), (None, "unknown-installed"))
+        image.unlink()
+        missing = updater.check(self.ctx(app_version=None, app_image=image))["app"]
+        self.assertEqual((missing["installed"], missing["status"]), (None, "unknown-installed"))
+        self.assertTrue(all(path.startswith("/strata-feed") for _, path, *_ in self.server.requests))
+
     def test_an_installer_with_a_bad_signature_is_deleted(self):
         public, _ = self.build_with_app(tamper=True)
         ctx = self.ctx(app_version="0.1.0", environ={**os.environ, "STRATA_APP_UPDATE_PUBKEY": public})

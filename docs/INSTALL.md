@@ -116,6 +116,10 @@ strata update
 strata --version
 ```
 
+On Linux, `strata update --check --app-image /path/to/Strata.AppImage` checks the file against the current app in the signed
+feed, even if an in-app update kept its old filename. An unmatched image leaves the version unknown. Use `--app-version`
+if you know the version of an older image.
+
 With a model loaded, `strata update` says which model, asks before it stops it, downloads the new engine while the model keeps
 serving, stops it cleanly, updates, and asks whether to start it again with the same settings (answer no and it stays stopped;
 the start line is printed). If the update fails the old engine stays in use and the model can be started again. The launch

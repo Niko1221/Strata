@@ -79,6 +79,9 @@ def add_parsers(sp, components_sp) -> list:
     comp_update.add_argument("--yes", action="store_true", help="ask nothing (a script); a loaded model is not stopped by this alone, see --stop-model")
     comp_update.add_argument("--stop-model", action="store_true", help="let the update stop a loaded model first (the script's yes to the question a terminal asks)")
     comp_update.add_argument("--start-again", action="store_true", help="after the update, start the model(s) that were stopped for it again with the same settings")
+    for parser in (update, comp_update):
+        parser.add_argument("--app-image", type=Path, metavar="PATH",
+                            help="compare a local Linux AppImage with the current app in the signed feed")
     rollback = components_sp.add_parser("rollback", help="return to the previous engine version the last update kept")
     _common(rollback)
     engines = components_sp.add_parser("engines", help="list the engines installed on this computer and which one is in use")
@@ -337,7 +340,8 @@ def run(a) -> int:
         cancel = threading.Event()
         ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
                               force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
-                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
+                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION),
+                              app_image=getattr(a, "app_image", None))
         if getattr(a, "components_command", None) == "rollback":
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)
