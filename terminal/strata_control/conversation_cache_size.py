@@ -22,6 +22,9 @@ import os
 from pathlib import Path
 
 ENGINE_AUTO_CAP_MIB = 8192        # the engine's own cap: nothing at or below it is worth a flag
+# How an engine program's help says it sizes this cache itself, up to that cap (engine/src/program/generate.cpp).  Only such an engine is
+# given a budget: one whose own default is 0 (the SYCL engine) would have parking switched on by it rather than its cap raised.
+ENGINE_SIZES_ITS_OWN = f"default: sized from the free RAM, up to {ENGINE_AUTO_CAP_MIB}"
 SHARE_OF_FREE = 0.40              # the engine's share of the RAM left above its floor
 SHARE_OF_TOTAL = 0.25             # never more than this share of the PC's RAM
 CEILING_MIB = 131072              # 128 GiB
