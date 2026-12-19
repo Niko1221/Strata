@@ -25,6 +25,10 @@ namespace sm86q {
 // 4 E2M1 nibbles (low 16 bits of x) -> 4 packed int8 holding 2 * value. Per byte: p = prmt of the positive magnitudes {0,1,2,3,4,6,8,12}
 // (PRMT sign-replicate mode, selector bit 3, yields 0 for negative nibbles); n = the same table in offset form (0x80 - v) selected for
 // negative nibbles only (the selector is flipped by xor 0x8888); y = p | n; bit 7 of the negative bytes comes from bit 6 of y.
+#if defined(STRATA_USE_HIP)
+// AMD: v_perm_b32 through __byte_perm + a SWAR sign flip (ncx_codec.cuh e2m1x2_4): the same 4 x (2 * E2M1) int8 values
+__device__ __forceinline__ int mx4_i8(uint32_t x) { return (int)e2m1x2_4(x); }
+#else
 __device__ __forceinline__ int mx4_i8(uint32_t x) {
     uint32_t d;
     asm("{ .reg .b32 p,n,c,y,z; xor.b32 c,%1,0x8888;"
@@ -34,6 +38,7 @@ __device__ __forceinline__ int mx4_i8(uint32_t x) {
         : "r"(x));
     return (int)d;
 }
+#endif
 
 // Quantise 4 floats per lane of one 128-block (a whole warp). X16: 16-bit value q = x * 32512 / max split as q = hi * 256 + lo with
 // hi, lo in [-128, 127] (hi plane returned in wh, lo plane in wl); else int8 (q in [-127, 127], wl unused).

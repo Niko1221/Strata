@@ -4,8 +4,13 @@
 
 #include "ncx_codec.cuh"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 
 namespace ncx {
@@ -380,9 +385,8 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
-#if !defined(STRATA_USE_HIP)  // Ampere (sm_86) int8 dp4a expert kernels: PTX inline asm, CUDA only
+// int8 dp4a expert kernels (Ampere class); on AMD they run on v_dot4 (sudot4) through the hip_compat __dp4a, MXFP4 decode through v_perm
 #include "ncx_sm86_experts.cuh"
-#endif
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
@@ -399,13 +403,11 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     if (g_probe) g_probe("x_prep");
-#if !defined(STRATA_USE_HIP)
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
         if (g_probe) g_probe("x_w2");
         return;
     }
-#endif
     if (g_expert_mode != 2) {
         const dim3 g1(4096 / (8 * g_w1r), np);
         if (g_expert_int8) {
@@ -652,15 +654,12 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
     if (lane == 0) y[row] = cvt_out<OutT>(acc);
 }
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
-#if !defined(STRATA_USE_HIP)
 #include "ncx_sm86_trunk.cuh"
-#endif
+#include "ncx_hip_trunk.cuh"
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-#if !defined(STRATA_USE_HIP)
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
-#endif
     switch (K) {
         case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
         case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
@@ -686,6 +685,84 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
 }
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
     sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
+}
+
+// ncx gbench: trunk GEMV variants on the real shapes with rotating weight buffers (the memory-side cache must not serve the repeats)
+int gemv_bench_main() {
+    struct Shape { int N, K; const char* what; };
+    const Shape shapes[] = {{18528, 3072, "gdp in"}, {3072, 1536, "gdp wo"}, {4096, 3072, "dsa wq / shared w1"}, {3072, 4096, "dsa wo / shared w2"},
+                            {12288, 3072, "dense w1"}, {3072, 12288, "dense w2"}, {262144, 3072, "lm head"}};
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    {   // host-side cost of one launch of a real kernel (tiny grid, so the GPU is never the limit)
+        int8_t* q = nullptr; float* sc = nullptr; __nv_bfloat16 *x = nullptr, *y = nullptr;
+        cudaMalloc(&q, 64 * 1536); cudaMalloc(&sc, 64 * 24 * 4); cudaMalloc(&x, 1536 * 2); cudaMalloc(&y, 64 * 2);
+        cudaMemset(q, 1, 64 * 1536); cudaMemset(sc, 0, 64 * 24 * 4); cudaMemset(x, 0, 3072);
+        for (int w = 0; w < 200; ++w) gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, 64, 1536, true, 0.f, y, 0);
+        cudaDeviceSynchronize();
+        const int n = 3000;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int w = 0; w < n; ++w) gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, 64, 1536, true, 0.f, y, 0);
+        auto t1 = std::chrono::steady_clock::now();
+        cudaDeviceSynchronize();
+        auto t2 = std::chrono::steady_clock::now();
+        std::printf("host launch cost of k_gemv_q8f (tiny grid): issue %.2f us/launch, with sync %.2f us/launch\n",
+                    std::chrono::duration<double, std::micro>(t1 - t0).count() / n, std::chrono::duration<double, std::micro>(t2 - t0).count() / n);
+        cudaFree(q); cudaFree(sc); cudaFree(x); cudaFree(y);
+    }
+    for (const Shape& s : shapes) {
+        if (!gemv_fused_supported(s.K)) continue;
+        const size_t wb = (size_t)s.N * s.K;
+        const int nb = (int)std::max<size_t>(1, (size_t)(768u << 20) / wb);
+        std::vector<int8_t*> q((size_t)nb);
+        std::vector<float*> sc((size_t)nb);
+        for (int i = 0; i < nb; ++i) {
+            cudaMalloc(&q[(size_t)i], wb);
+            cudaMalloc(&sc[(size_t)i], wb / 64 * 4);
+            cudaMemset(q[(size_t)i], 0x11 + i, wb);
+            std::vector<float> h(wb / 64, 0.01f);
+            cudaMemcpy(sc[(size_t)i], h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+        }
+        __nv_bfloat16 *x = nullptr, *y = nullptr;
+        cudaMalloc(&x, (size_t)s.K * 2);
+        cudaMalloc(&y, (size_t)s.N * 2);
+        {
+            std::vector<uint16_t> hx((size_t)s.K);
+            for (size_t i = 0; i < hx.size(); ++i) { const float f = 0.5f * std::sin(0.37f * (float)i); uint32_t u; std::memcpy(&u, &f, 4); hx[i] = (uint16_t)(u >> 16); }
+            cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        }
+        const double mb = (double)wb * (1.0 + 4.0 / 64.0) / 1e6;
+        std::printf("N=%d K=%d (%s) %.1f MB\n", s.N, s.K, s.what, mb);
+        auto run = [&](const char* name, auto&& fn) {
+            const int it = 60;
+            for (int w = 0; w < 6; ++w) fn(w % nb);
+            cudaEventRecord(a, 0);
+            for (int w = 0; w < it; ++w) fn(w % nb);
+            cudaEventRecord(b, 0);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            std::vector<uint16_t> hy(8);
+            cudaMemcpy(hy.data(), y, 16, cudaMemcpyDeviceToHost);
+            std::printf("   %-28s %8.1f us  %6.0f GB/s\n", name, 1000.0 * ms / it, mb * 1e6 / (1e-3 * ms / it) / 1e9);
+        };
+        const bool fw = true;
+        run("current k_gemv_q8f", [&](int i) { gemv_fused_dispatch<false, __nv_bfloat16>(q[(size_t)i], sc[(size_t)i], x, s.N, s.K, fw, 0.f, y, 0); });
+        if (s.K != 12288) {
+            run("sm86 dm (x16)", [&](int i) { sm86q::launch_dm<false, __nv_bfloat16>(q[(size_t)i], sc[(size_t)i], x, 1, s.N, s.K, fw, 0.f, y, 0); });
+            for (int rw : {1, 2, 4})
+                for (int x16 : {1, 0}) {
+                    char nm[64];
+                    std::snprintf(nm, sizeof nm, "hip q8h rw=%d %s", rw, x16 ? "x16" : "x8");
+                    run(nm, [&](int i) { hipq::launch_h<false, __nv_bfloat16>(rw, x16 != 0, q[(size_t)i], sc[(size_t)i], x, s.N, s.K, fw, 0.f, y, 0); });
+                }
+        }
+        for (int i = 0; i < nb; ++i) { cudaFree(q[(size_t)i]); cudaFree(sc[(size_t)i]); }
+        cudaFree(x);
+        cudaFree(y);
+    }
+    return 0;
 }
 
 // CPU-computed expert outputs go into their pair rows of the y buffer (the combine kernel then sums all ten per token)

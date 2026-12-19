@@ -188,6 +188,7 @@ struct Engine {
     ncx::ExpDesc* h_tab_ring[NRING] = {};
     int* h_pairs_ring[NRING] = {};
     int ring_i = 0;
+    cudaEvent_t ring_ev[NRING] = {};
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
@@ -1165,8 +1166,16 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         tab[(size_t)e] = d;
         for (int p : by_e[(size_t)e]) pairs.push_back(p);
     }
-    CK(cudaMemcpyAsync(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pairs, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice, st));
+    // pinned staging ring: a pageable cudaMemcpyAsync is synchronous on HIP (the host would wait for the whole queued layer before launching the experts)
+    const int ri = ring_i;
+    ring_i = (ring_i + 1) % NRING;
+    if (!ring_ev[ri]) CK(cudaEventCreateWithFlags(&ring_ev[ri], cudaEventDisableTiming));
+    else CK(cudaEventSynchronize(ring_ev[ri]));  // the copies that read this slot (NRING groups ago) have run
+    std::memcpy(h_tab_ring[ri], tab.data(), tab.size() * sizeof(ncx::ExpDesc));
+    std::memcpy(h_pairs_ring[ri], pairs.data(), pairs.size() * 4);
+    CK(cudaMemcpyAsync(d_tab, h_tab_ring[ri], tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(d_pairs, h_pairs_ring[ri], pairs.size() * 4, cudaMemcpyHostToDevice, st));
+    CK(cudaEventRecord(ring_ev[ri], st));
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs.size(), TOPK, CLAMP, d_e8p, xs, st);
 }
 
@@ -1487,7 +1496,13 @@ void Engine::forward(const int* ids, int T) {
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
     };
+    static const bool ht_on = std::getenv("NCX_HT") != nullptr;
+    static double ht_acc[8] = {};
+    static long ht_cnt = 0;
+    double ht_t[8] = {};
+    auto hts = [&](int i) { if (ht_on && T == 1) ht_t[i] = now_s(); };
     auto run_layer = [&](Layer& l) {
+        hts(0);
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && (!tier.full || overlap_in_graphs);
@@ -1517,6 +1532,7 @@ void Engine::forward(const int* ids, int T) {
                                            d_zroute, st);
             } else if (defer_pool) {
                 run_moe_pool(l, T, 1);
+                hts(1);
             } else {
                 run_moe_pool(l, T);
             }
@@ -1533,6 +1549,7 @@ void Engine::forward(const int* ids, int T) {
         }
         if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
         else if (l.mixer) mixer_body(l);
+        hts(2);
         if (l.ffn == 1) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
@@ -1544,9 +1561,12 @@ void Engine::forward(const int* ids, int T) {
             qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+            hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
+                hts(4);
                 run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine
+                hts(5);
                 pmark("moe_experts");
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
@@ -1560,6 +1580,12 @@ void Engine::forward(const int* ids, int T) {
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
+        hts(6);
+        if (ht_on && T == 1 && l.ffn == 2 && defer_pool) {
+            ht_acc[0] += ht_t[1] - ht_t[0]; ht_acc[1] += ht_t[2] - ht_t[1]; ht_acc[2] += ht_t[3] - ht_t[2]; ht_acc[3] += ht_t[4] - ht_t[3];
+            ht_acc[4] += ht_t[5] - ht_t[4]; ht_acc[5] += ht_t[6] - ht_t[5]; ++ht_cnt;
+            if (ht_cnt % 1792 == 0) std::fprintf(stderr, "[ht] per MoE layer (us, host clock): start->pool1 %.0f, mixer enqueue %.0f, shared enqueue %.0f, wait+classify %.0f, phase2 launch %.0f, tail %.0f\n", 1e6 * ht_acc[0] / ht_cnt, 1e6 * ht_acc[1] / ht_cnt, 1e6 * ht_acc[2] / ht_cnt, 1e6 * ht_acc[3] / ht_cnt, 1e6 * ht_acc[4] / ht_cnt, 1e6 * ht_acc[5] / ht_cnt);
+        }
         if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
     };
     // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
@@ -1763,6 +1789,7 @@ int main(int argc, char** argv) {
         }
         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
     }
+    if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool info_kv = false;
     bool vision_gpu = false;
