@@ -97,6 +97,15 @@ class MalformedKnownEntriesStillRefuse(unittest.TestCase):
         with self.assertRaises(feedmod.FeedError):
             parse(doc(control={"version": "0.1.53", "packages": [control(size=0)]}))
 
+    def test_control_package_entries_must_be_objects(self):
+        # Older feeds may omit the member, which is treated like an empty list.
+        self.assertEqual(parse(doc(control={"version": "0.1.53"})).control, ())
+        for empty in (None, []):
+            self.assertEqual(parse(doc(control={"version": "0.1.53", "packages": empty})).control, ())
+        for packages in ({}, "", 0, "not-a-list", ["not-an-object"], [None]):
+            with self.subTest(packages=packages), self.assertRaises(feedmod.FeedError):
+                parse(doc(control={"version": "0.1.53", "packages": packages}))
+
     def test_a_duplicate_known_entry(self):
         with self.assertRaises(feedmod.FeedError):
             parse(doc(engine={"packages": [engine(), engine(url="again")]}))
