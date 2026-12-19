@@ -88,12 +88,8 @@ class Which(unittest.TestCase):
                 args = r.setup_args()
             self.assertEqual(value(args, "--family"), FAM, plat)
             self.assertEqual(value(args, "--model"), "Balanced", plat)
-            if plat == "darwin":
-                self.assertIsNone(value(args, "--ple"), plat)
-                self.assertIsNone(value(args, "--loop"), plat)
-            else:
-                self.assertEqual(value(args, "--ple"), "q8", plat)
-                self.assertEqual(value(args, "--loop"), "on", plat)
+            self.assertEqual(value(args, "--ple"), "q8", plat)
+            self.assertEqual(value(args, "--loop"), "on", plat)
             self.assertEqual(value(args, "--mtp"), "off", plat)
             for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
                 self.assertNotIn(flag, args, plat)
@@ -203,7 +199,6 @@ class InstalledGguf(unittest.TestCase):
                 args = self.r.setup_args()
                 self.assertNotIn("--gguf-dir", args)
                 self.assertNotIn("--gguf-file", args)
-
 
 class Config(unittest.TestCase):
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
