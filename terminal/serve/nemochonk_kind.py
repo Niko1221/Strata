@@ -340,7 +340,29 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    if announce:
+        note = drafting_default_note(cfg, out)
+        if note:
+            print(f"[strata] {note}", flush=True)
+    return out
+
+
+def drafting_default_note(cfg: dict, args: list[str]) -> str:
+    """One line for a start (the app's Load, a plain `serve`) of a pack installed by 0.2.35, before drafting was a default (0.2.35.1, nemochonk_family.default_dmtp5): the card would draft but
+    no DMTP5 shard is named, so it starts plain and says so.  "" when it drafts, was turned off (the app's mtp false), on a Mac, a community GGUF, or when the card cannot be read."""
+    try:
+        backend = str(cfg.get("backend") or "cuda").lower()
+        if backend == "metal" or cfg.get("mtp") is False or cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) or "--dmtp5" in args:
+            return ""
+        model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+        if not model.lower().endswith(".strata"):
+            return ""
+        unified = _amd_apu(cfg)
+        gib = None if unified else _card_gib(0, amd=backend in ("hip", "rocm"))
+        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, gib, unified) else ""
+    except Exception:  # noqa: BLE001 - a line, never a reason not to start
+        return ""
 
 
 def ready_window(cfg: dict | None) -> float | None:

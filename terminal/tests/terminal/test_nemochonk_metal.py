@@ -61,9 +61,9 @@ class Plan(unittest.TestCase):
 
     def test_the_mac_drafts_with_the_spec_pack_when_the_shard_is_given(self):
         self.assertTrue(F.DEFAULT_DMTP5_METAL)
-        self.assertFalse(F.DEFAULT_DMTP5)                                            # CUDA / HIP / SYCL stay off (release decision of 12-18 21:15)
+        self.assertFalse(F.DEFAULT_DMTP5)                                            # the unknown-backend answer (0.2.35.1: cuda / hip follow default_dmtp5's card rule)
         self.assertTrue(F.default_dmtp5("metal"))
-        self.assertFalse(F.default_dmtp5("cuda"))
+        self.assertFalse(F.default_dmtp5("cuda"))                                    # no card known: off
         p = N.launch_plan("Compact", [], 64.0, backend="metal", ctx=65536, dmtp5_path="/m/NemoChonk-Nano-95B-A7B-DMTP5.strata")
         self.assertEqual(p["args"], ["--ctx", "65536", "--spec-pack", "/m/NemoChonk-Nano-95B-A7B-DMTP5.strata"])
         self.assertEqual((p["dmtp5"], p["dmtp5_planned"], p["mtp"]), (True, True, True))
@@ -72,7 +72,10 @@ class Plan(unittest.TestCase):
         self.assertEqual((off["dmtp5"], off["dmtp5_planned"]), (False, False))
         self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["dmtp5_planned"], True)   # wanted: setup fetches the shard
         cuda = N.launch_plan("Compact", [{"index": 0, "vram_gb": 32.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
-        self.assertNotIn("--dmtp5", cuda["args"])                                    # the CUDA default stays off
+        self.assertIn("--dmtp5", cuda["args"])                                       # 0.2.35.1: a 32 GB NVIDIA card drafts by default (ncx's --dmtp5, not --spec-pack)
+        self.assertNotIn("--spec-pack", cuda["args"])
+        small = N.launch_plan("Compact", [{"index": 0, "vram_gb": 12.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertNotIn("--dmtp5", small["args"])                                   # a 12 GB card stays plain
 
     def test_the_flags_are_the_metal_programs(self):
         for flag in N.METAL_ENGINE_FLAGS.values():

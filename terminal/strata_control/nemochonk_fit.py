@@ -45,7 +45,7 @@ PEER_DIRECT_MIN_RAM_GIB = 8.0
 TRUNK_GIB = 4.95                    # architecture doc, section 12
 SECTION2_GIB = 0.10                 # lookahead / draft screening head: 51 MiB L2 head + ids + small tables
 GDP_SLOT_GIB = F.GDP_STATE_MIB_PER_SLOT / 1024.0
-DMTP5_VRAM_GIB = 300 / 1024.0       # nemochonk_file.cpp: dmtp5_vram_bytes
+DMTP5_VRAM_GIB = 1.25               # ncx_main.cu mtp_gib_plan: the DMTP-5 block weights + its caches, the room the engine's own plan keeps for --dmtp5 (the old 300 MiB was the weights alone)
 ACT_SCRATCH_GIB = 0.25              # nemochonk_file.cpp: act_scratch (at most 256 MiB)
 #: No reserve of ours beside the Computer use rule (nemochonk_family.RAM_RESERVE_*): the video memory a card keeps free of experts is the ENGINE's own driver margin (ncx NCX_RESERVE_GIB 0.375, on every
 #: card), the RAM kept free is the profile's (2 GiB, or a fifth of the RAM; the person's own number wins), and a pool shared with the system (Strix Halo, DGX Spark, a Mac) is the free RAM less that same RAM
@@ -308,19 +308,17 @@ def fixed_gib(slots: int = 1, dmtp5: bool = True) -> float:
     return TRUNK_GIB + SECTION2_GIB + GDP_SLOT_GIB * max(1, int(slots)) + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + ACT_SCRATCH_GIB
 
 
-def dmtp5_wanted(choice, vram_gib: float | None, unified: bool = False) -> bool:
-    """Is the DMTP5 drafter in this start: `on` / `off` win; nothing said (or `auto`) is the family default (F.DEFAULT_DMTP5: OFF in 0.2.35, drafting is net slower on every measured device); if the default
-    is turned on, a discrete card under 12 GiB and a PC with no card still start without it."""
+def dmtp5_wanted(choice, vram_gib: float | None, unified: bool = False, backend: str | None = "cuda") -> bool:
+    """Is the DMTP5 drafter in this start: `on` / `off` win; nothing said (or `auto`) is the family default of this backend and card (nemochonk_family.default_dmtp5, since 0.2.35.1: ON for cuda / hip
+    on a card of DRAFT_DEFAULT_MIN_GIB or more and on a unified-memory AMD PC, OFF for sycl, a smaller card and no card).  `vram_gib`: the card's size (None: no card)."""
     word = str(choice or "").strip().lower()
     if word in ("on", "true", "1", "yes"):
         return True
     if word in ("off", "false", "0", "no"):
         return False
-    if not F.DEFAULT_DMTP5:
-        return False
-    if unified:
-        return True
-    return bool(vram_gib) and float(vram_gib) >= SMALL_CARD_GIB
+    if not unified and not (vram_gib and float(vram_gib) >= SMALL_CARD_GIB):
+        return False                                  # a card under 12 GiB and a PC with no card never draft by default (the floor under any threshold)
+    return F.default_dmtp5(backend, vram_gib, unified)
 
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None) -> str:
@@ -402,7 +400,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         if vram_reserve_gib and not vram_budget_gib and used_cards:           # only the person's own "GPU memory for other apps" holds video memory back
             vram = max(0.0, vram - float(vram_reserve_gib))
         discrete = bool(used_cards)
-    use_dmtp5 = dmtp5_wanted(dmtp5, vram if discrete else None, unified)
+    card_gib = (float(vram_budget_gib) if vram_budget_gib else used_cards[0]) if discrete else None          # the CARD decides the drafting default (as the picture rule), not what the person keeps back
+    use_dmtp5 = dmtp5_wanted(dmtp5, card_gib, unified, backend)
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
     fixed = fixed_gib(slots, use_dmtp5)
     if discrete:
@@ -520,7 +519,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                 "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
-    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
+    p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
              profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib)
     use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)
     chosen_gpus = list(gpus or [])

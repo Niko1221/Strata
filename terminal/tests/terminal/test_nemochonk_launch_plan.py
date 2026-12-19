@@ -4,8 +4,6 @@ run config of the plan for 8 GB / 24 GB / 96 GB machines."""
 
 from __future__ import annotations
 
-import argparse
-import json
 import sys
 import tempfile
 import unittest
@@ -19,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from strata_cli.launch import adopt, runner as R, settings as S
 from strata_control import nemochonk_family as F
-from strata_control import nemochonk_fit, tune_knobs
+from strata_control import tune_knobs
 
 PACK = "C:/m/" + F.MODEL_FILES["Ultra"]
 DM = "C:/m/" + F.DMTP5_FILE
@@ -263,6 +261,68 @@ class CatalogRows(unittest.TestCase):
         self.assertEqual(sizes2["Ultra"]["on_this_pc"], "fits")
         self.assertEqual(sizes2["Ultra"]["nemochonk"]["tier"], "A")
         self.assertTrue(sizes2["Ultra"]["nemochonk"]["recommended"])
+
+
+class DraftingDefaultAtLaunch(unittest.TestCase):
+    """0.2.35.1: a model installed by 0.2.35 has no DMTP5 key.  On a card where drafting is on by default the launch uses the shard when it sits beside the pack, else it starts plain with one
+    line (nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS); `--mtp off` and the app's Off win; it never fails."""
+
+    OLD = {k: v for k, v in BASE.items() if k != F.DMTP5_CONFIG_KEY}
+    OLD = {**OLD, "args": ["--model", PACK, "--ctx", "131072", "--vision", VIS, "--vision-mode", "cpu"]}
+
+    def derive_old(self, base=None, dmtp5_default=True, **kw):
+        s = S.LaunchSettings(family="nemochonk", port=8123, **kw)
+        return R.derive_config(base or self.OLD, s, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log", dmtp5_default=dmtp5_default), s
+
+    def test_no_shard_starts_plain_with_one_line(self):
+        cfg, s = self.derive_old()
+        self.assertNotIn("--dmtp5", cfg["args"])
+        self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+        self.assertEqual(R.dmtp5_default_note(self.OLD, cfg, s, True), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertIn("--mtp on", F.DRAFT_NOT_DOWNLOADED_WORDS)
+
+    def test_a_shard_beside_the_pack_drafts(self):
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / F.MODEL_FILES["Ultra"]
+            pack.write_bytes(b"x")
+            with open(Path(td) / F.DMTP5_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.DMTP5_FILE][0])
+            base = {**self.OLD, "args": ["--model", str(pack), "--ctx", "131072"]}
+            cfg, s = self.derive_old(base)
+            self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(Path(td) / F.DMTP5_FILE))
+            self.assertEqual(value(cfg["args"], "--dmtp5"), str(Path(td) / F.DMTP5_FILE))
+            self.assertEqual(R.dmtp5_default_note(base, cfg, s, True), "")
+            off, s_off = self.derive_old(base, mtp="off")
+            self.assertNotIn("--dmtp5", off["args"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, off)
+            app_off, s2 = self.derive_old({**base, "mtp": False})
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, app_off)              # the app's Draft layer: Off wins
+            self.assertEqual(R.dmtp5_default_note({**base, "mtp": False}, app_off, s2, True), "")
+            small, s3 = self.derive_old(base, dmtp5_default=False)
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, small)                # a small card / Intel: no default drafting
+
+    def test_no_line_when_off_asked_or_not_the_default(self):
+        cfg, s = self.derive_old(mtp="off")
+        self.assertEqual(R.dmtp5_default_note(self.OLD, cfg, s, True), "")
+        cfg, s = self.derive_old(dmtp5_default=False)
+        self.assertEqual(R.dmtp5_default_note(self.OLD, cfg, s, False), "")
+        cfg, s = self.derive_old(BASE)                                  # installed with the default: the key is there
+        self.assertEqual(R.dmtp5_default_note(BASE, cfg, s, True), "")
+        self.assertEqual(value(cfg["args"], "--dmtp5"), DM)
+
+    def test_the_runner_reads_the_backend_and_the_card(self):
+        def default(base, vram, vendor="nvidia", uma=False):
+            comp = mock.Mock(main_vram_gb=vram, engine_vendor=vendor, usable_gpus=[{"uma": uma}] if uma else [{"vram_gb": vram}], gpus=[])
+            cat = mock.Mock(computer=mock.Mock(return_value=comp), is_mac=mock.Mock(return_value=False))
+            with mock.patch.object(R.Runner, "catalog", new_callable=mock.PropertyMock, return_value=cat):
+                return runner_for("nemochonk").nemochonk_dmtp5_default(base)
+        self.assertTrue(default({"args": []}, 23.6))
+        self.assertFalse(default({"args": []}, 11.9))
+        self.assertTrue(default({"backend": "hip"}, 31.9, "amd"))
+        self.assertFalse(default({"backend": "sycl"}, 32.0, "intel"))
+        self.assertTrue(default({"backend": "hip"}, 0, "amd", uma=True))           # Strix Halo
+        self.assertFalse(default({"args": []}, 0, "nvidia", uma=True))             # DGX Spark: off until measured
+        self.assertTrue(default(None, 23.6, "amd"))                                # no installed config yet: the card's make
 
 
 if __name__ == "__main__":

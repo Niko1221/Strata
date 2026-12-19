@@ -244,16 +244,42 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
+#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the per-backend rule below (default_dmtp5: DRAFT_DEFAULT_BACKENDS, DRAFT_DEFAULT_MIN_GIB) turns it on where it helps.
 DEFAULT_DMTP5 = False
 #: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
 #: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
 DEFAULT_DMTP5_METAL = True
+#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish): drafting is ON by default on NVIDIA (cuda13 / cuda12, Windows and Linux) and AMD (hip) cards of DRAFT_DEFAULT_MIN_GIB or more.  Measured on
+#: the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %, RTX 5080 16 GB +10 % at default memory (the engine counts
+#: the drafter, ncx_main.cu mtp_gib_plan, so it no longer takes room from the experts after READY).  A unified-memory AMD PC (Strix Halo) is ON too: its gain is small (+4 %) but positive and the
+#: tokens are identical.  Intel Arc (sycl) is OFF: the ncsy engine has no drafter, so its 1 GiB shard is never downloaded.  A card under the threshold and a PC with no card start without it.
+#: `--mtp on|off` and the person's saved choice always win (nemochonk_fit.dmtp5_wanted).  DEFAULT_DMTP5 above stays False: it is the answer when the backend or the card is not known, and the
+#: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
+DRAFT_DEFAULT_BACKENDS = ("cuda", "hip")
+DRAFT_DEFAULT_MIN_GIB = 24.0
+#: a 24 GB card reports 23.5 to 23.99 GiB (and a 16 GB card about 15.9): the threshold is read with the same 1 GiB slack as the picture rule (nemochonk_fit.VISION_SLACK_GIB)
+DRAFT_DEFAULT_SLACK_GIB = 1.0
+#: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
+DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - the DMTP5 drafter file (1.00 GiB) is not downloaded yet; "
+                              "`strata launch --mtp on` or installing the model again downloads it once, and drafting is on from then on.")
 
 
-def default_dmtp5(backend: str | None = None) -> bool:
-    """The drafting default of a start on `backend`: ON for the Mac (metal), DEFAULT_DMTP5 (off) everywhere else."""
-    return DEFAULT_DMTP5_METAL if str(backend or "").lower() == "metal" else DEFAULT_DMTP5
+def default_dmtp5(backend: str | None = None, vram_gib: float | None = None, unified: bool = False) -> bool:
+    """The drafting default of a start on `backend` (nothing said, or `auto`): ON for the Mac (metal); ON for cuda / hip on a card of DRAFT_DEFAULT_MIN_GIB or more (`vram_gib`, the card's size)
+    and on a unified-memory AMD PC (hip, Strix Halo); OFF for sycl (no drafter), a smaller card, no card, and an unknown backend (DEFAULT_DMTP5)."""
+    b = str(backend or "").strip().lower()
+    if b == "metal":
+        return DEFAULT_DMTP5_METAL
+    if b == "rocm":
+        b = "hip"
+    if b not in DRAFT_DEFAULT_BACKENDS:
+        return DEFAULT_DMTP5
+    if unified:
+        return b == "hip"                              # Strix Halo: measured +4 %; a unified NVIDIA PC (DGX Spark) is not measured with drafting: off
+    try:
+        return vram_gib is not None and float(vram_gib) + DRAFT_DEFAULT_SLACK_GIB >= DRAFT_DEFAULT_MIN_GIB
+    except (TypeError, ValueError):
+        return DEFAULT_DMTP5
 
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
@@ -371,7 +397,7 @@ def build_file(build: str = DEFAULT_BUILD) -> str:
 
 
 def files_of(build: str | None = None, vision: bool = True, dmtp5: bool = DEFAULT_DMTP5) -> list[str]:
-    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted."""
+    """The pack files one choice needs, in download order: the model, the Vision shard and the DMTP5 shard when wanted (`dmtp5`: the start's drafting, default_dmtp5(backend, card) when nothing is said)."""
     b = build or DEFAULT_BUILD
     return [build_file(b)] + ([VISION_FILE] if vision else []) + ([DMTP5_FILE] if dmtp5 else [])
 

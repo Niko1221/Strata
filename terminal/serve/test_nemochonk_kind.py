@@ -218,5 +218,37 @@ class MockProtocolTest(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
 
 
+class DraftingDefaultNote(unittest.TestCase):
+    """0.2.35.1: a pack installed by 0.2.35 (no nemochonk_dmtp5 key) on a card that drafts by default starts plain with one line; nothing else changes."""
+
+    PACK_ARGS = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "--ctx", "131072"]
+
+    def note(self, cfg, gib):
+        from unittest import mock
+        with mock.patch.object(K, "_card_gib", return_value=gib):
+            return K.drafting_default_note(cfg, list(cfg["args"]))
+
+    def test_the_line(self):
+        from strata_control import nemochonk_family as F
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, 23.6), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, 31.9), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, 11.9), "")                                   # a small card: plain is the default, nothing to say
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, None), "")                                   # the card cannot be read
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "sycl"}, 32.0), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "metal"}, None), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "mtp": False}, 96.0), "")                    # the app's Off
+        self.assertEqual(self.note({"args": self.PACK_ARGS, F.DMTP5_CONFIG_KEY: "C:/m/D.strata"}, 96.0), "")
+        self.assertEqual(self.note({"args": ["--model", "C:/m/x.gguf"]}, 96.0), "")
+
+    def test_engine_args_are_unchanged(self):
+        from unittest import mock
+        cfg = {"args": list(self.PACK_ARGS)}
+        with mock.patch.object(K, "_card_gib", return_value=23.6), mock.patch("builtins.print") as said:
+            self.assertEqual(K.engine_args(cfg, announce=False), K.engine_args(cfg, announce=False))
+            said.assert_not_called()
+            K.engine_args(cfg)
+            self.assertEqual(said.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

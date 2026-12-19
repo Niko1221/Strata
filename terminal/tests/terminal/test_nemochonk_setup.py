@@ -163,7 +163,12 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                self.assertNotIn("--dmtp5", args)                                   # drafting is opt-in: no shard flag (F.DEFAULT_DMTP5 is False)
+                if vram >= 24.0:                                                    # 0.2.35.1: on by default on a 24 GB+ NVIDIA card (F.default_dmtp5): the shard in the folder is used
+                    self.assertEqual(args[args.index("--dmtp5") + 1], str(folder / F.DMTP5_FILE), vram)
+                    self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE), vram)
+                else:
+                    self.assertNotIn("--dmtp5", args)                               # an 8 GB card stays plain
+                    self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
                 self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
@@ -176,9 +181,10 @@ class Install(unittest.TestCase):
                     self.assertNotIn(bad, args)
 
 
-    def test_drafting_is_fetched_and_written_only_when_asked_for(self):
-        nv = {"index": 0, "name": "24 GB card", "vram_gb": 24.0, "arch": "86"}
-        for mtp, want in ((None, False), ("off", False), ("on", True)):
+    def test_drafting_is_fetched_and_written_only_when_on(self):
+        big = {"index": 0, "name": "24 GB card", "vram_gb": 23.6, "arch": "86"}          # what a 24 GB card reports
+        small = {"index": 0, "name": "16 GB card", "vram_gb": 15.9, "arch": "89"}
+        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True), (small, None, False), (small, "off", False), (small, "on", True)):
             with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
@@ -192,9 +198,37 @@ class Install(unittest.TestCase):
                 with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True),                         mock.patch.object(strata_setup, "download", side_effect=AssertionError("the DMTP5 shard must not be downloaded unless drafting is on")):
                     self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, mtp)
                 cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
-                self.assertEqual("--dmtp5" in cfg["args"], want, mtp)
+                self.assertEqual("--dmtp5" in cfg["args"], want, (nv["name"], mtp))
                 self.assertNotIn("--mtp", cfg["args"])
-                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, (nv["name"], mtp))
+
+    def test_the_default_downloads_the_shard_on_a_big_card(self):
+        nv = {"index": 0, "name": "RTX 4090", "vram_gb": 23.6, "arch": "89"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):                  # a 0.2.35 install: the model and pictures, no DMTP5 shard
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            fetched = []
+
+            def fetch(a, name, where, own, words):
+                fetched.append(name)
+                p = where / name
+                if not p.is_file():
+                    with open(p, "wb") as f:
+                        sparse_sized(f, F.FILES[name][0])
+                return p
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
+            with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "nemochonk_fetch_optional", side_effect=fetch):
+                self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0)
+            self.assertIn(F.DMTP5_FILE, fetched)
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
 
 
 if __name__ == "__main__":

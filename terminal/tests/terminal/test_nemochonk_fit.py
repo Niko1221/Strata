@@ -32,7 +32,7 @@ class Numbers(unittest.TestCase):
 
     def test_fixed_part_follows_the_engines_plan_code(self):
         self.assertAlmostEqual(N.fixed_gib(1, False), 4.95 + 0.10 + 15.09 / 1024 + 0.25, places=3)        # the engine's own driver margin (0.375) is taken off the card, not added here
-        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 300 / 1024, places=3)
+        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)        # ncx_main.cu mtp_gib_plan (weights + caches)
 
 
 class Profiles(unittest.TestCase):
@@ -202,30 +202,79 @@ class PrApi(unittest.TestCase):
         self.assertEqual(out["args"][out["args"].index("--vram-gib") + 1], "14")
 
 
-class DraftingIsOptIn(unittest.TestCase):
-    """Release decision 2026-12-18 21:15: DMTP5 drafting is net slower on every measured device (PRO 6000 131.6 -> 109.6, 3060 27.1 -> 14.0): off unless the person opts in."""
+class DraftingDefault(unittest.TestCase):
+    """0.2.35.1 (owner, 12-19): DMTP5 drafting is ON by default on cuda / hip cards of DRAFT_DEFAULT_MIN_GIB or more and on Strix Halo (unified hip), OFF for sycl, smaller cards, no card and a
+    unified NVIDIA PC (DGX Spark: not measured); the Mac is unchanged (on); `on` / `off` always win."""
 
-    def test_nothing_said_is_off_everywhere(self):
-        self.assertFalse(F.DEFAULT_DMTP5)
-        for cards, ram, kw in (([8], 32, {}), ([24], 64, {}), ([96], 128, {}), ([], 128, {"unified": True}), ([], 64, {})):
-            self.assertFalse(N.plan("Ultra", cards, ram, **kw)["dmtp5"], cards)
-        self.assertFalse(N.dmtp5_wanted(None, 96.0))
-        self.assertFalse(N.dmtp5_wanted("auto", 96.0))             #  is nothing said
+    def test_the_rule_per_backend_and_card(self):
+        self.assertFalse(F.DEFAULT_DMTP5)                                   # the unknown-backend answer and the app's mirror stay off
+        self.assertEqual(F.DRAFT_DEFAULT_BACKENDS, ("cuda", "hip"))
+        t = F.DRAFT_DEFAULT_MIN_GIB
+        for backend in ("cuda", "hip", "rocm"):
+            self.assertTrue(F.default_dmtp5(backend, 96.0), backend)
+            self.assertTrue(F.default_dmtp5(backend, t), backend)
+            self.assertTrue(F.default_dmtp5(backend, t - 0.4), backend)    # a 24 GB card reports 23.5-23.99 GiB: the 1 GiB slack keeps it in
+            self.assertFalse(F.default_dmtp5(backend, t - 1.5), backend)
+            self.assertFalse(F.default_dmtp5(backend, None), backend)      # no card
+        for gib in (8.0, 11.9, 12.0, 96.0):
+            self.assertFalse(F.default_dmtp5("sycl", gib))                 # the ncsy engine has no drafter: never on, never downloaded
+            self.assertFalse(F.default_dmtp5("sycl", gib, True))
+            self.assertFalse(F.default_dmtp5(None, gib))
+            self.assertTrue(F.default_dmtp5("metal", gib))
+        self.assertTrue(F.default_dmtp5("hip", None, True))                 # Strix Halo: +4 %, identical tokens
+        self.assertFalse(F.default_dmtp5("cuda", None, True))               # DGX Spark (GB10, unified NVIDIA): no drafting measurement yet, off until measured
+        self.assertTrue(F.default_dmtp5("metal"))
 
-    def test_no_mtp_flag_and_no_shard_without_the_opt_in(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")       # the shard is there, drafting is not asked for
-        for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--dmtp5"):
-            self.assertNotIn(flag, out["args"])
-        self.assertFalse(out["dmtp5"])
-        self.assertFalse(out["dmtp5_planned"])
+    def test_dgx_spark_stays_off(self):
+        p = N.plan("Ultra", [], 128, unified=True, backend="cuda")
+        self.assertFalse(p["dmtp5"])
+        self.assertFalse(N.launch_plan("Ultra", [], 128.0, backend="cuda", unified=True, dmtp5_path="/m/D.strata")["dmtp5_planned"])
+        self.assertTrue(N.plan("Ultra", [], 128, unified=True, backend="cuda", dmtp5="on")["dmtp5"])      # asked for: on
+
+    def test_nothing_said_follows_the_rule_in_the_plan(self):
+        for cards, kw, want in (([8], {}, False), ([12], {}, False), ([16], {}, False), ([23.6], {}, True), ([24], {}, True), ([96], {}, True),
+                                ([24], {"backend": "hip"}, True), ([16], {"backend": "hip"}, False), ([24], {"backend": "sycl"}, False), ([96], {"backend": "sycl"}, False),
+                                ([], {"unified": True, "backend": "hip"}, True), ([], {"unified": True}, False), ([], {}, False)):
+            self.assertEqual(N.plan("Ultra", cards, 128, **kw)["dmtp5"], want, (cards, kw))
+        self.assertTrue(N.dmtp5_wanted(None, 96.0))
+        self.assertTrue(N.dmtp5_wanted("auto", 96.0))
+        self.assertFalse(N.dmtp5_wanted(None, 96.0, backend="sycl"))
+        self.assertFalse(N.dmtp5_wanted(None, 8.0, backend="cuda"))
+
+    def test_on_and_off_always_win(self):
+        for backend in ("cuda", "hip", "sycl"):
+            for gib in (8.0, 16.0, 96.0):
+                self.assertTrue(N.dmtp5_wanted("on", gib, backend=backend))
+                self.assertFalse(N.dmtp5_wanted("off", gib, backend=backend))
+        self.assertFalse(N.plan("Ultra", [96], 128, dmtp5="off")["dmtp5"])
+        self.assertTrue(N.plan("Ultra", [8], 32, dmtp5="on", backend="sycl")["dmtp5"])
+
+    def test_a_big_card_gets_the_shard_and_the_flag(self):
+        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")       # nothing said on a 24 GB NVIDIA card: on
+        a = out["args"]
+        self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
+        self.assertTrue(out["dmtp5"])
+        self.assertTrue(out["dmtp5_planned"])                               # setup downloads the shard
+        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("cuda", 24.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE, F.DMTP5_FILE])
+        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("hip", 32.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE, F.DMTP5_FILE])
+
+    def test_a_small_card_or_intel_gets_no_shard_and_no_flag(self):
+        for gb, backend in ((12, "cuda"), (16, "cuda"), (16, "hip"), (32, "sycl")):
+            out = N.launch_plan("Ultra", [card(0, gb)], 64.0, backend=backend, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
+            for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--dmtp5"):
+                self.assertNotIn(flag, out["args"], (gb, backend))
+            self.assertFalse(out["dmtp5"])
+            self.assertFalse(out["dmtp5_planned"], (gb, backend))
         self.assertEqual(F.files_of("Ultra"), [F.MODEL_FILES["Ultra"], F.VISION_FILE])
+        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("sycl", 32.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE])
 
     def test_the_memory_plan_counts_the_shard_only_when_on(self):
-        off = N.plan("Ultra", [24], 64)
-        on = N.plan("Ultra", [24], 64, dmtp5="on")
+        off = N.plan("Ultra", [24], 64, dmtp5="off")
+        on = N.plan("Ultra", [24], 64)
         self.assertTrue(on["dmtp5"])
-        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"])          # the drafter's 300 MiB and its KV layer take the experts' room only when it is on
-        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 300 / 1024, places=3)
+        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"])          # the drafter's 1.25 GiB (the engine's mtp_gib_plan) and its KV layer take the experts' room only when it is on
+        self.assertAlmostEqual(on["vram_use_gib"] - off["vram_use_gib"], 0.0, places=0)  # the card is full either way: the experts give the room
+        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)
 
     def test_opting_in_writes_the_flags(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata")
