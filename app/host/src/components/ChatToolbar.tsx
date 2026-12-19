@@ -7,6 +7,7 @@ import { Popover } from './Popover';
 import { Btn, Dialog, Icon, IconBtn } from './ui';
 import { SamplingDrawer } from '../app/SamplingDrawer';
 import { downloadSessionLog } from '../lib/session-log';
+import { CrewRow } from './CrewRow';
 import { SubagentRow } from './SubagentRow';
 import { ChatModelPicker } from './ChatModelPicker';
 import { HeaderContextMeter } from './TelemetryPopover';
@@ -42,6 +43,7 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
     const helperProgress = useStore(s => s.helperProgress);
     const helperSpeed = useStore(s => s.helperSpeed);
     const helperHealth = useStore(s => s.helperHealth);
+    const crewView = useStore(s => s.crewView);
     const replyWidthToggle = useStore(s => s.replyWidthToggle);
     const globalReplyWidth = useStore(s => s.replyWidth);
     const chatMode = session?.preferences?.mode ?? defaultMode;
@@ -78,10 +80,12 @@ export function ChatToolbar({ session, items, selected, onSelect, onClose, onClo
         catch (error) { setArchiveProblem(plainFailureText(error instanceof Error ? error.message : String(error)).message); }
         finally { setArchiving(false); }
     }
-    const renderHelper = (a: SessionAgent) => <SubagentRow key={a.id} agent={a} now={now} sessionId={sessionId} record={recordOf(records, a.id)}
-      showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}
-      onOpenWork={() => setOpenHelperId(a.id)}
-      onRemove={sessionId ? () => dismissAgent(sessionId, a.id) : undefined}/>;
+    const renderHelper = (a: SessionAgent) => crewView
+      ? <CrewRow key={a.id} agent={a} now={now} onClick={() => setOpenHelperId(a.id)} />
+      : <SubagentRow key={a.id} agent={a} now={now} sessionId={sessionId} record={recordOf(records, a.id)}
+          showProgress={helperProgress} showSpeed={helperSpeed} showHealth={helperHealth}
+          onOpenWork={() => setOpenHelperId(a.id)}
+          onRemove={sessionId ? () => dismissAgent(sessionId, a.id) : undefined}/>;
     const previews = !!selected && inline;
     const [, setSeenRev] = useState(0);
     const seenRef = useRef<{ sessionKey: string; seen: Set<string> }>({ sessionKey: '', seen: new Set() });

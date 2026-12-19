@@ -2314,8 +2314,22 @@ ${note.text}
 }
 
 /**
- * The helpers running right now across every chat, one row each: { chatId, id, name, status, durationMs, tokens }. A child that has already
- * finished is left out; a chat with no turn or no children contributes nothing. Pure, so the Monitor's card can be tested without a Harness.
+ * The newest step a helper reported, clipped, or null: what a crew row names as the helper's current work.
+ * Returns only its own words (said) or a tool's verb and target, each short, so the Monitor response stays small.
+ */
+export function clipStep(step) {
+  if (!step || typeof step !== 'object') return null;
+  const out = {};
+  if (typeof step.verb === 'string' && step.verb.trim()) out.verb = step.verb.trim().slice(0, 40);
+  if (typeof step.target === 'string' && step.target.trim()) out.target = step.target.trim().slice(0, 160);
+  if (typeof step.said === 'string' && step.said.trim()) out.said = step.said.trim().slice(0, 160);
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * The helpers running right now across every chat, one row each. A child that has already finished is left out;
+ * a chat with no turn or no children contributes nothing. Pure, so the Monitor's card can be tested without a Harness.
+ * Every row has { chatId, id, name, status, durationMs, tokens }; crew-view fields are additive and may be absent.
  */
 export function collectActiveHelpers(chats) {
   const out = [];
@@ -2323,7 +2337,16 @@ export function collectActiveHelpers(chats) {
     for (const child of c?.turn?.children?.values() ?? []) {
       if (child.done) continue;
       const a = child.cp?.agent?.();
-      if (a) out.push({ chatId, id: a.id, name: a.name, status: a.status, durationMs: a.durationMs, tokens: a.tokens });
+      if (!a) continue;
+      out.push({
+        chatId, id: a.id, name: a.name, status: a.status, durationMs: a.durationMs, tokens: a.tokens,
+        // Additive: the Monitor's crew view names what the helper is doing right now. Absent fields stay absent,
+        // so a caller that only knows the older shape keeps working.
+        runningTool: a.runningTool === true,
+        tps: typeof a.tps === 'number' && Number.isFinite(a.tps) ? a.tps : undefined,
+        lastStep: clipStep(a.steps?.at(-1)),
+        todos: Array.isArray(a.todos) ? a.todos : undefined,
+      });
     }
   }
   return out;

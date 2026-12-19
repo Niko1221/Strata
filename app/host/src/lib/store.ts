@@ -127,6 +127,8 @@ export interface AppState {
   helperSpeed: boolean;
   /** Helpers note a lack of activity for five minutes, or a very large token count. */
   helperHealth: boolean;
+  /** Opt-in: the subagents popover and Monitor card show a compact crew list (name · current work · status) instead of detailed rows. */
+  crewView: boolean;
   /** #5993: a message that quotes two or more passages numbers them and names who wrote each (off by default). */
   numberQuotes: boolean;
   /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
@@ -230,6 +232,7 @@ export interface Prefs {
   helperProgress: boolean;
   helperSpeed: boolean;
   helperHealth: boolean;
+  crewView: boolean;
   numberQuotes: boolean;
   /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
   hideFailedTools?: boolean;
@@ -296,6 +299,7 @@ const PREFS_DEFAULTS: Prefs = {
   helperProgress: true,
   helperSpeed: true,
   helperHealth: true,
+  crewView: false,
   numberQuotes: false,
   autoUpdateCheck: false,
   lastAutoUpdateCheckAt: 0,
@@ -372,6 +376,7 @@ function loadPrefs(): Prefs {
         helperProgress: parsed.helperProgress !== false,
         helperSpeed: parsed.helperSpeed !== false,
         helperHealth: parsed.helperHealth !== false,
+        crewView: parsed.crewView === true,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
@@ -436,6 +441,7 @@ let state: AppState = {
   helperProgress: prefs.helperProgress !== false,
   helperSpeed: prefs.helperSpeed !== false,
   helperHealth: prefs.helperHealth !== false,
+  crewView: prefs.crewView === true,
   numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
   autoUpdateCheck: prefs.autoUpdateCheck === true,
@@ -708,6 +714,7 @@ function savePrefs() {
     helperProgress: state.helperProgress,
     helperSpeed: state.helperSpeed,
     helperHealth: state.helperHealth,
+    crewView: state.crewView,
     numberQuotes: state.numberQuotes,
     hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
     autoUpdateCheck: state.autoUpdateCheck,
@@ -998,6 +1005,12 @@ export function setHelperSpeed(helperSpeed: boolean) {
 /** Settings > Helpers & subagents: helpers note five quiet minutes and very large token counts. */
 export function setHelperHealth(helperHealth: boolean) {
   set({ helperHealth: helperHealth !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: show a compact crew list in the subagents popover and Monitor card. */
+export function setCrewView(crewView: boolean) {
+  set({ crewView: crewView === true });
   savePrefs();
 }
 

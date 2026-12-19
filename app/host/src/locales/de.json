@@ -3724,5 +3724,7 @@
   "s9247": "{0} von {1}",
   "s9248": "Keine Treffer",
   "s9249": "Vorheriger Treffer",
-  "s9250": "Nächster Treffer"
+  "s9250": "Nächster Treffer",
+  "s9251": "Team-Ansicht",
+  "s9252": "Zeigt eine kompakte Liste der Helfer mit ihrer aktuellen Arbeit und ihrem Status im Helfer-Popover und der Monitor-Karte."
 }

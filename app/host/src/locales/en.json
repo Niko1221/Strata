@@ -3724,5 +3724,7 @@
   "s9247": "{0} of {1}",
   "s9248": "No matches",
   "s9249": "Previous match",
-  "s9250": "Next match"
+  "s9250": "Next match",
+  "s9251": "Crew view",
+  "s9252": "Shows a compact list of helpers with their current work and status in the subagents popover and Monitor card."
 }
