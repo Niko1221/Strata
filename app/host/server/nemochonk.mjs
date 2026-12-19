@@ -135,6 +135,37 @@ export function nemochonkNormalized(config) {
   const w = String(config?.reasoning_effort ?? '').toLowerCase();
   return w === 'xhigh' || w === 'maximum' ? { ...config, reasoning_effort: 'max' } : config;
 }
+/**
+ * The Computer use choice (owner rule 12-19 03:40: keep the whole card's memory and the RAM busy; only "Leave room for my work" holds RAM back): the same numbers as Qwen4 (qwen4.mjs RAM_RESERVE_*),
+ * mirrored from strata_control/nemochonk_family.py (RAM_RESERVE_SYSTEM_MIB, RAM_RESERVE_WORK_FRACTION, VRAM_RESERVE_WORK_MIB; tests/nemochonk-reserve.test.mjs parses the Python).
+ *  - Full performance (the default): all the card's memory for experts (no video-memory flag), the rest of the experts pinned in RAM, 2 GiB of RAM kept free;
+ *  - Leave room for my work: 20 % of the RAM free (never under 5 or over 8 GiB, native-resources.mjs ramKeepGib), still no video-memory flag;
+ *  - video memory is held back ONLY by the person's "GPU memory for other apps" number (the run config's vram_reserve_mib; the engine takes the card total less it as --vram-gib: the launcher computes it);
+ *  - the person's own RAM reserve (Settings) wins over both.
+ * The RAM goes to the engine start as STRATA_RAM_KEEP_GIB (native-resources.mjs withRamReserve), the key Qwen4 and the Flash-Next engine already use.
+ */
+export const NEMOCHONK_RAM_RESERVE_SYSTEM_MIB = 2048;
+export const NEMOCHONK_RAM_RESERVE_WORK_FRACTION = 0.2;
+export const NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB = 5;
+export const NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB = 8;
+export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 0;
+/** The profile the Models page opens on for this family: Full performance. */
+export const NEMOCHONK_DEFAULT_PROFILE = 'performance';
+/** The GiB of RAM the system keeps while NemoChonk runs: the person's own number first, else 2 GiB (Full performance, also when no choice was made) or 20 % of the RAM (Leave room for my work). */
+export function nemochonkRamKeepGib(profile, ramGib, userGib = null) {
+  const user = Number(userGib);
+  if (userGib !== null && userGib !== undefined && Number.isSafeInteger(user) && user > 0) return user;
+  if (String(profile ?? NEMOCHONK_DEFAULT_PROFILE).toLowerCase() !== 'work') return Math.ceil(NEMOCHONK_RAM_RESERVE_SYSTEM_MIB / 1024);
+  const ram = Number(ramGib);
+  return Math.min(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, Math.max(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, Math.ceil((Number.isFinite(ram) ? ram : 0) * NEMOCHONK_RAM_RESERVE_WORK_FRACTION)));
+}
+/** The MiB of video memory held back: only the person's own number (0 = all of the card, whichever profile). */
+export const nemochonkVramReserveMib = (profile, userMib = null) => {
+  const user = Number(userMib);
+  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : NEMOCHONK_VRAM_RESERVE_WORK_MIB;
+};
+/** Does the person's own RAM choice stand in this config (a --ram-keep-gib or STRATA_RAM_KEEP_GIB of theirs): then the profile adds nothing. */
+export const nemochonkOwnRamKeep = config => (Array.isArray(config?.args) && config.args.map(String).includes('--ram-keep-gib')) || !!config?.env?.STRATA_RAM_KEEP_GIB;
 /** The "Effort by default" of a saved NemoChonk run config as the settings screen says it (key `reasoning_effort`): off, low, high (also when absent: the model's default) or max. */
 export const nemochonkEffortChoice = config => {
   const w = String(config?.reasoning_effort ?? '').toLowerCase();

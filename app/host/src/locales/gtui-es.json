@@ -150,5 +150,6 @@
  "nc02": "DMTP5 es el borrador de NemoChonk-Nano-95B-A7B: un archivo de 1,00 GB (NemoChonk-Nano-95B-A7B-DMTP5.strata) que la instalación descarga junto al modelo y que el motor carga al arrancar. Auto y Activado redactan con él por adelantado, Desactivado nunca lo carga.",
  "nc03": "Imágenes: se leen en el procesador (necesita ~1,6 GiB de RAM)",
  "nc04": "Imágenes: se leen en la tarjeta gráfica (usa ~1,6 GiB de memoria de vídeo)",
- "nc05": "Aún no disponible aquí"
+ "nc05": "Aún no disponible aquí",
+ "nc06": "El modelo recibe la memoria de la tarjeta menos este número, para otras aplicaciones. Vacío (el valor predeterminado) le da toda la tarjeta."
 }

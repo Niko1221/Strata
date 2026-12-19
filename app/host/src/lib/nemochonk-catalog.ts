@@ -24,6 +24,19 @@ export function nemochonkDraftFitHardware<H extends { ram_gb?: number | null; vr
   return vram > 0 ? { ...hw, vram_gb: Math.max(0, vram - NEMOCHONK_DMTP5_GIB) } : Number.isFinite(ram) ? { ...hw, ram_gb: Math.max(0, ram - NEMOCHONK_DMTP5_GIB) } : hw;
 }
 
+/** The RAM the system keeps while NemoChonk runs (mirrors server/nemochonk.mjs nemochonkRamKeepGib: 2 GiB Full performance, 20 % (5 to 8 GiB) Leave room for my work, the person's own number first). */
+export function nemochonkRamKeepGib(profile: string | null | undefined, ramGib: number | null | undefined, userGib: number | null = null): number {
+  const user = Number(userGib);
+  if (userGib != null && Number.isSafeInteger(user) && user > 0) return user;
+  if (String(profile ?? 'performance').toLowerCase() !== 'work') return 2;
+  const ram = Number(ramGib);
+  return Math.min(8, Math.max(5, Math.ceil((Number.isFinite(ram) ? ram : 0) * 0.2)));
+}
+/** The PC's memory left once the RAM reserve is out: only the RAM is held back, the card stays whole. */
+export function nemochonkKeepFitHardware<H extends { ram_gb?: number | null }>(hw: H, keepGib: number): H {
+  return hw.ram_gb == null ? hw : { ...hw, ram_gb: Math.max(0, Number(hw.ram_gb) - keepGib) };
+}
+
 export interface NemochonkSizeLike { offered?: boolean; offered_note?: string | null; installed?: boolean; nemochonk?: { shipped?: boolean; backend_words?: string | null } | null }
 
 /** The size has no engine on this computer in this release: not offered. Control says it with `offered: false` and, from the row itself, `shipped: false`; either one counts. */
