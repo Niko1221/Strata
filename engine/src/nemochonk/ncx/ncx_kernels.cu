@@ -715,7 +715,11 @@ __global__ void __launch_bounds__(256) k_l2_prefetch(const uint4* __restrict__ p
 __global__ void __launch_bounds__(256) k_l2_prefetch_ptx(const uint8_t* __restrict__ p, size_t nlines) {
     const size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nlines; i += stride)
+#if !defined(STRATA_USE_HIP)  // PTX prefetch hint: NVIDIA only (HIP has no PTX; the hint is a no-op there, NCX_PF_PTX is opt-in anyway)
         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + i * 128));
+#else
+        (void)p;
+#endif
 }
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st) {
     static const bool use_ptx = std::getenv("NCX_PF_PTX") != nullptr && std::atoi(std::getenv("NCX_PF_PTX")) != 0;
