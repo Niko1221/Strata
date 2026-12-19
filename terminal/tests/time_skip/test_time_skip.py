@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -303,6 +304,34 @@ class TestApplySafety(TimeSkipCase):
         self.assertIn("three", (self.ws / "doc.txt").read_text(encoding="utf-8"))
         run.restore_original()
         self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), original)
+
+    def test_restore_leaves_workspace_intact_if_copying_baseline_fails(self):
+        run, _ = self.start(lambda *_: None, max_attempts=0)
+        doc = self.ws / "doc.txt"
+        doc.write_text("edits made after the checkpoint", encoding="utf-8")
+
+        with mock.patch.object(ts.shutil, "copy2", side_effect=OSError("simulated copy failure")):
+            with self.assertRaisesRegex((ts.TimeSkipError, OSError), "simulated copy failure"):
+                run.restore_original()
+
+        self.assertEqual(doc.read_text(encoding="utf-8"), "edits made after the checkpoint")
+
+    def test_restore_puts_workspace_back_if_installing_baseline_fails(self):
+        run, _ = self.start(lambda *_: None, max_attempts=0)
+        doc = self.ws / "doc.txt"
+        doc.write_text("edits made after the checkpoint", encoding="utf-8")
+        replace = ts.os.replace
+
+        def fail_install(src, dst):
+            if Path(src).name == "baseline" and Path(dst) == self.ws:
+                raise OSError("simulated rename failure")
+            return replace(src, dst)
+
+        with mock.patch.object(ts.os, "replace", side_effect=fail_install):
+            with self.assertRaisesRegex((ts.TimeSkipError, OSError), "simulated rename failure"):
+                run.restore_original()
+
+        self.assertEqual(doc.read_text(encoding="utf-8"), "edits made after the checkpoint")
 
 
 class TestPersistence(TimeSkipCase):
