@@ -236,13 +236,15 @@ export const qwen4EffortPatch = level => level === null || level === undefined ?
 export const QWEN4_PARALLEL_CHOICES = Object.freeze([1, 2, 4, 8, 16, 32, 64]);
 export const QWEN4_PARALLEL_MAX = 64;
 export const QWEN4_PARALLEL_DEFAULT_CAP = 16;
+/** The batch window of the main engine, matching qwen4_family.MAIN_PARALLEL_MAX. */
+export const QWEN4_MAIN_PARALLEL_MAX = 8;
 export const QWEN4_PARALLEL_EXPERT_GIB = Object.freeze({ compact: 8.0, balanced: 18.2, ultra: 23.3 });
 export const QWEN4_PARALLEL_ENGINE_FLOOR_GIB = 0.625;
 export const QWEN4_PARALLEL_SLOT_BASE_GIB = 0.105;
 export const QWEN4_PARALLEL_SLOT_MIN_KV_GIB = 0.078;
 export const QWEN4_PARALLEL_SLOT_KV_GIB_PER_K = 0.0107;
 export const QWEN4_PARALLEL_FREE_BY_CARD = Object.freeze([[12, 9.0], [24, 20.5], [48, 43.6]]);
-/** Is the Parallel choice offered: a .strata tier (not the GGUF build) on NVIDIA or AMD (a Mac runs `strata`), once the engine takes the flag. */
+/** The standalone engine's choice, using its own readiness table. */
 export const qwen4ParallelOffered = (build, backend = undefined, table = QWEN4_STRATA_READY) => ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && String(backend ?? 'cuda').toLowerCase() !== 'metal' && table.parallel === true;
 /** The card's free GiB after the trunk (qwen4_family.parallel_free_gib). */
 export function qwen4ParallelFreeGib(vramGb) {
@@ -255,18 +257,27 @@ export function qwen4ParallelFreeGib(vramGb) {
 }
 /** S(C): the GiB one more slot takes at a planned context of ctx tokens (qwen4_family.parallel_slot_gib). */
 export const qwen4ParallelSlotGib = ctx => QWEN4_PARALLEL_SLOT_BASE_GIB + Math.max(QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K * ((Number(ctx) || 131072) / 1024));
-/** The default number of requests for a card of vramGb at a planned context (1 while Loop is on, for a build that is not offered, an AMD card (not measured) or an unknown card). */
+/** The standalone engine's measured default. The catalog supplies the main route's default. */
 export function qwen4ParallelDefault(build, vramGb, ctx = undefined, loopOn = false, backend = undefined, table = QWEN4_STRATA_READY) {
   if (loopOn || !qwen4ParallelOffered(build, backend, table) || String(backend ?? 'cuda').toLowerCase() !== 'cuda') return 1;
   const w = QWEN4_PARALLEL_EXPERT_GIB[String(build ?? '').toLowerCase()], v = qwen4ParallelFreeGib(vramGb);
   if (w === undefined || !(v > 0)) return 1;
   return Math.max(1, Math.min(QWEN4_PARALLEL_DEFAULT_CAP, 1 + Math.floor((v - w - QWEN4_PARALLEL_ENGINE_FLOOR_GIB) / qwen4ParallelSlotGib(ctx))));
 }
-/** The run config's number of requests for a Qwen4 start: the saved `parallel` (the Settings field, the Terminal's --parallel) clamped to 1..PARALLEL_MAX where the .strata build runs slots and Loop is off; undefined (= remove the key) otherwise, so one request at a time. */
-export function qwen4ParallelFor(config, table = QWEN4_STRATA_READY) {
-  if (!qwen4ParallelOffered(qwen4BuildOfConfig(config), config?.backend, table) || qwen4LoopChoice(config) === 'on') return undefined;
+/** Preserve the saved slot count for the selected route. Serve translates the main route's count to --batch. */
+export function qwen4ParallelFor(config, table = QWEN4_STRATA_READY, route = undefined) {
+  if (qwen4LoopChoice(config) === 'on') return undefined;
+  const build = qwen4BuildOfConfig(config);
+  const backend = String(config?.backend ?? route?.backend ?? 'cuda').toLowerCase();
+  const onMain = qwen4MainRouteConfig(config);
+  if (onMain) {
+    if (backend !== 'cuda' || !['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase())
+        || route?.backend !== 'cuda' || route?.main_route !== true || route?.parallel_ready !== true) return undefined;
+  } else if (!qwen4ParallelOffered(build, backend, table)) {
+    return undefined;
+  }
   const n = Math.floor(Number(config?.parallel));
-  return Number.isFinite(n) && n >= 1 ? Math.min(n, QWEN4_PARALLEL_MAX) : undefined;        // an explicit 1 stays (one request at a time); nothing saved = the measured default at the start
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, onMain ? QWEN4_MAIN_PARALLEL_MAX : QWEN4_PARALLEL_MAX) : undefined;
 }
 
 /** The RAM the system keeps while a Qwen4 model runs (owner rule, 0.2.26): 2 GiB for "Full performance", 20 % of the physical RAM for "Leave room for my work", the person's own RAM reserve (Settings) over both.

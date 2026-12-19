@@ -756,9 +756,9 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
   assert.equal(qwen4ParallelFor({ ...cfg, parallel: undefined }, ON), undefined);
   assert.equal(qwen4ParallelFor({ ...cfg, qwen4_loop: 'x/Loop.safetensors' }, ON), undefined, 'Loop on: one request at a time');
   assert.equal(qwen4ParallelFor({ ...cfg, model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }, ON), undefined, 'the GGUF build');
-  assert.match(src('server/native-control.mjs'), /isQwen4\(cfg\)&&cfg\.parallel!==undefined\)\{const slots=qwen4ParallelFor\(cfg\)/);
+  assert.match(src('server/native-control.mjs'), /qwen4ParallelFor\(cfg,undefined,.*row\?\.qwen4\)/);
   const settings = src('src/components/NativeSettings.tsx');
-  assert.match(settings, /q4ParallelOffered = ownQuant4 && qwen4ParallelOffered\(q4Size\?\.model, q4Size\?\.qwen4\?\.backend\)/);
+  assert.match(settings, /qwen4ParallelChoices\(q4Size\?\.model, q4Size\?\.qwen4 \?\? undefined\)/);
   assert.match(settings, /q4ParallelLocked = q4ParallelOffered && values\.q4_loop === 'on'/);
   assert.match(settings, /f\.id === 'parallel' && q4ParallelOffered/, 'the field is shown for a ready .strata build only (the Qwen4 hidden set otherwise)');
   assert.match(settings, /parallelDefault=\{q4Size\?\.qwen4\?\.parallel_default\}/, 'the select shows the card\'s measured default until the person picks');
@@ -816,4 +816,27 @@ test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips clea
   assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
   assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
   assert.match(src('server/native-control.mjs'), /next\.drafting='off'/, 'switching away from DFlash2 restores setup default');
+});
+
+
+test('the installed CUDA Qwen4 main route offers and starts native batch slots', async () => {
+  const screen = await bundle('./src/lib/qwen4');
+  const route = { backend: 'cuda', main_route: true, parallel_ready: true };
+  const main = { model_name: 'qwen4-35b-a3b-compact', backend: 'cuda', parallel: 2,
+    args: ['--pack', 'compact/pack', '--native', 'compact/Compact.gguf'] };
+
+  assert.deepEqual(screen.qwen4ParallelChoices('Compact', route), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(qwen4ParallelFor(main, undefined, route), 2);
+  assert.equal(qwen4ParallelFor({ ...main, parallel: 32 }, undefined, route), 8);
+  assert.equal(qwen4ParallelFor({ ...main, parallel: 1 }, undefined, route), 1);
+  assert.equal(qwen4ParallelFor({ ...main, qwen4_loop: 'Loop.safetensors' }, undefined, route), undefined);
+
+  for (const unavailable of [undefined, { ...route, parallel_ready: false }, { ...route, main_route: false },
+    { ...route, backend: 'sycl' }, { ...route, backend: 'hip' }]) {
+    assert.equal(screen.qwen4ParallelChoices('Compact', unavailable), undefined);
+    assert.equal(qwen4ParallelFor(main, undefined, unavailable), undefined);
+  }
+  assert.equal(qwen4ParallelFor({ ...main, backend: 'hip' }, undefined, route), undefined);
+  assert.equal(qwen4ParallelFor({ ...main, args: ['--model', 'Compact.strata'] }, undefined, route), undefined);
+  assert.equal(qwen4ParallelFor({ ...main, model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }, undefined, route), undefined);
 });

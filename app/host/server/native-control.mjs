@@ -713,7 +713,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* Keep reasoning-effort overrides at the trailing turn (#458 / #7241) so switching thinking effort mid-chat never flushes the cached conversation prefix, and pin Inkling's shared system prefix across sessions. */
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
-  if(isQwen4(cfg)&&cfg.parallel!==undefined){const slots=qwen4ParallelFor(cfg);if(slots===undefined)delete cfg.parallel;else cfg.parallel=slots;}   /* Qwen4 .strata: Concurrent requests only where the engine takes --parallel (off until it does) and never with Loop on (one request at a time) */
+  if(isQwen4(cfg)&&cfg.parallel!==undefined){
+    const row=(snapshot.catalog?.families??[]).find(f=>f.family==='qwen4-35b-a3b')?.sizes?.find(s=>s.id===args.model);
+    const slots=qwen4ParallelFor(cfg,undefined,row?.needsNewerEngine||row?.engine_has_program===false?undefined:row?.qwen4);
+    if(slots===undefined)delete cfg.parallel;else cfg.parallel=slots;
+  }
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
   /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */
   if(isInkling(cfg)){const mib=slotCacheMib({parallel:cfg.parallel,ramGb:snapshot.hardware?.ram_gb,configured:cfg.slot_cache_mib});if(mib>0)cfg.slot_cache_mib=mib;}

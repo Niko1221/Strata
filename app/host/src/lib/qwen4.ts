@@ -91,10 +91,20 @@ export function nativeFieldShown(id: string, who: { isLing: boolean; isQwen4: bo
 }
 /** Is this model (arch or id) Qwen4-35B-A3B. */
 export const isQwen4Model = (arch?: string | null, model?: string | null) => arch === 'qwen4exp_q4_lite' || /^qwen4-35b-a3b/i.test(String(model ?? ''));
-/** Parallel requests on the .strata builds (strata-q4-lite --parallel N; mirrors qwen4_family.PARALLEL_* and server/qwen4.mjs; the engine takes it since 0.2.27; the default is the catalog row's parallel_default, Q4-CORE's measured rule). Loop on = one request at a time. */
+/** Standalone .strata slots use their own readiness table. */
 export const QWEN4_PARALLEL_CHOICES: readonly number[] = Object.freeze([1, 2, 4, 8, 16, 32, 64]);
 export const QWEN4_PARALLEL_MAX = 64;
+export const QWEN4_MAIN_PARALLEL_MAX = 8;
 export const qwen4ParallelOffered = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && String(backend ?? 'cuda').toLowerCase() !== 'metal' && table.parallel === true;
+
+/** Main-route choices come from Control's catalog and the desktop's batch window limit. */
+export function qwen4ParallelChoices(build: string | null | undefined, route: { backend?: string; main_route?: boolean; parallel_ready?: boolean } | undefined): readonly number[] | undefined {
+  if (route?.main_route) {
+    if (route.backend !== 'cuda' || route.parallel_ready !== true || !['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase())) return undefined;
+    return Array.from({ length: QWEN4_MAIN_PARALLEL_MAX }, (_, i) => i + 1);
+  }
+  return qwen4ParallelOffered(build, route?.backend) ? QWEN4_PARALLEL_CHOICES.filter(n => n <= QWEN4_MAIN_PARALLEL_MAX) : undefined;
+}
 
 /** The RAM the system keeps while a Qwen4 model runs (owner rule, 0.2.26): the words under the two Computer use buttons (server/qwen4.mjs and qwen4_family.py have the numbers; the host test pins the three). */
 export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other programs.';
