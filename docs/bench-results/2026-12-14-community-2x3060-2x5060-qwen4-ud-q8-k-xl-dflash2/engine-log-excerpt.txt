@@ -1,0 +1,93 @@
+=== df2_auto_10k (without vision, 120.6k prompt + 10k T=0.0 + 2k T=1.0) ===
+[strata] 2026-12-14 10:55:58 engine started: <home>/Strata-v0230/build-q4lite/strata --serve --draft dflash2 --pack <home>/Strata-v0230/data/pack-q8 --native <home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf --native-dense-gguf <home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf --ple-gguf <nvme>/engram/Qwen4-35B-A3B-engram-BF16.gguf_file --ple-io ram --expert-profile <nvme>/Qwen4-35B-maya/expert-profile.bin --expert-cache auto --kv int8 --prefill auto --max-context 524288 --conversation-cache-mib 4096 --vram-reserve-mib 300 --layer-split auto --draft-model <home>/Strata-v0230/data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack --draft-fallback none --draft-tap block-input --mtp-draft-vocab <home>/Strata-v0230/data/dflash2/draft_vocab.bin --spec 6 --draft-conf 0.35 --conversation-cache-min-tokens 1024
+strata generate: PLE table locked in RAM (--ple-io ram) in 0.9 s
+strata generate: expert arena: cudaHostRegister PORTABLE ok; MAP_HUGETLB unavailable (needed 16322 2 MiB pages, vm.nr_hugepages=0); transparent huge pages requested (MADV_HUGEPAGE)
+strata generate: loaded 31.88 GiB at 8.63 GiB/s
+strata generate: expert cache auto: 6.83 GiB free, 300 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2018 slots
+strata generate: layer split: CUDA1 runs layers 13-20, expert cache 1255 slots (3.91 GiB), 1255 of its 2048 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA2 runs layers 21-28, expert cache 1255 slots (3.91 GiB), 1255 of its 2048 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA3 runs layers 29-39, expert cache 1966 slots (6.12 GiB), 1966 of its 2816 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-12
+strata generate: token graph hit path: 6494 resident experts, decided on the device
+strata serve: prompt chunk auto: 8192 tokens, a 512-slot ring
+strata dflash2: 106299-token draft head (220.6 MiB), drafter 449 MiB of VRAM (Q4_0 weights)
+strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)
+strata serve: DFlash2 drafter on (<home>/Strata-v0230/data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack, graphs captured in 6 ms); windows up to 8 tokens; no MTP layer is loaded (--draft-fallback none); layer split: the drafter is on CUDA3 (last stage), the other stages' taps are gathered onto it
+strata serve: #4870 mid-coverage expert cache (6494 of 10240 slots, 63.4%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92
+strata serve: 454 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 441 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 627 to the config's args (or lower --max-context)
+strata serve: CUDA2: 425 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 643 to the config's args (or lower --max-context)
+strata serve: CUDA3: 372 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 696 to the config's args (or lower --max-context)
+strata serve: prompt 120594 tokens = 0 reused + 120594 read in 26660 ms (4523.4 tok/s), 10000 generated in 109459 ms (91.4 tok/s), drafts accepted 6128 of 9688, 6 checkpoints
+strata serve: decode expert cache hit rate: 97.9% (4246663 hits / 4338194 lookups); 1006 more read by the GPU over PCIe or from another GPU (0.0% of all 4339200 routed)
+strata serve: suffix drafts: 138 windows, 249 of 400 drafts accepted
+strata serve: prompt 120602 tokens = 114688 reused + 5914 read in 5845 ms (1011.8 tok/s), 1488 generated in 19500 ms (76.3 tok/s), drafts accepted 695 of 1346, 6 checkpoints
+strata serve: decode expert cache hit rate: 98.4% (673494 hits / 684423 lookups); 57 more read by the GPU over PCIe or from another GPU (0.0% of all 684480 routed)
+strata serve: suffix drafts: 12 windows, 14 of 25 drafts accepted
+strata serve: decode expert cache hit rate: 98.1% (221803 hits / 226206 lookups); 34 more read by the GPU over PCIe or from another GPU (0.0% of all 226240 routed)
+strata serve: suffix drafts: 3 windows, 3 of 8 drafts accepted
+
+=== mtp_auto_10k (Dec-7 MTP iq4_nl, spec 4, 120.6k prompt + 10k T=0.0 + 2k T=1.0) ===
+[strata] 2026-12-14 11:03:45 engine started: <home>/Strata-v0230/build-q4lite/strata --serve --pack <home>/Strata-v0230/data/pack-q8 --native <home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf --native-dense-gguf <home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf --ple-gguf <nvme>/engram/Qwen4-35B-A3B-engram-BF16.gguf_file --ple-io ram --expert-profile <nvme>/Qwen4-35B-maya/expert-profile.bin --expert-cache auto --kv int8 --prefill auto --max-context 524288 --conversation-cache-mib 4096 --vram-reserve-mib 300 --layer-split auto --mtp <home>/Strata-v0230/data/mtp-rt-iq4nl --spec 4 --conversation-cache-min-tokens 1024
+strata mtp: draft layer loaded (native IQ4_NL/IQ4_NL), 1101 MiB of VRAM (experts 432, dense 61), files read in 0.35 s (1417 MiB/s)
+strata generate: expert cache auto: 6.83 GiB free, 300 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2018 slots
+strata generate: layer split: CUDA1 runs layers 13-20, expert cache 1255 slots (3.91 GiB), 1255 of its 2048 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA2 runs layers 21-28, expert cache 1255 slots (3.91 GiB), 1255 of its 2048 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA3 runs layers 29-39, expert cache 1675 slots (5.21 GiB), 1675 of its 2816 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-12
+strata generate: token graph hit path: 6203 resident experts, decided on the device
+strata serve: prompt chunk auto: 8192 tokens, a 512-slot ring
+strata serve: 462 MiB of VRAM free with everything loaded
+strata serve: CUDA1: 467 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 601 to the config's args (or lower --max-context)
+strata serve: CUDA2: 467 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 601 to the config's args (or lower --max-context)
+strata serve: CUDA3: 554 MiB of VRAM free with everything loaded
+strata serve: prompt 120594 tokens = 0 reused + 120594 read in 27403 ms (4400.7 tok/s), 7500 generated in 88377 ms (84.9 tok/s), drafts accepted 4799 of 8108, 6 checkpoints
+strata serve: decode expert cache hit rate: 97.5% (3371091 hits / 3456878 lookups); 2002 more read by the GPU over PCIe or from another GPU (0.1% of all 3458880 routed)
+strata serve: suffix drafts: 59 windows, 129 of 185 drafts accepted
+strata serve: prompt 128112 tokens = 128093 reused + 19 read in 113 ms (168.5 tok/s), 2482 generated in 28834 ms (86.1 tok/s), drafts accepted 1603 of 2638, 6 checkpoints
+strata serve: decode expert cache hit rate: 97.4% (1095466 hits / 1124862 lookups); 578 more read by the GPU over PCIe or from another GPU (0.1% of all 1125440 routed)
+strata serve: suffix drafts: 29 windows, 68 of 91 drafts accepted
+strata serve: prompt 120602 tokens = 114688 reused + 5914 read in 6126 ms (965.4 tok/s), 1488 generated in 20559 ms (72.4 tok/s), drafts accepted 854 of 1899, 6 checkpoints
+strata serve: decode expert cache hit rate: 98.0% (794527 hits / 810362 lookups); 198 more read by the GPU over PCIe or from another GPU (0.0% of all 810560 routed)
+strata serve: suffix drafts: 17 windows, 21 of 51 drafts accepted
+strata serve: decode expert cache hit rate: 97.8% (260513 hits / 266468 lookups); 92 more read by the GPU over PCIe or from another GPU (0.0% of all 266560 routed)
+strata serve: suffix drafts: 2 windows, 5 of 6 drafts accepted
+
+=== vision + xhigh verification ===
+[strata] thinking level: xhigh (reasoning_effort in the config; a request, or the Chat settings shared with other apps, can set its own)
+ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 524288 tokens, images on)
+[strata] done: 38 tokens in 2 s (64.3 tok/s) (stop, cancel=False), expert cache 81.3% hit (+1.3% of the routed experts over PCIe)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 1.5 s, on the GPU
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata-vision: warmed up at 1024 image tokens in 1.0 s, 951 MiB of GPU memory
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA1 runs layers 12-19, expert cache 1253 slots (3.90 GiB), 1253 of its 2048 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA2 runs layers 20-27, expert cache 1253 slots (3.90 GiB), 1253 of its 2048 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA3 runs layers 28-39, expert cache 1916 slots (5.96 GiB), 1916 of its 3072 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA0 runs layers 0-11
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: token graph hit path: 6119 resident experts, decided on the device
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: 451 MiB of VRAM free with everything loaded
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA1: 457 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 611 to the config's args (or lower --max-context)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA2: 425 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 643 to the config's args (or lower --max-context)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA3: 356 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 712 to the config's args (or lower --max-context)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 1.7 s, on the GPU
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata-vision: warmed up at 1024 image tokens in 1.0 s, 951 MiB of GPU memory
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA1 runs layers 12-19, expert cache 1253 slots (3.90 GiB), 1253 of its 2048 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA2 runs layers 20-27, expert cache 1253 slots (3.90 GiB), 1253 of its 2048 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA3 runs layers 28-39, expert cache 1916 slots (5.96 GiB), 1916 of its 3072 profiled pairs; slot 0 verified
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: layer split: CUDA0 runs layers 0-11
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata generate: token graph hit path: 6103 resident experts, decided on the device
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: 452 MiB of VRAM free with everything loaded
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA1: 457 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 611 to the config's args (or lower --max-context)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA2: 425 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 643 to the config's args (or lower --max-context)
+<home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA3: 358 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 710 to the config's args (or lower --max-context)
+
+=== df2_auto_tuned (2k T=0.0 + 2k T=1.0, equal-length pair vs 10,20,30) ===
+strata serve: prompt 120593 tokens = 0 reused + 120593 read in 26658 ms (4523.6 tok/s), 1488 generated in 16383 ms (90.8 tok/s), drafts accepted 874 of 1283, 6 checkpoints
+strata serve: decode expert cache hit rate: 97.0% (588481 hits / 606726 lookups); 314 more read by the GPU over PCIe or from another GPU (0.1% of all 607040 routed)
+strata serve: suffix drafts: 23 windows, 37 of 53 drafts accepted
+strata serve: decode expert cache hit rate: 96.8% (215933 hits / 222979 lookups); 61 more read by the GPU over PCIe or from another GPU (0.0% of all 223040 routed)
+strata serve: suffix drafts: 4 windows, 4 of 11 drafts accepted
+strata serve: prompt 120601 tokens = 114688 reused + 5913 read in 5836 ms (1013.1 tok/s), 1488 generated in 17694 ms (84.1 tok/s), drafts accepted 817 of 1417, 6 checkpoints
+strata serve: decode expert cache hit rate: 98.4% (657328 hits / 668088 lookups); 72 more read by the GPU over PCIe or from another GPU (0.0% of all 668160 routed)
+strata serve: suffix drafts: 24 windows, 41 of 74 drafts accepted
+strata serve: decode expert cache hit rate: 98.4% (234638 hits / 238377 lookups); 23 more read by the GPU over PCIe or from another GPU (0.0% of all 238400 routed)
+strata serve: suffix drafts: 2 windows, 3 of 4 drafts accepted

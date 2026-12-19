@@ -1,0 +1,52 @@
+{
+  "arch": "qwen4exp_q4_lite",
+  "exe": "<home>/Strata-v0230/build-q4lite/strata",
+  "args": [
+    "--pack", "<home>/Strata-v0230/data/pack-q8",
+    "--native", "<home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf",
+    "--native-dense-gguf", "<home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf",
+    "--ple-gguf", "<nvme>/engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+    "--ple-io", "ram",
+    "--expert-profile", "<nvme>/Qwen4-35B-maya/expert-profile.bin",
+    "--expert-cache", "auto",
+    "--kv", "int8",
+    "--prefill", "auto",
+    "--max-context", "524288",
+    "--conversation-cache-mib", "4096",
+    "--vram-reserve-mib", "300",
+    "--layer-split", "auto",
+    "--vision",
+    "--draft", "dflash2",
+    "--draft-model", "<home>/Strata-v0230/data/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "--draft-fallback", "none",
+    "--draft-tap", "block-input",
+    "--mtp-draft-vocab", "<home>/Strata-v0230/data/dflash2/draft_vocab.bin",
+    "--spec", "6",
+    "--draft-conf", "0.35"
+  ],
+  "gpu": [0, 1, 2, 3],
+  "env": {
+    "STRATA_ARENA_PIN_GIB": "70",
+    "STRATA_SPLIT_LATER_MIB": "0",
+    "STRATA_LEND_MARGIN": "16",
+    "STRATA_PREFILL_LEND_PCT": "100",
+    "STRATA_SM120_PERF": "1"
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "reasoning_effort": "xhigh",
+  "thinking_budget": 131072,
+  "layer_split": "auto",
+  "vision": {
+    "exe": "<home>/Strata-v0230/build-vision/bin/strata-vision",
+    "mmproj": "<nvme>/mmproj-Qwen4-35B-A3B-BF16.gguf",
+    "model": "<home>/Strata-v0230/data/qwen4-ud-q8-trunk40.gguf",
+    "gpu": true
+  }
+}
