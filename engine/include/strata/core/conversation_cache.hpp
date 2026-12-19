@@ -490,9 +490,15 @@ public:
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
     // guard_blocked() says so: the caller then takes the entry as before, so the conversation that was active a
     // moment ago keeps its place.
-    void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
-    void unguard() { guarded_ = 0; }
+    // Only the main conversation retries by taking the donor. A guarded idle slot gets one attempt.
+    void guard(uint64_t serial, bool retry_on_block = false) {
+        guarded_ = serial;
+        guard_blocked_ = false;
+        retry_on_block_ = retry_on_block;
+    }
+    void unguard() { guarded_ = 0; guard_blocked_ = false; }
     bool guard_blocked() const { return guard_blocked_; }
+    bool retrying_park() const { return retry_on_block_ && guard_blocked_; }
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
 
@@ -779,7 +785,7 @@ private:
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
-    bool guard_blocked_ = false;
+    bool guard_blocked_ = false, retry_on_block_ = false;
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)

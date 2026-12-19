@@ -839,13 +839,18 @@ int main() {
         check(tight.put(std::move(a)), "park the donor");
         const auto m = tight.best(std::vector<int64_t>{1, 2, 3, 4, 50}, {}, true);
         check(tight.borrows(m), "a sibling would borrow");
-        tight.guard(m.serial);
+        tight.guard(m.serial, /*retry_on_block=*/true);
+        check(!tight.make_room(a_bytes + out_bytes) && !tight.retrying_park(),
+              "an oversized image cannot fit even without the donor: no retry");
         check(!tight.put(image({9, 9, 9})) && tight.guard_blocked(), "no room beside the guarded donor: refused");
+        check(tight.retrying_park(), "do not count the first attempt as a refusal");
         check(tight.size() == 1 && tight.evictions() == 0, "nothing evicted by the refusal");
         tight.unguard();
         auto taken = tight.take(tight.index_of(m.serial));   // what the caller does then: take it, as before
         check(taken.live.ids.size() == 6 && taken.checkpoints.size() == 2 && tight.size() == 0,
               "the taken donor is whole");
+        check(!tight.make_room(out_bytes, taken.bytes()) && !tight.retrying_park(),
+              "the donor still costs bytes: the retry is a final budget refusal");
         ConversationCache one_slot(1 << 20, 1);
         SavedConversation b = image({1, 2, 3, 4, 10, 11});
         b.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 10})};
@@ -854,7 +859,17 @@ int main() {
         one_slot.guard(mb.serial);
         check(!one_slot.put(image({9, 9, 9})) && one_slot.guard_blocked() && one_slot.size() == 1,
               "one slot: the guarded donor blocks, nothing evicted");
+        check(!one_slot.retrying_park(), "an idle slot blocked by a guard has no retry");
         one_slot.unguard();
+        one_slot.guard(mb.serial, /*retry_on_block=*/true);
+        check(!one_slot.make_room(out_bytes) && one_slot.retrying_park(),
+              "the main conversation will retry after taking the donor");
+        one_slot.unguard();
+        auto held = one_slot.take(one_slot.index_of(mb.serial));
+        check(!one_slot.retrying_park() && one_slot.put(image({9, 9, 9}), held.bytes()),
+              "taking the donor frees the slot: the retry parks the outgoing conversation");
+        check(!one_slot.make_room(2 << 20) && !one_slot.retrying_park(),
+              "a later oversized park is a fresh refusal");
     }
     {
         // pin=N beside a borrow: the guarded donor and a conversation holding a pinned shared prefix both stay; the

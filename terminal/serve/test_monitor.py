@@ -295,6 +295,23 @@ class ConversationCacheCard(unittest.TestCase):
                 f.write(self.SKIPS[1])
             self.assertEqual(c.poll(str(log), start)["refused"], {"budget": 1})   # the engine started again
 
+    def test_guarded_park_retry_counts_only_the_final_outcome(self):
+        from serve.server import ConvCacheLog
+        import tempfile
+        retry = ("strata serve: conversation cache: no room beside the parked conversation "
+                 "this request starts with; taking it instead of borrowing\n")
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata.log"
+            for first in ("", self.SKIPS[-1].replace("skipped", "retrying")):
+                for final, refused in ((self.PARK, {}), (self.SKIPS[1], {"budget": 1}), (self.SKIPS[-1], {"put": 1})):
+                    c = ConvCacheLog()
+                    log.write_text(first + retry, encoding="utf-8")
+                    self.assertEqual(c.poll(str(log), 0)["refused_total"], 0)
+                    with log.open("a", encoding="utf-8") as f:
+                        f.write(final)
+                    st = c.poll(str(log), 0)
+                    self.assertEqual((st["refused"], st["parks"]), (refused, int(final == self.PARK)))
+
     def test_prometheus_counts_the_cache(self):
         tok = ByteTokenizer()
         engine = MockEngine(tok, "Hello.", max_context=4096)
