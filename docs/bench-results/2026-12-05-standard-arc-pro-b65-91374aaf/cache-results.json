@@ -1,0 +1,1041 @@
+{
+  "cells": [
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "cold",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 4146,
+        "min": 4146,
+        "max": 4146
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 4146,
+        "min": 4146,
+        "max": 4146
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 7,
+        "max": 7
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 2.6840008710000802,
+        "min": 2.6820977439997478,
+        "max": 2.6847134820000065
+      },
+      "request_s": {
+        "n": 5,
+        "median": 2.7427207729997463,
+        "min": 2.742052430000058,
+        "max": 2.7605898520000665
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 102.73247846217562,
+        "min": 76.8646125161577,
+        "max": 103.4691926948373
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "cold",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 4119,
+        "min": 4119,
+        "max": 4119
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 4119,
+        "min": 4119,
+        "max": 4119
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 2.6751201160000164,
+        "min": 2.671048151999912,
+        "max": 4.641202522000185
+      },
+      "request_s": {
+        "n": 5,
+        "median": 2.694816226000057,
+        "min": 2.6906628490000912,
+        "max": 4.660730368000259
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 50.940922131605234,
+        "min": 50.63257555124925,
+        "max": 51.20892493704783
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "warm",
+      "event": "distractor",
+      "n": 2,
+      "exact": 0,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 43.0,
+        "min": 43,
+        "max": 43
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 43.0,
+        "min": 43,
+        "max": 43
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 2.0,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.37569039899995005,
+        "min": 0.37460115499970925,
+        "max": 0.37677964300019084
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.3941258334998565,
+        "min": 0.3930242889996407,
+        "max": 0.39522737800007235
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 54.24338901198546,
+        "min": 54.20719671040501,
+        "max": 54.27958131356591
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "warm",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 4146,
+        "min": 4146,
+        "max": 4146
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 4121,
+        "min": 4121,
+        "max": 4121
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 25,
+        "min": 25,
+        "max": 25
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 7,
+        "max": 7
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 0.18542964800008122,
+        "min": 0.1848439679997682,
+        "max": 0.18614513700003954
+      },
+      "request_s": {
+        "n": 5,
+        "median": 0.24435345800020514,
+        "min": 0.24318151299985402,
+        "max": 0.2632686370002375
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 102.84971710741641,
+        "min": 76.94556870462175,
+        "max": 103.42037732362745
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "warm",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 4119,
+        "min": 4119,
+        "max": 4119
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 4119,
+        "min": 4119,
+        "max": 4119
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 2.787412785000015,
+        "min": 2.7705982440002117,
+        "max": 2.8715201059999345
+      },
+      "request_s": {
+        "n": 5,
+        "median": 2.8071978329999183,
+        "min": 2.7902282550003292,
+        "max": 2.8910861899998963
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 50.999878109469876,
+        "min": 50.543218293172,
+        "max": 51.131580219862016
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "mode": "warm",
+      "event": "revisit",
+      "n": 2,
+      "exact": 2,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 4146.0,
+        "min": 4146,
+        "max": 4146
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 4141.0,
+        "min": 4141,
+        "max": 4141
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 5.0,
+        "min": 5,
+        "max": 5
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 7.0,
+        "min": 7,
+        "max": 7
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.1125417075002133,
+        "min": 0.11228779300017777,
+        "max": 0.11279562200024884
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.17065440000010312,
+        "min": 0.17035189599982914,
+        "max": 0.1709569040003771
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 103.24774049401955,
+        "min": 103.16141243218757,
+        "max": 103.33406855585154
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "cold",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 16434,
+        "min": 16434,
+        "max": 16434
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 16434,
+        "min": 16434,
+        "max": 16434
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 6,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 9.945352448999984,
+        "min": 9.932719926000118,
+        "max": 9.95230774799984
+      },
+      "request_s": {
+        "n": 5,
+        "median": 10.007430480000039,
+        "min": 9.99277644499989,
+        "max": 10.032385379000061
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 87.44087029760172,
+        "min": 83.2549085973323,
+        "max": 100.62312209950927
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "cold",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 16407,
+        "min": 16407,
+        "max": 16407
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 16407,
+        "min": 16407,
+        "max": 16407
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 9.941743161999966,
+        "min": 9.927329626999835,
+        "max": 10.049991115000012
+      },
+      "request_s": {
+        "n": 5,
+        "median": 9.961858772000141,
+        "min": 9.947521660999882,
+        "max": 10.070231136000075
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 49.58516062830811,
+        "min": 49.40706336208216,
+        "max": 49.80415760124181
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "warm",
+      "event": "distractor",
+      "n": 2,
+      "exact": 0,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 44.0,
+        "min": 44,
+        "max": 44
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 44.0,
+        "min": 44,
+        "max": 44
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 2.0,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.4536219770000116,
+        "min": 0.44730282399996213,
+        "max": 0.4599411300000611
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.47208001550006884,
+        "min": 0.4658289419999164,
+        "max": 0.47833108900022125
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 54.177674622642066,
+        "min": 53.977849002282454,
+        "max": 54.37750024300168
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "warm",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 16434,
+        "min": 16434,
+        "max": 16434
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 16409,
+        "min": 16409,
+        "max": 16409
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 25,
+        "min": 25,
+        "max": 25
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 6,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 0.19052085200019064,
+        "min": 0.17871475599986297,
+        "max": 0.1918880939997507
+      },
+      "request_s": {
+        "n": 5,
+        "median": 0.25189603499984514,
+        "min": 0.25012427599995135,
+        "max": 0.27033697699971526
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 87.61597288279671,
+        "min": 83.32230562605258,
+        "max": 100.83987684744554
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "warm",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 16407,
+        "min": 16407,
+        "max": 16407
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 16407,
+        "min": 16407,
+        "max": 16407
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 10.127055248000033,
+        "min": 9.99829551000039,
+        "max": 10.166902687000402
+      },
+      "request_s": {
+        "n": 5,
+        "median": 10.147161778999816,
+        "min": 10.018361236000146,
+        "max": 10.187002521000068
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 49.751654666233755,
+        "min": 49.71841725818569,
+        "max": 49.90565336156245
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "mode": "warm",
+      "event": "revisit",
+      "n": 2,
+      "exact": 2,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 16434.0,
+        "min": 16434,
+        "max": 16434
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 16429.0,
+        "min": 16429,
+        "max": 16429
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 5.0,
+        "min": 5,
+        "max": 5
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 7.5,
+        "min": 7,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.1396121000000221,
+        "min": 0.1320670439999958,
+        "max": 0.14715715600004842
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.20940034200020818,
+        "min": 0.20673132200045075,
+        "max": 0.21206936199996562
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 94.10613058527701,
+        "min": 87.49746476099156,
+        "max": 100.71479640956248
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "cold",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 32818,
+        "min": 32818,
+        "max": 32818
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 32818,
+        "min": 32818,
+        "max": 32818
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 7,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 19.791411031999814,
+        "min": 19.74241634100008,
+        "max": 19.825108080000064
+      },
+      "request_s": {
+        "n": 5,
+        "median": 19.870508402999803,
+        "min": 19.824102735999986,
+        "max": 19.906744750000144
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 75.85587136645591,
+        "min": 72.95013317384124,
+        "max": 85.83320078245197
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "cold",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 32791,
+        "min": 32791,
+        "max": 32791
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 32791,
+        "min": 32791,
+        "max": 32791
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 19.788214673999846,
+        "min": 19.733233257999927,
+        "max": 19.864795910999874
+      },
+      "request_s": {
+        "n": 5,
+        "median": 19.808732916999816,
+        "min": 19.753722258999915,
+        "max": 19.885318048000045
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 48.73723054093739,
+        "min": 48.72786883703542,
+        "max": 48.80667437131881
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "warm",
+      "event": "distractor",
+      "n": 2,
+      "exact": 0,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 44.0,
+        "min": 44,
+        "max": 44
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 44.0,
+        "min": 44,
+        "max": 44
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 2.0,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.5274001739999221,
+        "min": 0.5127520959999856,
+        "max": 0.5420482519998586
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.5458286210000551,
+        "min": 0.5311895980003101,
+        "max": 0.5604676439998002
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 54.263945378978946,
+        "min": 54.23728225127256,
+        "max": 54.290608506685324
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "warm",
+      "event": "followup",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 32818,
+        "min": 32818,
+        "max": 32818
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 32793,
+        "min": 32792,
+        "max": 32793
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 25,
+        "min": 25,
+        "max": 26
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 7,
+        "min": 7,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 0.1862977740001952,
+        "min": 0.18310650400007944,
+        "max": 0.20203081899990138
+      },
+      "request_s": {
+        "n": 5,
+        "median": 0.2677013550000993,
+        "min": 0.26211183099985647,
+        "max": 0.28429812199965454
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 76.02222139666699,
+        "min": 72.9329852957256,
+        "max": 85.99130301169734
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "warm",
+      "event": "prime",
+      "n": 5,
+      "exact": 5,
+      "actual_input_tokens": {
+        "n": 5,
+        "median": 32791,
+        "min": 32791,
+        "max": 32791
+      },
+      "cached_tokens": {
+        "n": 5,
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "new_tokens": {
+        "n": 5,
+        "median": 32791,
+        "min": 32791,
+        "max": 32791
+      },
+      "completion_tokens": {
+        "n": 5,
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "ttft_s": {
+        "n": 5,
+        "median": 19.987934557000244,
+        "min": 19.835669423000127,
+        "max": 20.118747819999953
+      },
+      "request_s": {
+        "n": 5,
+        "median": 20.008510785,
+        "min": 19.856149064999954,
+        "max": 20.13921212000014
+      },
+      "decode_tps": {
+        "n": 5,
+        "median": 48.82897855384514,
+        "min": 48.59977251476506,
+        "max": 48.86558543370412
+      }
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "mode": "warm",
+      "event": "revisit",
+      "n": 2,
+      "exact": 2,
+      "actual_input_tokens": {
+        "n": 2,
+        "median": 32818.0,
+        "min": 32818,
+        "max": 32818
+      },
+      "cached_tokens": {
+        "n": 2,
+        "median": 32813.0,
+        "min": 32813,
+        "max": 32813
+      },
+      "new_tokens": {
+        "n": 2,
+        "median": 5.0,
+        "min": 5,
+        "max": 5
+      },
+      "completion_tokens": {
+        "n": 2,
+        "median": 7.5,
+        "min": 7,
+        "max": 8
+      },
+      "ttft_s": {
+        "n": 2,
+        "median": 0.17843072099981327,
+        "min": 0.1645404169998983,
+        "max": 0.19232102499972825
+      },
+      "request_s": {
+        "n": 2,
+        "median": 0.2612177079997764,
+        "min": 0.24341076199971212,
+        "max": 0.27902465399984067
+      },
+      "decode_tps": {
+        "n": 2,
+        "median": 78.40450930046258,
+        "min": 76.07422029172261,
+        "max": 80.73479830920255
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "rep": 1,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 14.46423359439572
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "rep": 2,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 14.475467419476693
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "rep": 3,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 14.520359522921764
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "rep": 4,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 14.477358303382593
+    },
+    {
+      "engine": "strata",
+      "depth": 4096,
+      "rep": 5,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 14.41920105062774
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "rep": 1,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 52.18493187144794
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "rep": 2,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 55.64902442643165
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "rep": 3,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 51.763086072515904
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "rep": 4,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 52.20086066479501
+    },
+    {
+      "engine": "strata",
+      "depth": 16384,
+      "rep": 5,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 52.258757706495494
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "rep": 1,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 100.99303544089204
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "rep": 2,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 107.82880839135557
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "rep": 3,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 107.81930684991679
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "rep": 4,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 106.31956967977212
+    },
+    {
+      "engine": "strata",
+      "depth": 32768,
+      "rep": 5,
+      "identical_input": true,
+      "visible_output_match": true,
+      "both_exact": true,
+      "cold_to_warm_ttft_ratio": 97.79473636648463
+    }
+  ]
+}
