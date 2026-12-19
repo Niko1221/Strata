@@ -1,0 +1,49 @@
+{
+  "exe": "<install>/strata",
+  "args": [
+    "--pack",
+    "<install>/pack-trunk40",
+    "--native",
+    "<install>/qwen4-35b-a3b-trunk40.gguf",
+    "--native-dense-gguf",
+    "<install>/qwen4-35b-a3b-trunk40.gguf",
+    "--ple-gguf",
+    "<models>/Qwen4-35B-A3B-Q4_K_M.gguf",
+    "--expert-profile",
+    "<install>/expert-profile.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--max-context",
+    "131072",
+    "--kv",
+    "int8",
+    "--vram-reserve-mib",
+    "512",
+    "--conversation-cache-mib",
+    "8192",
+    "--mtp",
+    "<labo>/mtp-rt-iq4nl",
+    "--spec",
+    "4",
+    "--spec-min-p",
+    "0.5",
+    "--mtp-hnorm",
+    "stream"
+  ],
+  "cwd": "<install>",
+  "tokenizer": "<install>/pack-trunk40/tokenizer",
+  "model_name": "q4-35b-a3b",
+  "log": "<labo>/engine-iq4nl.log",
+  "lib_dirs": [
+    "<install>",
+    "/usr/local/cuda/lib64"
+  ],
+  "gpu": 0,
+  "parallel": 1,
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_NO_ARENA_THP": "1"
+  }
+}
