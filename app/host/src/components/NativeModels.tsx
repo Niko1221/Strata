@@ -156,7 +156,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const loadedRoles = loadedSelected && roleCards.length > 1 ? fromLegacy(loadedSelected.gpus, roleCards, 'as_given') : null;
     // #6117: the cards the model was last started with (its run config's gpu_roles) are what a Load keeps while the page asks for the recommendation, so the box shows
     // them: it said "Recommended" and the Load ran on one card. Back to recommended, and a pick equal to the recommendation, are then sent as a choice that replaces them.
-    const savedRoles = savedRolesOf(installed?.gpuRoles, roleCards);
+    const savedRoles = savedRolesOf(installed?.gpuRoles, roleCards, installed?.legacyGpu, installed?.legacyGpuOrder);
     const savedDiffers = !!savedRoles && !sameRoles(savedRoles, recommended.roles);
     const effectiveRoles: Roles = roleCards.length > 1 ? (roles ? normalizeRoles(roles, roleCards) : loadedRoles ?? savedRoles ?? recommended.roles) : recommended.roles;
     const customRoles = !sameRoles(effectiveRoles, recommended.roles);

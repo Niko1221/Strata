@@ -230,13 +230,8 @@ export function fromLegacy(gpu: unknown, cards: RoleCard[], gpuOrder?: string | 
 
 export const sameRoles = (a: Roles, b: Roles) => { const ka = byNumber(a), kb = byNumber(b); return ka.length === kb.length && ka.every((k, n) => k === kb[n] && a[k] === b[k]); };
 
-/**
- * #6117: the roles a model's run config (gpu_roles) holds for these cards, or null when it holds none, names a card this PC does not have, or has no usable
- * Main. A Load that asks for the recommendation keeps what the file names (the Terminal's choice stays), so the Models page shows these roles instead of the
- * recommendation: the box says what the Load will do.
- */
-export function savedRoles(saved: Record<string, string> | null | undefined, cards: RoleCard[]): Roles | null {
-  if (!saved || typeof saved !== 'object' || cards.length < 2) return null;
+function modernSavedRoles(saved: Record<string, string> | null | undefined, cards: RoleCard[]): Roles | null {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null;
   const roles: Roles = {};
   for (const c of cards) {
     const role = saved[c.index];
@@ -244,6 +239,43 @@ export function savedRoles(saved: Record<string, string> | null | undefined, car
     roles[c.index] = role;
   }
   return cards.filter(c => roles[c.index] === 'main').length === 1 ? normalize(roles, cards) : null;
+}
+
+function legacySelection(gpu: unknown, cards: RoleCard[]): number[] | null {
+  let items: number[] | null = null;
+  if (typeof gpu === 'number') {
+    if (Number.isInteger(gpu) && gpu >= 0) items = [gpu];
+  } else if (typeof gpu === 'string') {
+    const trimmed = gpu.trim();
+    if (trimmed) {
+      const parts = trimmed.split(',').map(x => x.trim());
+      if (parts.every(x => /^\d+$/.test(x))) items = parts.map(Number);
+    }
+  } else if (Array.isArray(gpu) && gpu.length) {
+    const parsed: number[] = [];
+    for (const v of gpu) {
+      if (typeof v === 'number' && Number.isInteger(v) && v >= 0) parsed.push(v);
+      else if (typeof v === 'string' && /^\d+$/.test(v.trim())) parsed.push(Number(v.trim()));
+      else return null;
+    }
+    items = parsed;
+  }
+  if (!items?.length) return null;
+  const cs = new Set(cards.map(c => c.index));
+  return items.every(i => cs.has(i)) && new Set(items).size === items.length ? items : null;
+}
+
+/**
+ * #6117 / #9846: the roles a model's run config (gpu_roles, or legacy gpu + gpu_order when no usable gpu_roles exist) holds for these cards, or null when it
+ * holds none, names a card this PC does not have, or has no usable Main. A Load that asks for the recommendation keeps what the file names (the Terminal's
+ * choice stays), so the Models page shows these roles instead of the recommendation: the box says what the Load will do.
+ */
+export function savedRoles(saved: Record<string, string> | null | undefined, cards: RoleCard[], legacyGpu?: unknown, legacyGpuOrder?: string | null): Roles | null {
+  if (cards.length < 2) return null;
+  const modern = modernSavedRoles(saved, cards);
+  if (modern) return modern;
+  const legacy = legacySelection(legacyGpu, cards);
+  return legacy ? fromLegacy(legacy, cards, legacyGpuOrder) : null;
 }
 
 export interface RoleWarning { code: 'igpu_main' | 'cannot_run' | 'low_memory' | 'cpu_only'; card: number | null; text: string; fix: { card: number; role: Role } | null }
