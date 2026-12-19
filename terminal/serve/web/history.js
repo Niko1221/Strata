@@ -142,7 +142,7 @@
   // holds a nested one is dropped whole and a line that merely mentions the tag does not close it early
   function dropExportedBlocks(text) {
     const kept = [];
-    let open = 0;
+    let open = 0, fence = null;
     for (const line of String(text || "").split("\n")) {
       const t = line.trim();
       if (open) {
@@ -150,6 +150,12 @@
         if (t.startsWith("</details>") && --open <= 0) open = 0;
         continue;
       }
+      if (fence) {
+        kept.push(line);
+        if (closesFence(line, fence)) fence = null;
+        continue;
+      }
+      fence = fenceOf(line);
       if (EXPORTED_BLOCK.test(t)) { open = t.includes("</details>") ? 0 : 1; continue; }
       kept.push(line);
     }
