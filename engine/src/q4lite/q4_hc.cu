@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     }
 }
 
-// k_hc_up_mix_m<DPB> reading hn as h * rstd * (1 + w) (bit-identical to k_hc_up_mix_r), for k_hc_nd when STRATA_Q4_HC_DPB=4 / STRATA_Q4_ARCH=1
+// k_hc_up_mix_m<DPB> reading hn as h * rstd * (1 + w) (bit-identical to k_hc_up_mix_r), for k_hc_nd (default DPB=4 on CUDA; STRATA_Q4_HC_DPB=2 selects k_hc_up_mix_r)
 template <int DPB>
 __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
                                                        const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
@@ -850,24 +850,28 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP)
-    // default on, except on a card below sm_75: on a V100 the one-kernel form is 4.7 % slower than the three launches (Compact plain decode 88.9 against 93.1 tok/s, same ids);
-    // STRATA_Q4_D_HC=1 forces it on there, =0 off everywhere
+    // default on from sm_75 when the card has >= 64 SMs: below sm_75 (V100, P40) k_hc_nd regresses 4.7-11.6 %,
+    // and on sub-64-SM cards (e.g. RTX 5060 Ti, 36 SMs) k_hc_nd runs 1 CTA/SM with 32 KiB SMEM and reloads 64 KiB/CTA
+    // (1.34 GB/tok L2 pressure), costing ~5 % against the three-launch path with k_hc_up_mix_m<8>;
+    // STRATA_Q4_D_HC=1 forces it on everywhere, =0 off everywhere.
     static const bool nd = [] {
         const char* e = std::getenv("STRATA_Q4_D_HC");
         if (e && e[0] == '0') return false;
         if (e && e[0] == '1') return true;
-        int dev = 0, major = 0, minor = 0;
+        int dev = 0, major = 0, minor = 0, sms = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            return major * 10 + minor >= 75;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess)
+            return major * 10 + minor >= 75 && sms >= 64;
         (void) cudaGetLastError();
         return true;
     }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
-        static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
+        static const int dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
+        const float inv_hc_r = 1.0f / static_cast<float>(hc);
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
-        if (dpb == 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);
-        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
+        if (dpb >= 4) strata::ling32::gpu::launch_pdl(k_hc_up_mix_r_m<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
+        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
         return;
     }
 #endif
@@ -900,10 +904,16 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         return;
     }
 #else
-    static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 2, 4);
-    if (cuda_dpb == 4 && N == 1 && D % 4 == 0) {
-        k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
-        return;
+    static const int cuda_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 8, 8);
+    if (N == 1) {
+        if (cuda_dpb >= 8 && D % 8 == 0) {
+            k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 8 positions per block: cuts silu+FWHT recomputation 4x on the 3-launch path
+            return;
+        }
+        if (cuda_dpb >= 4 && D % 4 == 0) {
+            k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);   // 4 positions per block: halves silu+FWHT recomputation and keeps all 8 warps busy
+            return;
+        }
     }
 #endif
     switch (N) {   // CUDA and HIP (when verify reuse active): a window of 2..16 tokens in one block (the up weights are read once across all tokens)
@@ -932,7 +942,13 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
-    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    const float inv_hc_f = 1.0f / static_cast<float>(hc);
+#if !defined(STRATA_USE_HIP)
+    static const int f_dpb = strata::core::q4_arch_int("STRATA_Q4_HC_DPB", 4, 4);
+    if (f_dpb >= 4 && D % 4 == 0) k_hc_up_mix_mf<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
+    else
+#endif
+    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
 }
 bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 64; }
 
