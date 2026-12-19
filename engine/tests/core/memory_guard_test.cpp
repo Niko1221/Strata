@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -87,6 +88,7 @@ int main() {
         auto r = f.sample();
         check(r && r->available == 2 * GiB && r->source == MemorySource::cgroup, "tightest ancestor wins");
         check(r->limit == 60 * GiB && r->current == 58 * GiB, "reading names that group's limit and usage");
+        check(r->cgroup_limit_file && std::string_view(r->cgroup_limit_file) == "memory.max", "the winning ancestor names memory.max");
         f.put("cgroup/a/memory.current", 59 * GiB + 512 * MiB);
         r = f.sample();
         check(r && r->available == 512 * MiB, "the room follows memory.current");
@@ -101,6 +103,7 @@ int main() {
         f.meminfo(120 * GiB, 4 * GiB);
         r = f.sample();
         check(r && r->available == 4 * GiB && r->source == MemorySource::meminfo, "MemAvailable bounds a roomy cgroup");
+        check(r->cgroup_limit_file == nullptr, "a meminfo reading names no cgroup limit file");
     }
     // memory.high below memory.max counts, and a high of "max" does not
     {
@@ -111,9 +114,11 @@ int main() {
         f.put("cgroup/g/memory.current", 99 * GiB);
         auto r = f.sample();
         check(r && r->available == 900 * MiB && r->limit == 99 * GiB + 900 * MiB, "memory.high lower than memory.max");
+        check(r->cgroup_limit_file && std::string_view(r->cgroup_limit_file) == "memory.high", "the winning threshold names memory.high");
         f.put("cgroup/g/memory.high", "max\n");
         r = f.sample();
         check(r && r->available == 1 * GiB && r->limit == 100 * GiB, "memory.high max leaves memory.max");
+        check(r->cgroup_limit_file && std::string_view(r->cgroup_limit_file) == "memory.max", "an unlimited memory.high keeps the memory.max name");
         f.put("cgroup/g/memory.max", "max\n"); f.put("cgroup/g/memory.high", 90 * GiB);
         r = f.sample();
         check(r && r->available == 0, "memory.high alone, already exceeded");
@@ -140,11 +145,13 @@ int main() {
         f.put("cgroup/system.slice/memory.max", 98 * GiB); f.put("cgroup/system.slice/memory.current", 97 * GiB + 512 * MiB);
         r = f.sample(100 * GiB);
         check(r && r->available == 300 * MiB && r->source == MemorySource::flag, "cap tighter than the visible cgroup limit");
+        check(r->cgroup_limit_file == nullptr, "a tighter operator cap clears the cgroup limit file");
         r = f.sample(150 * GiB);
         check(r && r->available == 512 * MiB && r->source == MemorySource::cgroup, "visible cgroup limit tighter than the cap");
         // equal rooms: the operator's number is the one reported
         r = f.sample(99 * GiB + 724 * MiB + 512 * MiB);
         check(r && r->available == 512 * MiB && r->source == MemorySource::flag, "a tie goes to the operator's cap");
+        check(r->cgroup_limit_file == nullptr, "a tying operator cap clears the cgroup limit file");
         // no memory.current at the root: used = MemTotal - MemAvailable
         fs::remove(f.dir / "cgroup/system.slice/memory.max");
         fs::remove(f.dir / "cgroup/memory.current");
@@ -243,6 +250,7 @@ int main() {
         f.put("cgroup/memory/m/n/memory.usage_in_bytes", 1 * GiB);
         auto r = f.sample();
         check(r && r->available == 4 * GiB && r->source == MemorySource::cgroup && r->limit == 64 * GiB, "v1: the tightest limit, unlimited skipped");
+        check(r->cgroup_limit_file && std::string_view(r->cgroup_limit_file) == "memory.limit_in_bytes", "the v1 binding limit names its file");
         r = f.sample(100 * GiB);
         check(r && r->available == 4 * GiB && r->source == MemorySource::cgroup, "v1 with a looser cap");
         r = f.sample(92 * GiB);

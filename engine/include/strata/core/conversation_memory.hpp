@@ -48,6 +48,7 @@ struct HostMemoryReading {
     uint64_t current = 0;        ///< memory.current (meminfo: MemTotal - MemAvailable), before the credit
     uint64_t credit = 0;         ///< the clean inactive file cache counted as reclaimable (0 for meminfo)
     uint64_t mem_available = 0;
+    const char* cgroup_limit_file = nullptr;  ///< basename of the winning cgroup limit file
 };
 
 /// The files the sampler reads; the defaults are the real ones (tests point them at a fixture directory).

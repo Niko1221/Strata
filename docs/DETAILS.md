@@ -884,7 +884,8 @@ system prompt with a billing header that changes on every request; the server pi
 The RAM figure the floor is checked against is the smallest of `MemAvailable`, the room under each cgroup limit visible to
 the engine (v2 `memory.max` and `memory.high`, v1 `memory.limit_in_bytes`, less clean inactive file cache) and the
 `--memory-limit-mib` cap. The startup line `strata generate: memory guard: limit X GiB (source: flag|cgroup|meminfo) ...` names
-the source. It covers parking and session files only, not the startup sizing of the arena, the resident budget or the Windows commit check.
+the source. A cgroup reading also names the file that supplied the limit. It covers parking and session files only, not the startup
+sizing of the arena, the resident budget or the Windows commit check.
 
 **When the arena does not fit in the RAM that is free (#4051).** The engine checks the RAM before it reads the experts into the
 arena. A memory limit below the arena (a container) stops the start with the numbers. Less free RAM than the arena (an engine
