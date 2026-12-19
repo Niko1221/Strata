@@ -2082,10 +2082,10 @@ k_strata_bf16_fwht128(const __nv_bfloat16* __restrict__ in_bf16,
     if (blk >= n_blk128) return;
     const int lane = threadIdx.x & 31;
     const __nv_bfloat16* src = in_bf16 + (int64_t)blk * 128;
-    float v0 = __bfloat162float(__ldg(src + lane + 0));
-    float v1 = __bfloat162float(__ldg(src + lane + 32));
-    float v2 = __bfloat162float(__ldg(src + lane + 64));
-    float v3 = __bfloat162float(__ldg(src + lane + 96));
+    float v0 = __bfloat162float(*(src + lane + 0));
+    float v1 = __bfloat162float(*(src + lane + 32));
+    float v2 = __bfloat162float(*(src + lane + 64));
+    float v3 = __bfloat162float(*(src + lane + 96));
     warp_fwht128_4(lane, v0, v1, v2, v3);
     __nv_bfloat16* df = out_fwht + (int64_t)blk * 128;
     df[lane + 0]  = __float2bfloat16(v0);
