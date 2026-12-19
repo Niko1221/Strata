@@ -59,14 +59,13 @@ void Engine::moe_layer(int lid, int Tn) {
 
     if (dasync) {
         moe_prep_items(q, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d);
-        replicate_row(q, zin, xin10, 10, 768);
-        fwht128_flagged(q, xin10, 10, 6, f1_d);
-        gemv_multi(q, items_d, 10, 4096, 768, e8p);
-        shared_expert();
+        fwht128_flagged_src<false>(q, zin, 0, xin10, 10, 6, f1_d);  // replicate z to the 10 rows + rotate
+        static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output): 1 skip w1, 2 skip w2, 4 skip shared
+        if (!(abl & 1)) gemv_multi(q, items_d, 10, 4096, 768, e8p);
+        if (!(abl & 4)) shared_expert();
         shared_done = true;
-        relu2(q, h10, 10 * 4096);
-        fwht128_flagged(q, h10, 10, 32, f2_d);
-        gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
+        fwht128_flagged_src<true>(q, h10, 4096, h10, 10, 32, f2_d);  // relu2 + rotate, in place
+        if (!(abl & 2)) gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
     } else if (Tn == 1 && uniform_flags) {
         // ---- decode: hits first, misses streamed on the copy queue while the hits and the shared expert compute ----
         const ExpertEntry* en[10];

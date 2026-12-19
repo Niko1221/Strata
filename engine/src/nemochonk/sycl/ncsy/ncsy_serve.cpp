@@ -256,6 +256,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 continue;
             }
             add_ckpt();  // end of prompt
+            e.fold_counters();
             const unsigned long long hits_pp = static_cast<unsigned long long>(e.n_hit - h0), look_pp = static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0);
             if (max_new == 0) {
                 std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, hits_pp, look_pp);
@@ -286,6 +287,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
             add_ckpt();  // end of generation (covers the prompt and every token fed back)
+            e.fold_counters();
             std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, static_cast<unsigned long long>(e.n_hit - h0),
                         static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0));
             std::fflush(stdout);

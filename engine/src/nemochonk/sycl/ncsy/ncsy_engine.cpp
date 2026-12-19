@@ -587,8 +587,7 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     if (out) {
         out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
-    } else q.wait();
-    fold_counters();
+    } else if (n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
 }
 
 // expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss

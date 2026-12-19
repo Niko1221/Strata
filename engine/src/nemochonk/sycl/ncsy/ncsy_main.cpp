@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
     Opts o;
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;
-    bool golden = false;
+    bool golden = false, golden_decode = false;
     std::vector<int> speed_sizes;
     int speed_decode = 64;
     std::string speed_tokens;
@@ -285,6 +285,7 @@ int main(int argc, char** argv) {
         else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
         else if (a == "--prof") o.prof = true;
         else if (a == "--golden") golden = true;
+        else if (a == "--golden-decode") golden = golden_decode = true;
         else if (a == "--bench-prefill") bench_prefill = std::atoi(nx().c_str());
         else if (a == "--speed") { std::istringstream ss(nx()); std::string t; while (std::getline(ss, t, '_')) { std::istringstream s2(t); std::string u; while (std::getline(s2, u, ',')) speed_sizes.push_back(std::atoi(u.c_str())); } }
         else if (a == "--speed-decode") speed_decode = std::atoi(nx().c_str());
@@ -322,7 +323,18 @@ int main(int argc, char** argv) {
                             std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
                         }
                     };
+                    if (golden_decode) {  // the same positions one token at a time through the decode kernels (M=1 GEMVs, lane-contiguous experts, no-sync MoE)
+                        E.all_cb = nullptr;
+                        std::vector<float> l1;
+                        for (size_t i = 0; i < ids.size(); ++i) {
+                            E.forward(&ids[i], 1, &l1, 1);
+                            int32_t tid[64]; float tv[64], lse;
+                            topk64(l1.data(), V, tid, tv, &lse);
+                            std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                        }
+                    } else {
                     E.forward(ids.data(), static_cast<int>(ids.size()), nullptr, 0);
+                    }
                     E.all_cb = nullptr;
                     std::printf("golden %s: %zu positions in %.1fs\n", name.c_str(), ids.size(), now_s() - g0);
                     std::fflush(stdout);
@@ -390,10 +402,12 @@ int main(int argc, char** argv) {
                 const double t0 = now_s();
                 E.forward(ids.data(), P, nullptr, 1);
                 const double t1 = now_s();
+                E.fold_counters();
                 const long h1 = E.n_hit, m1 = E.n_miss, rr1 = E.n_ram_hit, dd1 = E.n_disk_hit;
                 if (o.prof) { for (auto& kv : E.prof.t) std::printf("PROF-PREFILL %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]); E.prof.t.clear(); E.prof.n.clear(); }
                 // decode: the first token from the prefill logits, then speed_decode steps
                 int32_t tok = E.next_token_greedy();
+                E.fold_counters();
                 E.n_hit = E.n_miss = 0;
                 const double d0 = now_s();
                 for (int g = 0; g < speed_decode; ++g) {
@@ -401,6 +415,7 @@ int main(int argc, char** argv) {
                     tok = E.next_token_greedy();
                 }
                 const double d1 = now_s();
+                E.fold_counters();
                 std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
                             "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
                             P, t1 - t0, P / (t1 - t0), speed_decode, d1 - d0, speed_decode / (d1 - d0), h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());

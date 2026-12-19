@@ -267,9 +267,59 @@ inline void gemv_s8r(sycl::queue& q, const uint8_t* W, int N, int K, const float
     }
 }
 
+// BF16 single-row product: one sub-group per R rows, every lane reads 8 weights (16 bytes) per row and step; K % 128 == 0
+template <int R>
+inline void gemv_bf16_m1_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* x, float* y) {
+    const size_t nsg = static_cast<size_t>(N) / R;
+    const size_t gsz = (nsg + 3) / 4 * 4 * 16;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t sgi = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (sgi >= static_cast<size_t>(N) / R) return;
+            const int n0 = static_cast<int>(sgi) * R;
+            const uint8_t* wq = W + static_cast<size_t>(n0) * K * 2;
+            float acc[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] = 0.f;
+            const int ns = K >> 7;
+#pragma unroll 2
+            for (int s = 0; s < ns; ++s) {
+                const int k = (s << 7) + l * 8;
+                const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(x + k);
+                const sycl::vec<float, 4> xa = xp[0], xb = xp[1];
+                sycl::vec<uint32_t, 4> wv[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + (static_cast<size_t>(r) * K + k) * 2);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float p = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t u = wv[r][j];
+                        const float x0 = j < 2 ? xa[2 * j] : xb[2 * (j - 2)], x1 = j < 2 ? xa[2 * j + 1] : xb[2 * (j - 2) + 1];
+                        p += sycl::bit_cast<float>(u << 16) * x0 + sycl::bit_cast<float>(u & 0xFFFF0000u) * x1;
+                    }
+                    acc[r] += p;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                if (l == 0) y[n0 + r] = s;
+            }
+        });
+    });
+}
+
 inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p);
 inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M, const uint8_t* e8p) {
     if (code == C_S8R) { gemv_s8r(q, W, N, K, X, Y, M); return; }
+    if (code == C_BF16 && M == 1 && K % 128 == 0) {
+        if (N % 4 == 0) gemv_bf16_m1_launch<4>(q, W, N, K, X, Y); else gemv_bf16_m1_launch<1>(q, W, N, K, X, Y);
+        return;
+    }
     if (M == 1 && (code != C_S8K || N <= 1024) && gemv1(q, code, W, N, K, X, Y, e8p)) return;
     switch (code) {
         case C_S2K: gemv_code<C_S2K>(q, W, N, K, X, Y, M, e8p); break;
@@ -409,6 +459,58 @@ inline void fwht128_flagged(sycl::queue& q, float* X, int nrows, int blocks_per_
             constexpr float inv = 0.08838834764831845f;
 #pragma unroll
             for (int e = 0; e < 8; ++e) p[e] = v[e] * inv;
+        });
+    });
+}
+
+// Fused prologue of the decode expert GEMVs: X[row] = [relu2](src[row * src_stride]) and then FWHT-128 of its 128-blocks when flag[row] is set.
+// replicate (src_stride 0, no relu2) + rotate for the input of w1; relu2 (src = X, in place) + rotate for the input of w2.  One launch instead of two.
+template <bool RELU2>
+inline void fwht128_flagged_src(sycl::queue& q, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+    const size_t nblocks = static_cast<size_t>(nrows) * blocks_per_row;
+    const size_t gsz = (nblocks * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t b = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (b >= nblocks) return;
+            const size_t row = b / blocks_per_row, blk = b % blocks_per_row;
+            const float* sp = src + row * src_stride + blk * 128 + l * 8;
+            float* p = X + b * 128 + l * 8;
+            float v[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                v[e] = sp[e];
+                if constexpr (RELU2) {
+                    const float c = 16.0f * sycl::tanh(v[e] * (1.0f / 16.0f));
+                    const float r = c > 0.f ? c : 0.f;
+                    v[e] = r * r;
+                }
+            }
+            if (flag[row]) {
+#pragma unroll
+                for (int s = 1; s < 8; s <<= 1) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if ((e & s) == 0) { const float a = v[e], c = v[e + s]; v[e] = a + c; v[e + s] = a - c; }
+                    }
+                }
+#pragma unroll
+                for (int s = 1; s < 16; s <<= 1) {
+                    const bool hi = (l & s) != 0;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float o = sycl::permute_group_by_xor(sg, v[e], static_cast<unsigned>(s));
+                        v[e] = hi ? (o - v[e]) : (v[e] + o);
+                    }
+                }
+                constexpr float inv = 0.08838834764831845f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) v[e] *= inv;
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) p[e] = v[e];
         });
     });
 }
