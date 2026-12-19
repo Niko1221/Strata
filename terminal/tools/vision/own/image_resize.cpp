@@ -8,12 +8,18 @@
 // Compile this file without float contraction (-ffp-contract=off): the filter weights are double expressions whose last bit
 // can decide a fixed-point rounding.  (x86-64 builds without -mfma are fine as they are.)
 #include "image_prep.h"
+#include "image_resize_internal.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -23,7 +29,27 @@ namespace strata_vit {
 
 namespace {
 
-constexpr int kPrecisionBits = 32 - 8 - 2;  // fixed-point fraction bits of the weights
+constexpr int kPrecisionBits = detail::kPrecisionBits;  // fixed-point fraction bits of the weights
+
+#if defined(__x86_64__) || defined(_M_X64)
+inline bool cpu_has_avx2_resize() {
+    static const bool ok = [] {
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        __cpuid(info, 1);
+        if ((info[2] & (1 << 27)) == 0) return false;  // OSXSAVE
+        if ((_xgetbv(0) & 6) != 6) return false;        // XMM + YMM
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;               // AVX2
+#else
+        return __builtin_cpu_supports("avx2");
+#endif
+    }();
+    return ok;
+}
+#endif
 
 // Keys cubic convolution kernel, a = -0.5
 inline double cubic_weight(double x) {
@@ -49,12 +75,7 @@ inline double cubic_weight(double x) {
 
 // weights of one pass along one axis: for output index o, the source span [first[o], first[o] + count[o]) and
 // count[o] integer weights starting at w[o * stride]
-struct Taps {
-    int stride = 0;
-    std::vector<int> first;
-    std::vector<int> count;
-    std::vector<int32_t> w;
-};
+using Taps = detail::ResizeTaps;
 
 Taps make_taps(int in_size, int out_size) {
     Taps t;
@@ -101,6 +122,12 @@ inline uint8_t clip_fixed(int64_t acc) {
 // one pass along x: src (w x h) -> dst (out_w x h)
 void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
     const Taps t = make_taps(w, out_w);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_avx2_resize()) {
+        detail::pass_x_avx2(src, w, h, dst, out_w, t);
+        return;
+    }
+#endif
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = src + (size_t)y * w * 3;
         uint8_t* orow = dst + (size_t)y * out_w * 3;
@@ -124,6 +151,12 @@ void pass_x(const uint8_t* src, int w, int h, uint8_t* dst, int out_w) {
 // one pass along y: src (w x h) -> dst (w x out_h)
 void pass_y(const uint8_t* src, int w, int h, uint8_t* dst, int out_h) {
     const Taps t = make_taps(h, out_h);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_avx2_resize()) {
+        detail::pass_y_avx2(src, w, out_h, dst, t);
+        return;
+    }
+#endif
     const size_t rb = (size_t)w * 3;
     for (int o = 0; o < out_h; ++o) {
         const int32_t* k = &t.w[(size_t)o * (size_t)t.stride];
