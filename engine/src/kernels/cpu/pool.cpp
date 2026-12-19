@@ -1097,6 +1097,7 @@ void ExpertPool::diag_pool_print(const char* why) {
 }
 
 ExpertPool::~ExpertPool() {
+    idle_stop();
     if (diag_pool_on() && dg_calls_ > 0) diag_pool_print("end");
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
@@ -1178,7 +1179,7 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
+        if (diag_pool_on() && mode_ >= 5 && mode_ <= 7)
             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
@@ -1287,6 +1288,7 @@ uint32_t ExpertPool::begin_batch(int n) {
 }
 
 void ExpertPool::wait_parked(const char* what) {
+    idle_stop();
     hstate_.store(kWaitParked, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     if (pf_inflight_)   // a prefetch still reading stops at its next check; the batch below must not wait for it
@@ -1434,7 +1436,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (!sliced) ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
-        const bool dg_task = diag_pool_on() && mode_ >= 5;
+        const bool dg_task = diag_pool_on() && mode_ >= 5 && mode_ <= 7;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
@@ -1449,6 +1451,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 10) {
+            idle_fn_(idle_ctx_, (int) i, n_, idle_halt_);
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
         } else if (mode_ == 7) {
@@ -1577,6 +1581,37 @@ void ExpertPool::dep_task(int i) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+}
+
+void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
+    if (n_ <= 1 || fn == nullptr) return;
+    wait_parked("before an idle batch");
+    per_worker_ = false;
+    idle_fn_ = fn;
+    idle_ctx_ = ctx;
+    idle_halt_.store(false, std::memory_order_relaxed);
+    mode_ = 10;
+    njobs_ = jobs > 0 ? jobs : n_;
+    idle_live_ = true;
+    begin_batch(njobs_);   // host does not drain it; idle_stop() / wait_parked() cancels it before the next batch
+}
+
+void ExpertPool::idle_stop() {
+    if (!idle_live_) return;
+    idle_halt_.store(true, std::memory_order_release);
+    // Exhaust head_ atomically so no further worker can claim an idle job; wait only for already-claimed jobs.
+    uint64_t h = head_.load(std::memory_order_acquire);
+    uint32_t claimed = 0;
+    for (;;) {
+        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
+        claimed = i < n ? i : n;
+        if (i >= n || head_.compare_exchange_weak(h, (h & ~(uint64_t) 0xffffu) | n, std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+            break;
+    }
+    wait_done((int) claimed);
+    idle_live_ = false;
+    mode_ = 0;
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
