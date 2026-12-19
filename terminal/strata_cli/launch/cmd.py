@@ -324,10 +324,16 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if getattr(a, "clear_set", False):
         # #10202: a preset saves its --set values (--save-preset) and puts them back at every start, so a name taken out of the command line (a wrong
         # `drafting=DFlash2`, fixed in Docker's STRATA_SET) kept coming back and the engine kept refusing it ("unknown argument: --drafting").
-        # Only the names that came from --set go: the same table also holds what other flags saved (--pool-cores, --cpu-coexec, Inkling's --draft and
-        # STRATA_INK_* switches, --deterministic, Hy4's --expert-host), and the Docker entry point passes --clear-set at every start.
+        # Only the names that came from --set (or the Advanced screen) go: the same table also holds what other flags saved (--pool-cores, --cpu-coexec, Inkling's
+        # --draft and STRATA_INK_* switches, --deterministic, Hy4's --expert-host), and the Docker entry point passes --clear-set at every start.
+        # A preset saved before the origins were recorded cannot tell them apart: everything goes, and the flags of this command put their values back.
+        legacy_flags = sorted(k for k in s.extra if s.set_keys is None and k in S.NON_SET_EXTRA_KEYS)
         s.extra = {k: v for k, v in s.extra.items() if not S.is_set_key(k, s.set_keys)}
         s.set_keys = []
+        if legacy_flags:
+            notices.append(S.Notice("warn", f"This preset was saved by an older Strata, which did not record where its advanced settings came from, so {', '.join(legacy_flags)} "
+                                            "could not be told from --set values and were dropped by --clear-set.",
+                                    "Pass the flag again (for example --pool-cores or --draft) to keep it; the preset then records it."))
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
@@ -422,7 +428,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if getattr(a, "expert_skip", None):
         s.expert_skip = a.expert_skip
     if getattr(a, "cpu_coexec", None):
-        s.extra = {**s.extra, "--cpu-coexec": str(a.cpu_coexec)}
+        s.put_extra("--cpu-coexec", str(a.cpu_coexec), origin="flag")
     if a.gpu and getattr(a, "gpu_roles", None):
         raise ValueError("Use --gpu (which cards) or --gpu-roles (a role for each card), not both.")
     if a.gpu:
@@ -464,12 +470,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     elif s.api_key:
         s.no_key = False
     if a.set:
-        pairs = S.settings_from_pairs(a.set)
-        s.extra = {**s.extra, **pairs}
-        if s.set_keys is not None:                           # (a preset saved before the names were recorded stays unrecorded: --clear-set then uses the legacy rule)
-            s.set_keys = sorted({*s.set_keys, *pairs})
+        for key, value in S.settings_from_pairs(a.set).items():
+            s.put_extra(key, value, origin="set")
     if getattr(a, "draft", None):
-        s.extra = {**s.extra, "--draft": a.draft}
+        s.put_extra("--draft", a.draft, origin="flag")
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
         if a.turbo and a.turbo_max:
             raise ValueError("--turbo and --turbo-max cannot be used together: choose one.")
@@ -477,21 +481,21 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if str(s.extra.get("STRATA_INK_TAIL_SKIP") or "") not in ("", word):
             notices.append(S.Notice("warn", f"--{word} is ignored because STRATA_INK_TAIL_SKIP is set with --set.", "The setting you wrote wins."))
         else:
-            s.extra = {**s.extra, "STRATA_INK_TAIL_SKIP": word}
+            s.put_extra("STRATA_INK_TAIL_SKIP", word, origin="flag")
             notices.append(S.Notice("warn", f"--{word} is on: answers differ slightly from exact. It only works for Inkling-2-Mini on NVIDIA and AMD cards.",
                                     "Take the flag away to get exact answers again."))
     if getattr(a, "fast_kernels", False):
         if str(s.extra.get("STRATA_INK_FAST_KERNELS") or "") not in ("", "1"):
             notices.append(S.Notice("warn", "--fast-kernels is ignored because STRATA_INK_FAST_KERNELS is set with --set.", "The setting you wrote wins."))
         else:
-            s.extra = {**s.extra, "STRATA_INK_FAST_KERNELS": "1"}
+            s.put_extra("STRATA_INK_FAST_KERNELS", "1", origin="flag")
             notices.append(S.Notice("warn", "--fast-kernels is on: answers differ slightly from the default. It only works for Inkling-2-Mini on a Radeon AI PRO R9700.",
                                     "Take the flag away to get the default answers again."))
     if getattr(a, "deterministic", False):
         if str(s.extra.get("STRATA_DETERMINISTIC") or "") not in ("", "1"):
             notices.append(S.Notice("warn", "--deterministic is ignored because STRATA_DETERMINISTIC is set with --set.", "The setting you wrote wins."))
         else:
-            s.extra = {**s.extra, "STRATA_DETERMINISTIC": "1"}
+            s.put_extra("STRATA_DETERMINISTIC", "1", origin="flag")
             notices.append(S.Notice("warn", "--deterministic is on: every expert that is not on the graphics card is computed on the graphics card and the prompt does not use CPU experts, "
                                             "so the same prompt gives the same answer on every run. Decode is about 3 percent slower with the model mostly cached.",
                                     "Take the flag away for the default speed."))
@@ -501,7 +505,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             notices.append(S.Notice("warn", f"'{a.pool_cores}' is not a list of logical processor numbers, so --pool-cores is left out.",
                                     "Write it like 2,4,6,8 or 2-14:2. The CPU workers keep their default placement."))
         else:
-            s.extra = {**s.extra, "--pool-cores": text}
+            s.put_extra("--pool-cores", text, origin="flag")
     if a.save_preset:
         s.name = a.save_preset
     return s, notices

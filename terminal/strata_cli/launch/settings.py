@@ -214,8 +214,27 @@ class LaunchSettings:
         fastest (only tuned_at is set). Either way the next start must not tune again."""
         return bool(self.tuned_preset or self.tuned_at)
 
+    def put_extra(self, key: str, value: str, *, origin: str) -> None:
+        """Write one name of the Advanced table and say where it came from: "set" (--set, or the Advanced screen) or "flag" (a flag of its own: --pool-cores, --draft,
+        --cpu-coexec, --turbo, --deterministic ...). --clear-set drops only the "set" names, so a flag that writes a name takes it over, and the Advanced screen
+        takes a name over from a flag. A preset saved before the origins were recorded (set_keys None) stays that way."""
+        self.extra = {**self.extra, key: value}
+        if self.set_keys is not None:
+            names = {k for k in self.set_keys if k in self.extra}      # (names a family switch emptied out of the table are forgotten here)
+            (names.add if origin == "set" else names.discard)(key)
+            self.set_keys = sorted(names)
+
+    def drop_extra(self, key: str) -> str | None:
+        """Take a name out of the Advanced table (and its origin). Returns the value it had."""
+        value = self.extra.pop(key, None)
+        if self.set_keys is not None:
+            self.set_keys = [k for k in self.set_keys if k != key and k in self.extra]
+        return value
+
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.set_keys is not None:                      # only names that are still in the table (a deleted name, a family switch that emptied it)
+            d["set_keys"] = sorted(k for k in self.set_keys if k in self.extra)
         if not with_key:
             d["api_key"] = "set" if self.api_key else None
         return d
@@ -742,13 +761,14 @@ def split_setting(text: str) -> tuple[str, str]:
     return "--" + flag, value.strip()
 
 
-#: What other flags put into `extra` (never from --set): a preset that did not record its --set names keeps these when --clear-set runs.
+#: What flags of their own put into `extra`. A preset saved before the origins were recorded cannot say which of these came from --set (Inkling's `--set draft=on`
+#: looks the same), so --clear-set drops them too and says so; the flag on the command line puts its value back.
 NON_SET_EXTRA_KEYS: frozenset[str] = frozenset({"--pool-cores", "--cpu-coexec", "--draft", "--expert-host", "STRATA_INK_TAIL_SKIP", "STRATA_INK_FAST_KERNELS", "STRATA_DETERMINISTIC"})
 
 
 def is_set_key(key: str, set_keys: list[str] | None) -> bool:
-    """Did this `extra` name come from --set? Recorded names are exact; a preset without them (saved before) counts everything except NON_SET_EXTRA_KEYS."""
-    return key in set_keys if set_keys is not None else key not in NON_SET_EXTRA_KEYS
+    """Did this `extra` name come from --set (or the Advanced screen)? Recorded names are exact; a preset without them (saved before) counts every name."""
+    return set_keys is None or key in set_keys
 
 
 def settings_from_pairs(pairs: list[str]) -> dict[str, str]:

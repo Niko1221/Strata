@@ -1779,7 +1779,7 @@ class AdvancedScreen(Base):
 
     def set_value(self, key: str, value: str) -> None:
         s = self.ctx.settings
-        s.extra[key] = value
+        s.put_extra(key, value, origin="set")                # an Advanced value is a --set value: --clear-set drops it (#10202)
         warn = P.check_name(key, self.ctx.engine_flags)
         self.ctx.invalidate_rows()
         self.rows = self.ctx.advanced_rows()
@@ -1793,9 +1793,9 @@ class AdvancedScreen(Base):
             return
         key = cur.key
         extra = self.ctx.settings.extra
-        popped = extra.pop(key, None)
+        popped = self.ctx.settings.drop_extra(key)
         if popped is None and isinstance(key, str) and key.startswith("--"):
-            popped = extra.pop(key[2:], None)
+            popped = self.ctx.settings.drop_extra(key[2:])
         if popped is not None:
             self.ctx.invalidate_rows()
             self.rows = self.ctx.advanced_rows()
@@ -1807,7 +1807,7 @@ class AdvancedScreen(Base):
         if row is not None and not row.known:
             # #6519: an unknown (red-marked) flag coming from the installed or tuned config is not in s.extra yet;
             # turning it off in s.extra removes it from this launch's command (pressing Del again puts it back).
-            extra[key] = "off"
+            self.ctx.settings.put_extra(key, "off", origin="set")
             self.ctx.invalidate_rows()
             self.rows = self.ctx.advanced_rows()
             self.build()

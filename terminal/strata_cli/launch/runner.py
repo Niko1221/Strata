@@ -3160,7 +3160,7 @@ class Runner:
     tune_word: str | None = None
 
     # ---- 0. a server is already running
-    CHOICE_SKIP = ("schema", "name", "tuned_preset", "tuned_at", "last_used", "created", "api_key")
+    CHOICE_SKIP = ("schema", "name", "tuned_preset", "tuned_at", "last_used", "created", "api_key", "set_keys")     # set_keys: where a name came from, not a choice (an upgrade must not look like a change)
 
     def choices(self) -> dict:
         """The choices that make one server different from another (not the bookkeeping, and the key only as a fingerprint)."""

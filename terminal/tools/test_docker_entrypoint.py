@@ -7,6 +7,7 @@ Runs the real script in a temporary tree with a stub for the `strata` command (P
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import shutil
@@ -365,6 +366,100 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("launch --plan --model q2_0", self.log.read_text())
         self.assertNotIn("--no-tui", self.log.read_text())
+
+
+SHIM_STUB = r"""#!/bin/sh
+# the real `strata launch` argument handling and preset store (tools/entrypoint_launch_shim.py); the engine questions are answered here
+echo "$*" >> "$STUB_LOG"
+case "$1 $2" in
+  "components engine") echo '{"usable": true, "backend": ""}'; exit 0 ;;
+esac
+case "$*" in
+  *"launch --status"*) echo '{"running": [{"name": "docker", "state": "ready"}]}'; exit 0 ;;
+  *"--show-key"*) echo "KEY-0123456789"; exit 0 ;;
+esac
+exec "$SHIM_PY" "$SHIM" "$@"
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and SH is not None, "the container entry point runs in a Linux image (POSIX sh with GNU tools)")
+class EntrypointWithTheRealLauncher(unittest.TestCase):
+    """#10202, release review: the entry point passes `--preset NAME --clear-set --save-preset NAME --set ...` at every start from a saved preset, so a stale name taken
+    out of STRATA_SET must go while what flags saved in the same table (--pool-cores, Inkling's --draft off) stays. Run end to end: the real script, the real argument
+    handling and preset store, a preset made by the CLI (names recorded) and one an earlier Strata wrote (no origins)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "opt" / "terminal" / "bin").mkdir(parents=True)
+        stub = self.tmp / "opt" / "terminal" / "bin" / "strata"
+        stub.write_text(SHIM_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        self.log = self.tmp / "calls.log"
+        text = (ROOT.parent / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        text = (text.replace("/opt/strata", str(self.tmp / "opt")).replace("/data", str(self.tmp / "data"))
+                .replace("/run/strata-phase", str(self.tmp / "phase")).replace("mkdir -p ", "mkdir -p " + str(self.tmp / "run") + " ", 1))
+        self.script = self.tmp / "entry.sh"
+        self.script.write_text(text, encoding="utf-8")
+        (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
+        self.shim = str(ROOT / "tools" / "entrypoint_launch_shim.py")
+        self.env_base = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY", "STRATA_SET")}
+        self.env_base.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), SHIM_PY=sys.executable, SHIM=self.shim, PYTHONPATH=str(ROOT),
+                             STRATA_LAUNCH_PRESET_DIR=str(self.tmp / "presets"), STRATA_PROFILE_DIR=str(self.tmp / "profiles"), STRATA_PRESET_DIR=str(self.tmp / "tpresets"),
+                             HOME=str(self.tmp / "home"), XDG_CONFIG_HOME=str(self.tmp / "xdg"), XDG_STATE_HOME=str(self.tmp / "state"))
+        (self.tmp / "home").mkdir()
+
+    def strata(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, self.shim, *args], env=self.env_base, capture_output=True, text=True, timeout=120)
+
+    def preset(self) -> dict:
+        return json.loads((self.tmp / "presets" / "docker.json").read_text(encoding="utf-8"))
+
+    def make_preset(self, *, legacy: bool) -> None:
+        r = self.strata("launch", "--no-tui", "--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--set", "prefill=8192", "--save-preset", "docker")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        saved = self.preset()
+        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off", "--drafting": "DFlash2", "--prefill": "8192"})
+        self.assertEqual(saved["set_keys"], ["--drafting", "--prefill"])
+        if legacy:                                                    # what 0.2.34 wrote: the same table, no origins
+            saved.pop("set_keys")
+            (self.tmp / "presets" / "docker.json").write_text(json.dumps(saved), encoding="utf-8")
+
+    def docker_start(self, **env) -> str:
+        env = {**self.env_base, **env, "PRESET": "docker"}
+        self.log.unlink(missing_ok=True)                              # this start's calls only
+        p = subprocess.Popen([SH, str(self.script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.time() + 60
+        while time.time() < end and not (self.log.exists() and "--show-key" in self.log.read_text()):
+            time.sleep(0.2)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, out + err)
+        line = next(x for x in self.log.read_text().splitlines() if x.startswith("launch --no-tui"))
+        return line
+
+    def test_a_stale_set_name_goes_and_what_flags_saved_stays(self):
+        self.make_preset(legacy=False)
+        line = self.docker_start(STRATA_SET="prefill=8192 spec=2")          # --drafting=DFlash2 was fixed out of STRATA_SET
+        self.assertIn("--clear-set", line)
+        self.assertNotIn("drafting", line)
+        saved = self.preset()
+        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192", "--spec": "2"})
+        self.assertEqual(saved["set_keys"], ["--prefill", "--spec"])
+        self.docker_start()                                                  # no STRATA_SET at all
+        self.assertEqual(self.preset()["extra"], {"--pool-cores": "2,4", "--draft": "off"})
+
+    def test_a_preset_an_earlier_strata_wrote_loses_the_stale_name_and_says_what_it_could_not_keep(self):
+        self.make_preset(legacy=True)
+        self.docker_start(STRATA_SET="prefill=8192")
+        saved = self.preset()
+        self.assertEqual(saved["extra"], {"--prefill": "8192"}, "--drafting is gone; --pool-cores and --draft could not be told from --set values, so they went too")
+        self.assertEqual(saved["set_keys"], ["--prefill"], "the preset records its origins from here on")
+        # the person passes the flags again (a start made by hand), and from then on --clear-set keeps them
+        r = self.strata("launch", "--no-tui", "--preset", "docker", "--pool-cores", "2,4", "--draft", "off", "--save-preset", "docker")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.docker_start(STRATA_SET="prefill=8192")
+        self.assertEqual(self.preset()["extra"], {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192"})
 
 
 if __name__ == "__main__":

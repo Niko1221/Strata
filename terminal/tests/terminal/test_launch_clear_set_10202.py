@@ -83,16 +83,61 @@ class ClearSet(unittest.TestCase):
         self.start("--preset", "docker", "--clear-set", "--save-preset", "docker")           # STRATA_SET is empty now
         self.assertEqual(self.saved(), {"--pool-cores": "2,4", "--draft": "off", "--cpu-coexec": "2"})
 
-    def test_a_preset_saved_before_the_names_were_recorded_is_cleared_by_the_legacy_rule(self):
-        self.start("--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--save-preset", "docker")
+    def legacy(self, *flags):
+        """A preset the way an earlier Strata wrote it: the same table, no set_keys."""
+        self.start("--model", "q2_0", *flags, "--save-preset", "docker")
         path = store._path("docker")
         data = json.loads(path.read_text(encoding="utf-8"))
-        data.pop("set_keys")                                                                   # what an earlier Strata wrote
+        data.pop("set_keys")
         path.write_text(json.dumps(data), encoding="utf-8")
         self.assertIsNone(store.load("docker").set_keys)
-        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker", "--set", "prefill=8192")
-        self.assertEqual(self.saved(), {"--pool-cores": "2,4", "--draft": "off", "--prefill": "8192"}, "the stale --drafting goes, the other flags' values stay")
-        self.assertEqual(store.load("docker").set_keys, ["--prefill"])
+
+    def test_a_preset_saved_before_the_names_were_recorded_drops_everything_unless_the_flag_is_passed_again(self):
+        """The release review: Inkling's `--set draft=on` (0.2.34, STRATA_SET) and `--draft on` look the same in an old preset. Keeping the flag-looking names would make a
+        --set value permanent, so they go with the notice, and the flag of this command puts its value back (as a flag, which --clear-set keeps from then on)."""
+        self.legacy("--pool-cores", "2,4", "--draft", "on", "--set", "drafting=DFlash2")
+        code, out, err = run_cli(["launch", "--no-tui", "--preset", "docker", "--clear-set", "--save-preset", "docker", "--set", "prefill=8192", "--pool-cores", "2,4"])
+        self.assertEqual(code, 0, err or out)
+        self.assertEqual(self.saved(), {"--pool-cores": "2,4", "--prefill": "8192"}, "the stale --drafting and the old --draft are gone, the flag passed again stays")
+        self.assertIn("--draft", out + err, "and the person is told which names could not be told from --set values")
+        self.assertEqual(store.load("docker").set_keys, ["--prefill"], "the preset records its origins from here on")
+        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker")
+        self.assertEqual(self.saved(), {"--pool-cores": "2,4"})
+
+    def test_a_flag_that_writes_a_name_takes_it_over_from_set(self):
+        """The release review: the name stayed recorded as a --set name, and the next --clear-set dropped the flag's value."""
+        self.start("--model", "q2_0", "--set", "pool-cores=1", "--save-preset", "docker")
+        self.assertEqual(store.load("docker").set_keys, ["--pool-cores"])
+        self.start("--preset", "docker", "--pool-cores", "2,4", "--save-preset", "docker")
+        self.assertEqual((self.saved(), store.load("docker").set_keys), ({"--pool-cores": "2,4"}, []))
+        self.start("--preset", "docker", "--clear-set", "--save-preset", "docker")
+        self.assertEqual(self.saved(), {"--pool-cores": "2,4"})
+
+    def test_names_that_left_the_table_are_not_remembered_as_set_names(self):
+        s = S.LaunchSettings()
+        s.put_extra("--drafting", "DFlash2", origin="set")
+        s.put_extra("--pool-cores", "2,4", origin="flag")
+        self.assertEqual(s.to_dict()["set_keys"], ["--drafting"])
+        s.extra = {}                                                  # a family switch of the screens empties the table
+        self.assertEqual(s.to_dict()["set_keys"], [])
+        s.put_extra("--prefill", "1", origin="set")
+        self.assertEqual(s.drop_extra("--prefill"), "1")
+        self.assertEqual(s.set_keys, [])
+
+    def test_the_origins_are_not_a_choice_so_an_upgrade_does_not_look_like_a_change(self):
+        """The release review: set_keys was part of the server's fingerprint (exit 6 / a restart prompt for identical engine settings)."""
+        old = S.LaunchSettings(extra={"--drafting": "off"}, set_keys=None)
+        new = S.LaunchSettings(extra={"--drafting": "off"}, set_keys=["--drafting"])
+        for s in (old, new):
+            s.name = "docker"
+        runners = []
+        for s in (old, new):
+            r = Runner.__new__(Runner)
+            r.s = s
+            runners.append(r)
+        self.assertEqual(runners[0].choices(), runners[1].choices())
+        self.assertIn("set_keys", Runner.CHOICE_SKIP)
+        self.assertNotIn("set_keys", runners[0].choices())
 
     def test_the_flag_is_in_the_help(self):
         code, out, _ = run_cli(["launch", "--help"])
