@@ -426,6 +426,46 @@ def expected_experts(model):
 
 class SplitArtifactTests(unittest.TestCase):
     setUpClass = require_gguf_py(unittest.TestCase)
+
+    def test_setup_refuses_a_native_pack_with_another_expert_count(self):
+        import test_setup_golden as golden
+        setup = golden.setup
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            pack = root / "packs" / "iq3_s"
+            shards = [root / setup.model_file(setup.FAMILIES["qwen"], "IQ3_S", i) for i in (1, 2)]
+
+            def write_model(experts):
+                router = ("blk.0.ffn_gate_inp.weight", np.ones((experts, 32), np.float32), Q.F32)
+                weights = [(f"blk.0.ffn_{role}_exps.weight", np.ones((experts, 2, 32), np.float32), Q.Q8_0)
+                           for role in ("gate", "up", "down")]
+                write_gguf(shards[0], [router, *weights], split=(0, 2, 5))
+                write_gguf(shards[1], [("per_layer_token_embd.weight", np.ones((2, 32), np.float32), Q.F32)],
+                           split=(1, 2, 5), arch=False)
+
+            def prepare():
+                # Keep the fake PC, but read the actual GGUF headers and the pack made below.
+                args = golden.argv_for("qwen", "IQ3_S") + ["--gguf-dir", str(root), "--vision", "no", "--mtp", "off"]
+                return golden.install(*golden.PROFILES["96GB-1x16GB"], args, extra=[
+                    patch.object(sys, "platform", "linux"), patch.object(setup, "data_folder", return_value=(root, [])),
+                    patch.object(setup, "check_shards", setup.check_shards), patch.dict(sys.modules, {"gguf_reader": iq_pack.G})])
+
+            write_model(256)
+            rc, log = run_pack(shards[0], pack)
+            self.assertEqual(rc, 0, log)
+            setup.prepared_files.stamp(pack, "iq_pack")
+            rc, log, cfg, _ = prepare()
+            self.assertEqual(rc, 0, log)
+            self.assertIn("--pack", cfg["args"])
+            before = {p: p.read_bytes() for p in pack.rglob("*") if p.is_file()}
+            write_model(512)
+            rc, log, cfg, _ = prepare()
+            self.assertEqual(rc, 1, log)
+            self.assertIsNone(cfg)
+            for detail in (str(pack), "256 experts", "512 experts", "move the pack folder aside"):
+                self.assertIn(detail, log)
+            self.assertEqual({p: p.read_bytes() for p in pack.rglob("*") if p.is_file()}, before)
+
     def test_four_shards_and_a_layer_split_per_role(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)

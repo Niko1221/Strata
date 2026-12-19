@@ -126,6 +126,10 @@ class GgufDirShards(unittest.TestCase):
         self.assertEqual(self.shards(names + other), names)           # the one with the size in its name
         self.assertEqual(self.shards(other, model="Q2_0"), other)
 
+    def test_a_single_renamed_set_without_a_size_in_its_name_is_still_used(self):
+        names = ["my-build-%05d-of-00002.gguf" % i for i in (1, 2)]
+        self.assertEqual(self.shards(names, model="IQ3_S"), names)
+
     def test_nothing_recognisable_keeps_the_published_names(self):
         want = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                 "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"]
@@ -163,6 +167,13 @@ class GgufDirUnsupported(unittest.TestCase):
         msg, hint = self.problem(self.UD[:3], "unsloth", "UD-IQ1_M")        # a UD-IQ1_S set asked for as UD-IQ1_M
         self.assertIn("UD-IQ1_S", msg + hint)
         self.assertIn("ISTA-DASLab's GSQ-RCO files", hint)
+
+    def test_a_lone_coder_set_is_not_used_for_qwen_iq3_s(self):
+        coder = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-%05d-of-00002.gguf" % i for i in (1, 2)]
+        msg, hint = self.problem(coder, "qwen", "IQ3_S")
+        self.assertIn("has no Qwen3.8-Flash-Next IQ3_S file", msg)
+        self.assertIn("--family coder --model IQ1_M", hint)
+        self.assertIsNone(self.problem(coder, "coder", "IQ1_M"))
 
     def test_a_folder_without_the_choice_names_what_is_there(self):
         gsq = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-%05d-of-00002.gguf" % i for i in (1, 2)]
