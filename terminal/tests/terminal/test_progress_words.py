@@ -197,12 +197,20 @@ class CombinedFigure(unittest.TestCase):
             (folder / (name + ".part-02.part.src")).write_text("x" * 50)
             files = [{"path": str(model), "bytes": 100_000_000, "role": "model"}]
             prog_ = {"step": "5/7: downloading X", "download": {"file": name + " (part 2 of 3)", "done_gb": 0.005, "total_gb": 0.03, "percent": 16}}
-            out = strata_mcp.files_progress(prog_, {"total_gb": 0.1}, files)
+            out = strata_mcp.files_progress(dict(prog_), {"total_gb": 0.1}, files)
             self.assertAlmostEqual(out["download"]["done_gb"], 0.045, places=3)
             self.assertAlmostEqual(out["download"]["total_gb"], 0.1, places=3)
             self.assertEqual(out["download"]["percent"], 45)
             self.assertEqual(out["parts"][0]["state"], "downloading")
             self.assertEqual(strata_mcp.split_file_bytes(folder / "other.strata"), 0)
+
+            # The next mirror can serve the same file whole or in parts. Its log identifies which download is active.
+            with (folder / (name + ".part")).open("wb") as stream:
+                stream.truncate(100_000_000)
+            job = {"total_gb": 0.1}
+            self.assertEqual(strata_mcp.files_progress(prog_, job, files)["download"]["done_gb"], 0.045)
+            whole = {"download": {"file": name, "done_gb": 0.005, "total_gb": 0.1}}
+            self.assertEqual(strata_mcp.files_progress(whole, job, files)["download"]["done_gb"], 0.005)
 
     def test_the_picture_reader_counts_by_its_own_figure(self):
         """DL99: setup names the picture reader "vision encoder" in its progress line, not by its file name, so its .part (filled ahead by
