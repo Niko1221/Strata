@@ -65,6 +65,13 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
                                                               const std::vector<double>& heat,
                                                               const std::vector<std::pair<int32_t, int32_t>>& prior);
 
+/// --dump-expert-profile: the routing counts as the profile's order, and nothing else - every (layer, expert) pair
+/// once, the most counted first, ties by (layer, expert).  Where `rank_learned_profile` puts the cache's residents
+/// first (which is what the next start needs), this ranks by the counts alone: what the model asked for while the
+/// run lasted.  That is what makes two runs' dumps comparable, and a dump comparable with the profile in use.
+std::vector<std::pair<int32_t, int32_t>> rank_heat_profile(int64_t n_layers, int64_t n_expert,
+                                                           const std::vector<double>& heat);
+
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table
 /// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,

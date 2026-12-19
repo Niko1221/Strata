@@ -1173,6 +1173,11 @@ struct Options {
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
     double expert_profile_save_min = 10.0;
+    /// --dump-expert-profile PATH (--serve, opt-in): the routing the adaptive tier counted since the start, as a
+    /// profile `--expert-profile` reads - every (layer, expert) pair, the most counted first, the cache's residents
+    /// NOT promoted the way `--expert-profile-save` promotes them.  Written atomically at the adaptive rounds (at most
+    /// once every 2 s) and at QUIT.  Empty (the default): nothing is counted or written.
+    std::string dump_expert_profile;
     /// --serve, --draft-costs FILE (the server passes it; empty = off, the policy measures as before): the draft policy's window costs are
     /// a table learned once on this machine and then fixed, so the same request gives the same answer on every start.  A file learned
     /// under another key (card, driver, engine, model, settings; draft_costs_key()) or a missing / broken one: this run learns a new one
@@ -1702,6 +1707,11 @@ void usage() {
                  "                       VRAM, then the routing counted since the start) as a profile at P, on\n"
                  "                       QUIT and every --expert-profile-save-every MIN minutes (default 10;\n"
                  "                       0 = on QUIT only) between requests; start from it with --expert-profile P\n"
+                 "  --dump-expert-profile P  --serve: the routing counted since the start, as a profile at P - every\n"
+                 "                       (layer, expert) pair, the most routed first, the cache's residents not promoted.\n"
+                 "                       Written at the adaptive rounds (at most once every 2 s) and at QUIT; it needs\n"
+                 "                       the adaptive tier (--adapt-every and --adapt-swaps above 0) and --expert-profile,\n"
+                 "                       as --expert-profile-save does.  The counts alone: two runs' dumps compare.\n"
                  "  --no-hit-poke        R4.2d's A/B arm.  The hit path pokes the driver once right after its\n"
                  "                       launch so the GPU starts while the CPU pool runs; without it the work\n"
                  "                       waits for the next driver entry and does not overlap at all.\n"
@@ -4722,6 +4732,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
+        else if (a == "--dump-expert-profile") o.dump_expert_profile = next("--dump-expert-profile");
         else if (a == "--draft-costs") o.draft_costs = next("--draft-costs");
         else if (a == "--draft-costs-key") o.draft_costs_key = next("--draft-costs-key");
         else if (a == "--expert-profile-save-every")
@@ -18214,15 +18225,41 @@ int main(int argc, char** argv) {
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
+        // --dump-expert-profile reads the same counts: either flag turns the counting on.
         std::vector<double> heat;
-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
+        const bool dump_counts = !o.dump_expert_profile.empty();
+        if (dump_counts && !o.expert_profile_save.empty() && o.dump_expert_profile == o.expert_profile_save)
+            std::fprintf(stderr, "strata serve: --dump-expert-profile and --expert-profile-save name the same file: the "
+                                 "dump and the saved profile overwrite each other\n");
+        if ((!o.expert_profile_save.empty() || dump_counts) && !all_experts_resident) {
             if (drive.d.usage.empty() || host_res.empty())
-                std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
-                                     "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
+                std::fprintf(stderr, "strata serve: %s needs the adaptive tier (--adapt-every and --adapt-swaps above 0) "
+                                     "and --expert-profile: nothing will be %s\n",
+                             dump_counts ? "--dump-expert-profile" : "--expert-profile-save",
+                             dump_counts ? "counted or dumped" : "saved");
             else
                 heat.assign(drive.d.usage.size(), 0.0);
         }
         Clock::time_point profile_saved_at = Clock::now();
+        Clock::time_point profile_dumped_at = Clock::now();
+        // --dump-expert-profile: the counts as a profile (the routing alone, the cache's residents not promoted).
+        // `force` is the end of the run; otherwise at most one write every 2 s - this runs on the request thread,
+        // between windows, and a profile is 82 KB that nothing here needs sooner.
+        auto dump_expert_counts = [&](const char* why, bool force) {
+            if (o.dump_expert_profile.empty() || heat.empty()) return;
+            const Clock::time_point now = Clock::now();
+            if (!force && now - profile_dumped_at < std::chrono::duration<double>(2.0)) return;
+            const auto ranked = strata::core::rank_heat_profile(g.n_layers, g.n_expert, heat);
+            std::string e;
+            if (ranked.empty())
+                std::fprintf(stderr, "strata serve: the expert routing was not dumped: no layout\n");
+            else if (strata::core::write_expert_profile(o.dump_expert_profile, g.n_layers, g.n_expert, ranked, e))
+                std::fprintf(stderr, "strata serve: expert routing dumped to %s (%s)\n",
+                             o.dump_expert_profile.c_str(), why);
+            else
+                std::fprintf(stderr, "strata serve: the expert routing was not dumped: %s\n", e.c_str());
+            profile_dumped_at = Clock::now();
+        };
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
             std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
@@ -18466,6 +18503,7 @@ int main(int argc, char** argv) {
         auto snapshot_usage = [&]() -> std::vector<float> {
             std::vector<float> snap = drive.d.usage;
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
+            if (!o.dump_expert_profile.empty()) dump_expert_counts("adaptive round", false);
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             return snap;
         };
@@ -19092,6 +19130,7 @@ int main(int argc, char** argv) {
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+                    if (!o.dump_expert_profile.empty()) dump_expert_counts("adaptive round", false);
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
                     if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
                         const Clock::time_point tp0 = Clock::now();
@@ -31685,6 +31724,7 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        dump_expert_counts("exit", true);   // --dump-expert-profile: the counts as they stand, at QUIT / EOF
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

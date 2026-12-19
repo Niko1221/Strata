@@ -272,6 +272,25 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
     return ranked;
 }
 
+std::vector<std::pair<int32_t, int32_t>> rank_heat_profile(int64_t n_layers, int64_t n_expert,
+                                                           const std::vector<double>& heat) {
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    if (n_layers <= 0 || n_expert <= 0) return ranked;
+    const size_t n = (size_t) (n_layers * n_expert);
+    std::vector<int64_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
+    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
+    // stable: a pair the run never counted keeps its place after the counted ones, in index order
+    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+        if (ht(a) != ht(b)) return ht(a) > ht(b);
+        return a < b;
+    });
+    ranked.resize(n);
+    for (size_t r = 0; r < n; ++r)
+        ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
+    return ranked;
+}
+
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
