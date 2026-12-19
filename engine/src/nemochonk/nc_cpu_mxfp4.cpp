@@ -1222,6 +1222,13 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     }
 }
 
+// STRATA_NC_POOL_TILE0 / _TILE1: rows per work item in the w1 / w2 phase (multiple of 4, default 64 / 32).
+static int pool_tile_env(const char* name, int def) {
+    const char* v = std::getenv(name);
+    const int t = v ? std::atoi(v) : def;
+    return (t >= 4 && (t % 4) == 0) ? t : def;
+}
+
 void CpuMxfp4Pool::run_single_range(int tid) {
     const int p = phase_.load(std::memory_order_relaxed);
     const int n_groups = cur_n_groups_;
@@ -1235,7 +1242,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
     const size_t q8_per_I = static_cast<size_t>(I >> 6);
 
     if (p == 0) {
-        constexpr int TILE = 64;
+        static const int TILE = pool_tile_env("STRATA_NC_POOL_TILE0", 64);   // rows of w1 per work item
         const int tiles_per_grp = (I + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
         std::vector<strata::quant::sk::BlockQ8_1_G64> qx_grp;
@@ -1459,7 +1466,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             }
         }
     } else {
-        constexpr int TILE = 32;
+        static const int TILE = pool_tile_env("STRATA_NC_POOL_TILE1", 32);   // rows of w2 per work item
         const int tiles_per_grp = (H + TILE - 1) / TILE;
         const int total_work = n_groups * tiles_per_grp;
         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
