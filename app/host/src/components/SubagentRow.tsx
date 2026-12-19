@@ -99,7 +99,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       const delivery = a.status === 'working' ? 'steer' : 'queue';
       const result = await api.post<{ message?: HelperMessage; historySaved?: boolean }>('/api/chat/helper', { sessionId, helperId: a.id, message, delivery });
       const item = result.message ?? { id: crypto.randomUUID(), text: message, at: new Date().toISOString(), delivery };
-      setSentMessages(previous => [...previous, item]);
+      if (result.historySaved !== false) setSentMessages(previous => [...previous, item]);
       setDraft(''); setSent(true);
       if (result.historySaved === false) setProblem(tr('The message was sent, but its history could not be saved.'));
       helperRecordsChanged(sessionId);
@@ -151,13 +151,20 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   const canMessage = !!sessionId && !archived && a.status !== 'cancelled';
   const savedMessages = record?.messages ?? [];
   const messages = [...savedMessages, ...sentMessages.filter(message => !savedMessages.some(saved => saved.id === message.id))];
+  // Sent by this row but not yet saved by the host: still waiting for the helper's next step.
+  const pendingIds = new Set(sentMessages.filter(message => !savedMessages.some(saved => saved.id === message.id)).map(message => `u:${message.id}`));
+  const latestStep = a.steps?.length ? a.steps[a.steps.length - 1] : null;
+  const latestRaw = latestStep ? (typeof latestStep.said === 'string' && latestStep.said.trim() ? latestStep.said.trim() : [tr(latestStep.verb ?? ''), latestStep.target ?? ''].filter(Boolean).join(' ')) : '';
+  const latestChars = [...latestRaw];
+  const latestText = latestChars.length > 160 ? `…${latestChars.slice(-159).join('')}` : latestRaw;
   const thread = buildHelperThread(messages, a.replies, a.steps);
   const threadHistory = thread.length ? <section className="subagent-messages subagent-thread" aria-label={tr('Helper conversation')}>
     <h2>{tr('Conversation')}</h2>
     <ol>{thread.map(item => <li key={item.id} className={`subagent-thread__item subagent-thread__item--${item.role}`}>
       <div className="subagent-thread__meta">
         <strong>{item.role === 'user' ? tr('You') : a.name}</strong>
-        {item.delivery && <span className="subagent-thread__badge">{tr(item.delivery === 'steer' ? 'Live steer' : 'Follow-up')}</span>}
+        {item.delivery && !pendingIds.has(item.id) && <span className="subagent-thread__badge">{tr(item.delivery === 'steer' ? 'Live steer' : 'Follow-up')}</span>}
+        {pendingIds.has(item.id) && <span className="subagent-thread__badge muted">{tr('Waiting for the next step')}</span>}
         {item.at && <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>}
       </div>
       <div className="subagent-thread__text">{item.text}</div>
@@ -216,6 +223,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
         <span className="subagent-row__status">{tr(state.label)}{archived && <> · {tr('Archived')}</>}</span>
       </div>
       <p title={a.description}>{tr(a.description)}</p>
+      {!panel && latestText ? <p className="small muted subagent-row__latest" title={latestRaw}>{latestText}</p> : null}
       <div className="subagent-row__actions">
         {!panel && (a.status === 'failed' || a.steps?.length || messages.length) ? <Btn size="sm" onClick={showLog}>{tr('View log')}</Btn> : null}
         {canMessage && !panel && <Btn size="sm" aria-expanded={writing} onClick={() => setWriting(v => !v)}>{tr('Message this helper')}</Btn>}
