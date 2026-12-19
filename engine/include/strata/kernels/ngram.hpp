@@ -162,7 +162,7 @@ void bf16_dequant_row(const uint8_t* row, float* out160);
 /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
 /// reads (311 -> 1,575 us per token, bench/results/2026-09-23-p2-ssd-direct). Direct mode drops its own mapping
 /// after the header parse; nothing else in the process may hold one.
-enum class PleIo { Direct, Mmap };
+enum class PleIo { Direct, Mmap, Anon };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
