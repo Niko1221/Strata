@@ -2954,6 +2954,107 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_mxfp4_w1_unaligned_warp_divergence() {
+    // Tests k_mxfp4_w1_act_grouped with inter_dim=97.
+    // With I=97, blockIdx.x=6 gives rows 96-111; only row 96 (sub_wid=0) is valid.
+    // In warp 0 (threads 0-31), sub_wid=0 is valid (threads 0-7) while sub_wid=1,2,3
+    // are invalid (threads 8-31). Without the fix, threads 8-31 return early before
+    // the full-mask shuffle, causing undefined behavior on CUDA. With the fix, all
+    // threads reach the shuffle.
+    std::mt19937 rng(888101);
+    const int L = 64, I = 97, T = 2;
+    const float clamp_scale = 16.0f;
+    const size_t w1p = (size_t)I * (L / 2), w1s = (size_t)I * (L / 32);
+
+    std::vector<uint8_t> h_w1p(w1p), h_w1s(w1s);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> exp_dist(118, 127);
+    for (auto& b : h_w1p) b = (uint8_t)byte_dist(rng);
+    for (auto& b : h_w1s) b = (uint8_t)exp_dist(rng);
+
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::vector<uint16_t> h_x_bf16((size_t)T * L);
+    std::vector<float> h_x_f32((size_t)T * L);
+    for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+        h_x_bf16[i] = f32_to_bf16(fdist(rng));
+        h_x_f32[i]  = bf16_to_f32(h_x_bf16[i]);
+    }
+    const int32_t h_toks[T] = {1, 0};
+
+    static const float e2m1_lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    auto e8m0_f = [](uint8_t e) -> float {
+        if (e == 0) return 0.0f;
+        uint32_t bits = (uint32_t)e << 23;
+        float v; std::memcpy(&v, &bits, 4);
+        return v;
+    };
+
+    // CPU reference for grouped path
+    std::vector<float> ref((size_t)T * I, 0.0f);
+    for (int m = 0; m < T; ++m) {
+        const float* xm = h_x_f32.data() + (size_t)h_toks[m] * L;
+        for (int r = 0; r < I; ++r) {
+            float acc = 0.0f;
+            for (int blk = 0; blk < L / 32; ++blk) {
+                float sc = e8m0_f(h_w1s[(size_t)r * (L / 32) + blk]);
+                const uint8_t* bp = h_w1p.data() + (size_t)r * (L / 2) + blk * 16;
+                for (int j = 0; j < 16; ++j) {
+                    float w0 = e2m1_lut[bp[j] & 0x0Fu] * sc;
+                    float w1 = e2m1_lut[bp[j] >> 4]    * sc;
+                    acc += w0 * xm[blk * 32 + 2 * j] + w1 * xm[blk * 32 + 2 * j + 1];
+                }
+            }
+            float y = 0.0f;
+            if (acc > 0.0f) {
+                float c = bf16_to_f32(f32_to_bf16(clamp_scale * std::tanh(acc / clamp_scale)));
+                y = bf16_to_f32(f32_to_bf16(c * c));
+            }
+            ref[(size_t)m * I + r] = y;
+        }
+    }
+
+    __nv_bfloat16 *d_x = nullptr, *d_inter = nullptr;
+    uint8_t *d_w1p = nullptr, *d_w1s = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+    int32_t* d_toks = nullptr;
+    cudaMalloc(&d_x, h_x_bf16.size() * 2);
+    cudaMalloc(&d_inter, (size_t)T * I * 2);
+    cudaMalloc(&d_w1p, w1p);
+    cudaMalloc(&d_w1s, w1s);
+    cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
+    cudaMalloc(&d_toks, sizeof(h_toks));
+    cudaMemcpy(d_x, h_x_bf16.data(), h_x_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1p, h_w1p.data(), w1p, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1s, h_w1s.data(), w1s, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_toks, h_toks, sizeof(h_toks), cudaMemcpyHostToDevice);
+    GpuExpertGroup hg{};
+    hg.w1_packed = d_w1p; hg.w1_scale = d_w1s;
+    hg.tok_offset = 0; hg.count = T;
+    cudaMemcpy(d_grp, &hg, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+
+    nc_mxfp4_w1_act_grouped(d_x, d_grp, 1, d_toks, d_inter, L, I, clamp_scale, nullptr);
+    cudaError_t ce = cudaDeviceSynchronize();
+    std::vector<uint16_t> h_out((size_t)T * I);
+    cudaMemcpy(h_out.data(), d_inter, h_out.size() * 2, cudaMemcpyDeviceToHost);
+
+    double dot = 0, na = 0, nb = 0, max_diff = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        double a = ref[i], b = bf16_to_f32(h_out[i]);
+        dot += a * b; na += a * a; nb += b * b;
+        max_diff = std::max(max_diff, std::abs(a - b));
+    }
+    double cos_sim = (na > 0.0 || nb > 0.0) ? (dot / (std::sqrt(na * nb) + 1e-12)) : 1.0;
+    std::printf("[PASS/CHECK] MXFP4 W1 Grouped warp-divergence (inter_dim=%d): err=%d cos=%.7f max_abs=%.6f\n",
+                I, (int)ce, cos_sim, max_diff);
+
+    cudaFree(d_x); cudaFree(d_inter); cudaFree(d_w1p); cudaFree(d_w1s);
+    cudaFree(d_grp); cudaFree(d_toks);
+    return ce == cudaSuccess && cos_sim > 0.9999;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2977,6 +3078,7 @@ int main() {
     ok &= test_peer_direct_signal_mxfp4();
     ok &= test_q8_1_subnormal_zero();
     ok &= test_mxfp4_w1_grouped_non_mult16();
+    ok &= test_mxfp4_w1_unaligned_warp_divergence();
     ok &= test_router_topk_nonfinite_logits();
     ok &= test_prefix_kv_invalidation();
     ok &= test_elastic_vmm();
