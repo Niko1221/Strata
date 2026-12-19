@@ -3355,6 +3355,13 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
         covered += layers[slot_of(LoraTarget::kMixerOut, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnQ, l)].rank > 0 ||
                    layers[slot_of(LoraTarget::kAttnK, l)].rank > 0 || layers[slot_of(LoraTarget::kAttnV, l)].rank > 0;
     const bool head = layers[slot_of(LoraTarget::kHead, 0)].rank > 0;
+    if (covered == 0 && !head) {
+        // Backstop, not a reachable branch today: every accepted tensor stacks rank >= 1 into a slot covered counts,
+        // and unknown targets are refused per tensor above.  Kept so a future target cannot slip through as a silent
+        // no-op (the shape of the dropped-hooks failure reported on #3267).
+        err = "the LoRA adapter covers no layer of this model (it would change nothing)";
+        return false;
+    }
     {
         strata::core::SessionIdentityBuilder b(0x4c4f5241ull);   // "LORA"
         for (size_t l = 0; l < layers.size(); ++l) {   // (without a head adapter: the digest the layers alone gave)
