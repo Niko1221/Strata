@@ -3,7 +3,7 @@
 #include "ncx_kernels.hpp"
 
 #include "ncx_codec.cuh"
-#include "nc_pdl.cuh"
+#include "../nc_pdl.cuh"
 
 #include <algorithm>
 #include <cstdio>
