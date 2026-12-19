@@ -155,6 +155,72 @@ Things that matter on an Arc (details in [INTEL.md](INTEL.md)):
   any `STRATA_*`, `ONEAPI_*`, `UR_*`, `IGC_*`, `SYCL_*` or `ZES_*` variable of the server's environment reach the engine
   through `strata-sycl.sh`.
 
+## Qwen4-35B-A3B on Arc today (the GGUF route)
+
+> **Measured on:** one Arc Pro B70 32 GB (`xe`), Fedora 44, kernel 7.0.13, Control 0.1.74.2,
+> engine `strata-q4-lite` 0.1.74 SYCL, 128K context, `--kv fp16`, `--stream-experts`, one
+> request at a time on loopback (the standard suite, reasoning and answer capped at 512
+> tokens, effort high; the full report is
+> [#7973](https://github.com/Niko1221/Strata/issues/7973)).
+
+The `.strata` tiers (Compact, Balanced, Ultra) need the `strata-q4-lite` program, which the
+Linux SYCL package does not carry yet ([#7968](https://github.com/Niko1221/Strata/issues/7968)).
+Until a package update ships it, run one of the Unsloth GGUF builds through the `strata` program
+the package does have. Since Strata 0.2.28, `strata launch` prepares this route itself on an
+Intel card and starts it in one command: put the build's two shards in a folder (shard 2 under
+the name it has in every build, `Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf`), add the MTP
+runtime as `<folder>/mtp-rt` if you want drafting, and run
+`strata launch --model-path <folder> --model <build> --drafting mtp`. It writes its own trunk
+view, pack and tokenizer, names what is missing in plain words when it refuses, and its start
+line says which drafter it loaded. The steps below are what that launch does, kept for the
+`strata serve --profile` path (a service unit, a fixed config, or an engine older than 0.2.28). Two of the three published builds start: **UD-Q4_K_XL** and
+**UD-IQ4_XS**. UD-IQ3_XXS does not
+([#7971](https://github.com/Niko1221/Strata/issues/7971)): the SYCL build has no GPU kernels
+for its expert types.
+
+Every step below was run on the card above; the sizes are UD-IQ4_XS's.
+
+1. The build's two shards from Unsloth's repository, checked by their hashes. Shard 2 (the PLE
+   table) is the same bytes in every build, so one copy serves them all.
+2. `python tools/qwen4_split_gguf.py --gguf <shard 1> --out trunk40.gguf` — the engine's
+   40-block trunk view (the published file is llama.cpp's layout, with the draft block and
+   three merged tensors the engine does not read).
+3. `python tools/iq_pack.py --gguf trunk40.gguf --out pack-UD-IQ4_XS --compat-bf16` — the
+   engine pack: `index.txt`, `dense.bin` (0.77 GiB), `native_experts.txt` and a tokenizer
+   folder of its own.
+4. `python -c "from strata_control.qwen4_family import write_uniform_profile; write_uniform_profile('expert-profile-40x256.bin')"`
+   — the uniform 40x256 expert profile.
+5. The MTP draft layer (about 925 MiB), built from the BF16 checkpoint with `--repo`, so the
+   tensors are this model's own ([#7909](https://github.com/Niko1221/Strata/issues/7909)):
+   `python tools/mtp_fetch.py inventory --out mtp-bf16 --repo https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/<pinned revision>/`,
+   the same `--repo` on `fetch`, then `tools/mtp_pack.py --src mtp-bf16 --experts q8_0` and
+   `tools/mtp_rt.py` into `mtp-bf16/mtp-rt`.
+6. The run config: the engine's absolute path in `exe`
+   ([#7913](https://github.com/Niko1221/Strata/issues/7913)), the argv below, and the draft
+   layer through the config's `qwen4_mtp` / `qwen4_mtp_mode` / `qwen4_mtp_spec` fields — an
+   `--mtp` put straight into the arguments is dropped without a word today
+   ([#7970](https://github.com/Niko1221/Strata/issues/7970)):
+
+```
+--pack <pack> --native <trunk40.gguf> --native-dense-gguf <trunk40.gguf> --ple-gguf <shard 2>
+--expert-profile <40x256 profile> --expert-cache auto --prefill 4096 --max-context 131072
+--kv fp16 --vram-reserve-mib 512 --spec 2 --stream-experts
+```
+
+7. `strata serve --profile <config>`. On the `xe` driver `--stream-experts` is required:
+   without it the engine faults on pageable host memory and computes the experts on the
+   processor instead.
+
+| Build | Draft layer | Writes answers (short / 4K / 16K) | Reads 4K / 16K |
+| --- | --- | --- | --- |
+| UD-IQ4_XS | MTP, spec 4 | 115.8 / 109.8 / 113.4 tok/s | 2,467 / 2,826 tok/s |
+| UD-IQ4_XS | none | 80.0 / 81.4 / 80.4 tok/s | 2,478 / 2,842 tok/s |
+| UD-Q4_K_XL | none | 77.5 / 76.6 / 77.0 tok/s | 2,981 / 3,155 tok/s |
+
+Prompt lookup alone (spec 4 without the MTP layer) measured no faster than no drafting on this
+card. Not measured here: pictures (this build has no picture reader), more than one request at
+a time, and the other K/V formats.
+
 ## Tested cards
 
 > **Measured on:** the hardware in each row, Linux. Versions are the engine version of that report, not the current release.
@@ -162,6 +228,7 @@ Things that matter on an Arc (details in [INTEL.md](INTEL.md)):
 | Who | Hardware | Result | Reported in |
 | --- | --- | --- | --- |
 | Port author | Arc Pro B70 32 GB, Ubuntu 24.04, 0.1.31-sycl | Coder IQ1_M: 70-78 tok/s decode, about 790 tok/s prompt; IQ2_XS: 51-64 tok/s; 256K context | #423, [INTEL.md](INTEL.md) |
+| Community | Arc Pro B70 32 GB, Fedora 44, 0.1.74-sycl | Qwen4-35B-A3B UD-IQ4_XS: 110-116 tok/s decode with the MTP draft layer (80-81 without), 2.5-3.2K tok/s prompt | [#7973](https://github.com/Niko1221/Strata/issues/7973) |
 | Community | 2x Arc Pro B70, `--layer-split` | Flash-Next IQ3_XXS 66 tok/s decode, 394 tok/s prompt | #423 |
 | Community | Arc Pro B50 16 GB | Coder IQ1_M about 23 tok/s, IQ2_XS about 25-27 tok/s, up to 128K | #423 |
 | Community | Arc B580 12 GB, WSL2 | IQ2_XS about 21 tok/s, Coder about 15 tok/s; device loss also seen | #423 |
