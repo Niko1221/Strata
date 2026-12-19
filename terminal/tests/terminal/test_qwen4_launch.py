@@ -206,6 +206,17 @@ class InstalledGguf(unittest.TestCase):
 
 
 class Config(unittest.TestCase):
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_renamed_native_model_uses_its_custom_tier_for_vision(self):
+        args = ["--model", "C:/m/My-Balanced.strata", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata"]
+        base = {**BASE, "model_name": "qwen4-35b-a3b-custom-my-balanced", "args": args, "backend": "cuda",
+                "custom": True, "base_family": FAM, "base_model": "Balanced"}
+        self.assertEqual(value(derive(base, vision="cpu")["args"], "--vision"), args[-1])
+        self.assertNotIn("--vision", derive(base, vision="off")["args"])
+        for metadata in ({"custom": False}, {"base_model": "unknown"}, {"base_family": "ling-3.2-air"}, {"backend": "sycl"}):
+            with self.subTest(metadata=metadata), mock.patch.dict(F.STRATA_SYCL_READY, {"vision": False}):
+                self.assertNotIn("--vision", derive({**base, **metadata}, vision="cpu")["args"])
+
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_derive_config_keeps_the_engine_and_its_arguments(self):
         cfg = derive()
@@ -248,6 +259,23 @@ class Config(unittest.TestCase):
         for key in (F.EFFORT_CONFIG_KEY, F.LOOP_CONFIG_KEY, F.MTP_CONFIG_KEY):
             self.assertNotIn(key, cfg)
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
+
+
+    def test_written_config_keeps_custom_gguf_vision_unless_disabled(self):
+        from tests.terminal.launch_support import Home, catalog
+
+        base = {**BASE, "backend": "hip", "model_name": "qwen4-35b-a3b-custom-local", "custom": True,
+                "base_model": "UD-Q4_K_XL", "args": ["--native", "/models/trunk40.gguf", "--vision", "/models/mmproj.gguf"]}
+        with Home() as home:
+            installed = home.base / "installed.json"
+            installed.write_text(json.dumps(base), encoding="utf-8")
+            for choice, expected in ((None, "/models/mmproj.gguf"), ("off", None)):
+                with self.subTest(vision=choice):
+                    settings = S.LaunchSettings(family=FAM, name="custom", vision=choice)
+                    runner = R.Runner(settings, catalog=catalog())
+                    cfg = json.loads(runner.build_config(installed).read_text(encoding="utf-8"))
+                    for key in ("args", "args_written", "args_derived"):
+                        self.assertEqual(value(cfg[key], "--vision"), expected, key)
 
 
 class Sidecars(unittest.TestCase):
@@ -346,6 +374,19 @@ class Adopt(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(value(cfg["args"], "--model"), str(self.folder / "Qwen4-35B-A3B-Balanced.strata"))
         self.assertNotIn("--vision", cfg["args"])
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_adopted_renamed_pack_keeps_vision_when_the_launch_config_is_written(self):
+        renamed = self.folder / "Custom-Balanced.strata"
+        (self.folder / "Qwen4-35B-A3B-Balanced.strata").rename(renamed)
+        cfg, problems = adopt.plan(family=FAM, model="Balanced", model_dir=renamed, data_dir=self.td, src=self.td,
+                                   context=65536, kv=None, model_name="qwen4-35b-a3b-custom-balanced",
+                                   family_def={}, log=self.td / "x.log", backend="cuda")
+        self.assertEqual(problems, [])
+        cfg.update(custom=True, base_family=FAM, base_model="Balanced")
+        launch = derive(cfg, vision="cpu")
+        self.assertEqual(value(launch["args"], "--model"), str(renamed))
+        self.assertEqual(value(launch["args"], "--vision"), str(self.folder / F.VISION_FILE))
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_names_the_files_the_engine_and_the_defaults(self):
