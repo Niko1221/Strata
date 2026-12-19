@@ -292,6 +292,7 @@ class Router:
     def __init__(self, n: int, cap: int = INDEX_MAX):
         self.n, self.cap = n, cap
         self.blocks: collections.OrderedDict[int, int] = collections.OrderedDict()
+        self.resident: dict[int, list[int]] = {}
         self.lock = threading.Lock()
 
     @staticmethod
@@ -319,21 +320,36 @@ class Router:
 
     def note(self, r: int, ids) -> None:
         with self.lock:
-            for h in self.chain(ids):
-                self.blocks[h] = self.blocks.pop(h, 0) | (1 << r)
-            while len(self.blocks) > self.cap:
-                self.blocks.popitem(last=False)
+            self._remember(r, self.chain(ids))
+
+    def replace_resident(self, r: int, ids) -> None:
+        """A single-resident engine now holds only this sequence."""
+        chain = self.chain(ids)
+        with self.lock:
+            self._discard(r, self.resident.pop(r, ()))
+            if chain:
+                self.resident[r] = chain
+                self._remember(r, chain)
 
     def forget(self, r: int) -> None:
         """Replica r lost its cache (it restarted)."""
         with self.lock:
-            bit = ~(1 << r)
-            for h in [h for h, m in self.blocks.items() if m >> r & 1]:
-                m = self.blocks[h] & bit
-                if m:
-                    self.blocks[h] = m
-                else:
-                    del self.blocks[h]
+            chain = self.resident.pop(r, None)
+            self._discard(r, chain if chain is not None else [h for h, m in self.blocks.items() if m >> r & 1])
+
+    def _remember(self, r: int, hashes) -> None:
+        for h in hashes:
+            self.blocks[h] = self.blocks.pop(h, 0) | (1 << r)
+        while len(self.blocks) > self.cap:
+            self.blocks.popitem(last=False)
+
+    def _discard(self, r: int, hashes) -> None:
+        for h in hashes:
+            m = self.blocks.get(h, 0) & ~(1 << r)
+            if m:
+                self.blocks[h] = m
+            else:
+                self.blocks.pop(h, None)
 
 
 class ReplicaEngine:
@@ -634,12 +650,15 @@ class ReplicaEngine:
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
+        unbatched = not int(getattr(e, "batch", 0) or 0)
+        single_resident = unbatched and getattr(e, "q4s_engine", False)
         self.tl.cur = e
         _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
         gen = None
         native_before = None
+        generation = None
         nonfinite = False
         completed = False
         drained = True
@@ -649,14 +668,18 @@ class ReplicaEngine:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)
-            self.router.note(k, ids)
-            if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
+            if not single_resident:
+                self.router.note(k, ids)
+            if unbatched:                                    # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
                     if cancel is not None and cancel.is_set():
                         return
                 held = True
+                if single_resident and cancel is not None and cancel.is_set():
+                    return
             native_before = e.last
+            generation = getattr(e, "gen", None)
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
             else:
@@ -703,14 +726,26 @@ class ReplicaEngine:
                         if drained and not failed and not nonfinite and not client_cancelled and (completed or (produced and first_s is not None)):
                             self._observe_speed(k, self.tl.last, len(ids), first_s, allow_cancel=not completed)
                 finally:
-                    if held:
-                        self.run_locks[k].release()
-                    with self.lock:
-                        self.inflight[k] -= 1
-                    if nonfinite:                       # #879: the engine dropped every cached conversation
-                        self.router.forget(k)
-                    elif produced:
-                        self.router.note(k, list(ids) + produced)
+                    try:
+                        if single_resident and gen is not None:
+                            # Publish in native request order. The last generated token may never have been fed.
+                            confirmed = (drained and not failed and not nonfinite
+                                         and e.last is not native_before and generation == getattr(e, "gen", None)
+                                         and e.last.get("finish") in ("stop", "length")
+                                         and len(produced) == e.last.get("generated")
+                                         and (cancel is None or not cancel.is_set())
+                                         and not embeddings and not (sampling or {}).get("strata_hy4_images"))
+                            self.router.replace_resident(k, list(ids) + produced[:-1] if confirmed else ())
+                    finally:
+                        if held:
+                            self.run_locks[k].release()
+                        with self.lock:
+                            self.inflight[k] -= 1
+                    if not single_resident:
+                        if nonfinite:                   # #879: the engine dropped every cached conversation
+                            self.router.forget(k)
+                        elif produced:
+                            self.router.note(k, list(ids) + produced)
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process
