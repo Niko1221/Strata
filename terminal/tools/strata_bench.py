@@ -295,9 +295,13 @@ class Suite:
 
     def warm_up(self):
         self.log("warming up (not measured) ...")
-        chat(self.base, self.key, [{"role": "user", "content": PROMPTS[0]}], 24, self.think)
+        short = digest(chat(self.base, self.key, [{"role": "user", "content": PROMPTS[0]}], 24, self.think))
+        if not short["ok"]:
+            self.fail("warm-up chat", short)
         self.calibrate()
-        chat(self.base, self.key, self.prompt_for(1024, -1), 8, self.think)
+        prompt = digest(chat(self.base, self.key, self.prompt_for(1024, -1), 8, self.think))
+        if not prompt["ok"]:
+            self.fail("warm-up 1K prompt", prompt)
 
     def run_chat(self):
         self.log(f"chat: {len(PROMPTS)} short questions x {self.runs} runs, up to {CHAT_MAX_TOKENS} new tokens")
