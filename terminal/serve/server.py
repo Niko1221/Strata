@@ -6933,7 +6933,7 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
+                                    elif parser.state == "content" and parser.clean and not detok.pending() and not getattr(parser, "reasoning_now", False):    # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -7138,7 +7138,7 @@ class Service:
                                 budget = st["thinking_budget"] = None
                             text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = ("" if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force      # NemoChonk writes [TOOL_CALLS] straight after [/THINK]: no Qwen-style blank line
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)

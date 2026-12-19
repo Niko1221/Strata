@@ -292,6 +292,41 @@ class NemochonkServeE2E(unittest.TestCase):
             deltas = [tc for e in events if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
             self.assertEqual(json.loads("".join(tc["function"].get("arguments") or "" for tc in deltas)), want)
 
+    def test_a_forced_tool_choice_gives_a_call_in_every_effort_streamed_and_not(self):
+        """#105 (rollyfx, community engine): a named / required tool_choice must end in a tool call whatever the reasoning effort.  With the thinking ON (the default effort high, medium = high) the forced
+        opening waits for the model's [/THINK] (the thinking is a dialect channel, not parser state: it used to fire after the first token and the call came back as reasoning); with none it opens the reply."""
+        two = TOOLS + [{"type": "function", "function": {"name": "get_time", "description": "time", "parameters": {"type": "object", "properties": {}}}}]
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        want = {"city": "Rome"}
+        for choice, tools, tail_call in ((named, TOOLS, '{"city": "Rome"}'), ("required", two, 'get_weather[ARGS]{"city": "Rome"}'), ("required", TOOLS, '{"city": "Rome"}')):
+            for effort in (None, "high", "medium", "none"):
+                for stream in (False, True):
+                    think = effort != "none"
+                    scripts = (["[THINK]I will look it up.[/THINK]" + EOS, tail_call + EOS] if think else [tail_call + EOS]) * 1
+                    body = {"messages": [{"role": "user", "content": "Weather in Rome?"}], "tools": tools, "tool_choice": choice}
+                    if effort:
+                        body["reasoning_effort"] = effort
+                    label = (choice if isinstance(choice, str) else "named", len(tools), effort, stream)
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
+                        if stream:
+                            events = post_sse(f"{h.base}/v1/chat/completions", body)
+                            deltas = [tc for e in events if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
+                            self.assertEqual([tc["function"]["name"] for tc in deltas if tc["function"].get("name")], ["get_weather"], label)
+                            self.assertEqual(json.loads("".join(tc["function"].get("arguments") or "" for tc in deltas)), want, label)
+                            finishes = [e["choices"][0].get("finish_reason") for e in events if e.get("choices") and e["choices"][0].get("finish_reason")]
+                            self.assertEqual(finishes, ["tool_calls"], label)
+                        else:
+                            r = post_json(f"{h.base}/v1/chat/completions", body)
+                            ch = r["choices"][0]
+                            self.assertEqual(ch["finish_reason"], "tool_calls", label)
+                            self.assertEqual([c["function"]["name"] for c in ch["message"]["tool_calls"]], ["get_weather"], label)
+                            self.assertEqual(json.loads(ch["message"]["tool_calls"][0]["function"]["arguments"]), want, label)
+                        prompts = [g[1] for g in h.gens()]
+                        self.assertTrue(prompts[-1].endswith("[TOOL_CALLS]" + ("get_weather[ARGS]" if tail_call.startswith("{") else "")), (label, prompts[-1][-80:]))
+                        if think:
+                            self.assertEqual(len(prompts), 2, label)
+                            self.assertIn("[/THINK][TOOL_CALLS]", prompts[-1], label)            # the call comes after the closed thinking, with no blank line between
+
     def test_response_format_goes_into_the_settings_block_not_the_prompt(self):
         schema = {"type": "object", "properties": {"zeta": {"type": "string"}, "alpha": {"type": "integer"}}, "required": ["zeta", "alpha"], "additionalProperties": False}
         rf = {"type": "json_schema", "json_schema": {"name": "out", "strict": True, "schema": schema}}
