@@ -36,11 +36,19 @@ const picker = await bundle('src/components/UseModelFiles.tsx');
 const { renderToStaticMarkup } = panel.require('react-dom/server');
 const React = panel.require('react');
 const { DownloadRow } = panel.exports;
-const { bytesLabel, speedLabel, etaMinutes, isActive, ROLE_LABEL, VERIFIED_LABEL } = files.exports;
+const { bytesLabel, speedLabel, etaMinutes, isActive, downloadPollDelay, ROLE_LABEL, VERIFIED_LABEL } = files.exports;
 
 const item = (over = {}) => ({ id: 'd1', title: 'Qwen4 UD-Q4_K_XL', state: 'running', percent: 62, done_bytes: 15.3e9, total_bytes: 24.7e9, speed_bps: 18e6, eta_s: 540, phase: 'downloading',
   current: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', error: null, files: [], ...over });
 const row = (over, onAction = () => {}) => renderToStaticMarkup(React.createElement(DownloadRow, { item: item(over), onAction }));
+
+test('download polling follows work rather than the Control count that includes paused jobs', () => {
+  assert.equal(downloadPollDelay({ items: [item({ state: 'paused' })], active: 1 }), 8000);
+  assert.equal(downloadPollDelay({ items: [item({ state: 'verifying' })], active: 0 }), 1500);
+  assert.equal(downloadPollDelay({ items: [item({ state: 'queued' })], active: 1 }), 1500);
+  assert.equal(downloadPollDelay({ items: [item({ state: 'running' })], active: 1 }), 1500);
+  assert.equal(downloadPollDelay({ items: [], active: 0 }), 8000);
+});
 
 test('a running download shows the file, a bar, the percent, size, speed and time left, and Pause and Cancel', () => {
   const html = row();
