@@ -312,6 +312,7 @@ void Engine::alloc_state() {
     qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
     scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
     dpart = dalloc<float>(16 * 32 * 258);
+    dsc = dalloc<float>(16 * 2048);
     cur = st_a; alt = st_b;
     std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
     reset();
@@ -399,7 +400,9 @@ void Engine::dsa_layer(int lid, int Tn) {
     }
     tick("dsa_indexer", tt); tt = now_s();
     static const int abl2 = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;
-    if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
+    static const bool old_dsa = std::getenv("NCSY_OLD_DSA") != nullptr;
+    if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1 && !old_dsa) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
+    else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
     tick("dsa_attn", tt); tt = now_s();
     GEMV_T(pf + "wo.weight", ato, um, Tn);

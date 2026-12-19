@@ -1446,6 +1446,101 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
     });
 }
 
+// Decode attention (T = 1), second version: every K row and every V row is read ONCE for all 16 heads (MQA: one 256-wide K and V per token).
+//   K1 scores: 8 keys per sub-group; a lane holds 16 of the key's 256 values and 16 partial dot products (one per head), summed over the 16 lanes by a
+//      reduce-scatter (15 shuffles instead of 16 x 4): afterwards lane h holds head h.   K2 softmax per head.   K3 probabilities x V per 64-key chunk
+//      (thread = output dimension, 16 accumulators).   K4 sum of the chunks.
+// sc: [16][2048] floats, part: [32][16][256] floats.
+inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    const int n = past + 1;
+    const bool use_sel = n > topk;
+    const int S = use_sel ? topk : n;
+    constexpr int KC1 = 128, KC3 = 64, SCS = 2048;
+    const int ng1 = (S + KC1 - 1) / KC1, ng3 = (S + KC3 - 1) / KC3;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(16 * 256), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(ng1) * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            const int grp = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            auto sg = it.get_sub_group();
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = tid >> 4;
+            for (int i = tid; i < 16 * 256; i += 256) qs[i] = qv[i];
+            sycl::group_barrier(it.get_group());
+            const int j0 = grp * KC1, j1 = sycl::min(S, j0 + KC1);
+            for (int j = j0 + sgid; j < j1; j += 16) {
+                const int key = use_sel ? sel[j] : j;
+                const float* kr = K + static_cast<size_t>(key) * 256;
+                float kv[16];
+#pragma unroll
+                for (int e = 0; e < 16; ++e) kv[e] = kr[l + 16 * e];
+                float acc[16];
+#pragma unroll
+                for (int hh = 0; hh < 16; ++hh) {
+                    float a = 0.f;
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) a += qs[hh * 256 + l + 16 * e] * kv[e];
+                    acc[hh] = a;
+                }
+#pragma unroll
+                for (int s = 8; s >= 1; s >>= 1) {
+#pragma unroll
+                    for (int i = 0; i < s; ++i) {
+                        const float lo = acc[i], hi = acc[i + s];
+                        const bool upper = (l & s) != 0;
+                        const float send = upper ? lo : hi, keep = upper ? hi : lo;
+                        acc[i] = keep + sycl::permute_group_by_xor(sg, send, static_cast<unsigned>(s));
+                    }
+                }
+                sc[static_cast<size_t>(l) * SCS + j] = acc[0] * 0.0625f;
+            }
+        });
+    });
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(16 * 256, 256), [=](sycl::nd_item<1> it) {
+            const int hh = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+            float* s = sc + static_cast<size_t>(hh) * SCS;
+            float mx = -3.0e38f;
+            for (int j = tid; j < S; j += 256) mx = sycl::fmax(mx, s[j]);
+            mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+            float sum = 0.f;
+            for (int j = tid; j < S; j += 256) { const float e = sycl::exp(s[j] - mx); s[j] = e; sum += e; }
+            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+            const float inv = 1.0f / sum;
+            for (int j = tid; j < S; j += 256) s[j] *= inv;
+        });
+    });
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ps(sycl::range<1>(16 * KC3), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(ng3) * 256, 256), [=](sycl::nd_item<1> it) {
+            const int c = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+            const int j0 = c * KC3, j1 = sycl::min(S, j0 + KC3);
+            for (int i = tid; i < 16 * KC3; i += 256) {
+                const int hh = i / KC3, jj = i % KC3;
+                ps[i] = (j0 + jj < S) ? sc[static_cast<size_t>(hh) * SCS + j0 + jj] : 0.f;
+            }
+            sycl::group_barrier(it.get_group());
+            float acc[16];
+#pragma unroll
+            for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.f;
+            for (int jj = 0; jj < j1 - j0; ++jj) {
+                const int key = use_sel ? sel[j0 + jj] : j0 + jj;
+                const float v = V[static_cast<size_t>(key) * 256 + tid];
+#pragma unroll
+                for (int hh = 0; hh < 16; ++hh) acc[hh] += ps[hh * KC3 + jj] * v;
+            }
+#pragma unroll
+            for (int hh = 0; hh < 16; ++hh) part[(static_cast<size_t>(c) * 16 + hh) * 256 + tid] = acc[hh];
+        });
+    });
+    q.parallel_for(sycl::range<1>(16 * 256), [=](sycl::id<1> id) {
+        const int hh = static_cast<int>(id[0] / 256), d = static_cast<int>(id[0] % 256);
+        float a = 0.f;
+        for (int c = 0; c < ng3; ++c) a += part[(static_cast<size_t>(c) * 16 + hh) * 256 + d];
+        out[id[0]] = a;
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lightning indexer: scores[t][j] = sum_h relu(qi[t][h] . IK[j]) * wi[t][h]   for j < n_t = past+t+1 (rows are padded to `stride`)
 // qi [T][4][128], wi [T][4], IK [ctx][128]
