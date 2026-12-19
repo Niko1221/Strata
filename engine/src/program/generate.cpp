@@ -24130,6 +24130,17 @@ int main(int argc, char** argv) {
                     std::printf("SWAIT %s %lld\n", phase, (long long) s);
                     std::fflush(stdout);
                 };
+                // One machine-readable line per session operation (spec 2026-12-18 §5): operation,
+                // outcome, tier (the path taken), the RAM decision (need/floor/available, MiB, -1 =
+                // unknown), and the session's path.  Emitted BEFORE the outcome line (SAVED/RESTORED/
+                // SERR): the exchange reads until the outcome, and a line after it would land in the
+                // next exchange's queue.
+                auto sessop = [&](const char* op, const char* result, const char* tier, int64_t need_mib,
+                                  int64_t floor_mib, int64_t avail_mib) {
+                    std::printf("SESSOP %s %s %s %lld %lld %lld %s\n", op, result, tier,
+                                (long long) need_mib, (long long) floor_mib, (long long) avail_mib, path.c_str());
+                    std::fflush(stdout);
+                };
                 strata::core::progress_at(save ? "saving a session" : "restoring a session");
                 // the background copy of the last turn checkpoint (STRATA_CKPT_ASYNC) lands before anything below copies, frees
                 // or writes the checkpoints (a join inside the session file writer would match only the copy of a checkpoint)
@@ -24338,6 +24349,7 @@ int main(int argc, char** argv) {
                                  path.c_str(), ms(), capture_ms, appended ? " (appended)" : "");
                     // the fifth field is appended-only: an append reports the DELTA as `bytes`, and server.py
                     // reads the field only when present (a 4-field line stays today's exact exchange)
+                    sessop("save", "saved", "n-a", -1, -1, -1);
                     std::printf("SAVED %zu %zu %.1f%s\n", live.size(), bytes, ms(), appended ? " 1" : "");
                 } else {
                     strata::core::SavedConversation image;
@@ -24352,6 +24364,7 @@ int main(int argc, char** argv) {
                     bool failed = false;
                     std::string fail_why;
                     strata::core::SessionError fail_kind = strata::core::SessionError::invalid;
+                    int64_t adm_need = -1, adm_floor = -1, adm_avail = -1;   // the last RAM decision (spec §5)
                     try {
                         // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
                         // state and K/V part), checked as the file is parsed and before each array is allocated; the
@@ -24365,8 +24378,12 @@ int main(int argc, char** argv) {
                         // the bounded need; the cascade must not run twice); the refusal's wording
                         // marks the path.  The whole-image line stays byte-identical.
                         bool reclaimed = false;
-                        limits.admit = [&reclaimed, floor, &o, &conversations, &checks, &tail_ckpt_len, streaming](
-                                               uint64_t need, std::string& why) {
+                        limits.admit = [&reclaimed, &adm_need, &adm_floor, &adm_avail, floor, &o, &conversations,
+                                        &checks, &tail_ckpt_len, streaming](uint64_t need, std::string& why) {
+                            const auto mem = strata::core::sample_host_memory();   // the decision's own sample
+                            adm_need = (int64_t) (need >> 20);
+                            adm_floor = (int64_t) (floor >> 20);
+                            adm_avail = mem ? (int64_t) (mem->available >> 20) : -1;
                             return strata::core::session_read_admit(
                                 need, floor, o.session_save_reclaim, streaming, reclaimed, checks, conversations,
                                 tail_ckpt_len, [] { return strata::core::sample_host_memory(); }, {}, why);
@@ -24504,6 +24521,7 @@ int main(int argc, char** argv) {
                         fail_kind = strata::core::SessionError::memory;
                     }
                     if (failed) {
+                        bool aborted = false;
                         if (pool_writes) {
                             std::string aerr;
                             if (!strata::core::session_restore_mark_abort(mark, sessions, aerr)) {
@@ -24516,7 +24534,11 @@ int main(int argc, char** argv) {
                                 std::fflush(stdout);
                                 return 1;
                             }
+                            aborted = true;   // the pools returned to the switch's boundary; the
+                                              // conversation continues as a cold prefill
                         }
+                        sessop("restore", aborted ? "aborted" : "refused",
+                               streaming ? "file-streaming" : "file-whole-image", adm_need, adm_floor, adm_avail);
                         refuse(fail_why, fail_kind);
                         continue;
                     }
@@ -24593,6 +24615,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
+                    sessop("restore", "restored", streaming ? "file-streaming" : "file-whole-image",
+                           adm_need, adm_floor, adm_avail);
                     // The 5th field marks the path (the SAVED line's append-field pattern): the
                     // streaming restore says so; the whole-image line stays today's exact exchange.
                     std::printf("RESTORED %zu %zu %.1f%s\n", live.size(), bytes, ms(),
