@@ -158,7 +158,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, maxHelpers = () => null, helperModel = () => null, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -318,6 +318,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
       visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,
       cognitiveMemory: typeof cognitiveMemory === 'function' ? cognitiveMemory() : cognitiveMemory,
+      maxHelpers: maxHelpers(),
+      helperModel: helperModel(),
     });
     profile.optimizerKey = optimizer?.enabled ? JSON.stringify(optimizer) : null;
     shapeTargets = profile.shapeTargets ?? {};
@@ -2304,7 +2306,28 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  /** The helpers running right now across every chat (queued or working), for the Monitor's helpers card. Finished ones are left out. */
+  function allHelpers() {
+    return collectActiveHelpers(chats);
+  }
+
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, allHelpers, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+}
+
+/**
+ * The helpers running right now across every chat, one row each: { chatId, id, name, status, durationMs, tokens }. A child that has already
+ * finished is left out; a chat with no turn or no children contributes nothing. Pure, so the Monitor's card can be tested without a Harness.
+ */
+export function collectActiveHelpers(chats) {
+  const out = [];
+  for (const [chatId, c] of chats) {
+    for (const child of c?.turn?.children?.values() ?? []) {
+      if (child.done) continue;
+      const a = child.cp?.agent?.();
+      if (a) out.push({ chatId, id: a.id, name: a.name, status: a.status, durationMs: a.durationMs, tokens: a.tokens });
+    }
+  }
+  return out;
 }
 
 /** A goal that stopped by itself, in words. */

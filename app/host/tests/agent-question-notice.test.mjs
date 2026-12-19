@@ -18,7 +18,7 @@ test('the question notice is the approval notice\'s title with no new sentence, 
 
 test('a new question notifies once; the same question again (a reload, a repeat frame) does not', () => {
   const store = src('lib/store.ts');
-  assert.match(store, /import \{ approvalNeeded, questionAsked, workFinished \} from '\.\/attention';/);
+  assert.match(store, /import \{ approvalNeeded, questionAsked, workFinished, workFinishedNotice \} from '\.\/attention';/);
   const at = store.indexOf('export function addAgentAsk(');
   const body = store.slice(at, store.indexOf('\n}\n', at));
   assert.match(body, /if \(ask && loopScheduler\.isRunning\(sessionId\)\) \{[^\n]*return; \}/, 'a /loop question is skipped before anything else');

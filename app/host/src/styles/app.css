@@ -6072,6 +6072,15 @@ button.menu__item:disabled { opacity: .5; cursor: default; }
 .subagent-row[data-status='working'] .subagent-row__icon, .subagent-row[data-status='working'] .subagent-row__status { color: var(--st-info-text); }
 .subagent-row[data-status='completed'] .subagent-row__icon { color: var(--st-accent-text); }
 .subagent-row[data-status='failed'] .subagent-row__icon, .subagent-row[data-status='failed'] .subagent-row__status { color: var(--st-danger-text); }
+.subagent-row__todos { margin-top: 6px; }
+.subagent-row__progress { height: 4px; border-radius: 999px; background: var(--st-line-soft); overflow: hidden; }
+.subagent-row__progress-fill { display: block; height: 100%; background: var(--st-accent); transition: width var(--st-t-control) var(--st-ease-enter); }
+.subagent-row__copy p.subagent-row__progress-line { white-space: normal; margin: 4px 0 0; overflow: visible; }
+.subagent-row__todos-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.subagent-row__todo { display: flex; gap: 6px; align-items: baseline; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.subagent-row__todo--in_progress { color: var(--st-ink); }
+.subagent-row__todo--completed { color: var(--st-ink-muted); text-decoration: line-through; }
+.subagent-row__todo-mark { flex: none; width: 10px; text-align: center; }
 .context-ring { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.5; }
 .context-ring__track { opacity: 0.25; }
 .context-ring__fill { transition: stroke-dasharray var(--st-t-local) var(--st-ease-enter); }
