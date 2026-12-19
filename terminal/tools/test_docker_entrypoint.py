@@ -106,6 +106,13 @@ class Entrypoint(unittest.TestCase):
         code, _out, err = self.stop(p)
         self.assertEqual(code, 0, err)
 
+    def test_drafting_in_capitals_is_passed_on_in_lower_case(self):
+        p = self.start(MODEL="IQ3_XXS", DRAFTING="DFLASH2")
+        line = self.launch_line(self.wait_for("--show-key"))
+        self.assertIn("--drafting dflash2", line)
+        code, _out, err = self.stop(p)
+        self.assertEqual(code, 0, err)
+
     def test_loop_on_and_off_reach_strata_launch_as_loop(self):
         """LOOP=on|off becomes `launch --loop on|off` (the path the app and the Terminal use, so Off clears an earlier On); the usual spellings work; unset passes nothing"""
         for given, want in (("on", "--loop on"), ("off", "--loop off"), ("ON", "--loop on"), ("Off", "--loop off"), ("yes", "--loop on"), ("0", "--loop off"), ("true", "--loop on"), ("false", "--loop off")):
