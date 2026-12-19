@@ -95,7 +95,7 @@ class TheLaunchPlan(unittest.TestCase):
                 part = next(p for p in runner.download_plan()["parts"] if p["kind"] == "dflash2")
                 self.assertEqual(part["gb"], 0.34)
                 self.assertIn("the DFlash2 drafter (0.34 GB)", runner.download_plan()["text"])
-                self.assertEqual(runner.drafting_plan_line(), "Drafting: DFlash2 (its drafter is downloaded first)")
+                self.assertEqual(runner.drafting_plan_line(), "Drafting: DFlash2 (its drafter is downloaded with the model)")      # 0.2.34 "fetch at install": the model is not installed yet
                 stock = Runner(S.LaunchSettings(family="qwen", model="Q2_0", context=32768, vision="off"), catalog=catalog(HW_12))
                 self.assertEqual(next(p for p in stock.download_plan()["parts"] if p["kind"] == "dflash2")["gb"], 1.2)
                 mtp = Runner(S.LaunchSettings(family="unsloth", model="UD-Q4_K_XL", context=32768, vision="off", drafting="mtp"), catalog=catalog(HW_12))

@@ -502,7 +502,10 @@ int main(int argc, char** argv) {
             if (tg_) {   // real experts of the file: expert `ex` of the layer's three tensors
                 int ex;
                 if (experts_first) ex = e % experts_first;   // (a sparse copy holds only the first experts: reused when NE is larger)
-                else do ex = (int)(rng.next() % 512); while (std::find(pick.begin(), pick.end(), ex) != pick.end());
+                else {   // the layer's own expert count (shape[2]: 512 for Flash-Next / Gyro, 256 for Qwen4-35B-A3B), never past the tensor
+                    const int n_ex = tg_->shape.size() > 2 ? (int) tg_->shape[2] : 512;
+                    do ex = (int)(rng.next() % (uint32_t) n_ex); while (std::find(pick.begin(), pick.end(), ex) != pick.end());
+                }
                 pick.push_back(ex);
                 std::memcpy(b, (const uint8_t*)gf.map + tg_->offset + (size_t)ex * L.gu_row * N_FF, L.gu_row * N_FF);
                 std::memcpy(b + L.up_off, (const uint8_t*)gf.map + tu_->offset + (size_t)ex * L.gu_row * N_FF, L.gu_row * N_FF);

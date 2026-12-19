@@ -1,0 +1,71 @@
+{
+ "string_compact": {
+  "arguments": "{\"a\":1,\"b\":[1,2],\"c\":{\"d\":null}}",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"a\": 1, \"b\": [1, 2], \"c\": {\"d\": null}}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "string_spaced": {
+  "arguments": "{ \"a\" : 1 ,\n \"b\" : [ 1 , 2 ] }",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"a\": 1, \"b\": [1, 2]}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "string_unicode_escaped": {
+  "arguments": "{\"a\":\"\\u00e9\\u4f60\",\"b\":\"\\ud83d\\ude00\"}",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"a\": \"é你\", \"b\": \"😀\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "string_unicode_raw": {
+  "arguments": "{\"a\":\"é你 😀\"}",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"a\": \"é你 😀\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "dict_unicode": {
+  "arguments": {
+   "a": "é你",
+   "n": {
+    "x": [
+     1,
+     2.5,
+     true,
+     null
+    ]
+   }
+  },
+  "tail": "[TOOL_CALLS]f[ARGS]{\"a\": \"é你\", \"n\": {\"x\": [1, 2.5, true, null]}}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "dict_order": {
+  "arguments": {
+   "z": 1,
+   "a": 2
+  },
+  "tail": "[TOOL_CALLS]f[ARGS]{\"z\": 1, \"a\": 2}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "non_json_string": {
+  "arguments": "not json at all",
+  "tail": "[TOOL_CALLS]f[ARGS]\"not json at all\"</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "empty_string": {
+  "arguments": "",
+  "tail": "[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "number_string": {
+  "arguments": "42",
+  "tail": "[TOOL_CALLS]f[ARGS]42</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "quoted_string": {
+  "arguments": "\"hello\"",
+  "tail": "[TOOL_CALLS]f[ARGS]\"hello\"</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "array_string": {
+  "arguments": "[1,2]",
+  "tail": "[TOOL_CALLS]f[ARGS][1, 2]</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "none": {
+  "arguments": null,
+  "tail": "[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "slashes_quotes": {
+  "arguments": "{\"p\":\"a/b\\\\c\",\"q\":\"say \\\"hi\\\"\",\"nl\":\"x\\ny\"}",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"p\": \"a/b\\\\c\", \"q\": \"say \\\"hi\\\"\", \"nl\": \"x\\ny\"}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ },
+ "big_int_float": {
+  "arguments": "{\"i\":12345678901234567890,\"f\":1.0,\"e\":1e5}",
+  "tail": "[TOOL_CALLS]f[ARGS]{\"i\": 12345678901234567890, \"f\": 1.0, \"e\": 100000.0}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]"
+ }
+}

@@ -19,8 +19,8 @@ from strata_control import qwen4_fit as T
 #: the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder), as the brief lists them
 SUMS = {
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
-    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
-    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (24_869_666_816, "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"),       # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
+    "Qwen4-35B-A3B-Compact.strata": (15_262_613_504, "8719b8a8062958b26345759020c6f72317ef1a1acd83df2387ca032cf226cbf7"),        # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
     "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),       # 2026-12-07: the sidecar of Qwen new draft layer (the 2026-12-04 one was a88c15d2..., F.FILES_EARLIER)
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
     "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
@@ -76,15 +76,17 @@ class Files(unittest.TestCase):
 
 
 class Sources(unittest.TestCase):
-    def test_the_shipped_list_is_the_public_hugging_face_repo_and_released(self):
+    def test_the_shipped_list_is_the_public_hugging_face_repo_and_its_modelscope_copies_and_released(self):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["released"], True)                                      # 0.2.26: the file in the repository is released
-        self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])
+        self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main",          # 0.2.31: ModelScope holds every file too (W1-12)
+                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
+                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])
         for s in data["sources"]:                                                   # never the internal bucket
-            self.assertTrue(s["base"].startswith("https://huggingface.co/"))
+            self.assertTrue(s["base"].startswith(("https://huggingface.co/", "https://www.modelscope.ai/", "https://www.modelscope.cn/")))
             self.assertNotIn("r2", s["base"].lower().replace("strata-engine", ""))
         self.assertTrue(F.released())
-        self.assertEqual([s["base"] for s in F.sources(env={}, cfg={})], [data["sources"][0]["base"]])      # so the shipped source is offered by default
+        self.assertEqual([s["base"] for s in F.sources(env={}, cfg={})], [s["base"] for s in data["sources"]])      # so the shipped sources are offered by default
 
     def test_unreleased_means_no_shipped_source_and_no_listing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -102,7 +104,9 @@ class Sources(unittest.TestCase):
             got = F.sources(env={}, cfg={}, shipped=p)
             self.assertEqual(got[0]["base"], "https://example.invalid/m")
             self.assertTrue(F.released(p))
-            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact-v3.strata"])        # v3 has new names on the repo, the v2 files stay there
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Balanced.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Balanced-v3.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Ultra.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Ultra.strata"])         # Ultra stays v2
 
     def test_a_source_set_by_hand_the_show_switch_or_a_file_list_the_family(self):
         self.assertTrue(F.offered(None, env={F.SOURCE_ENV: "https://example.invalid/x"}, cfg={}))
@@ -155,12 +159,28 @@ class Rule(unittest.TestCase):
         self.assertEqual(T.recommend(107.7, 64.0, unified=True, gpu_cap_gib=107.7), {"build": "Ultra", "ple": "Q8"})
         # Smaller 32 GiB cap (card budget 28 GiB, PLE on SSD): Balanced fits (22.6 GiB + work + KV <= 28 GiB), Ultra does not
         self.assertEqual(T.recommend(32.0, 64.0, unified=True, gpu_cap_gib=32.0)["build"], "Balanced")
-        # Pinned UD-Q4_K_XL revision, byte sizes and SHA-256 hashes in qwen4_family
-        self.assertEqual(F.GGUF_REVISION, "85a51187d937d87d799be9a10fa30732ee31432c")
-        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"))
+        # Pinned UD-Q4_K_XL revision (2026-12-07 Unsloth MTP update), byte sizes, SHA-256 hashes, and earlier 2026-12-04 fallback hashes
+        self.assertEqual(F.GGUF_REVISION, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c")
+        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"))
         self.assertEqual(F.GGUF_FILES["shard2"][1:], (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"))
-        self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"))
+        self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"))
         self.assertEqual(F.GGUF_FILES["mmproj"][1:], (902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"))
+        expected_unsloth = {
+            "UD-Q4_K_XL": ("df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+            "UD-IQ4_XS": ("9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832", "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+            "UD-IQ3_XXS": ("baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30", "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+            "UD-Q5_K_XL": ("22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3", "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"),
+            "UD-Q6_K_XL": ("106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33", "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+            "UD-Q8_K_XL": ("30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8", "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        }
+        for b, (new_sha, old_sha) in expected_unsloth.items():
+            self.assertEqual(F.GGUF_QUANTS[b]["shard1"][2], new_sha, b)
+            self.assertEqual(F.gguf_earlier_shas(b, "shard1"), (old_sha,), b)
+            self.assertEqual(F.gguf_earlier_shas(b, "shard2"), (), b)
+            self.assertEqual(F.gguf_earlier_shas(b, "mmproj"), (), b)
+        self.assertEqual(F.gguf_earlier_shas("UD-Q4_K_XL", "mtp"), ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",))
+        for b in F.GSQ_BUILDS:
+            self.assertEqual(F.gguf_earlier_shas(b, "shard1"), (), b)
 
     def test_advise_names_files_download_and_warnings(self):
         a = T.advise(24, 64, disk_free_gb=200)
@@ -201,14 +221,17 @@ class EnginePick(unittest.TestCase):
         self.assertFalse(T.engine_pick("cuda", None)["supported"])
 
     def test_amd_and_intel_classes(self):
-        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
+        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1150", "strix_point"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
             row = T.engine_pick("hip", gfx)
             self.assertEqual((row["key"], row["supported"]), (key, True), gfx)
         strix = T.engine_pick("hip", "gfx1151:sramecc-:xnack-")
         self.assertEqual((strix["key"], strix["level"], strix["unified"], strix["supported"]), ("strix", "tested", True, True))
+        point = T.engine_pick("hip", "gfx1150")                                  # 0.2.34: Strix Point (890M / 880M), the Windows strixpoint package
+        self.assertEqual((point["key"], point["unified"], point["supported"]), ("strix_point", True, True))
+        self.assertNotIn("gfx1150", T.NOT_OFFERED_GFX)
         intel = T.engine_pick("sycl")
         self.assertEqual((intel["key"], intel["level"], intel["supported"]), ("intel", "tested", True))
-        for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
+        for gfx in ("gfx1152", "gfx1103", "gfx906", ""):
             self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
 
     def test_the_mac(self):
@@ -239,8 +262,10 @@ class EngineFlags(unittest.TestCase):
     def test_the_loop_coda_rule(self):
         self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
         self.assertEqual(F.loop_engine_args(None), [])
-        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
-        self.assertEqual(F.loop_engine_args("/m/L", "Compact"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
+        with q4lite_legacy():
+            self.assertEqual(F.loop_engine_args("/m/L", "Ultra", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])             # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
+            self.assertEqual(F.loop_engine_args("/m/L", "Compact", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
+        self.assertEqual(F.loop_engine_args("/m/L", "Compact", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "compact"])          # 0.2.34: an AMD tier runs on main `strata`: the GGUF spelling with the tier's coda
         self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal"])     # the qwen4exp engine; never --loop-direct-t1: no engine takes it (the server's own option)
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
@@ -255,6 +280,36 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
 
+    def test_the_main_route_drafts_deeper_at_a_short_context_when_the_engine_takes_it(self):
+        # ONE-ENG: --spec 3 below a 3072-token prompt, one draft from there (the engine's --spec-long-ctx); same verified tokens as --spec 2
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True), ["--mtp", "/m/rt", "--spec", "2"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda"), ["--mtp", "/m/rt", "--spec", "3", "--spec-long-ctx", "3072"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda", spec_k=4), ["--mtp", "/m/rt", "--spec", "4"])     # a K of the config's own wins
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip"), ["--mtp", "/m/rt", "--spec", "3"])                 # AMD-ONE: --spec 3 at every context
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip", spec_k=2), ["--mtp", "/m/rt", "--spec", "2"])       # a K of the config's own wins
+        word = F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]
+        with mock.patch.object(F, "engine_declares_for", side_effect=lambda w, c=None, b=None: w == word):
+            self.assertEqual(F.main_spec_deep_backend("cuda"), "cuda")
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")
+            self.assertIsNone(F.main_spec_deep_backend("sycl"))
+        with mock.patch.object(F, "engine_declares_for", return_value=False):                                                               # an engine without --spec-long-ctx (0.1.79)
+            self.assertIsNone(F.main_spec_deep_backend("cuda"))
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")                                                           # hip needs no word: no --spec-long-ctx
+        from strata_control import drafting, draft_layer
+        self.assertTrue(drafting.MTP_ONLY_FLAGS["--spec-long-ctx"] and draft_layer.MTP_FLAGS["--spec-long-ctx"])                           # it goes with the draft layer
+
+
+def q4lite_legacy():
+    """The 0.2.33 AMD route table (a .strata tier on hip runs on the standalone strata-q4-lite): no route reaches that host since 0.2.34 (owner 2026-12-16), but its tables stay tested while a saved
+    config that is not moved yet can still start it."""
+    import contextlib
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(F, "Q4LITE_BACKENDS", ("hip",)))
+    stack.enter_context(mock.patch.dict(F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): F.STRATA_PROGRAM}))
+    stack.enter_context(mock.patch.dict(F.PACKAGE_PROGRAMS, {"hip": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}))
+    stack.enter_context(mock.patch.object(F, "main_route_default", lambda build=None, backend=None, **kw: build in F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl")))
+    return stack
+
 
 class StrataFlagTable(unittest.TestCase):
     """The standalone strata-q4-lite engine's command line (CORE-API.md section 0): --model, --ple-gguf, --max-ctx, --device; an optional flag only when the table says the engine takes it."""
@@ -263,7 +318,8 @@ class StrataFlagTable(unittest.TestCase):
         self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
         self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
         self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": True, "vision": False, "loop": True})   # mtp: Q4-CORE's MTP work (#53/#56): `--mtp <MTP.strata> --spec 2`; loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
-        args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
+        with q4lite_legacy():
+            args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0, backend="hip")      # the standalone host (0.2.33 AMD; a saved config that is not moved yet)
         self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0", "--kv", "int8",
                                 "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--mtp", "/m/M.strata", "--spec", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda); the draft layer K = 2
         for flag in ("--native", "--ctx", "--vision", "--embed-host"):
@@ -279,15 +335,6 @@ class StrataFlagTable(unittest.TestCase):
                 self.assertIn(flag, args, role)
                 for other in {"mtp": ("--vision", "--loop-adapter"), "vision": ("--mtp", "--loop-adapter"), "loop": ("--mtp", "--vision")}[role]:
                     self.assertNotIn(other, args, (role, other))
-
-    def test_the_readiness_helpers(self):
-        self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
-            self.assertTrue(F.vision_ready("Ultra") and not F.mtp_ready("Compact"))
-            self.assertIn("draft layer", F.coming_note("Compact", "cuda"))
-        self.assertTrue(F.strata_serve_ready())                                          # the engine's --serve is there (SHIP, GATE-Q4-SERVE)
-        self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
 
 
 class MillionContext(unittest.TestCase):
@@ -527,12 +574,14 @@ class StrataFloors(unittest.TestCase):
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):
-        a = QF.advise(5.0, 64.0, build="Compact")
-        self.assertNotEqual(a["mode"], "short")
-        self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
-        h = QF.advise(12.0, 64.0, build="Compact", backend="hip")                                    # AMD keeps its hint numbers
-        self.assertNotEqual(h["mode"], "short")
-        self.assertTrue(any("holds only a small part" in w for w in h["warnings"]) or h["mode"] in ("hybrid", "drive"))
+        for vram in (5.0, 12.0):                                                                      # 0.2.34: AMD reads the main route's numbers, as NVIDIA and Intel do (one engine)
+            a = QF.advise(vram, 64.0, build="Compact", backend="hip")
+            self.assertNotEqual(a["mode"], "short")
+            c = QF.advise(vram, 64.0, build="Compact", backend="cuda")
+            self.assertEqual((a["mode"], a["warnings"]), (c["mode"], c["warnings"]), vram)
+        with mock.patch.object(QF, "main_by_default", lambda backend=None: str(backend or "cuda") in ("cuda", "sycl")):       # the q4-lite floor hint (0.2.33 AMD numbers)
+            a = QF.advise(5.0, 64.0, build="Compact", backend="hip")
+            self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
 
     def test_the_floor_helper(self):
         self.assertFalse(QF.strata_below_floor("Compact", None))
@@ -542,6 +591,73 @@ class StrataFloors(unittest.TestCase):
         self.assertFalse(QF.strata_below_floor("Compact", 8.0))
         self.assertTrue(QF.strata_below_floor("Compact", 12.0, backend="hip"))
         self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                              # recommend() is unchanged
+
+
+class MtpSidecarSelectionAndValidation(unittest.TestCase):
+    """Explicit standalone MTP sidecar precedence, validation, and packing flags (#8644)."""
+
+    def test_precedence_cli_over_env_over_gguf_file(self):
+        p, src = F.mtp_sidecar_choice("/cli/mtp.gguf", env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/cli/mtp.gguf"), "cli"))
+        p, src = F.mtp_sidecar_choice(None, env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/env/mtp.gguf"), "env"))
+        p, src = F.mtp_sidecar_choice("   ", env={F.MTP_SIDECAR_ENV: "  "}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/own/mtp.gguf"), "gguf-file"))
+        self.assertEqual(F.mtp_sidecar_choice(None, env={}, own_mtp=None), (None, None))
+
+    def test_validate_supported_and_invalid_sidecars(self):
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            good_gguf = d / "mtp-1207.gguf"
+            good_gguf.write_bytes(b"GGUF\x03\x00\x00\x00rest")
+            self.assertEqual(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=False), ("gguf", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=False, metal=False)[1])
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=True)[1])
+            bad_gguf = d / "bad.gguf"
+            bad_gguf.write_bytes(b"NOPE1234")
+            self.assertIn("GGUF magic", F.validate_mtp_sidecar(bad_gguf, gguf=True)[1])
+            empty_gguf = d / "empty.gguf"
+            empty_gguf.write_bytes(b"")
+            self.assertIn("empty", F.validate_mtp_sidecar(empty_gguf, gguf=True)[1])
+            good_sf = d / "mtp-head.safetensors"
+            hdr = json.dumps({"mtp.fc_embedding.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode("utf-8")
+            good_sf.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+            self.assertEqual(F.validate_mtp_sidecar(good_sf, gguf=True, metal=False), ("safetensors", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_sf, gguf=False, metal=False)[1])
+            bad_sf = d / "bad.safetensors"
+            bad_sf.write_bytes(struct.pack("<Q", 9999) + b"{}")
+            self.assertIn("invalid header length", F.validate_mtp_sidecar(bad_sf, gguf=True)[1])
+            empty_hdr_sf = d / "empty_hdr.safetensors"
+            empty_hdr_sf.write_bytes(struct.pack("<Q", 2) + b"{}")
+            self.assertIn("empty tensor header", F.validate_mtp_sidecar(empty_hdr_sf, gguf=True)[1])
+            rt = d / "custom-rt"
+            rt.mkdir()
+            self.assertIn("dense.bin", F.validate_mtp_sidecar(rt, gguf=True)[1])
+            (rt / "dense.bin").write_bytes(b"rt")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=False), ("rt", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(rt, gguf=False, metal=False)[1])
+            self.assertIn(F.METAL_MTP_GGUF, F.validate_mtp_sidecar(rt, gguf=True, metal=True)[1])
+            (d / F.METAL_MTP_GGUF).write_bytes(b"m")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=True), ("rt", None))
+            strata = d / "custom-mtp.strata"
+            strata.write_bytes(b"STRATA\x00\x01")
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=False, metal=False), ("strata", None))
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=True, metal=True), ("strata", None))
+            self.assertIn("not a .strata file", F.validate_mtp_sidecar(strata, gguf=True, metal=False)[1])
+            self.assertIn("does not exist", F.validate_mtp_sidecar(d / "missing.gguf", gguf=True)[1])
+            txt = d / "notes.txt"
+            txt.write_bytes(b"hello")
+            self.assertIn("unsupported", F.validate_mtp_sidecar(txt, gguf=True)[1])
+
+    def test_pack_args_select_native_for_gguf_and_q8_for_safetensors(self):
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.gguf", "/o/rt", "gguf"), ["--gguf", "/a/mtp.gguf", "--out", "/o/rt", "--experts", "native"])
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.safetensors", "/o/rt", "safetensors"), ["--safetensors", "/a/mtp.safetensors", "--out", "/o/rt", "--experts", "q8_0"])
+        with self.assertRaises(ValueError):
+            F.mtp_sidecar_pack_args("/a/rt", "/o/rt", "rt")
 
 
 if __name__ == "__main__":
