@@ -9,7 +9,7 @@ headers and then only the MTP tensors.
     python tools/mtp_fetch.py fetch --out DIR [--family qwen4-35b-a3b]      # the MTP tensors themselves, resumable
     python tools/mtp_fetch.py verify --out DIR [--family qwen4-35b-a3b]     # check against pinned SHA256 (exit 3: bad)
 
-`fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range,
+`fetch` writes one raw file per tensor plus `mtp-manifest.json` (repository, dtype, shape, source shard, byte range,
 sha256). It never downloads anything but the ranges named in the headers. Nothing here runs a model.
 
 #327: a mirror or proxy that ignores the Range header answers 200 with the whole shard - its JSON header and
@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from strata_control import netpolicy, tls  # noqa: E402
+from strata_control import atomic, netpolicy, tls  # noqa: E402
 
 tls.install()       # #3722: the operating system's certificates
 
@@ -565,17 +565,18 @@ def repo_label(url: str) -> str:
     return url
 
 
-def pins() -> dict:
+def pins(repo=None) -> dict:
     """The pinned SHA256 of every tensor this run reads (name -> hex), {} when it reads something that is not pinned.  Flash-Next: the pinned
     revision (SHA256 above).  Qwen4-35B-A3B (the GGUF build's draft layer, #7909): its pinned revision on Hugging Face (or a mirror of it,
     HF_ENDPOINT) or ModelScope's copy, which serves the repository's current files - every tensor is checked either way."""
-    if "/%s/" % QWEN4_REPO in REPO:
-        # Setup can pass the configured ModelScope fallback as --repo even in automatic source mode.
-        if ("/resolve/%s/" % QWEN4_REVISION in REPO or REPO == _modelscope_repo(QWEN4_REPO)
-                or "modelscope" in REPO.split("/")[2]):
+    repo = REPO if repo is None else repo
+    if "/%s/" % QWEN4_REPO in repo:
+        host = repo.partition("://")[2].partition("/")[0]
+        if ("/resolve/%s/" % QWEN4_REVISION in repo or repo == _modelscope_repo(QWEN4_REPO)
+                or "modelscope" in host):
             return SHA256_QWEN4
         return {}
-    return SHA256 if REPO == PINNED else {}
+    return SHA256 if repo == PINNED else {}
 
 
 def pinned():
@@ -740,11 +741,28 @@ def fetch(out, only, table=None):
                 sys.exit("%s: sha256 %s is not the checkpoint's %s - the download source sends wrong data (a mirror "
                          "that ignores Range requests?)" % (r["name"], digest, want))
             print("%s: wrong bytes (sha256 %s...), fetching it again" % (r["name"], digest[:12]), file=sys.stderr)
-        manifest.append(dict(r, file=os.path.relpath(path, out), sha256=digest))
+        manifest.append(dict(r, repo=REPO, file=os.path.relpath(path, out), sha256=digest))
         print("%s done" % r["name"], file=sys.stderr, flush=True)
     progress.show(force=True)
-    with open(os.path.join(out, "mtp-manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1)
+    atomic.write_text(os.path.join(out, "mtp-manifest.json"), json.dumps(manifest, indent=1))
+
+
+def fetched_repo(out):
+    """The last successful fetch records its repository in the manifest. Older fetches used only the inventory."""
+    try:
+        with open(os.path.join(out, "mtp-manifest.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        if not isinstance(manifest, list) or not manifest or not isinstance(manifest[0], dict):
+            return None
+        if "repo" in manifest[0]:
+            repo = manifest[0]["repo"]
+        else:
+            with open(os.path.join(out, "mtp-inventory.json"), encoding="utf-8") as f:
+                inventory = json.load(f)
+            repo = inventory.get("repo") if isinstance(inventory, dict) else None
+        return repo if isinstance(repo, str) else None
+    except (OSError, ValueError):
+        return None
 
 
 def verify(out, table=None):
@@ -793,7 +811,7 @@ def main():
                          "pass --family qwen4-35b-a3b or --family qwen4 for Qwen4-35B-A3B)")
     ap.add_argument("--repo", help="explicit BF16 checkpoint resolve base URL to read the MTP tensors from "
                                    "(default: the pinned Qwen/Qwen3.8-Flash-Next revision - for Qwen4-35B-A3B pass "
-                                   "--family qwen4-35b-a3b or its resolve URL; a finetune URL like "
+                                   "--family qwen4-35b-a3b or its resolve URL. Offline verify can recover the pinned Qwen4 source from a prior fetch. A finetune URL like "
                                    "https://huggingface.co/<user>/<finetune>/resolve/main/ is not checked against pinned SHA256)")
     a = ap.parse_args()
     if a.family and a.repo:
@@ -804,6 +822,10 @@ def main():
     elif a.repo:
         REPO = a.repo if a.repo.endswith("/") else a.repo + "/"
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
+        if not a.family and not a.repo and REPO == PINNED:
+            recorded = fetched_repo(a.out)
+            if recorded and pins(recorded) is SHA256_QWEN4:
+                table = SHA256_QWEN4
         bad = verify(a.out, table)
         for name in bad:
             print("MTP tensor missing or corrupt: %s" % name, file=sys.stderr)
