@@ -571,6 +571,35 @@ struct Engine {
         return w;
     }
 
+    // sp-pp-old: sm_70 / sm_75 have no BF16 / TF32 tensor cores and nc_bf16_linear without its sm_75 scratch loops 4-row GEMVs over the whole weight
+    // matrix. Prefill rows (M > 8) of the trunk run on FP16 tensor cores instead: weights dequantised to FP16, activations bf16 -> fp16, FP32 accumulate.
+    bool f16tc = false;             // NVIDIA sm_70 / sm_75, NCX_F16_TRUNK=0 turns it off
+    __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
+    float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
+    size_t c32_elems = 0;
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+#if defined(STRATA_USE_HIP)
+        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
+        return false;
+#else
+        if (!f16tc || !d_a16 || !d_c32 || !wscr || M > Tmax || w.K > 12288 || (w.K & 7)) return false;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
+        ncx::launch_bf16_to_h(x, d_a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_elems / (size_t)M) & ~(size_t)7);
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, d_a16, CUDA_R_16F, w.K, &zero,
+                                                  d_c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_bf16(d_c32, M, nn, w.N, n0, yb, st);
+            else ncx::launch_slice_out_f32(d_c32, M, nn, w.N, n0, yf, st);
+        }
+        return true;
+#endif
+    }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
         if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
@@ -579,6 +608,7 @@ struct Engine {
         if (M <= 8) {
             ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
             ncx::launch_gemv_q8_bf16(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
+        } else if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) {
         } else {
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_wscratch, st);
             nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
@@ -649,6 +679,7 @@ struct Engine {
             }
 #else
             if (!d_lm_scratch) CK(cudaMalloc(&d_lm_scratch, (size_t)w.N * w.K * 2));
+            if (trunk_f16(w, x, M, nullptr, y, d_lm_scratch)) return;
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_lm_scratch, st);
             nc_bf16_linear_f32(cb, x, d_lm_scratch, y, M, w.N, w.K, st);
 #endif
@@ -830,7 +861,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_grouped_f16(acfg.grouped_f16); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
@@ -1042,6 +1073,14 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
     if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
+#if !defined(STRATA_USE_HIP)
+    f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+    if (f16tc) {
+        d_a16 = dalloc<__half>((size_t)Tmax * 12288);
+        c32_elems = (size_t)8 << 20;  // 32 MiB tile
+        d_c32 = dalloc<float>(c32_elems);
+    }
+#endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     d_pairs = dalloc<int>((size_t)Tmax * TOPK);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)Tmax * TOPK * 4));
