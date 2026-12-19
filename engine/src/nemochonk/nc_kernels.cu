@@ -940,6 +940,9 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
 // memory (bf16 values are exact in FP16 unless |x| leaves [6e-5, 65504]; larger magnitudes saturate). Block = 64 rows x 64 outputs, K tiles of 32; K % 32 == 0.
 template <typename OutT>
 __global__ void __launch_bounds__(128) k_bf16_gemm_wmma(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W, OutT* __restrict__ C, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    return;  // sm_61 (Pascal, in the CUDA 12 package): nvcuda::wmma does not exist below sm_70; nc_bf16_linear never launches this kernel there (sm >= 70 only)
+#else
     constexpr int BM = 64, BN = 64, BK = 32, LD = BK + 8, LDC = BN + 4;
     __shared__ __align__(128) __half sA[BM * LD];
     __shared__ __align__(128) __half sB[BN * LD];
@@ -1004,6 +1007,7 @@ __global__ void __launch_bounds__(128) k_bf16_gemm_wmma(const __nv_bfloat16* __r
             else C[(size_t)m * N + n] = v;
         }
     }
+#endif  // __CUDA_ARCH__ >= 700
 }
 template <typename OutT>
 static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W, OutT* C, int M, int N, int K, cudaStream_t stream) {
