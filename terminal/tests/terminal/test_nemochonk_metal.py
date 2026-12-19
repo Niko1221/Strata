@@ -62,8 +62,8 @@ class Plan(unittest.TestCase):
         self.assertEqual(F.METAL_EXE, "strata-nemochonk-metal")
         self.assertTrue(F.METAL_EXE.startswith("strata-nemochonk"))                 # shape_engine's `--version` check: the first word starts with strata-nemochonk
 
-    def test_the_shipped_switch_is_off_for_the_mac_by_default(self):
-        self.assertFalse(F.backend_shipped("metal", "darwin", "arm64", {}))
+    def test_the_shipped_switch_is_on_for_the_mac_in_0_2_35(self):
+        self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", {}))
         self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", {F.BACKENDS_ENV: "metal"}))
         self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", {F.BACKENDS_ENV: "all"}))
 
