@@ -12,8 +12,8 @@ using namespace strata::core;
 namespace {
 int checks = 0;
 void check(bool ok, const char* label) {
-    if (!ok) std::printf("FAIL: %s\n", label);
     ++checks;
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 
 void set_env(const char* name, const char* value) {
