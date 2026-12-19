@@ -34,6 +34,13 @@ inline size_t mat_bytes(int code, size_t rows, size_t cols) {
 }
 
 inline float bf16f(uint16_t v) { return sycl::bit_cast<float>(static_cast<uint32_t>(v) << 16); }
+// u / 255 exactly as the reference rounds it (f32 of the double quotient): a 256-entry constant table
+struct Div255Table {
+    float v[256];
+    constexpr Div255Table() : v() { for (int i = 0; i < 256; ++i) v[i] = static_cast<float>(static_cast<double>(i) / 255.0); }
+};
+inline constexpr Div255Table kDiv255{};
+inline float div255(uint8_t u) { return kDiv255.v[u]; }
 inline float rd_half(const uint8_t* p) { return static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(p[0] | (p[1] << 8)))); }
 
 // weight t (0..255) of a superblock codec, eff = D * scale[g] / 255 of the weight's 64-group
@@ -100,7 +107,7 @@ inline void gemv_launch(sycl::queue& q, const uint8_t* W, int N, int K, const fl
 #pragma unroll
                     for (int j = 0; j < 16; ++j) {
                         const int t = l + 16 * j;
-                        const float eff = D * (static_cast<float>(bp[2 + (j >> 2)]) * (1.0f / 255.0f));
+                        const float eff = D * (div255(bp[2 + (j >> 2)]));
                         const float w = sb_weight<CODE>(pl, t, eff, e8p);
 #pragma unroll
                         for (int m = 0; m < MB; ++m) acc[m] += w * xp[m][(i << 8) + t];
@@ -363,7 +370,7 @@ inline void tile_body(const uint8_t* W, int N, int K, int n, const float* const*
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const int t = l + 16 * j;
-                const float eff = D * (static_cast<float>(bp[2 + (j >> 2)]) * (1.0f / 255.0f));
+                const float eff = D * (div255(bp[2 + (j >> 2)]));
                 const float w = sb_weight<CODE>(pl, t, eff, e8p);
 #pragma unroll
                 for (int m = 0; m < MB; ++m) acc[m] += w * xp[m][(i << 8) + t];
@@ -543,7 +550,7 @@ inline float dot_row1(const uint8_t* W, int N, int K, int n, const float* x, int
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const int t = l + 16 * j;
-                const float eff = D * (static_cast<float>(bp[2 + (j >> 2)]) * (1.0f / 255.0f));
+                const float eff = D * (div255(bp[2 + (j >> 2)]));
                 acc += sb_weight<CODE>(pl, t, eff, e8p) * x[(i << 8) + t];
             }
         }
@@ -624,7 +631,7 @@ inline float dot_lc(const uint8_t* W, int N, int K, int n, const float* x, int l
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 70;
         for (int i = 0; i < nsb; ++i) {
             const uint8_t* bp = rp + static_cast<size_t>(i) * 70;
-            const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+            const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
             const uint32_t b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l), b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
             const uint64_t m0 = *reinterpret_cast<const uint64_t*>(e8p + (b0 & 255u) * 8), m1 = *reinterpret_cast<const uint64_t*>(e8p + (b1 & 255u) * 8);
             const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
@@ -643,7 +650,7 @@ inline float dot_lc(const uint8_t* W, int N, int K, int n, const float* x, int l
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 102;
         for (int i = 0; i < nsb; ++i) {
             const uint8_t* bp = rp + static_cast<size_t>(i) * 102;
-            const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+            const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
             const uint8_t* pl = bp + 6;
             const uint32_t L = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l)) | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l + 2)) << 16);
             const uint32_t H = *reinterpret_cast<const uint16_t*>(pl + 64 + 2 * l);
@@ -689,7 +696,7 @@ template <int CODE>
 inline float step_lc(const uint8_t* W, int N, int K, int n, int i, const float* xv, int l, const uint8_t* e8p) {
     if constexpr (CODE == C_E8P) {
         const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + i) * 70;
-        const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+        const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
         const uint32_t b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l), b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
         const uint64_t m0 = *reinterpret_cast<const uint64_t*>(e8p + (b0 & 255u) * 8), m1 = *reinterpret_cast<const uint64_t*>(e8p + (b1 & 255u) * 8);
         const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
@@ -702,7 +709,7 @@ inline float step_lc(const uint8_t* W, int N, int K, int n, int i, const float* 
         return s * eff;
     } else if constexpr (CODE == C_S3K) {
         const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + i) * 102;
-        const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+        const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
         const uint8_t* pl = bp + 6;
         const uint32_t L = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l)) | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l + 2)) << 16);
         const uint32_t H = *reinterpret_cast<const uint16_t*>(pl + 64 + 2 * l);
@@ -728,6 +735,7 @@ inline float step_lc(const uint8_t* W, int N, int K, int n, int i, const float* 
             s += static_cast<float>(sycl::bit_cast<sycl::half>(hb)) * xv[j];
         }
         return s * sc;
+
     }
 }
 
@@ -1103,7 +1111,7 @@ inline void embed_code(sycl::queue& q, const uint8_t* W, const int32_t* ids, flo
             const int nsb = K >> 8;
             const uint8_t* bp = W + (row * nsb + (k >> 8)) * BS;
             const int tt = k & 255;
-            const float eff = rd_half(bp) * (static_cast<float>(bp[2 + (tt >> 6)]) * (1.0f / 255.0f));
+            const float eff = rd_half(bp) * (div255(bp[2 + (tt >> 6)]));
             out[id[0]] = sb_weight<CODE>(bp + 6, tt, eff, e8p);
         } else {
             out[id[0]] = bf16f(reinterpret_cast<const uint16_t*>(W)[row * K + k]);

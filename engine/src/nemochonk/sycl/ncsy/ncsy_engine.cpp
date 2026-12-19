@@ -26,7 +26,7 @@ static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
                     const float D = rd_half(bp);
                     std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
                     for (int g = 0; g < 4; ++g) {
-                        const float eff = D * (static_cast<float>(bp[2 + g]) * (1.0f / 255.0f));
+                        const float eff = D * (div255(bp[2 + g]));
                         sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
                     }
                 }
