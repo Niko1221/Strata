@@ -31,7 +31,7 @@ class Numbers(unittest.TestCase):
         self.assertGreater(N.kv_gib(4096, "bf16", True), N.kv_gib(4096, "bf16", False))      # DMTP5 adds one DSA layer
 
     def test_fixed_part_follows_the_engines_plan_code(self):
-        self.assertAlmostEqual(N.fixed_gib(1, False), 4.95 + 0.10 + 15.09 / 1024 + 0.25 + 0.25, places=3)
+        self.assertAlmostEqual(N.fixed_gib(1, False), 4.95 + 0.10 + 15.09 / 1024 + 0.25, places=3)        # the engine's own driver margin (0.375) is taken off the card, not added here
         self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 300 / 1024, places=3)
 
 
@@ -41,20 +41,22 @@ class Profiles(unittest.TestCase):
         self.assertTrue(p32["fits"])
         self.assertEqual(p32["tier"], "nvme")
         self.assertEqual(p32["tier_mode"], "C")
-        self.assertGreater(p32["ssd_gib"], 20)
+        self.assertGreater(p32["ssd_gib"], 10)                    # 32 GB of RAM: the free RAM less 2 GiB holds most of the rest (the Computer use rule)
         self.assertLess(p32["vram_use_gib"], 8.0)
         self.assertFalse(p32["dmtp5"])                              # a card under 12 GiB starts without the drafter
         self.assertIn("SSD", p32["words"])
         p64 = N.plan("Ultra", [8], 64)
         self.assertLess(p64["ssd_gib"], p32["ssd_gib"])             # more RAM, less SSD
         pc = N.plan("Compact", [8], 64)
-        self.assertLess(pc["ssd_gib"], p64["ssd_gib"])              # the smaller build reads less
+        self.assertLessEqual(pc["ssd_gib"], p64["ssd_gib"])         # the smaller build reads no more
+        self.assertEqual(p64["ssd_gib"], 0.0)                         # 64 GB of RAM pin all of Ultra's experts that the card cannot hold
 
     def test_12_and_16_gb_cards(self):
         c12 = N.plan("Compact", [12], 64)
         self.assertLess(c12["ssd_gib"], 1.0)                              # a 12 GB card and 64 GB of RAM hold Compact but for a sliver
         self.assertFalse(c12["dmtp5"])                                  # drafting is opt-in (F.DEFAULT_DMTP5 is False)
-        self.assertEqual(N.plan("Ultra", [16], 64)["tier"], "nvme")
+        self.assertEqual(N.plan("Ultra", [16], 64)["tier"], "hybrid")             # 64 GB of RAM: the whole rest is pinned, nothing is read from the SSD
+        self.assertEqual(N.plan("Ultra", [16], 24)["tier"], "nvme")
         self.assertEqual(N.plan("Compact", [16], 64)["tier"], "hybrid")
 
     def test_24_and_32_gb_cards_hold_the_hot_experts(self):
@@ -90,7 +92,7 @@ class Profiles(unittest.TestCase):
         self.assertIn("shared memory", p["words"])
         small = N.plan("Ultra", [], 48, unified=True)               # a 48 GB machine: the pool is the RAM less the system's share
         self.assertEqual(small["tier"], "nvme")
-        mac = N.plan("Ultra", [], 64, unified=True, mac=True)        # a Mac: three quarters of the memory
+        mac = N.plan("Ultra", [], 48, unified=True, mac=True)        # a Mac: the free memory less the reserve (no share of ours)
         self.assertGreater(mac["ssd_gib"], 0.0)
         self.assertEqual(N.plan("Compact", [], 64, unified=True, mac=True)["tier"], "vram")
 
@@ -111,7 +113,7 @@ class Profiles(unittest.TestCase):
         self.assertIn("needs", p["words"])
 
     def test_a_chosen_tier_is_kept_and_honest(self):
-        p = N.plan("Ultra", [16], 64, tier="A")
+        p = N.plan("Ultra", [16], 24, tier="A")
         self.assertEqual(p["tier"], "vram")
         self.assertTrue(any("--tier vram" in w for w in p["warnings"]))        # 16 GB cannot hold Ultra: the plan says so
         self.assertEqual(N.plan("Ultra", [96], 128, tier="hybrid")["tier"], "hybrid")

@@ -49,8 +49,8 @@ class Plan(unittest.TestCase):
                 self.assertEqual(p["mode"], "metal_unified")
 
     def test_unified_memory_is_one_pool(self):
-        self.assertEqual(N.launch_plan("Ultra", [], 128.0, backend="metal")["tier"], "vram")          # 75 % of 128 GB holds the 47 GiB pack and its cache
-        small = N.launch_plan("Ultra", [], 64.0, backend="metal")                                     # 48 GiB of pool: a few GiB of experts are read from the SSD
+        self.assertEqual(N.launch_plan("Ultra", [], 128.0, backend="metal")["tier"], "vram")          # the free memory less the reserve holds the 47 GiB pack and its cache
+        small = N.launch_plan("Ultra", [], 48.0, backend="metal")                                     # 48 GB: the free memory less the reserve is under the pack: a few GiB of experts are read from the SSD
         self.assertEqual(small["tier"], "nvme")
         self.assertGreater(small["ssd_gib"], 0)
         self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["tier"], "vram")
@@ -189,7 +189,7 @@ class Rows(unittest.TestCase):
             self.assertEqual(s["nemochonk"]["drafting_words"], F.METAL_NO_DRAFTING_WORDS)
             self.assertTrue(s["nemochonk"]["unified"])
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "A")
-        self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "C")                 # 64 GB of unified memory: a few GiB of Ultra's experts are read from the SSD
+        self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "A")                 # 64 GB of unified memory: the free memory less the 2 GiB reserve holds Ultra (no 75 % share of ours; Metal's own limit is the engine's)
 
     def test_off_by_default_the_rows_are_not_offered(self):
         fam = self.table({F.BACKENDS_ENV: ""})
