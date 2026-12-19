@@ -1008,9 +1008,15 @@ bool conversation_session_read_limits_split(SessionReadLimits& limits, const std
     return true;
 }
 
-bool conversation_snapshot_validate_split(const SavedConversation& image, const std::vector<SessionState*>& sessions,
-                                          const std::vector<bool>& draft_of, const QsaState* draft,
-                                          const ModelGeometry& g, std::string& error) {
+// The small parts of the split validation — everything BEFORE the K/V groups: the stage table,
+// the geometry, the layer range, the draft placement, the stage-parts count, and the running-state
+// view (the live record and every checkpoint over its own carve).  The streaming restore runs this
+// over the file's small parts BEFORE the first pool write (spec §1: a malformed checkpoint fails
+// before a single pool cell is touched); the whole-image validator runs it and then the K/V groups.
+bool conversation_snapshot_validate_split_meta(const SavedConversation& image,
+                                               const std::vector<SessionState*>& sessions,
+                                               const std::vector<bool>& draft_of, const QsaState* draft,
+                                               const ModelGeometry& g, std::string& error) {
     if (sessions.empty() || draft_of.size() != sessions.size())
         return fail(error, "invalid layer-split layout");
     if (!image.stage_images.empty())
@@ -1038,6 +1044,13 @@ bool conversation_snapshot_validate_split(const SavedConversation& image, const 
     if (!conversation_checkpoint_validate(image.live, *sessions[0], g, error)) return false;
     for (size_t k = 1; k < sessions.size(); ++k)
         if (!conversation_checkpoint_validate(image.live.stage_parts[k - 1], *sessions[k], g, error)) return false;
+    return true;
+}
+
+bool conversation_snapshot_validate_split(const SavedConversation& image, const std::vector<SessionState*>& sessions,
+                                          const std::vector<bool>& draft_of, const QsaState* draft,
+                                          const ModelGeometry& g, std::string& error) {
+    if (!conversation_snapshot_validate_split_meta(image, sessions, draft_of, draft, g, error)) return false;
     // K/V groups sliced by the stage table: each stage's QSA layers over its own carve, the draft at its owner's
     // group end - the exact order conversation_snapshot_sources_split wrote.
     size_t total = 0;

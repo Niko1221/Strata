@@ -301,6 +301,14 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(session_stream_test src/core/session_stream_test.cpp src/core/session_stream.cpp)
   target_include_directories(session_stream_test PRIVATE include)
   add_test(NAME session_stream_test COMMAND session_stream_test)
+  # The streaming restore's abort-to-watermark primitives (spec 2026-12-18-session-streaming §2):
+  # the mark capture/abort + the restore lifecycle, CPU-only.  The link set is session_restore_mark.cpp
+  # (device-free by charter) + shared_kv_pool.cpp (the abort's shared_kv_truncate); the arena's
+  # CUDA entry points are stubbed in the test itself — with a null binding they are never reached.
+  add_executable(session_stream_abort_test src/core/session_stream_abort_test.cpp
+                                                src/core/session_restore_mark.cpp src/core/shared_kv_pool.cpp)
+  target_include_directories(session_stream_abort_test PRIVATE include)
+  add_test(NAME session_stream_abort_test COMMAND session_stream_abort_test)
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)
