@@ -92810,9 +92810,22 @@
    "family": "ling-3.2-air",
    "status": "opt-in",
    "default": "",
-   "note": "let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)",
+   "note": "sets the maximum RAM tier budget (auto normally leaves 6 GiB free). On Windows with a discrete GPU, a positive pin budget also caps a requested value at the smaller of available RAM minus 8 GiB and half of total RAM minus 0.5 GiB",
    "where": {
-    "terminal/strata_cli/launch/cmd.py": "\"--ram-budget-gib\""
+    "terminal/strata_cli/launch/cmd.py": "\"--ram-budget-gib\"",
+    "engine/src/ling32/ling32_main.cpp": "win_pin_cap"
+   }
+  },
+  {
+   "name": "--chunk N",
+   "kind": "engine-flag",
+   "family": "ling-3.2-air",
+   "status": "opt-in",
+   "default": "",
+   "note": "tokens per prompt forward in the Ling engine. Larger chunks need more temporary VRAM. To override the value chosen at setup, add the flag and value to the model run config's `user_args`, for example `[\"--chunk\", \"4096\"]`",
+   "where": {
+    "engine/src/ling32/ling32_main.cpp": "\"--chunk\"",
+    "terminal/serve/ling32_kind.py": "user_args.merge"
    }
   },
   {
