@@ -108,6 +108,13 @@ export function SettingsModels() {
         <label className="input-field"><span>{tr("Base URL")}</span><input className="st-input" type="url" value={draft.baseUrl} placeholder={tr("http://192.168.1.20:1234/v1")} spellCheck={false} onChange={e => update({ baseUrl: e.target.value })}/><small className="muted">{tr(preset?.baseUrlHint ?? 'Include the API prefix, such as /v1, but leave off /models or /chat/completions.')}</small></label>
         <div className="input-field"><span>{tr("API protocol")}</span><Select ariaLabel={tr("API protocol")} value={draft.protocol} options={protocols} onChange={value => update({ protocol: value })}/></div>
         {draft.protocol === 'openai-chat' ? <div className="input-field"><span>{tr("Reasoning format")}</span><Select ariaLabel={tr("Reasoning format")} value={draft.reasoningFormat ?? 'auto'} options={reasoningFormats} onChange={value => update({ reasoningFormat: value })}/></div> : null}
+        {draft.kind === 'custom' && draft.protocol === 'openai-chat' && <label className="input-field">
+          <span>{tr('Stream idle timeout (seconds)')}</span>
+          <input className="st-input" type="number" min="1" max="3600" step="1" placeholder="300"
+            value={draft.streamIdleTimeoutMs == null ? '' : draft.streamIdleTimeoutMs / 1000}
+            onChange={event => update({ streamIdleTimeoutMs: event.target.value === '' ? null : Number(event.target.value) * 1000 })}/>
+          <small className="muted">{tr('Leave blank to use the coding assistant’s default.')}</small>
+        </label>}
   </div> : null;
     return <div className="stack stack--lg settings-models">
     <div><h2 className="h3">{tr("Models")}</h2><p className="small muted settings-models__intro">{tr("Connect an API provider or a model server on another computer.")}</p></div>

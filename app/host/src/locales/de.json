@@ -3692,5 +3692,7 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "Stream idle timeout (seconds)": "Zeitlimit ohne Antwortdaten (Sekunden)",
+  "Leave blank to use the coding assistant’s default.": "Leer lassen, um die Standardeinstellung des Programmierassistenten zu verwenden."
 }

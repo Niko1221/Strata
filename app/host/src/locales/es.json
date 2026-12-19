@@ -3692,5 +3692,7 @@
   "s9215": "¿Quitar \"{0}\" de tu biblioteca?",
   "s9216": "Compartir en la red local",
   "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
-  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo."
+  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo.",
+  "Stream idle timeout (seconds)": "Tiempo de espera sin datos (segundos)",
+  "Leave blank to use the coding assistant’s default.": "Deja el campo en blanco para usar el valor predeterminado del asistente de programación."
 }
