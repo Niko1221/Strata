@@ -11331,10 +11331,21 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         fail(f"NemoChonk model path not found: {model_path or '(empty)'}",
              "pass --gguf-dir <path> to a NemoChonk safetensors folder or GGUF file")
 
-    all_gpus = gpus() if "gpus" in globals() else ([gpu] if gpu else [])
-    if not all_gpus and gpu:
+    by_idx = {g.get("index"): g for g in (gpus() if "gpus" in globals() else []) if isinstance(g, dict)}
+    if isinstance(gpu, dict) and gpu.get("index") is not None:
+        by_idx[gpu["index"]] = gpu
+    if multi:
+        all_gpus = [i if isinstance(i, dict) else (by_idx.get(i) or gpu_info(i)) for i in multi]
+    elif gpu:
         all_gpus = [gpu]
-    cfg = nemochonk_family.build_run_config(model_path, exe, all_gpus, float(ram or 64.0))
+    else:
+        all_gpus = list(by_idx.values())
+    ctx = int(getattr(a, "context", None) or nemochonk_family.DEFAULT_CONTEXT)
+    mtp = getattr(a, "mtp", None) != "off"
+    cfg = nemochonk_family.build_run_config(
+        model_path, exe, all_gpus, float(ram or 64.0),
+        ctx=ctx, mtp=mtp,
+    )
     cfg["port"] = int(port or 8080)
     variant = "Q4_K_M" if Path(model_path).suffix.lower() == ".gguf" else "BF16-MXFP4"
     model_choice = getattr(a, "model", None) or variant
@@ -11349,7 +11360,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg["base_model"] = model_choice
         cfg["custom_source"] = _CUSTOM.get("source") or str(Path(model_path).resolve())
     out = home() / f"strata-{tag.lower()}.json"
-    write_config(out, cfg)
+    write_setup_config(out, cfg)
     say(f"\n  OK Saved {out}")
     say(f"  Mode: {cfg['mode']} ({cfg['note']})")
     say(f"  Run:  {exe} {' '.join(cfg['args'])}")
