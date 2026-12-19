@@ -353,6 +353,8 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
     # have them and "the tokenizer is missing" would stop every first load (0.2.35 release test, clean Mac).  Check the files setup fetched instead.
     if str(cfg.get("arch") or "") == "nemochonk":
         children = ("tekken.json", "tokenizer.json", "chat_template.jinja")
+        if tokenizer.name == "tokenizer-serve":                  # serve's own folder: the downloaded files are in its sibling `tokenizer/`
+            tokenizer = tokenizer.parent / "tokenizer"
     else:
         children = ("vocab.json", "merges.txt", "token_type.json")
     for child in children:

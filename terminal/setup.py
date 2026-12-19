@@ -16019,7 +16019,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if backend == "metal":
             plan["args"] = nemochonk_fit.metal_args(ctx)
     args = ["--model", str(path), *plan["args"]]
-    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
+    serve_tok = (pack_tok.parent / nemochonk_family.SERVE_TOKENIZER_DIR) if (pack and pack_tok.name == nemochonk_family.TOKENIZER_DIR) else pack_tok      # a pack: serve converts into its own folder (not the download folder)
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(serve_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}
     if backend != "cuda":
         cfg["backend"] = backend

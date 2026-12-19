@@ -436,6 +436,16 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
     return found
 
 
+#: The folder serve reads for a NemoChonk .strata pack: the converted tokenizer (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja) that serve writes at its start
+#: from the downloaded files in `tokenizer/`.  It must be ANOTHER folder than `tokenizer/`: the conversion writes a tokenizer.json of its own and refuses to overwrite the Hugging Face one
+#: (0.2.35 clean-machine test: with the run config pointing at `tokenizer/` serve stopped with "the model's tokenizer is missing").
+SERVE_TOKENIZER_DIR = "tokenizer-serve"
+
+
+def serve_tokenizer_dir(model_path) -> Path:
+    return Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+
+
 def tokenizer_dir_of(model_path) -> Path | None:
     """The tokenizer folder that goes with a pack: `<pack folder>/tokenizer` with every needed file in it, else None."""
     d = Path(str(model_path)).parent / TOKENIZER_DIR

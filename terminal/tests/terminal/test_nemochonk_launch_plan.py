@@ -216,7 +216,7 @@ class AdoptAndModelFiles(unittest.TestCase):
             self.assertNotIn(bad, a)
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
         self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # a 24 GB card
-        self.assertEqual(cfg["tokenizer"], str(self.dir / "tokenizer"))
+        self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
 
     def test_adopt_names_a_missing_tokenizer_and_a_missing_pack(self):
