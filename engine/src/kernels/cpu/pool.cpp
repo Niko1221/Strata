@@ -466,10 +466,12 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
 
         for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
+        // In Auto mode, prefer physical E-cores (dedicated L1D + AVX2/FMA units) over P-core SMT siblings
+        // to avoid L1D/port contention when worker count exceeds p_cores - 1 (e.g., i7-13700H 6P+8E).
         if (affinity != PoolAffinity::PCores) {
             for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
         }
+        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
         return topo;
     }
 #else
@@ -637,10 +639,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     if (affinity != PoolAffinity::PCores) {
         for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
     }
+    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
     return topo;
 #endif
     return topo;
@@ -1518,7 +1520,14 @@ void ExpertPool::dep_task(int i) {
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
+        auto split4 = [](int rows, int part, int k) -> int {
+            if (part <= 0) return 0;
+            if (part >= k) return rows;
+            int r = (int) ((int64_t) rows * part / k);
+            if ((rows & 3) == 0) r = (r + 2) & ~3;
+            return r;
+        };
+        const int r0 = split4(h, p, dep_k_gu_), r1 = split4(h, p + 1, dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
@@ -1556,7 +1565,14 @@ void ExpertPool::dep_task(int i) {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     }
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    auto split4_dn = [](int rows, int part, int k) -> int {
+        if (part <= 0) return 0;
+        if (part >= k) return rows;
+        int r = (int) ((int64_t) rows * part / k);
+        if ((rows & 3) == 0) r = (r + 2) & ~3;
+        return r;
+    };
+    const int r0 = split4_dn(h, p, dep_k_dn_), r1 = split4_dn(h, p + 1, dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1640,7 +1656,12 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
+    if (tasks_ != 0) return (int) (std::min)(rows, (int64_t) tasks_);
+    const int threads = n_ + (host_works_ ? 1 : 0);
+    // When hybrid E-cores participate (n_ > p_cores - 1), finer task granularity (5x threads vs 3x)
+    // limits tail imbalance from slower E-cores without meaningful atomic overhead.
+    const int mult = (topo_.is_hybrid && n_ > topo_.p_cores - 1) ? 5 : 3;
+    return (int) (std::min)(rows, (int64_t) (mult * threads));
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
