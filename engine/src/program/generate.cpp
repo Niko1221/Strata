@@ -24976,43 +24976,30 @@ int main(int argc, char** argv) {
             // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
-            // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
-            // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
+            // A conversation the SSD writer holds is still in RAM. Wait for its own write if needed, or take it
+            // back unwritten when it is still queued. No SSD read is needed either way.
             if (spill_writer && stages.empty()) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
-                int64_t held = 0;
-                spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+                const auto match_image = [&](const strata::core::SavedConversation& image) {
 #ifdef STRATA_WITH_LOOP
-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key).first);
+                    return strata::core::conversation_image_prefix(image, ids, req_imgs, want_cvec, want_loop_key);
 #else
-                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
+                    return strata::core::conversation_image_prefix(image, ids, req_imgs, want_cvec);
 #endif
-                });
-                if (held > floor_tokens) {
-                    const auto t0 = Clock::now();
-                    spill_writer->wait_idle();
-                    auto done = spill_writer->take_done();
-                    size_t at = SIZE_MAX;
-                    std::pair<int64_t, bool> m{0, false};
-                    for (size_t i = 0; i < done.size(); ++i) {
-#ifdef STRATA_WITH_LOOP
-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key);
-#else
-                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec);
-#endif
-                        if (mi.first > m.first) { m = mi; at = i; }
-                    }
-                    if (at != SIZE_MAX && m.first > floor_tokens) {
-                        if (done[at].serial != 0) spill.drop_serial(done[at].serial);
-                        std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
-                                             "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
-                                     done[at].item.live.ids.size(),
-                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first);
-                        incoming.emplace(std::move(done[at].item));
-                        taken = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
-                        from_ssd = true;   // (not the RAM tier's: no borrowing, no take from it)
-                    }
-                }   // (the other written ones are freed here: they are on the SSD tier)
+                };
+                const auto t0 = Clock::now();
+                auto held = spill_writer->take_best(floor_tokens, [&](const auto& image) { return match_image(image).first; });
+                if (held) {
+                    const auto m = match_image(held->item);
+                    if (held->serial != 0) spill.drop_serial(held->serial);
+                    std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
+                                         "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
+                                 held->item.live.ids.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 (long long) m.first);
+                    incoming.emplace(std::move(held->item));
+                    taken = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
+                    from_ssd = true;   // (not the RAM tier's: no borrowing, no take from it)
+                }
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
