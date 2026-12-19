@@ -106,7 +106,22 @@ CpuFeatures cpu_features();
 
 /// Exits with a clear message if the CPU cannot run `s2_expert_vnni`.  Called once at startup, so a user on an
 /// older CPU learns why at second zero instead of seeing an illegal instruction at token 4000.
+///
+/// STRATA_UNSAFE_SCALAR_EXPERTS=1 (read once, cached in `expert_scalar_fallback_enabled()`) makes this print the
+/// same reason but NOT exit, so the pool runs every canonical Q2_0 expert through the scalar oracle instead
+/// (issue #7295: it is the only way to exercise loop-transformer decode on a CPU without AVX512-VNNI/VBMI).
+/// The scalar oracle is a nested per-weight loop where the kernel is 64-wide SIMD, so this is far too slow to
+/// decode with for real - it exists only so the loop's own correctness can be checked on such hardware.
 void cpu_require_expert_support();
+
+/// Whether STRATA_UNSAFE_SCALAR_EXPERTS=1 is set (read once from the environment, then cached).
+bool expert_scalar_fallback_enabled();
+
+/// `act_quant_q8_1`'s pure-scalar form (expert_scalar.cpp, NOT compiled with `/arch:AVX512`): round half away
+/// from zero, clamp to +-127, bitwise what the production AVX-512 path computes. `act_quant_q8_1` itself calls
+/// this first thing when `expert_scalar_fallback_enabled()` - every caller of the production function gets the
+/// fallback for free, rather than each of them needing its own check. Also used directly by `s2_expert_scalar`.
+void act_quant_q8_1_scalar_fallback(const float* x, int n, ActQ& a);
 
 /// Select the pinned x86 Q8_0 activation contract at BOTH expert quantization
 /// boundaries and the pinned generic CPU Q2_0 dot reduction in all projections.
@@ -134,6 +149,11 @@ void s2_expert_vnni(const uint8_t* blob, const float* x, float* out, ExpertScrat
 /// conversions per token.  P2.S3's work item is `(blob, x-hat quantized, block sums, weight, out)`, and this
 /// is the entry point that matches it.
 void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws);
+
+/// The same, for a CPU with AVX2 + FMA + F16C but no AVX-512VNNI/VBMI (`cpu_avx2_ok()`, issue #7295) -
+/// a REAL kernel, not the scalar oracle: expert_avx2.cpp, same blob layout and activation contract as
+/// `s2_expert_vnni_q`, with AVX2's two-uop maddubs+madd in place of AVX-512-VNNI's one-uop dpbusd.
+void s2_expert_avx2_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws);
 
 /// Plan v0.3 P6: ONE expert applied to up to MAXT tokens that were all routed to it (a speculative verify
 /// window routes ~1.5 tokens to each distinct expert). The 1.38 MB blob is read and its 2-bit codes unpacked
@@ -203,5 +223,11 @@ void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nb
 void act_quant_q8_1_avx1(const float* x, int n, ActQ& a);
 
 void s2_expert_scalar(const uint8_t* blob, const float* x, float* out, bool quant_acts);
+
+/// `s2_expert_scalar` against the SAME already-quantized activation `s2_expert_vnni_q` uses (the pool never
+/// keeps the pre-quantization float `x` around, so this dequantizes `a1` back to floats and calls the oracle
+/// with `quant_acts=true`; the gate/up stage therefore starts from the identical int8 values, not a second
+/// quantization of some other `x`). Test-only (`expert_scalar_fallback_enabled()`); never the production path.
+void s2_expert_scalar_q(const uint8_t* blob, const ActQ& a1, float* out);
 
 }  // namespace strata::kernels::cpu
