@@ -64,8 +64,12 @@
 
   // "today" | "yesterday" | "week" | "month" | "older", by calendar days back from now
   function groupKey(t, now = Date.now()) {
-    const days = Math.floor((now - t) / 86400000);
-    if (!days) return "today";
+    const calendarDay = (ms) => {
+      const date = new Date(ms);
+      return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+    };
+    const days = calendarDay(now) - calendarDay(t);
+    if (days <= 0) return "today";
     if (days === 1) return "yesterday";
     if (days <= 7) return "week";
     if (days <= 30) return "month";
