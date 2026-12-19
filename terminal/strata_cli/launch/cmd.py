@@ -1380,7 +1380,7 @@ def run_connect(a: argparse.Namespace) -> int:
             payload["checked_server"] = tgt.url
             payload["ok"] = passed
             if not passed:
-                reached = any(r.ok for r in results)
+                reached = any(r.answered for r in results)
                 payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
                                                            + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
                                     if reached else

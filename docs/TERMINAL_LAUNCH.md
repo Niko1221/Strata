@@ -196,6 +196,9 @@ With `--output json` the object has the file and environment fields, `checks` (o
 `seconds`) and `checked_server`. `ok` is true only when both checks passed. The exit code is 0 when both worked and 1 otherwise;
 then `error` says which check failed or that the server could not be reached.
 
+An HTTP error means the server answered, but the check did not pass. If it returns HTTP 503 while the model is still loading,
+wait for the model to be ready, then run the check again.
+
 The OpenCode setup includes image input when the running Strata server reports it for the selected model.
 
 Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
