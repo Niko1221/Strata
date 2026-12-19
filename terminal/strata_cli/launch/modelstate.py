@@ -8,6 +8,7 @@ is downloaded again. Nothing here reads more than a run config and file existenc
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -225,6 +226,13 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             full = qwen4_ple_part(model, ple, [*{w.parent for w in fp.weights}, *in_use, cfg.get("own_gguf_dir")])
             if full is not None:
                 st.parts.append(full)
+            requested = tier_ple_file(family, model, ple)
+            if requested and not config_uses_tier_ple(cfg, requested):
+                base = data or fp.data_dir or catalog.data_dir()
+                if base:
+                    part = tier_ple_part(Path(base) / "models" / family / requested)
+                    if part is not None:
+                        st.parts.append(part)
         if gone:
             st.installed = False
             st.parts.append(Part("weights", "the model", max(st.total_gb, 0.0)))
@@ -340,6 +348,41 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             if wants_pictures and not reader_present(catalog, family, [base, *data_places(catalog, None)]):     # setup's rule: the pinned name, here or in a folder it reuses
                 st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
     return st
+
+
+def tier_ple_file(family: str | None, model: str | None, ple: str | None) -> str | None:
+    """The explicit Q4/Q8 choice for an official .strata tier, where launch forwards it to setup."""
+    if family != "qwen4-35b-a3b" or ple is None or sys.platform == "darwin":
+        return None
+    from strata_control import qwen4_family
+    return qwen4_family.PLE_FILES.get(ple.upper()) if model in qwen4_family.BUILDS else None
+
+
+def config_uses_tier_ple(cfg: dict, requested: str | None) -> bool:
+    if requested is None:
+        return True
+    if not isinstance(cfg, dict):
+        return False
+    args = cfg.get("args")
+    if not isinstance(args, list):
+        return False
+    for i in range(len(args) - 1, -1, -1):
+        if args[i] == "--ple-gguf":
+            path = str(args[i + 1]) if i + 1 < len(args) else ""
+            return path.replace("\\", "/").rsplit("/", 1)[-1].casefold() == requested.casefold()
+    return False
+
+
+def tier_ple_part(path: Path) -> Part | None:
+    from strata_control import qwen4_family
+    size = qwen4_family.FILES[path.name][0]
+    try:
+        if path.is_file() and qwen4_family.size_matches(path.name, path.stat().st_size) and not path.with_name(path.name + ".part").exists():
+            return None
+    except OSError:
+        pass
+    word = next(word for word, name in qwen4_family.PLE_FILES.items() if name == path.name)
+    return Part("ple", f"the {word} PLE word table", round(size / 1e9, 1))
 
 
 def qwen4_ple_part(model, ple, dirs) -> "Part | None":

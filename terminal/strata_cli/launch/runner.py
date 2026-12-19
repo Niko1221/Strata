@@ -2269,7 +2269,9 @@ class Runner:
         except (OSError, ValueError):
             installed = None                                    # setup can recreate an unreadable saved config
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
-                and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
+                and not files_present(installed)
+                and modelstate.config_uses_tier_ple(installed, modelstate.tier_ple_file(s.family, s.model, s.ple))
+                and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
@@ -3014,6 +3016,10 @@ class Runner:
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
+        requested_ple = modelstate.tier_ple_file(self.s.family, self.s.model, self.s.ple)
+        if not modelstate.config_uses_tier_ple(cfg, requested_ple):
+            raise LaunchError(f"Strata could not apply --ple {self.s.ple}.",
+                              "Check whether a saved --ple-gguf argument names a different table, then try again.", 2)
         out = launch_dir() / f"{self.name}.json"
         refuse_other_models_launch(previous, cfg, out)       # never replace another model's saved launch (#7911)
         from strata_control import arg_layers
@@ -3422,6 +3428,17 @@ class Runner:
             bits.append(f"access {S.ACCESS_WORDS.get(c['access'], c['access'])}")
         return f"{row['name']} is serving on port {row['port']}" + (f" ({', '.join(bits)})" if bits else "")
 
+    def serving_ple_matches(self) -> bool:
+        s = self.s
+        requested = modelstate.tier_ple_file(s.family, s.model, s.ple)
+        if requested is None:
+            return True
+        try:
+            cfg = read_config(launch_dir() / f"{self.name}.json")
+        except (OSError, ValueError):
+            return False
+        return modelstate.config_uses_tier_ple(cfg, requested)
+
     def check_serving(self) -> "Result | None":
         """G04/E01. The same choices already serving: return that server (nothing stops or starts). Other choices on this profile, or another
         launch on this port: ask once on the screens, go on with --restart, else refuse in one line and change nothing. A launch on another port
@@ -3435,7 +3452,7 @@ class Runner:
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
         own_alive = self.engine_alive(own) if own else True        # #7586: a server whose engine crashed is not one to reuse
         if own and not self.retune and not same_port and own["choices"] == self.choices() and own["port"] == int(self.s.port) \
-                and own_alive:
+                and own_alive and self.serving_ple_matches():
             self.checked()
             self.config_path = launch_dir() / f"{self.name}.json"
             urls = acc.urls_for(self.s, tunnel_url=(acc.tunnel_info(self.profile) or {}).get("url"))
