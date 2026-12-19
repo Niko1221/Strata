@@ -534,70 +534,73 @@ __device__ __forceinline__ uint32_t ld_u32_unaligned(const uint8_t* p) {
 }
 
 // Fast 8-weight aligned S_K unpack to 4 packed FP16x2 words (unscaled integer values in [-128..127]):
-// Switches ONCE per 8 weights and uses 32-bit loads (eliminates 8x runtime switch + 8x byte loads!)
+// Uses exact IEEE-754 FP16 exponent 0x6000 (512.0, ULP=0.5): 0x6000 | (q << 2) == 512.0 + 2*q for q in [0..255],
+// then a single packed v_pk_add_f16 (h2_sub) subtracts (512 + bias), eliminating all int->f32->f16 conversions!
+// Bit-identical to static_cast<half_t>((q << 1) - bias) for every valid q.
 __device__ __forceinline__ uint4 decode_sk_8_unscaled_f16(const uint8_t* pl, int code, int j0) {
     uint32_t w2[4];
+    constexpr uint32_t kBase512 = 0x60006000u;  // {512.0h, 512.0h}
     switch (code) {
         case CODE_S2_K: {
-            const uint16_t raw = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t raw = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t bias = h2_splat(515.0f);  // 512 + 3
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int a = static_cast<int>(((raw >> (4 * i)) & 3u) << 1) - 3;
-                const int b = static_cast<int>(((raw >> (4 * i + 2)) & 3u) << 1) - 3;
-                const hv2 h = {static_cast<half_t>(a), static_cast<half_t>(b)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t sh = static_cast<uint32_t>(4 * i);
+                const uint32_t pk = kBase512 | (((raw >> sh) & 3u) << 2) | (((raw >> (sh + 2u)) & 3u) << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S3_K: {
-            const uint16_t lo = ld_u16_unaligned(pl + (j0 >> 2));
-            const uint8_t  hi = pl[64 + (j0 >> 3)];
+            const uint32_t lo = ld_u16_unaligned(pl + (j0 >> 2));
+            const uint32_t hi = pl[64 + (j0 >> 3)];
+            const uint32_t bias = h2_splat(519.0f);  // 512 + 7
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t q0 = ((lo >> (4 * i)) & 3u) | (((hi >> (2 * i)) & 1u) << 2);
                 const uint32_t q1 = ((lo >> (4 * i + 2)) & 3u) | (((hi >> (2 * i + 1)) & 1u) << 2);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 7),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 7)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S4_K: {
             const uint32_t raw = ld_u32_unaligned(pl + (j0 >> 1));
+            const uint32_t bias = h2_splat(527.0f);  // 512 + 15
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (raw >> (8 * i)) & 0xFFu;
-                const hv2 h = {static_cast<half_t>(static_cast<int>((by & 15u) << 1) - 15),
-                               static_cast<half_t>(static_cast<int>((by >> 4) << 1) - 15)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | ((by & 15u) << 2) | ((by >> 4) << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S5_K: {
             const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 1));
-            const uint8_t  hi = pl[128 + (j0 >> 3)];
+            const uint32_t hi = pl[128 + (j0 >> 3)];
+            const uint32_t bias = h2_splat(543.0f);  // 512 + 31
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (lo >> (8 * i)) & 0xFFu;
                 const uint32_t q0 = (by & 15u) | (((hi >> (2 * i)) & 1u) << 4);
                 const uint32_t q1 = (by >> 4)  | (((hi >> (2 * i + 1)) & 1u) << 4);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 31),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 31)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
         case CODE_S6_K: {
             const uint32_t lo = ld_u32_unaligned(pl + (j0 >> 1));
-            const uint16_t hi = ld_u16_unaligned(pl + 128 + (j0 >> 2));
+            const uint32_t hi = ld_u16_unaligned(pl + 128 + (j0 >> 2));
+            const uint32_t bias = h2_splat(575.0f);  // 512 + 63
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t by = (lo >> (8 * i)) & 0xFFu;
                 const uint32_t q0 = (by & 15u) | (((hi >> (4 * i)) & 3u) << 4);
                 const uint32_t q1 = (by >> 4)  | (((hi >> (4 * i + 2)) & 3u) << 4);
-                const hv2 h = {static_cast<half_t>(static_cast<int>(q0 << 1) - 63),
-                               static_cast<half_t>(static_cast<int>(q1 << 1) - 63)};
-                w2[i] = __builtin_bit_cast(uint32_t, h);
+                const uint32_t pk = kBase512 | (q0 << 2) | (q1 << 18);
+                w2[i] = h2_sub(pk, bias);
             }
             break;
         }
@@ -3111,11 +3114,11 @@ __global__ void __launch_bounds__(256) k_moe_direct_w2_par(
     }
 
     const half_t* arow = act_in + static_cast<size_t>(slot_k) * inter;
-    __shared__ alignas(16) half_t sA[1024];  // 2,048 B
+    __shared__ alignas(16) half_t sA[1152];  // 2,304 B (covers Inkling-2-Mini inter=1152)
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
-    const bool use_sa = (inter <= 1024 && (inter & 7) == 0);
+    const bool use_sa = (inter <= 1152 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
         const uint4* a8 = reinterpret_cast<const uint4*>(arow);
@@ -3932,13 +3935,13 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2(
     const int row = blockIdx.x * 8 + wave;
     const int m_e = end - beg;
 
-    __shared__ alignas(16) half_t sA[1024];  // 2,048 B (used when m_e == 1!)
+    __shared__ alignas(16) half_t sA[1152];  // 2,304 B (used when m_e == 1, covers inter=1152)
     __shared__ half_t s_e4m3[256];           //   512 B
     __shared__ uint32_t s_sf4_pair[256];     // 1,024 B
     __shared__ float s_sf4_sc[256];          // 1,024 B
 
     const bool single_tok = (m_e == 1);
-    const bool use_sa = (single_tok && inter <= 1024 && (inter & 7) == 0);
+    const bool use_sa = (single_tok && inter <= 1152 && (inter & 7) == 0);
     if (use_sa) {
         const int i8 = inter >> 3;
         const uint4* a8 = reinterpret_cast<const uint4*>(bucket_act + static_cast<size_t>(beg) * inter);
@@ -4286,6 +4289,39 @@ __global__ void __launch_bounds__(256) k_moe_reduce_buckets(
         acc = fmaf(bucket_y[static_cast<size_t>(bi) * D + d], topk_weights[sk], acc);
     }
     moe_out[static_cast<size_t>(b) * D + d] = acc;
+}
+
+__global__ void __launch_bounds__(256) k_moe_reduce_buckets_f16(
+    const half_t* __restrict__ bucket_y,        // [B * top_k, D] FP16
+    const int32_t* __restrict__ slotk_to_bidx,  // [B * top_k]
+    const float* __restrict__ topk_weights,     // [B * top_k]
+    float* __restrict__ moe_out,                // [B, D]
+    int B, int top_k, int D) {
+    const int d2 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    const int b = blockIdx.y;
+    if (d2 + 1 >= D || b >= B) {
+        if (d2 < D && b < B) {
+            float acc = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                const int sk = b * top_k + k;
+                const int bi = slotk_to_bidx[sk];
+                acc = fmaf(static_cast<float>(bucket_y[static_cast<size_t>(bi) * D + d2]), topk_weights[sk], acc);
+            }
+            moe_out[static_cast<size_t>(b) * D + d2] = acc;
+        }
+        return;
+    }
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int sk = b * top_k + k;
+        const int bi = slotk_to_bidx[sk];
+        const float w = topk_weights[sk];
+        const __half2 h2 = *reinterpret_cast<const __half2*>(bucket_y + static_cast<size_t>(bi) * D + d2);
+        const float2 f2 = __half22float2(h2);
+        acc0 = fmaf(f2.x, w, acc0);
+        acc1 = fmaf(f2.y, w, acc1);
+    }
+    *reinterpret_cast<float2*>(moe_out + static_cast<size_t>(b) * D + d2) = make_float2(acc0, acc1);
 }
 
 // Masked deterministic reduction across top_k=8 bucket outputs for Dual-GPU EP (skips experts with null body!)
@@ -4921,19 +4957,28 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8(
             // 2. Direct integer S_K unpack -> sWq[128, 80] + sWs[128] (ZERO FP16 conversions!)
             const int s = k0 >> 8;
             const int g = (k0 >> 6) & 3;
+            auto load_wq = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < N) {
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < N) {
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq(CODE_S3_K, 102);
+            } else {
+                load_wq(code, sb_b);
             }
             sync_lds();
 
@@ -5101,24 +5146,33 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8(
             }
 
             const int sg = k0 >> 6;
+            auto load_wq2 = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < D) {
-                    const int pair = gn >> 1;
-                    const int is_odd = gn & 1;
-                    const int sub_global = is_odd * sub_per_row + sg;
-                    const int s = sub_global >> 2;
-                    const int g = sub_global & 3;
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < D) {
+                        const int pair = gn >> 1;
+                        const int is_odd = gn & 1;
+                        const int sub_global = is_odd * sub_per_row + sg;
+                        const int s = sub_global >> 2;
+                        const int g = sub_global & 3;
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq2(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq2(CODE_S3_K, 102);
+            } else {
+                load_wq2(code, sb_b);
             }
             sync_lds();
 
@@ -5715,19 +5769,28 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_wmma_sk_i8_128(
             }
             const int s = k0 >> 8;
             const int g = (k0 >> 6) & 3;
+            auto load_wq = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < N) {
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < N) {
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(gn) * nsb + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq(CODE_S3_K, 102);
+            } else {
+                load_wq(code, sb_b);
             }
             sync_lds();
 
@@ -5898,24 +5961,33 @@ __global__ void __launch_bounds__(256) k_moe_grouped_w2_wmma_sk_i8_128(
                     if (q16 == 0) sXd[r] = 0.0f;
                 }
             }
+            auto load_wq2 = [&](int c_tag, int sb_stride) {
 #pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx = iter * 256 + tid;
-                const int r = idx >> 2, q16 = idx & 3;
-                const int gn = n_blk + r;
-                if (gn < D) {
-                    const int pair = gn >> 1;
-                    const int is_odd = gn & 1;
-                    const int sub_global = is_odd * sub_per_row + sg;
-                    const int s = sub_global >> 2;
-                    const int g = sub_global & 3;
-                    const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_b;
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, code, (g << 6) + q16 * 16);
-                    if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, code, g);
-                } else {
-                    *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
-                    if (q16 == 0) sWs[r] = 0.0f;
+                for (int iter = 0; iter < 2; ++iter) {
+                    const int idx = iter * 256 + tid;
+                    const int r = idx >> 2, q16 = idx & 3;
+                    const int gn = n_blk + r;
+                    if (gn < D) {
+                        const int pair = gn >> 1;
+                        const int is_odd = gn & 1;
+                        const int sub_global = is_odd * sub_per_row + sg;
+                        const int s = sub_global >> 2;
+                        const int g = sub_global & 3;
+                        const uint8_t* blk = sk_w + (static_cast<size_t>(pair) * sb_per_pair + s) * sb_stride;
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = decode_sk_16_i8(blk + 6, c_tag, (g << 6) + q16 * 16);
+                        if (q16 == 0) sWs[r] = decode_sk_sub_eff_i8(blk, c_tag, g);
+                    } else {
+                        *reinterpret_cast<int4*>(&sWq[r * LDI + q16 * 16]) = make_int4(0, 0, 0, 0);
+                        if (q16 == 0) sWs[r] = 0.0f;
+                    }
                 }
+            };
+            if (code == CODE_S2_K) {
+                load_wq2(CODE_S2_K, 70);
+            } else if (code == CODE_S3_K) {
+                load_wq2(CODE_S3_K, 102);
+            } else {
+                load_wq2(code, sb_b);
             }
             sync_lds();
 
@@ -7443,6 +7515,11 @@ inline void launch_f32_linear(
             const dim3 grid((N + 63) / 64, (M + 63) / 64);
             k_f32_wmma_f16<64, 64><<<grid, 128, 0, st>>>(W, X, bias, Y, M, N, K);
         }
+        return;
+    }
+    if (gen != strata::hip_uma::AmdGen::Rdna2 && gen != strata::hip_uma::AmdGen::Unknown && N >= 16 && M >= 32) {
+        const dim3 grid((N + 31) / 32, (M + 63) / 64);
+        k_f32_wmma_f16<64, 32><<<grid, 128, 0, st>>>(W, X, bias, Y, M, N, K);
         return;
     }
     const dim3 grid((N + 7) / 8, (M + 3) / 4);

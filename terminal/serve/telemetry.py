@@ -254,9 +254,22 @@ class _Amd:
 
     def read(self):
         own = self.dev or ""      # (#4884) a box with no amdgpu sysfs device (Windows): None readings, never a TypeError
+        v_used = self._int(os.path.join(own, "mem_info_vram_used"))
+        v_total = self._int(os.path.join(own, "mem_info_vram_total"))
+        # On AMD APUs / UMA iGPUs (e.g. Strix Point gfx1150), mem_info_vram_total is only the small
+        # BIOS carveout (512 MiB - 2 GiB) while ROCm/HIP allocates weights & KV in GTT.
+        if v_total is not None and v_total <= (2 << 30):
+            g_used = self._int(os.path.join(own, "mem_info_gtt_used"))
+            g_total = self._int(os.path.join(own, "mem_info_gtt_total"))
+            if g_total is not None and g_total > v_total * 2:
+                v_total = v_total + g_total
+                if v_used is not None and g_used is not None:
+                    v_used = v_used + g_used
+                elif g_used is not None:
+                    v_used = g_used
         out = {"util": self._int(os.path.join(own, "gpu_busy_percent")),
-               "mem_used": self._int(os.path.join(own, "mem_info_vram_used")),
-               "mem_total": self._int(os.path.join(own, "mem_info_vram_total"))}
+               "mem_used": v_used,
+               "mem_total": v_total}
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None

@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(256) k_halo_accum_col_energy_bf16(
     const uint16_t* __restrict__ W_bf16,
     float* __restrict__ col_energy,
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(256) k_quant_bf16_to_sf4_out16(
     float* __restrict__ row_outer_out,      // [N] FP32 outer scale (0 subnormal underflow!)
     uint16_t* __restrict__ W_out16,         // [N, 16] lossless BF16 outlier column weights
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(256) k_mx8_find_max_halo(
     const uint8_t* __restrict__ S_mx8,
     uint32_t* __restrict__ max_bits_out,  // single uint32 zero-initialized
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -234,7 +234,7 @@ __global__ void __launch_bounds__(256) k_mx8_to_sf4_halo(
     uint8_t* __restrict__ sf4_p,
     uint8_t* __restrict__ sf4_s,
     int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256) k_halo_split_out16_f16(
     half_t* __restrict__ X_smooth_f16,    // [n_br, M, K]
     float* __restrict__ X_out16,          // [n_br, M, 16]
     int M, int K, int n_br) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -342,7 +342,7 @@ __global__ void __launch_bounds__(256) k_halo_sf4_out16_qkvrg_split(
     float* __restrict__ v_out,
     float* __restrict__ sinks_out,
     int M, int q_dim, int r_dim, int kv_dim, int n_sink, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -490,7 +490,7 @@ __global__ void __launch_bounds__(256) k_halo_sf4_out16_gemv(
     const float* __restrict__ X_out16,
     float* __restrict__ Y_out,
     int M, int N, int K) {
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__)
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1150__)
     return;
 #endif
 
@@ -589,6 +589,7 @@ struct StrixHaloState {
     strata::hip_uma::GpuBuffer d_sf4_x_f16;     // [3 * 16 * max(D, q_dim)] half_t
     strata::hip_uma::GpuBuffer d_sf4_x_o16;     // [3 * 16 * 16] float
     bool sf4_trunk_ready = false;
+    bool q4_trunk_ready = false;
 
     // WS3A IU4 WMMA prefill scratch (grown on demand only when pf_iu4 is active)
     int iu4_scratch_B = 0;
@@ -685,6 +686,7 @@ struct StrixHaloState {
         strata::hip_uma::free_gpu_buffer(d_sf4_x_f16);
         strata::hip_uma::free_gpu_buffer(d_sf4_x_o16);
         sf4_trunk_ready = false;
+        q4_trunk_ready = false;
         strata::hip_uma::free_gpu_buffer(d_iu4_x_q4);
         strata::hip_uma::free_gpu_buffer(d_iu4_x_d16);
         strata::hip_uma::free_gpu_buffer(d_iu4_a_q4);
