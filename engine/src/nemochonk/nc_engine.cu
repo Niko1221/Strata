@@ -1181,6 +1181,9 @@ struct NcEngine::Impl {
     }
 
     ~Impl() {
+        // Stop primary CPU pool before partner pool (cpu_pool may reference cpu_pool1 via async_partner_).
+        cpu_pool.reset();
+        cpu_pool1.reset();
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
