@@ -83,6 +83,26 @@ class ImportProjectorTests(unittest.TestCase):
         self.assertEqual(plan["projectors"][0]["status"], "other_name")
         self.assertTrue(plan["reads_pictures"])
 
+    def test_unknown_model_does_not_name_another_familys_reader(self):
+        from tests.terminal.test_own_files import gguf_bytes
+        (self.source / "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf").write_bytes(gguf_bytes(["IQ4_NL", "Q8_0"]))
+        (self.source / "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf").write_bytes(gguf_bytes(["IQ4_NL", "Q8_0"], metadata=False))
+        (self.source / "mmproj-BF16.gguf").write_bytes(projector_fixture())
+        plan = self.plan(self.source)
+        self.assertIn("unrecognized_or_unsupported_model_variant", plan["issues"])
+        self.assertEqual(plan["projectors"][0]["status"], "other_name")
+        self.assertEqual(plan["projectors"][0]["plain"], "mmproj-BF16.gguf is a picture reader. Check which picture reader the chosen model needs.")
+
+    def test_flash_next_preview_still_suggests_checking_its_reader(self):
+        from tests.terminal.test_own_files import IQ3XXS, gguf_bytes
+        for name in IQ3XXS:
+            (self.source / name).write_bytes(gguf_bytes(["IQ3_XXS"]))
+        (self.source / "mmproj-other.gguf").write_bytes(projector_fixture())
+        plan = self.plan(self.source)
+        self.assertEqual(plan["candidate_selection"]["family"], "qwen")
+        self.assertEqual(plan["projectors"][0]["status"], "other_name")
+        self.assertIn("Check which picture reader the chosen model needs", plan["projectors"][0]["plain"])
+
     def test_unsupported_model_type_says_custom_api(self):
         first = self.source / "SmolVLM-256M-Q8_0.gguf"
         first.write_bytes(gguf_fixture(architecture="llama"))
