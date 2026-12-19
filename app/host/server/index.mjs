@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
-import { helperLimitMin } from './agent/children.mjs';
+import { helperLimitMin, maxHelpersCap, helperModelChoice } from './agent/children.mjs';
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
@@ -228,6 +228,25 @@ async function pictureRefusal(connection, model) {
   return `"${model.name}" is set not to read pictures (or its server says it cannot: a llama-server started without --mmproj, or a text-only model). If that is wrong, ${fix}. Otherwise choose a model that reads pictures.`;
 }
 const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
+/** The models the default-helper-model choice can name, as Select options: a local instance or one saved API model. */
+function helperModelOptions() {
+  const options = [];
+  for (const i of native.readyInstances()) options.push({ value: `local:${i.id}`, label: i.label || i.apiModelId || i.id });
+  for (const c of modelProviders.withSecrets()) for (const m of c.models ?? []) options.push({ value: `api:${c.id}:${m.id}`, label: `${m.name || m.id} (${c.name})` });
+  return options;
+}
+/** Turn a Select value back into the stored choice ({ instanceId } or { connectionId, modelId }); anything else is null. */
+function parseHelperModelKey(value) {
+  if (typeof value !== 'string') return null;
+  if (value.startsWith('local:')) { const id = value.slice(6); return id ? { instanceId: id } : null; }
+  if (value.startsWith('api:')) {
+    const rest = value.slice(4); const sep = rest.indexOf(':');
+    if (sep < 0) return null;
+    const connectionId = rest.slice(0, sep), modelId = rest.slice(sep + 1);
+    return connectionId && modelId ? { connectionId, modelId } : null;
+  }
+  return null;
+}
 const visualBrowserToken = randomBytes(32).toString('hex');
 const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
 const visualBrowser = createVisualBrowserManager({
@@ -314,6 +333,10 @@ const agent = createAgentBridge({
   engineProgress: instanceId => engineProgressMark(native.readyInstances().find(i => i.id === instanceId)),
   // #5996: the person's helper time limit (Settings), read when the watchdog looks, so a change applies to helpers already running.
   helperLimitMs: () => (helperLimitMin(store.get().agentChat?.helperLimitMin) ?? 0) * 60_000,
+  // The person's choice of how many helpers one chat may have at once (Settings > Helpers & subagents). Read when the profile is made, so a change applies on the next message.
+  maxHelpers: () => maxHelpersCap(store.get().agentChat?.maxHelpers),
+  // The model a helper starts on when no model is named (Settings > Helpers & subagents). null keeps this chat's own model.
+  helperModel: () => helperModelChoice(store.get().agentChat?.helperModel),
   onPlan: (chatId, event, plan) => hub.send('plan', { chatId, event, plan }),
   onQueue: (chatId, queue) => hub.send('queue', { chatId, queue }),
   onWake: (chatId, requestId) => hub.send('chat-wake', { chatId, requestId }),
@@ -2388,6 +2411,28 @@ async function api(req, res, path, method, url) {
     if (value !== null && helperLimitMin(value) === null) return error(res, 400, 'helperLimitMin is 30, 60 or 120 (minutes), or null for Off.');
     store.update({ agentChat: { ...(store.get().agentChat ?? {}), helperLimitMin: helperLimitMin(value) } });
     return json(res, 200, { helperLimitMin: helperLimitMin(value) });
+  }
+  if (path === '/api/agent/max-helpers' && method === 'GET') return json(res, 200, { maxHelpers: maxHelpersCap(store.get().agentChat?.maxHelpers) });
+  if (path === '/api/agent/max-helpers' && method === 'POST') {
+    const body = await readBody(req);
+    const value = body?.maxHelpers ?? null;
+    if (value !== null && maxHelpersCap(value) === null) return error(res, 400, 'maxHelpers is 2, 4, 8 or 16 (helpers at once), or null for Automatic.');
+    store.update({ agentChat: { ...(store.get().agentChat ?? {}), maxHelpers: maxHelpersCap(value) } });
+    return json(res, 200, { maxHelpers: maxHelpersCap(value) });
+  }
+  if (path === '/api/agent/helper-model' && method === 'GET') return json(res, 200, { helperModel: helperModelChoice(store.get().agentChat?.helperModel), options: helperModelOptions() });
+  if (path === '/api/agent/helper-model' && method === 'POST') {
+    const body = await readBody(req);
+    const value = body?.value ?? null;
+    const choice = value == null ? null : parseHelperModelKey(value);
+    if (value != null && !choice) return error(res, 400, 'value is a model key (local:<id> or api:<connection>:<model>) or null.');
+    store.update({ agentChat: { ...(store.get().agentChat ?? {}), helperModel: choice } });
+    return json(res, 200, { helperModel: choice });
+  }
+  // The helpers running right now across every chat, for the Monitor's helpers card. Each row names its chat so the person can see where the work is.
+  if (path === '/api/agent/helpers' && method === 'GET') {
+    const titles = new Map(chatStore.list().map(c => [c.id, c.title]));
+    return json(res, 200, { helpers: agent.allHelpers().map(h => ({ ...h, chatTitle: titles.get(h.chatId) ?? '' })) });
   }
   if (path === '/api/agent/compaction' && method === 'POST') {
     const body = await readBody(req);
