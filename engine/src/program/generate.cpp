@@ -148,6 +148,7 @@
 #include "strata/program/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/core/green_ctx.hpp"
+#include "strata/core/bgenb_framing.hpp"
 #include "strata/program/cuda_stack.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -19222,70 +19223,51 @@ int main(int argc, char** argv) {
             std::atomic<bool> stop_req{false};
             std::mutex mu;
             std::condition_variable cv;
-            std::deque<std::string> lines;
+            std::deque<strata::core::BgenbFrame> lines;
             bool eof = false;
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
         std::mutex& in_mu = in_shared->mu;
         std::condition_variable& in_cv = in_shared->cv;
-        std::deque<std::string>& in_lines = in_shared->lines;
+        std::deque<strata::core::BgenbFrame>& in_lines = in_shared->lines;
         bool& in_eof = in_shared->eof;
-        std::thread([st = in_shared] {
+        const int64_t stdin_max_tokens = std::max<int64_t>(1, o.max_context);
+        std::thread([st = in_shared, stdin_max_tokens] {
             strata::platform::name_this_thread("strata-stdin");
             strata::aux_cpus::pin_current_thread();
+            strata::core::ensure_fd_binary(0);
             // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
             // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
-            // std::exit) would hang in exit() on Linux, and the server would wait for it forever
-            std::string l, buf;
-            size_t scanned = 0;
-            char chunk[65536];
-            auto getline_fd = [&](std::string& out) -> bool {
-                for (;;) {
-                    const size_t nlpos = buf.find('\n', scanned);
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        scanned = 0;
-                        return true;
-                    }
-                    scanned = buf.size();
-#if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
-#else
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
-                    if (n < 0 && errno == EINTR) continue;
-#endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        scanned = 0;
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
+            // std::exit) would hang in exit() on Linux, and the server would wait for it forever.
+            // BgenbStreamReader consumes binary BGENB payloads atomically from the same read(2) buffer.
+            strata::core::BgenbStreamReader reader([](char* dst, size_t cap) -> ptrdiff_t {
+                return strata::core::read_fd_raw(0, dst, cap);
+            });
+            strata::core::BgenbFrame frame;
+            while (reader.read_next(frame, stdin_max_tokens)) {
+                if (!frame.has_bin && frame.line == "STOP") {
+                    st->stop_req.store(true);
+                    g_prompt_stop_req.store(true);
+                    continue;
                 }
-            };
-            while (getline_fd(l)) {
-                if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
                 // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
                 // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
-                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
-                // here: in --batch it can be queued while another slot's admission is being stopped
-                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN/BGENB is not
+                // cleared here: in --batch it can be queued while another slot's admission is being stopped
+                if (!frame.has_bin && (frame.line.rfind("GEN ", 0) == 0 || frame.line.rfind("GENI ", 0) == 0)) {
                     st->stop_req.store(false);
                     g_prompt_stop_req.store(false);
                 }
-                st->lines.push_back(std::move(l));
+                st->lines.push_back(std::move(frame));
                 st->cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
             st->cv.notify_one();
         }).detach();
-        auto next_line = [&](std::string& out) -> bool {
+        auto next_line = [&](strata::core::BgenbFrame& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
@@ -19457,7 +19439,7 @@ int main(int argc, char** argv) {
             }
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
-            std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+            std::printf("INFO logit_bias=1 bgenb=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
@@ -19668,7 +19650,8 @@ int main(int argc, char** argv) {
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
-        std::string line;
+        strata::core::BgenbFrame cur_cmd;
+        std::string& line = cur_cmd.line;
         int64_t rounds = 0;
         const int S = o.spec;
         const int S_mtp_wide = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
@@ -20388,14 +20371,14 @@ int main(int argc, char** argv) {
             : strata::core::kqp_parallel_or_amd_batch();
         const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
         const bool bucket_graph = strata::core::kqp_parallel_bucket_graph() && self_commit_active && !multi_gpu && stages.empty();
-        auto try_next_line = [&](std::string& out) -> bool {
+        auto try_next_line = [&](strata::core::BgenbFrame& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
             return true;
         };
-        auto try_next_line_wait = [&](std::string& out, int wait_ms) -> bool {
+        auto try_next_line_wait = [&](strata::core::BgenbFrame& out, int wait_ms) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             if (in_lines.empty() && wait_ms > 0)
                 in_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !in_lines.empty() || in_eof; });
@@ -23575,7 +23558,7 @@ int main(int argc, char** argv) {
                         if (s.co_pending && !s.active && s.cached) { co_wait = true; break; }
                 }
 #endif
-                if (!(co_wait ? try_next_line_wait(line, 15) : try_next_line(line))) {
+                if (!(co_wait ? try_next_line_wait(cur_cmd, 15) : try_next_line(cur_cmd))) {
                     if (!(piped ? pump(true) : batch_step())) return 1;
                     continue;
                 }
@@ -23598,7 +23581,7 @@ int main(int argc, char** argv) {
                         std::fflush(stderr);
                     }
                 }
-            } else if (!next_line(line)) {
+            } else if (!next_line(cur_cmd)) {
                 break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -23644,12 +23627,19 @@ int main(int argc, char** argv) {
                 return 1;
             }
             admit_slot = -1;
-            bool bgen_rewritten = false, bgen_img = false;
+            bool bgen_rewritten = false, bgen_img = false, bgen_bin = false;
             char* bgen_tail = nullptr;
-            if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+            if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0 || line.rfind("BGENB ", 0) == 0) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
+                const bool bbin = line.rfind("BGENB ", 0) == 0;
+                if (bbin && (!cur_cmd.has_bin || !cur_cmd.bin_ok)) {
+                    std::printf("ERR %s\n",
+                                cur_cmd.bin_error.empty() ? "BGENB: malformed binary payload" : cur_cmd.bin_error.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
                 char* e1 = nullptr;
-                const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
+                const long b = std::strtol(line.c_str() + ((bimg || bbin) ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
                 if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
@@ -23666,6 +23656,7 @@ int main(int argc, char** argv) {
                 // Keep `line` intact and point directly at its tail `e2` to avoid copying a multi-megabyte prompt.
                 bgen_rewritten = true;
                 bgen_img = bimg;
+                bgen_bin = bbin;
                 bgen_tail = e2;
             }
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
@@ -23757,8 +23748,8 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(in_mu);
                 bool gen_waits = false;
-                for (const std::string& q : in_lines)
-                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                for (const strata::core::BgenbFrame& q : in_lines)
+                    if (!q.has_bin && (q.line.rfind("GEN ", 0) == 0 || q.line.rfind("GENI ", 0) == 0)) { gen_waits = true; break; }
                 if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
                     stop_req.store(false);
                     g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
@@ -24233,9 +24224,25 @@ int main(int argc, char** argv) {
             }
             std::vector<int64_t> ids;
             std::string pe;
-            if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
-                (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
+            bool ids_ok = false;
+            if (bgen_bin) {
+                if (endp != nullptr) {
+                    while (*endp == ' ') ++endp;
+                }
+                if (endp != nullptr && *endp != '\0') {
+                    pe = "unexpected trailing text after BGENB keys";
+                } else {
+                    ids_ok = strata::core::decode_bgenb_ids(cur_cmd.bin_ids, ids, pe);
+                }
+                cur_cmd.bin_ids.clear();
+                cur_cmd.bin_ids.shrink_to_fit();
+            } else {
+                ids_ok = (endp != nullptr) && parse_i64_list(endp, ids, pe);
+            }
+            if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) ||
+                (geni && emb_path.empty()) || !ids_ok) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+                std::fflush(stdout);
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
@@ -26802,8 +26809,8 @@ int main(int argc, char** argv) {
                         }
                         std::lock_guard<std::mutex> lk(in_mu);   // a BSTOP that came meanwhile ends its slot at its next window
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
+                            if (!it->has_bin && it->line.rfind("BSTOP ", 0) == 0) {
+                                const int b = std::atoi(it->line.c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                                 it = in_lines.erase(it);
                             } else {
@@ -27112,12 +27119,12 @@ int main(int argc, char** argv) {
                             // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD ends the read at
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                if (it->rfind("BSTOP ", 0) == 0) {
-                                    const int b = std::atoi(it->c_str() + 6);
+                                if (!it->has_bin && it->line.rfind("BSTOP ", 0) == 0) {
+                                    const int b = std::atoi(it->line.c_str() + 6);
                                     if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                                     it = in_lines.erase(it);
-                                } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
-                                    want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
+                                } else if (!it->has_bin && it->line.rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
+                                    want_yield.store(std::atoi(it->line.c_str() + 7), std::memory_order_release);
                                     it = in_lines.erase(it);
                                 } else {
                                     ++it;
@@ -27205,12 +27212,12 @@ int main(int argc, char** argv) {
                                 // for this read
                                 std::lock_guard<std::mutex> lk(in_mu);
                                 for (auto it = in_lines.begin(); it != in_lines.end();) {
-                                    if (it->rfind("BSTOP ", 0) == 0) {
-                                        const int b = std::atoi(it->c_str() + 6);
+                                    if (!it->has_bin && it->line.rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->line.c_str() + 6);
                                         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                                         it = in_lines.erase(it);
-                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
-                                        ys = std::atoi(it->c_str() + 7);
+                                    } else if (grid_pt && ys < 0 && !it->has_bin && it->line.rfind("BYIELD ", 0) == 0) {
+                                        ys = std::atoi(it->line.c_str() + 7);
                                         it = in_lines.erase(it);
                                     } else {
                                         ++it;
@@ -27369,12 +27376,12 @@ int main(int argc, char** argv) {
                     {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = std::atoi(it->c_str() + 6);
+                            if (!it->has_bin && it->line.rfind("BSTOP ", 0) == 0) {
+                                const int b = std::atoi(it->line.c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                                 it = in_lines.erase(it);
-                            } else if (it->rfind("BYIELD ", 0) == 0) {
-                                ys = std::atoi(it->c_str() + 7);
+                            } else if (!it->has_bin && it->line.rfind("BYIELD ", 0) == 0) {
+                                ys = std::atoi(it->line.c_str() + 7);
                                 it = in_lines.erase(it);
                             } else {
                                 ++it;
@@ -27493,9 +27500,11 @@ int main(int argc, char** argv) {
                     int slot = -1;
                     long long max_new = 0;
                     std::vector<int64_t> ids;
-                    std::string raw_line;
+                    strata::core::BgenbFrame raw_cmd;
                 };
-                auto parse_plain_bgen = [&](const std::string& raw, CoBgen& out) -> bool {
+                auto parse_plain_bgen = [&](const strata::core::BgenbFrame& frame, CoBgen& out) -> bool {
+                    if (frame.has_bin || !frame.bin_error.empty()) return false;
+                    const std::string& raw = frame.line;
                     if (raw.rfind("BGEN ", 0) != 0) return false;
                     const char* p = raw.c_str() + 5;
                     char* e1 = nullptr;
@@ -27553,7 +27562,7 @@ int main(int argc, char** argv) {
                         if (used_slot[(size_t) cand.slot] || bs[(size_t) cand.slot].active || bs[(size_t) cand.slot].partial)
                             break;
                         if (kqp_coalesce_stacked && total_pf_toks + ((int64_t) cand.ids.size() - 1) > coalesce_max_toks) break;
-                        cand.raw_line = std::move(in_lines.front());
+                        cand.raw_cmd = std::move(in_lines.front());
                         in_lines.pop_front();
                         used_slot[(size_t) cand.slot] = 1;
                         total_pf_toks += (int64_t) cand.ids.size() - 1;
@@ -27566,7 +27575,7 @@ int main(int argc, char** argv) {
                     auto push_back_followers = [&]() {
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (int i = K - 1; i >= 1; --i)
-                            in_lines.push_front(std::move(cohort[(size_t) i].raw_line));
+                            in_lines.push_front(std::move(cohort[(size_t) i].raw_cmd));
                     };
                     int64_t max_single_pf = 0;
                     for (int i = 0; i < K; ++i)
