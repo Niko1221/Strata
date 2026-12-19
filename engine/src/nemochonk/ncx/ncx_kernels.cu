@@ -4,6 +4,7 @@
 
 #include "ncx_codec.cuh"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -386,8 +387,12 @@ void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
+static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
+#include "ncx_expert_grouped.inc"
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
+
+void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
@@ -396,6 +401,7 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
+    if (!d_pairs && launch_expert_pairs_grouped(tab, d_ids, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
