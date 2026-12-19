@@ -14,9 +14,11 @@
 #include "ncx_arch.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+#include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -57,6 +59,29 @@ using bf16 = __nv_bfloat16;
 
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
+// MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
+// POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
+static void ncx_mem_info(size_t* fb, size_t* tb) {
+    CK(cudaMemGetInfo(fb, tb));
+    static int integrated = -1;
+    if (integrated < 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, 0);
+        integrated = v;
+    }
+    if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return;
+    std::ifstream mi("/proc/meminfo");
+    std::string k, unit;
+    double v;
+    while (mi >> k >> v >> unit)
+        if (k == "MemAvailable:") {
+            const size_t av = (size_t)(v * 1024.0);
+            if (av > *fb) *fb = std::min(av, *tb);
+            break;
+        }
 }
 
 static inline float bf2f_host(uint16_t b) {
@@ -158,6 +183,9 @@ struct Engine {
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
+    ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+    bool kv_elastic = false;
+    size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
@@ -418,6 +446,12 @@ struct Engine {
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
         if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
+        static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
+        if (M == 1 && w.N >= 65536 && head_split) {  // sp-trunk: the LM head prepares x once (the fused kernel repeats the prologue in each of its 32768 blocks)
+            ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
+            ncx::launch_gemv_q8_f32(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
+            return;
+        }
         if (M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_f32(w.q, w.sc, x, w.N, w.K, w.fwht, y, st); return; }
         if (M <= 8) {
             ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
@@ -470,7 +504,7 @@ struct Engine {
         }
         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;
+        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -514,7 +548,7 @@ struct Engine {
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
-    bool overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") != nullptr;  // the overlap inside the captured graphs of FULL mode: not validated yet
+    bool overlap_in_graphs = false;  // the mixer on a 2nd stream inside the captured graphs of FULL mode: follows acfg.shortcut_overlap (sp-trunk: md5-identical to the 1-stream graphs); NCX_OVERLAP_GRAPH=0/1 overrides
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only (bit-identical to a resident expert); set while drafting
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
@@ -566,6 +600,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tmax = tmax;
     double t0 = now_s();
     std::string err;
+    if (std::getenv("NCX_ELASTIC_KV")) {
+        CK(cudaSetDevice(0));
+        kv_elastic = kv_arena.init(0, (size_t)ctx);
+        std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
+                     kv_arena.granule() / 1048576.0);
+    }
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
         return false;
@@ -582,8 +622,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaSetDevice(0));
     {
         size_t fb0 = 0, tb0 = 0;
-        cudaMemGetInfo(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::arch_print(arch, acfg); arch_ready = true; }
+        ncx_mem_info(&fb0, &tb0);
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
+            overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
+            ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -606,7 +648,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     size_t used0 = 0;
     {
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         used0 = tb - fb;  // CUDA context + cuBLAS handle
     }
     embed_t = need("tok_embeddings.weight");
@@ -659,9 +701,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
+                if (kv_elastic) {
+                    d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+                    d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                } else {
                 d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
                 d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
                 d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+                }
             }
         }
         if (tensor(p + "ffn_norm.weight")) {
@@ -764,7 +813,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     used_scratch = 0;
     {
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         used_scratch = tb - fb;
     }
     (void)used0;
@@ -772,7 +821,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     setup_experts();
     reset();
     size_t fb = 0, tb = 0;
-    cudaMemGetInfo(&fb, &tb);
+    ncx_mem_info(&fb, &tb);
     std::fprintf(stderr,
                  "[ncx] READY: trunk %.2f GiB + experts %.2f GiB (%s) + state %.2f GiB; GPU used %.2f GiB of %.2f GiB (plan %.2f GiB, delta %.0f MiB); load %.1fs\n",
                  bytes_trunk / 1073741824.0, bytes_experts / 1073741824.0, tier.full ? "full" : "pool", bytes_state / 1073741824.0,
@@ -790,7 +839,7 @@ void Engine::setup_experts() {
     const size_t total_experts = pack.experts.size();
     const uint64_t n4 = pack.sec_len[4];
     size_t fb = 0, tb = 0;
-    cudaMemGetInfo(&fb, &tb);
+    ncx_mem_info(&fb, &tb);
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
@@ -949,7 +998,9 @@ void Engine::setup_experts() {
             double v;
             std::string unit;
             while (mi >> k >> v >> unit) if (k == "MemAvailable:") avail_gib = v / 1048576.0;
-            ram_budget_gib = std::max(0.0, avail_gib - 20.0);
+            // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
+            const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
+            ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         uint64_t off = 0;
@@ -1276,6 +1327,17 @@ void Engine::reset() {
         }
     }
     CK(cudaStreamSynchronize(st));
+    if (kv_elastic) {  // the context is empty again: give the KV memory back
+        const size_t before = kv_arena.mapped_bytes();
+        kv_arena.shrink(0);
+        kv_logged = 0;
+        if (before > 0) {
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB); device used %.2f GiB\n", before / 1073741824.0,
+                         kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+    }
 }
 
 void Engine::run_gdp(Layer& l, int T) {
@@ -1349,6 +1411,17 @@ void Engine::forward(const int* ids, int T) {
     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
     static cudaEvent_t ea = nullptr, eb = nullptr;
     if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
+    if (kv_elastic) {
+        if (!kv_arena.ensure((size_t)(pos + T))) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
+        const size_t m = kv_arena.mapped_bytes();
+        if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {  // one line per 128 MiB of growth
+            kv_logged = m;
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[kv] pos %d: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n", pos + T, m / 1073741824.0,
+                         kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+        }
+    }
     pmark("start");
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
@@ -1388,6 +1461,8 @@ void Engine::forward(const int* ids, int T) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
             } else if (tier.full) {
+                static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
+                if (!(dbg_skip & 1))
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
                                            d_zroute, st);
             } else if (defer_pool) {
@@ -1499,6 +1574,8 @@ void Engine::forward(const int* ids, int T) {
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
 void Engine::logits(int row0, int n) {
+    static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
+    if ((dbg_skip & 2) && n == 1) return;
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 
@@ -1972,6 +2049,84 @@ int main(int argc, char** argv) {
         std::printf("SPEC TOTAL plain %.1f tok/s, dmtp5 %.1f tok/s (x%.2f), prefix agreement %.1f%%\n", ntp / tp, nts / ts, (nts / ts) / (ntp / tp), 100.0 * same / std::max<uint64_t>(1, cmp));
         return 0;
     }
+    if (cmd == "longctx") {
+        // longctx --prompts prompts.json --ids 131072,262144,524288,1048576 --gen 32 --ctx N [--out file.json] (nc-spark lane)
+        // ONE prefill pass over a long context with checkpoints: at each size the prefill rate of the segment just done, the decode
+        // rate at that depth, the elastic KV mapped (NCX_ELASTIC_KV=1) and the device's used memory; at the end reset() gives the KV back.
+        std::ifstream f(prompts, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::string txt = ss.str();
+        ncx::Json j;
+        std::string err;
+        if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
+        std::vector<int> corpus;
+        for (auto& pj : j.arr) for (auto& v : pj.get("ids")->arr) corpus.push_back((int)v.i64());
+        std::vector<int> sizes = parse_ids(ids_s.empty() ? "131072" : ids_s);
+        auto kv_line = [&](const char* what, int at) {
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            std::fprintf(stderr, "[long] %s at pos %d: KV mapped %.3f GiB (elastic %s), device used %.2f GiB of %.2f GiB\n", what, at,
+                         e.kv_arena.mapped_bytes() / 1073741824.0, e.kv_elastic ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
+        };
+        std::string res = "[";
+        e.reset();
+        kv_line("start", 0);
+        for (int sz : sizes) {
+            if (sz > e.max_ctx) { std::fprintf(stderr, "[long] size %d exceeds --ctx %d, stopped\n", sz, e.max_ctx); break; }
+            const int seg0 = e.pos;
+            e.pacc.clear();
+            CK(cudaDeviceSynchronize());
+            const double t0 = now_s();
+            double tp = t0;
+            int pp = e.pos, last_t = 0;
+            std::vector<int> ids((size_t)tmax);
+            while (e.pos < sz) {
+                const int T = std::min(tmax, sz - e.pos);
+                for (int i = 0; i < T; ++i) ids[(size_t)i] = corpus[(size_t)(e.pos + i) % corpus.size()];
+                e.forward(ids.data(), T);
+                last_t = T;
+                if (e.pos / 32768 != pp / 32768 && e.pos < sz) {
+                    CK(cudaDeviceSynchronize());
+                    const double tn = now_s();
+                    std::fprintf(stderr, "[long] pos %d: last %d tokens at %.1f tok/s\n", e.pos, e.pos - pp, (e.pos - pp) / (tn - tp));
+                    tp = tn;
+                    pp = e.pos;
+                }
+            }
+            e.logits(last_t - 1, 1);
+            CK(cudaDeviceSynchronize());
+            const double dt = now_s() - t0;
+            const int seg_tokens = e.pos - seg0;
+            std::fprintf(stderr, "[long] prefill to %d: %d tokens in %.1fs = %.1f tok/s\n", e.pos, seg_tokens, dt, seg_tokens / dt);
+            if (e.prof) e.pprint(seg_tokens);
+            kv_line("after prefill", e.pos);
+            int last = e.argmax_row0();
+            const int gen_n = gen > 0 ? gen : 32;
+            const double d0 = now_s();
+            for (int g = 0; g < gen_n; ++g) {
+                e.forward(&last, 1);
+                e.logits(0, 1);
+                last = e.argmax_row0();
+            }
+            CK(cudaDeviceSynchronize());
+            const double ddt = now_s() - d0;
+            std::fprintf(stderr, "[long] decode %d tokens at depth %d: %.2f tok/s\n", gen_n, e.pos, gen_n / ddt);
+            size_t fb = 0, tb = 0;
+            ncx_mem_info(&fb, &tb);
+            char buf[512];
+            std::snprintf(buf, sizeof buf, "%s{\"ctx\":%d,\"prefill_segment_tokens\":%d,\"prefill_s\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"kv_mapped_gib\":%.3f,\"device_used_gib\":%.2f}",
+                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+            res += buf;
+            if (!out.empty()) { std::ofstream o(out); o << res << "]\n"; }
+        }
+        res += "]";
+        if (!out.empty()) { std::ofstream o(out); o << res << "\n"; }
+        std::printf("%s\n", res.c_str());
+        e.reset();
+        kv_line("after reset", 0);
+        return 0;
+    }
     if (cmd == "bench") {
         // bench --prompts prompts.json --prefill 4096,32768 --gen 128 [--json out.json] : prefill tok/s at each size, decode tok/s
         std::ifstream f(prompts, std::ios::binary);
@@ -2036,7 +2191,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[bench] decode %d tokens: %.2fs = %.2f tok/s (expert hit rate %.3f, fetched %.2f GiB, SSD reads %llu)\n", gen, dt, gen / dt, hit,
                      e.tier.fetch_bytes / 1073741824.0, (unsigned long long)e.tier.ssd_reads);
         size_t fb = 0, tb = 0;
-        cudaMemGetInfo(&fb, &tb);
+        ncx_mem_info(&fb, &tb);
         double ram_used = 0;
         {
             std::ifstream st("/proc/self/status");
