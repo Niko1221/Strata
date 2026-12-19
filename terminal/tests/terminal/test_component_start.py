@@ -27,7 +27,7 @@ MAC = components.host_platform().startswith("macos")
 #: start under test happens (a Mac takes Metal, and the published feed's Mac engine is `metal` / archs ["apple-gpu"])
 FAMILY, VARIANT = ("metal", "") if MAC else ("cuda", "cuda13")
 ARCHS = ("apple-gpu",) if MAC else ("sm_86", "compute_89")
-LIBRARY = "libggml-metal.dylib" if MAC else ("cudart64_13.dll" if WINDOWS else "libcudart.so.13")
+LIBRARY = "libstrata_test.dylib" if MAC else ("cudart64_13.dll" if WINDOWS else "libcudart.so.13")
 FAKE_ENGINE = (
     "import sys, os\nfrom pathlib import Path\n"
     "Path(os.environ['FAKE_ENGINE_MARK']).write_text(os.path.abspath(__file__) + '\\n' + ' '.join(sys.argv[1:]))\n"
