@@ -958,10 +958,11 @@ def cuda_cards_present() -> list[dict]:
 
 
 def narrow_archs(archs: list[str], devices) -> list[str]:
-    """The architectures of the cards a model runs on: `archs` is every NVIDIA card in nvidia-smi order (cuda_archs_present), `devices` their numbers as nvidia-smi gives them.
-    No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
-    picked = [archs[i] for i in (devices or []) if isinstance(i, int) and 0 <= i < len(archs)]
-    return picked or list(archs)
+    """Use nvidia-smi indices, since cuda_archs_present omits unreadable rows.
+    Keep all known architectures when the selection cannot be read."""
+    if len(archs) < 2 or not devices:
+        return list(archs)
+    return cuda_archs_of(devices) or list(archs)
 
 
 def cuda_archs_of(devices) -> list[str] | None:

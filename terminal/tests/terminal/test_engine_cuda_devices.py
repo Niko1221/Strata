@@ -20,14 +20,20 @@ CARDS = ["sm_70", "sm_120"]                       # card 0: Tesla V100, card 1: 
 
 
 class Devices(unittest.TestCase):
-    def test_narrow_archs(self):
+    @mock.patch.object(ec, "_smi_query", return_value=["0, 7.0", "1, 12.0"])
+    def test_narrow_archs(self, query):
         self.assertEqual(ec.narrow_archs(CARDS, [1]), ["sm_120"])
         self.assertEqual(ec.narrow_archs(CARDS, [0, 1]), CARDS)
         self.assertEqual(ec.narrow_archs(CARDS, [1, 0]), ["sm_120", "sm_70"])
+        query.reset_mock()
         self.assertEqual(ec.narrow_archs(CARDS, None), CARDS)
         self.assertEqual(ec.narrow_archs(CARDS, []), CARDS)
-        self.assertEqual(ec.narrow_archs(CARDS, [7]), CARDS)                  # a number that is no card of this PC: nothing is judged
         self.assertEqual(ec.narrow_archs([], [0]), [])
+        self.assertEqual(ec.narrow_archs(["sm_86"], [0]), ["sm_86"])
+        query.assert_not_called()
+        self.assertEqual(ec.narrow_archs(CARDS, [7]), CARDS)
+        query.return_value = []
+        self.assertEqual(ec.narrow_archs(CARDS, [1]), CARDS)
 
     def test_the_cards_a_run_config_names(self):
         self.assertEqual(ec.cuda_devices_of_config({"gpu": 1}), [1])
@@ -51,6 +57,9 @@ class Resolve(unittest.TestCase):
 
     def setUp(self):
         speak_about_pc(self)
+        smi = mock.patch.object(ec, "_smi_query", return_value=["0, 7.0", "1, 12.0"])
+        self.smi = smi.start()
+        self.addCleanup(smi.stop)
         self.dir = tempfile.TemporaryDirectory()
         self.root = Path(self.dir.name)
         self.addCleanup(self.dir.cleanup)
@@ -69,6 +78,13 @@ class Resolve(unittest.TestCase):
         self.assertTrue(self.chosen([1]).endswith("cuda13"))                  # Blackwell alone, the V100 sits idle
         self.assertTrue(self.chosen([0]).endswith("cuda12"))                  # the V100 alone
         self.assertTrue(self.chosen([0, 1]).endswith("cuda12"))               # a layer split that includes the V100
+
+    def test_an_unreadable_card_does_not_shift_the_selected_card(self):
+        self.smi.return_value = ["0, [N/A]", "1, 7.0", "2, 12.0"]
+        self.assertTrue(self.chosen([1]).endswith("cuda12"))
+        self.assertTrue(self.chosen([2]).endswith("cuda13"))
+        self.assertTrue(self.chosen([1, 2]).endswith("cuda12"))
+        self.assertTrue(self.chosen([0, 2]).endswith("cuda12"))
 
     def test_no_card_named_every_card_counts(self):
         self.assertTrue(self.chosen(None).endswith("cuda12"))
