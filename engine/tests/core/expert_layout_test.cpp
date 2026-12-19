@@ -120,7 +120,8 @@ std::string manifest(int version, const std::string& col1, int64_t blob, int n_e
 void columns() {
     strata::kernels::cpu::NativeFmt f;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
+    const auto& geometry = strata::core::kCompiledGeometry;
+    if (!strata::kernels::cpu::native_fmt(12, 7, geometry.n_embd, geometry.n_ff, f, err)) {
         check(false, "Q4_K/Q5_1 native format: " + err);
         return;
     }
@@ -137,6 +138,14 @@ void columns() {
     ok = load(d.path, 2, 512, err);
     check(ok && L.gguf_file[3] == "A.gguf" && L.gguf_file[4] == "A.gguf" && L.gguf_file[5] == "A.gguf",
           "v3: one name covers the three roles");
+    write_text(d.path / "native_experts.txt", manifest(3, "", blob + 1));
+    ok = load(d.path, 2, 512, err);
+    check(!ok && err.find(strata::core::kGeometryName) != std::string::npos &&
+              err.find("model width " + std::to_string(geometry.n_embd)) != std::string::npos &&
+              err.find("expert width " + std::to_string(geometry.n_ff)) != std::string::npos &&
+              err.find("blob is " + std::to_string(blob + 1) + " B") != std::string::npos &&
+              err.find("formats make " + std::to_string(blob) + " B") != std::string::npos,
+          "a wrong blob size reports both byte counts and the compiled expert geometry");
     write_text(d.path / "native_experts.txt", manifest(5, "", blob));
     ok = load(d.path, 2, 512, err);
     check(!ok && err.find("v5") != std::string::npos, "v5 is refused (\"" + err.substr(0, 40) + "...\")");
