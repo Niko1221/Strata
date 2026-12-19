@@ -1736,23 +1736,34 @@ prompt_attn_i8v3_k8v4_kernel(const float* __restrict__ q, QsaAttnPools p, const 
             for (int i = 0; i < 8; ++i) reinterpret_cast<uint4*>(dst)[i] = z;
             return;
         }
-        const block_q4_0* base = reinterpret_cast<const block_q4_0*>(p.v_q4 + (size_t) r * Q4_ROW_BYTES) + warp * 2;
+        // 2 consecutive block_q4_0 = 36 bytes = 9 x uint32_t (4-byte aligned since Q4_ROW_BYTES=144, warp*36 % 4 == 0).
+        // Cuts 18 x 16-bit global loads to 9 x 32-bit loads and writes 16 packed __half2 SMEM stores (bit-exact RN-FP16).
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(p.v_q4 + (size_t) r * Q4_ROW_BYTES + (size_t) warp * 36);
+        uint32_t raw[9];
 #pragma unroll
-        for (int bi = 0; bi < 2; ++bi) {
-            const block_q4_0* blk = base + bi;
-            const float d = __half2float(__ushort_as_half(__ldg(&blk->d)));
-            const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
-            __half* out = dst + bi * QK4_0;
+        for (int k = 0; k < 9; ++k) raw[k] = __ldg(w32 + k);
+        const float d0 = __half2float(__ushort_as_half((uint16_t) (raw[0] & 0xFFFFu)));
+        const float d1 = __half2float(__ushort_as_half((uint16_t) (raw[4] >> 16)));
+        __half2* out2 = reinterpret_cast<__half2*>(dst);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint16_t w = __ldg(q16 + j);
-                const uint8_t b0 = (uint8_t) (w & 0xFFu);
-                const uint8_t b1 = (uint8_t) (w >> 8);
-                out[2 * j]          = __float2half_rn((float) ((int) (b0 & 0x0Fu) - 8) * d);
-                out[2 * j + 1]      = __float2half_rn((float) ((int) (b1 & 0x0Fu) - 8) * d);
-                out[2 * j + 16]     = __float2half_rn((float) ((int) (b0 >> 4) - 8) * d);
-                out[2 * j + 16 + 1] = __float2half_rn((float) ((int) (b1 >> 4) - 8) * d);
-            }
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q0 = __byte_perm(raw[j], raw[j + 1], 0x5432u);
+            const uint8_t b0 = (uint8_t) (q0 & 0xFFu), b1 = (uint8_t) ((q0 >> 8) & 0xFFu);
+            const uint8_t b2 = (uint8_t) ((q0 >> 16) & 0xFFu), b3 = (uint8_t) (q0 >> 24);
+            out2[2 * j]         = __float22half2_rn(make_float2((float) ((int) (b0 & 0x0Fu) - 8) * d0, (float) ((int) (b1 & 0x0Fu) - 8) * d0));
+            out2[2 * j + 1]     = __float22half2_rn(make_float2((float) ((int) (b2 & 0x0Fu) - 8) * d0, (float) ((int) (b3 & 0x0Fu) - 8) * d0));
+            out2[2 * j + 8]     = __float22half2_rn(make_float2((float) ((int) (b0 >> 4) - 8) * d0, (float) ((int) (b1 >> 4) - 8) * d0));
+            out2[2 * j + 8 + 1] = __float22half2_rn(make_float2((float) ((int) (b2 >> 4) - 8) * d0, (float) ((int) (b3 >> 4) - 8) * d0));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q1 = raw[5 + j];
+            const uint8_t b0 = (uint8_t) (q1 & 0xFFu), b1 = (uint8_t) ((q1 >> 8) & 0xFFu);
+            const uint8_t b2 = (uint8_t) ((q1 >> 16) & 0xFFu), b3 = (uint8_t) (q1 >> 24);
+            out2[16 + 2 * j]         = __float22half2_rn(make_float2((float) ((int) (b0 & 0x0Fu) - 8) * d1, (float) ((int) (b1 & 0x0Fu) - 8) * d1));
+            out2[16 + 2 * j + 1]     = __float22half2_rn(make_float2((float) ((int) (b2 & 0x0Fu) - 8) * d1, (float) ((int) (b3 & 0x0Fu) - 8) * d1));
+            out2[16 + 2 * j + 8]     = __float22half2_rn(make_float2((float) ((int) (b0 >> 4) - 8) * d1, (float) ((int) (b1 >> 4) - 8) * d1));
+            out2[16 + 2 * j + 8 + 1] = __float22half2_rn(make_float2((float) ((int) (b2 >> 4) - 8) * d1, (float) ((int) (b3 >> 4) - 8) * d1));
         }
     };
 
