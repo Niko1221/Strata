@@ -24192,6 +24192,7 @@ int main(int argc, char** argv) {
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
                     bool appended = false;
+                    strata::core::SessionSavePeak save_peak{};   // the preflight's components (spec §3b), logged on success
                     try {
                         // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
                         // checkpoint is chosen by reference, and the copies it will take (the list below and the one
@@ -24259,6 +24260,8 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
+                        save_peak = strata::core::session_save_peak_components(
+                            disk_checks.empty() ? nullptr : &disk_checks[0], sl);
 #ifdef STRATA_WITH_LOOP
                         const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached};
 #else
@@ -24349,6 +24352,15 @@ int main(int argc, char** argv) {
                                  path.c_str(), ms(), capture_ms, appended ? " (appended)" : "");
                     // the fifth field is appended-only: an append reports the DELTA as `bytes`, and server.py
                     // reads the field only when present (a 4-field line stays today's exact exchange)
+                    // spec §3b: the save's preflight need, logged on the success path with its
+                    // components — the scaling (16k vs 100k+) is measured, not assumed
+                    std::fprintf(stderr, "strata serve: session save need: state %llu MiB, checkpoints %llu MiB, "
+                                 "directory %llu MiB, buffers %llu MiB (total %llu MiB, %zu tokens)\n",
+                                 (unsigned long long)(save_peak.state >> 20),
+                                 (unsigned long long)(save_peak.checkpoints >> 20),
+                                 (unsigned long long)(save_peak.directory >> 20),
+                                 (unsigned long long)(save_peak.buffers >> 20),
+                                 (unsigned long long)(save_peak.total >> 20), live.size());
                     sessop("save", "saved", "n-a", -1, -1, -1);
                     std::printf("SAVED %zu %zu %.1f%s\n", live.size(), bytes, ms(), appended ? " 1" : "");
                 } else {

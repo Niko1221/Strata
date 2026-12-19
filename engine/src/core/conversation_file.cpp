@@ -1889,14 +1889,20 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
     return deepest;
 }
 
+SessionSavePeak session_save_peak_components(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
+    SessionSavePeak p;
+    p.buffers = sat_add(sat_mul(2, kBlock), uint64_t(1) << 20);              // the two pipelined write buffers, small vectors
+    if (deepest) p.checkpoints = sat_mul(2, deepest->bytes());               // the list and the image's copy
+    p.state = sat_add(live.state_bytes,
+                      sat_add(sat_mul(live.tokens, sizeof(int32_t)),          // its token list
+                              sat_mul(live.images, sizeof(ConversationImageKey))));   // its images
+    p.directory = sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256);    // the K/V source directory
+    p.total = sat_add(p.buffers, sat_add(p.checkpoints, sat_add(p.state, p.directory)));
+    return p;
+}
+
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
-    uint64_t n = sat_add(sat_mul(2, kBlock), uint64_t(1) << 20);              // the two pipelined write buffers, small vectors
-    if (deepest) n = sat_add(n, sat_mul(2, deepest->bytes()));                // the list and the image's copy
-    n = sat_add(n, live.state_bytes);                                         // the live running state
-    n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
-    n = sat_add(n, sat_mul(live.images, sizeof(ConversationImageKey)));       // its images
-    n = sat_add(n, sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256));   // the K/V source directory
-    return n;
+    return session_save_peak_components(deepest, live).total;
 }
 
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,

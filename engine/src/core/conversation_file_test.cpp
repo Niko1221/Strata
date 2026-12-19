@@ -1362,6 +1362,43 @@ int main() {
         }
     }
 
+    // ---- the save preflight's components (spec 2026-12-18 §3b): the four groups the need sums,
+    // and the scaling harness the window measures at 16k vs 100k+ (the verdict is the window's;
+    // this pins the harness — the fixture's running state is geometry-fixed, so the state group
+    // grows only by the token list, and the checkpoint copies carry the ids)
+    {
+        const ConversationCheckpoint small = checkpoint(16000, 1);
+        const ConversationCheckpoint big = checkpoint(100000, 1);   // the same geometry, the grown conversation
+        SessionSaveLive live_small;
+        live_small.state_bytes = 4099 + 77 + 301 + 64 + 8;   // the fixture's arrays: block structures
+        live_small.tokens = 16000;
+        live_small.images = 1;
+        live_small.kv_layers = 3;
+        SessionSaveLive live_big = live_small;
+        live_big.tokens = 100000;
+
+        const auto c_small = session_save_peak_components(&small, live_small);
+        const auto c_big = session_save_peak_components(&big, live_big);
+        check(c_small.total == session_save_peak_bytes(&small, live_small) &&
+              c_big.total == session_save_peak_bytes(&big, live_big),
+              "save peak: the components sum to the need exactly");
+        check(c_small.buffers == c_big.buffers && c_small.buffers == 2 * (16ull << 20) + (1ull << 20),
+              "save peak: the buffers are the fixed pipelined pair + the small vectors");
+        check(c_small.state == live_small.state_bytes + live_small.tokens * 4 + live_small.images * 16 &&
+              c_big.state == live_big.state_bytes + live_big.tokens * 4 + live_big.images * 16,
+              "save peak: the state group is the live state + its token and image lists");
+        check(c_small.directory == 3 * (sizeof(SessionKvSource) + 256) && c_big.directory == c_small.directory,
+              "save peak: the directory is per K/V source, not per token");
+        check(c_small.checkpoints == 2 * small.bytes() && c_big.checkpoints == 2 * big.bytes() &&
+              c_big.checkpoints > c_small.checkpoints,
+              "save peak: the checkpoints are the deepest's two copies, growing with the conversation");
+        check(big.gdn == small.gdn && big.ple == small.ple && big.tails == small.tails &&
+              big.dead == small.dead && big.block_pos == small.block_pos,
+              "save peak: the fixture's running state is geometry-fixed (the harness's premise)");
+        check(c_big.state - c_small.state == (100000 - 16000) * 4,
+              "save peak: the state group grows by the token list alone");
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;
