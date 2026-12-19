@@ -249,7 +249,7 @@ struct BwBigScratch {
 };
 static BwBigScratch g_bwb;
 static int g_bw_big_env = -1;  // NCX_BW_BIG: 0 off (default on)
-static bool g_bw_big_attr = false;
+static bool g_bw_big_attr[16] = {};
 
 // Builds the two item lists of a launch (the order array comes from k_group_pairs, which ran before). false: no scratch / disabled -> small kernel only.
 static bool ncx_bw_big_prepare(const int* d_ids, const int* d_pairs, int np, cudaStream_t st) {
@@ -263,14 +263,17 @@ static bool ncx_bw_big_prepare(const int* d_ids, const int* d_pairs, int np, cud
         if (cudaMalloc(&g_bwb.lists, ((size_t)6 * c2 + 2) * 4) != cudaSuccess) { (void)cudaGetLastError(); g_bwb = BwBigScratch{}; return false; }
         g_bwb.cap2 = c2;
     }
-    if (!g_bw_big_attr) {
+    int bbdev = 0;
+    cudaGetDevice(&bbdev);
+    bbdev &= 15;
+    if (!g_bw_big_attr[bbdev]) {
         cudaFuncSetAttribute(k_bw_mm_big<DC_MX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_MX, false>::SMEM);
         cudaFuncSetAttribute(k_bw_mm_big<DC_S3, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_S3, false>::SMEM);
         cudaFuncSetAttribute(k_bw_mm_big<DC_E8P, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_E8P, false>::SMEM);
         cudaFuncSetAttribute(k_bw_mm_big<DC_MX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_MX, true>::SMEM);
         cudaFuncSetAttribute(k_bw_mm_big<DC_S3, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_S3, true>::SMEM);
         cudaFuncSetAttribute(k_bw_mm_big<DC_E8P, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BwBigShape<DC_E8P, true>::SMEM);
-        g_bw_big_attr = true;
+        g_bw_big_attr[bbdev] = true;
     }
     int* L = g_bwb.lists;
     const int c2 = g_bwb.cap2;
