@@ -3221,6 +3221,8 @@ class NemochonkOutputParser(OutputParser):
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
         self._dialect = nemochonk_dialect.NemochonkDialect()
+        self.wrap_up = nemochonk_dialect.REASONING_WRAP_UP
+        self.close_think = nemochonk_dialect.REASONING_CLOSE
 
     @property
     def reasoning_now(self) -> bool:

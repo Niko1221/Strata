@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 
 THINK_OPEN, THINK_CLOSE = "[THINK]", "[/THINK]"
+REASONING_CLOSE = f"\n{THINK_CLOSE}"
+REASONING_WRAP_UP = f"\n\nI have thought about this long enough; time to give my answer.\n{THINK_CLOSE}"
 TOOL_CALLS_TAG, CALLS_TAG, ARGS_TAG = "[TOOL_CALLS]", "[CALLS]", "[ARGS]"
 _TAGS = (THINK_OPEN, THINK_CLOSE, TOOL_CALLS_TAG, CALLS_TAG)
 _NAME_TAGS = (ARGS_TAG, TOOL_CALLS_TAG, CALLS_TAG, THINK_OPEN, THINK_CLOSE)
