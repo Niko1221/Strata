@@ -378,7 +378,7 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
         if key == "reasoning_effort":
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
-            elif hy4 and value == "xhigh":
+            elif (hy4 or nemochonk) and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"

@@ -61,7 +61,7 @@ export function nemochonkVisionShard(config) {
 export function withoutNemochonkVision(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
   for (let i = 0; i < list.length; i++) {
-    if (list[i] === '--mmproj' || list[i] === '--vision' || list[i] === '--vision-max-pixels' || list[i] === '--vision-device') {
+    if (list[i] === '--mmproj' || list[i] === '--vision' || list[i] === '--vision-mode' || list[i] === '--vision-max-pixels' || list[i] === '--vision-device') {
       if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++;
       continue;
     }
@@ -100,6 +100,40 @@ export function nemochonkVisionPatch(word, card) {
   if (word === 'cpu' || word === 'gpu') return { [NEMOCHONK_VISION_DEVICE_KEY]: word };
   if (word === 'yes') return { [NEMOCHONK_VISION_DEVICE_KEY]: nemochonkVisionDevice(card, null) };
   return {};
+}
+/** A run config of one of Strata's own packs (`--model X.strata`: the ncx engine reads `--vision FILE --vision-mode cpu|gpu`) as against a community GGUF (the PR engine's `--mmproj FILE`). */
+export const nemochonkIsPack = config => {
+  const args = (Array.isArray(config?.args) ? config.args : []).map(String), at = args.indexOf('--model');
+  return at >= 0 && at + 1 < args.length && /\.strata$/i.test(args[at + 1]);
+};
+/** The picture-reader flags for a shard file: a pack gets `--vision FILE --vision-mode cpu|gpu`, a GGUF `--mmproj FILE`. */
+export const nemochonkPictureArgs = (config, file, device) => nemochonkIsPack(config) ? ['--vision', String(file), ...(device === 'cpu' || device === 'gpu' ? ['--vision-mode', device] : [])] : ['--mmproj', String(file)];
+/**
+ * What a start with pictures on says about them, kept consistent: a pack names its reader as `--vision FILE --vision-mode D` (an older Strata wrote `--mmproj FILE`, which ncx does not read: it
+ * becomes `--vision FILE`), a GGUF keeps `--mmproj`; the run config keys nemochonk_vision (the shard) and nemochonk_vision_device (cpu | gpu: the saved word, else the 24 GB rule for `card`) say the same,
+ * as serve rebuilds the flags from them. Returns the keys to set on the config ({args, nemochonk_vision, nemochonk_vision_device}); {} when there is no shard.
+ */
+export function nemochonkVisionSync(config, card) {
+  const shard = nemochonkVisionShard(config);
+  if (!shard) return {};
+  const device = nemochonkSavedVisionDevice(config) ?? nemochonkVisionDevice(card, null);
+  const out = { [NEMOCHONK_VISION_KEY]: shard, [NEMOCHONK_VISION_DEVICE_KEY]: device };
+  if (!Array.isArray(config.args)) return out;
+  const list = config.args.map(String), args = [];
+  const pack = nemochonkIsPack(config);
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === '--vision-mode') { if (i + 1 < list.length && !list[i + 1].startsWith('--')) i++; continue; }
+    if (pack && list[i] === '--mmproj' && i + 1 < list.length && !list[i + 1].startsWith('--')) { args.push('--vision', list[++i], '--vision-mode', device); continue; }
+    args.push(list[i]);
+    if (pack && list[i] === '--vision' && i + 1 < list.length && !list[i + 1].startsWith('--')) { args.push(list[++i], '--vision-mode', device); }
+  }
+  out.args = args;
+  return out;
+}
+/** A NemoChonk run config with what the app writes in the one spelling: reasoning_effort max, never xhigh (serve maps only some words); xhigh is still read. */
+export function nemochonkNormalized(config) {
+  const w = String(config?.reasoning_effort ?? '').toLowerCase();
+  return w === 'xhigh' || w === 'maximum' ? { ...config, reasoning_effort: 'max' } : config;
 }
 /** The "Effort by default" of a saved NemoChonk run config as the settings screen says it (key `reasoning_effort`): off, low, high (also when absent: the model's default) or max. */
 export const nemochonkEffortChoice = config => {

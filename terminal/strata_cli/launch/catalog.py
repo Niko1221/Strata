@@ -822,7 +822,9 @@ class Catalog:
             return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
         if family == "nemochonk":
             from strata_control import nemochonk_fit
-            return nemochonk_fit.kv_gib(tokens, kv if kv in ("fp8", "k8v4", "bf16") else "fp8") * 1.073741824      # the 8 DSA layers' K/V by format; the 32 GDP layers keep a fixed state
+            from strata_control import nemochonk_family
+            fmt = kv if kv in nemochonk_fit.KV_LAYER_BYTES else nemochonk_family.DEFAULT_KV                      # nothing said (or another model's word, int8 ...) is the engine's own default, bf16
+            return nemochonk_fit.kv_gib(tokens, fmt, dmtp5=False) * 1.073741824      # the 8 DSA layers' K/V by format (bf16 1152 B, q8_0 672, q4_0 416 a token and layer); the 32 GDP layers keep a fixed state
         if family == "qwen4-35b-a3b":
             from strata_control import qwen4_fit
             return tokens * qwen4_fit.kv_bytes_per_token(kv) / 1e9           # the 10 full-attention layers' K/V by format; the 30 GDN layers keep a fixed state

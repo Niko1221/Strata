@@ -45,6 +45,33 @@ class KindTest(unittest.TestCase):
         for banned in ("--draft", "--spec", "--batch", "--vram-reserve-mib", "--resident-budget-gib"):
             self.assertNotIn(banned, K.engine_args({"args": ["--model", "M"]}))
 
+    def test_a_packs_drafter_and_pictures_follow_the_run_configs_keys(self):
+        pack = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
+        base = ["--model", pack, "--ctx", "32768"]
+        # keys set: the flags are made from them (the app's switches edit the keys)
+        cfg = {"args": list(base), "nemochonk_dmtp5": "C:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata", "nemochonk_vision": "C:/m/NemoChonk-Nano-95B-A7B-Vision.strata", "nemochonk_vision_device": "cpu"}
+        self.assertEqual(K.engine_args(cfg), base + ["--dmtp5", "C:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata", "--vision", "C:/m/NemoChonk-Nano-95B-A7B-Vision.strata", "--vision-mode", "cpu"])
+        cfg["nemochonk_vision_device"] = "gpu"
+        self.assertEqual(K.engine_args(cfg)[-2:], ["--vision-mode", "gpu"])
+        cfg.pop("nemochonk_vision_device")
+        self.assertNotIn("--vision-mode", K.engine_args(cfg))                      # no device word: the engine chooses
+        # the flags the launcher wrote beside the keys are replaced, not doubled, and a key that is gone means off
+        written = base + ["--dmtp5", "OLD-DMTP5", "--vision", "OLD-VISION", "--vision-mode", "gpu"]
+        on = {"args": list(written), "nemochonk_dmtp5": "NEW-DMTP5", "nemochonk_vision": "NEW-VISION", "nemochonk_vision_device": "cpu"}
+        self.assertEqual(K.engine_args(on), base + ["--dmtp5", "NEW-DMTP5", "--vision", "NEW-VISION", "--vision-mode", "cpu"])
+        self.assertEqual(K.engine_args({"args": list(written)}), base)             # drafting switched off and pictures off in the app: no key, no flag
+        self.assertEqual(K.engine_args({"args": list(written), "nemochonk_dmtp5": "", "nemochonk_vision": None}), base)
+        # a flag the person wrote by hand (user_args) is theirs
+        hand = {"args": list(base), "user_args": ["--dmtp5", "MY-DMTP5"]}
+        got = K.engine_args(hand)
+        self.assertEqual(got[got.index("--dmtp5") + 1], "MY-DMTP5")
+        self.assertEqual(got.count("--dmtp5"), 1)
+        # a community GGUF (the PR engine) is untouched, keys or not
+        gguf = {"args": ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", "--mtp", "1", "--mmproj", "X.gguf"], "nemochonk_dmtp5": "Z", "nemochonk_vision": "Y"}
+        self.assertEqual(K.engine_args(gguf), gguf["args"])
+        # nemochonk_tier is never a flag
+        self.assertEqual(K.engine_args({"args": list(base), "nemochonk_tier": "hybrid"}), base)
+
     def test_server_routes_the_family(self):
         from serve import server
         got = server.engine_args({"arch": "nemochonk", "args": ["--model", "M.strata", "--ctx", "8192"], "drafting": "auto"}, None)
