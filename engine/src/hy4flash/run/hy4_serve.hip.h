@@ -469,14 +469,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         ConvCache::Pick pk;
         if (cc.on && !has_images) {
             pk = cc.best(q.ids);
-            if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
+            if (!pk || pk.start <= start + 256) pk = ConvCache::Pick();
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
+        if (cc.on && dirty && fwd >= cc.min_tokens && (pk || !same_conv)) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
-        if (pk.ent >= 0) {
+        if (pk) {
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
@@ -490,7 +490,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else if (from_ck) {
             cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (start == 0 || pk) cc.ck_pos = -1;
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);
