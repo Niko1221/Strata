@@ -7,6 +7,7 @@
 #include "ncx_vision.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -572,9 +573,26 @@ static const ncx::Tensor* need(const ncx::Pack& pk, const std::string& name, int
     return t;
 }
 
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware) {
+    if (requested > 0) return requested;
+    const int available = (int)std::max(1u, hardware);
+    if (!limit) return available;
+    const char* end = limit + std::strlen(limit);
+    int n = 0;
+    const auto result = std::from_chars(limit, end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n <= 0) return 0;
+    return std::min(n, available);
+}
+
 bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
-    const int nth = threads > 0 ? threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    const char* limit = std::getenv("NCXV_THREADS");
+    const int nth = cpu_vision_threads(threads, limit, std::thread::hardware_concurrency());
+    if (!nth) {
+        err = "NCXV_THREADS must be a positive integer";
+        return false;
+    }
     pool.reset(new Pool(nth));
+    if (limit && threads <= 0) std::fprintf(stderr, "[ncx] CPU vision: %d threads including caller\n", pool->size());
     if (const char* e = std::getenv("NCXV_ATTN_GEMM_MIN")) attn_gemm_min_n = std::atoi(e);
     auto f32 = [&](const std::string& name, std::vector<float>& v) {
         const ncx::Tensor* t = need(pk, name, ncx::C_F32, err);

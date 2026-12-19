@@ -77,6 +77,9 @@ void cpu_linear(Pool& pool, const CpuMat& W, const float* X, int M, size_t ldx, 
 
 bool avx2_available();
 
+// Positive caller settings take precedence. Zero on return means an invalid NCXV_THREADS limit.
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware);
+
 struct CpuVision {
     int threads = 0;
     bool round_bf16 = true;  // round activations to bf16 where the reference stores bf16 (false: fp32 throughout)
