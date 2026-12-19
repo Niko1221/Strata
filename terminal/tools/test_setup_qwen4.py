@@ -504,7 +504,7 @@ class GgufBuild(unittest.TestCase):
             optional_fails = kw.pop("optional_fails", False)           # (Mac) MTP.strata cannot be fetched
             written, says, ran, downloaded = {}, [], [], []
             gpu = {"index": 0, "name": "Test card", "vram_gb": vram, "count": 1, "arch": "86"}
-            a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
+            a = ns(model=model, context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
                    backend=None, gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
             eng = root / "engine"
             eng.mkdir()
@@ -728,6 +728,12 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIs(written["cfg"]["vision"]["gpu"], False)
                 self.assertEqual(written["cfg"]["vision"]["max_tokens"], 300)
+
+    def test_384k_reaches_the_run_config(self):
+        rc, written, *_ = self.run_install(context=393216)
+        self.assertEqual(rc, 0)
+        args = written["cfg"]["args"]
+        self.assertEqual(args[args.index("--max-context") + 1], "393216")
 
     def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
         rc, w, says, ran, downloaded, root = self.run_install()
