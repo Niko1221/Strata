@@ -17,13 +17,19 @@
 
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+#else
+    r = 0;  // the grouped path is gated off below sm_80 by the arch table
+#endif
     return r;
 }
 __device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 // the 8 weights of one chunk (lane's share of a superblock), scaled
 __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {
@@ -57,7 +63,7 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
     const int tid = threadIdx.x;
     for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     __syncthreads();
-    for (int p = tid; p < np; p += blockDim.x) atomicAdd(&cnt[ids[pl ? pl[p] : p]], 1);
+    for (int i = tid; i < np; i += blockDim.x) atomicAdd(&cnt[ids[pl ? pl[i] : i]], 1);
     __syncthreads();
     if (tid == 0) {
         int s = 0, g = 0;
@@ -70,10 +76,10 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
         *ng_out = g;
     }
     __syncthreads();
-    for (int p = tid; p < np; p += blockDim.x) {
-        const int pp = pl ? pl[p] : p;
-        const int e = ids[pp];
-        order[start[e] + atomicAdd(&fill[e], 1)] = pp;
+    for (int i = tid; i < np; i += blockDim.x) {  // sp-trunk: pl (pool mode) lists the pairs of the experts that are resident in this group; order keeps pair ids
+        const int p = pl ? pl[i] : i;
+        const int e = ids[p];
+        order[start[e] + atomicAdd(&fill[e], 1)] = p;
     }
     for (int e = tid; e < 512; e += blockDim.x) {
         const int c = cnt[e];
@@ -216,7 +222,7 @@ static GroupedScratch g_gs;
 static bool g_grouped_attr = false;
 
 // true when the grouped path ran
-static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
+static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                         ExpertScratch& sc, cudaStream_t st) {
     if (!g_grouped_on || np < 128 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
@@ -242,10 +248,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
-    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pl, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pl, sc.h, clamp_scale, sc.a);
+    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
     return true;
