@@ -674,6 +674,31 @@ inline void gemv_multi(sycl::queue& q, const MultiItem* it_, int nitems, int N, 
     });
 }
 
+// per-expert device table of the no-sync decode path: where the slab is (VRAM or pinned host RAM) and what is in it
+struct ExpDev {
+    uint8_t* ptr;
+    uint32_t w2_off;
+    uint8_t w1_code, w2_code;
+    uint8_t rot1, rot2;  // the activations of w1 / w2 are FWHT-rotated (flag set, and the codec is not MXFP4)
+    uint8_t vram, pad;
+    uint32_t pad2;
+};
+
+// decode, one token: from the 10 routed ids build the 20 gemv items (w1 and w2 of every expert), the per-expert rotation flags and the hit counters
+inline void moe_prep_items(sycl::queue& q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, unsigned long long* cnt) {
+    q.parallel_for(sycl::range<1>(10), [=](sycl::id<1> id) {
+        const int j = static_cast<int>(id[0]);
+        const ExpDev d = ed[idx[j]];
+        items[j] = MultiItem{d.ptr, xin10 + j * 768, h10 + j * 4096, d.w1_code, 0};
+        items[10 + j] = MultiItem{d.ptr + d.w2_off, h10 + j * 4096, eo + j * 768, d.w2_code, 0};
+        f1[j] = d.rot1;
+        f2[j] = d.rot2;
+        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> a0(cnt[0]), a1(cnt[1]);
+        a1.fetch_add(1ull);
+        if (d.vram) a0.fetch_add(1ull);
+    });
+}
+
 // y[j][d] = x[d] for j < n (copy z to the per-expert input rows)
 inline void replicate_row(sycl::queue& q, const float* x, float* y, int n, int K) {
     q.parallel_for(sycl::range<1>(static_cast<size_t>(n) * K), [=](sycl::id<1> id) { y[id[0]] = x[id[0] % K]; });

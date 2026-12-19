@@ -249,6 +249,31 @@ void Engine::load(const Opts& op) {
         }
     }
     std::fprintf(stderr, "[ncsy] RAM tier: %d experts (%.2f GiB pinned), total load %.1fs\n", n_ram, ram_bytes / 1073741824.0, now_s() - t0);
+    // no-sync decode: possible when every expert is in VRAM or in pinned host RAM (kernels read the pinned slabs over PCIe)
+    async_ok = uniform_flags && !ents.empty() && !std::getenv("NCSY_NO_ASYNC");
+    for (size_t i = 0; async_ok && i < ents.size(); ++i) if (!exp_dev[i] && !exp_host[i]) async_ok = false;
+    if (async_ok) {
+        std::vector<ExpDev> h(ents.size());
+        for (size_t i = 0; i < ents.size(); ++i) {
+            const ExpertEntry& e = ents[i];
+            ExpDev d{};
+            d.ptr = exp_dev[i] ? exp_dev[i] : exp_host[i];
+            d.w2_off = e.w2_off;
+            d.w1_code = e.w1_code;
+            d.w2_code = e.w2_code;
+            d.rot1 = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
+            d.rot2 = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
+            d.vram = exp_dev[i] ? 1 : 0;
+            h[i] = d;
+        }
+        ed_d = dalloc<ExpDev>(h.size());
+        q.memcpy(ed_d, h.data(), h.size() * sizeof(ExpDev)).wait();
+        f1_d = dalloc<uint8_t>(32);
+        f2_d = dalloc<uint8_t>(32);
+        cnt_d = dalloc<unsigned long long>(2);
+        q.memset(cnt_d, 0, 16).wait();
+    }
+    std::fprintf(stderr, "[ncsy] no-sync decode MoE: %s\n", async_ok ? "on (all experts in VRAM or pinned RAM)" : "off");
 }
 
 void Engine::alloc_state() {
@@ -563,6 +588,19 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
         out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
     } else q.wait();
+    fold_counters();
+}
+
+// expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss
+void Engine::fold_counters() {
+    if (!async_ok) return;
+    unsigned long long c[2] = {0, 0};
+    q.memcpy(c, cnt_d, 16).wait();
+    if (c[1] == 0) return;
+    q.memset(cnt_d, 0, 16).wait();
+    n_hit += static_cast<long>(c[0]);
+    n_miss += static_cast<long>(c[1] - c[0]);
+    n_ram_hit += static_cast<long>(c[1] - c[0]);
 }
 
 int32_t Engine::next_token_greedy() {

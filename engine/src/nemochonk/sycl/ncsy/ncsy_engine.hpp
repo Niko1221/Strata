@@ -226,6 +226,12 @@ public:
     MultiItem *items_d = nullptr, *items_h = nullptr;
     float *xin10 = nullptr, *h10 = nullptr;
     long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
+    // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
+    ExpDev* ed_d = nullptr;
+    uint8_t *f1_d = nullptr, *f2_d = nullptr;
+    unsigned long long* cnt_d = nullptr;
+    bool async_ok = false;
+    void fold_counters();
     size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
     int n_ram = 0;
     std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null

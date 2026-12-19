@@ -42,8 +42,11 @@ void Engine::moe_layer(int lid, int Tn) {
     { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
     moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
+    // decode with every non-resident expert in pinned host RAM: no host round trip, the expert pointers are picked on the device (kernels read the
+    // pinned slabs over PCIe); otherwise the routed ids are read back and the missing slabs are staged
+    const bool dasync = Tn == 1 && uniform_flags && async_ok;
     std::vector<int32_t> idx(static_cast<size_t>(Tn) * 10);
-    q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
+    if (!dasync) q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
     tick("moe_route", t0);
     t0 = now_s();
 
@@ -54,7 +57,17 @@ void Engine::moe_layer(int lid, int Tn) {
     };
     bool shared_done = false;
 
-    if (Tn == 1 && uniform_flags) {
+    if (dasync) {
+        moe_prep_items(q, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d);
+        replicate_row(q, zin, xin10, 10, 768);
+        fwht128_flagged(q, xin10, 10, 6, f1_d);
+        gemv_multi(q, items_d, 10, 4096, 768, e8p);
+        shared_expert();
+        shared_done = true;
+        relu2(q, h10, 10 * 4096);
+        fwht128_flagged(q, h10, 10, 32, f2_d);
+        gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
+    } else if (Tn == 1 && uniform_flags) {
         // ---- decode: hits first, misses streamed on the copy queue while the hits and the shared expert compute ----
         const ExpertEntry* en[10];
         int order[10], nh = 0, nm = 0;
