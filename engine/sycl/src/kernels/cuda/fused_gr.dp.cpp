@@ -993,6 +993,84 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     }
 }
 
+// A770 (2026-12-07): SIMD16 twin of gr_up_multi_kernel<COLS, false, true> at LR 256 (STRATA_A770_GR16=1). A row is
+// 32 uint4; lane l of 16 takes chunks l and l+16 and adds their dots first - exactly the xor-16 step of the 32-lane
+// butterfly at lane l (v_l + v_l^16) - then xor 8..1 as before, and lane k < T takes token k's sum: the same bits.
+template <int COLS>
+__dpct_inline__ void gr_up_multi16_kernel(GrMulti m) {
+    static_assert(LR == 256, "SIMD16 up: one row is 32 uint4, two per lane");
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kFusedGrMaxT][LR]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &g = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kFusedGrMaxT][HC][COLS]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    constexpr int W16 = THREADS / 16;
+    const int t = item_ct1.get_local_id(2), lane = t & 15, warp = t >> 4;
+    const int T = m.T;
+    const int d0 = item_ct1.get_group(2) * COLS;
+#pragma unroll
+    for (int i = t; i < T * LR; i += THREADS) {   // as gr_up_multi_kernel (LO_ONCE): partial sums in split order, silu
+        const int k = i / LR, r = i % LR;
+        float x = 0.0f;
+#pragma unroll
+        for (int sp = 0; sp < DOWN_SPLIT; ++sp) if (sp < m.nsplit) x += m.part[((size_t) sp * kFusedGrMaxT + k) * LR + r];
+        x /= (float) HC;
+        const float v = x / (1.0f + sycl::native::exp(-x));
+        lo[k][r] = v;
+        if (item_ct1.get_group(2) == 0) GR_PICK(m, k, lo)[r] = v;
+    }
+    item_ct1.barrier();
+    const int pk = lane < T ? lane : 0;
+    const float* const pR = GR_PICK(m, pk, R);
+    const float* const pWn = GR_PICK(m, pk, w_norm);
+    const float* const pRs = GR_PICK(m, pk, rs);
+    const bool pApply = GR_PICK(m, pk, apply);
+    const float* const pBo = GR_PICK(m, pk, bo_prev);
+    const float* const pIp = GR_PICK(m, pk, inj_prev);
+    float* const pRout = GR_PICK(m, pk, R_out);
+    auto sg = item_ct1.get_sub_group();
+    for (int r = warp; r < HC * COLS; r += W16) {
+        const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
+        const sycl::uint4* w4 = reinterpret_cast<const sycl::uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const sycl::uint4 wa = w4[lane], wb = w4[16 + lane];
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            rv = pR[i];
+            wn = pWn[i];
+            rsc = pRs[c];
+            apply = pApply;
+            if (apply) { bo = pBo[d0 + dd]; ip = pIp[c]; }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            float acc = dot8(wa, lo[k] + lane * 8);
+            acc += dot8(wb, lo[k] + (16 + lane) * 8);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) acc += sycl::permute_group_by_xor(sg, acc, o);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = sycl::fma(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                pRout[i] = rv;
+            }
+            const float x = rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    item_ct1.barrier();
+    for (int i = t; i < T * COLS; i += THREADS) {
+        const int k = i / COLS, col = i - k * COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        GR_PICK(m, k, mixed)[d0 + col] = s / (float) HC;
+    }
+}
+
 // Consume the normalized product without changing its multiply order.
 template<bool LoReady = false>
 __dpct_inline__ void gr_up_cached_norm_kernel(GrMulti m) {
@@ -1166,27 +1244,57 @@ void launch_gr_up_prepared_lo(const GrMulti& m0, dpct::queue_ptr stream) {
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS, false, false, true>(m); });
 }
 // gr_more_groups launches (BIG: large GRF, as gr_large_grf)
-template <bool BIG>
-void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
+// A770 (2026-12-07): the multi-token GR read (gr_more_groups) as SIMD16, the Alchemist's native width (SIMD32 is two
+// SIMD16 halves there): the sliced down kernel, its reduce and (at LR 256) the up kernel, gr_up_multi16_kernel. The down
+// kernel only exchanges values inside aligned groups of 4 lanes (xor 1, 2) and the rows/lanes come from the local id, so
+// every sum is the same: the same bits (gr_bench checksums unchanged, 1-6 tokens). Qwen4 35B-A3B UD-Q4_K_XL, 64K,
+// --spec 3: 67.8/69.6 -> 62.6/65.2 ms per round, no extra memory. Default on Alchemist only; STRATA_A770_GR16=0 off.
+bool a770_gr16(sycl::queue* q) {
+    static const bool v = [q] {
+        const char* e = std::getenv("STRATA_A770_GR16");
+        if (e != nullptr) return std::atoi(e) != 0;
+        return strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist;
+    }();
+    return v;
+}
+template <bool BIG, int SG>
+void launch_gr_down_more_sg(dpct::queue_ptr st, const GrMulti& m) {
     strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> tl(sycl::range<1>((size_t) kFusedGrMaxT * GRS_COLS), cgh);
         const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES * GRS_RB) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-        auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+        auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(SG)]] {
             gr_down_sliced_kernel<true>(m, tl.get_multi_ptr<sycl::access::decorated::no>().get());
         };
         if constexpr (BIG)
-            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<1>>>(
+            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<1 + 2 * (SG == 16)>>>(
                 nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, body);
         else
-            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<0>>>(nr, body);
+            cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_more, dpct_kernel_scalar<0 + 2 * (SG == 16)>>>(nr, body);
     });
     const unsigned nred = unsigned((m.T * GRS_ROWS + 127) / 128);
-    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<BIG ? 1 : 0>>>(
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<(BIG ? 1 : 0) + 2 * (SG == 16)>>>(
         sycl::nd_range<3>(sycl::range(1, 1, nred) * sycl::range(1, 1, 128), sycl::range(1, 1, 128)),
-        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_down_reduce_kernel<true>(m); });
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(SG)]] { gr_down_reduce_kernel<true>(m); });
+}
+template <bool BIG>
+void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
+    if (a770_gr16(st)) launch_gr_down_more_sg<BIG, 16>(st, m);
+    else launch_gr_down_more_sg<BIG, 32>(st, m);
 }
 template <bool BIG>
 void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
+    if constexpr (LR == 256) if (a770_gr16(st)) {
+        const sycl::nd_range<3> nr(sycl::range(1, 1, UPM_BLOCKS_MORE) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
+        auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { gr_up_multi16_kernel<UPM_COLS_MORE>(m); };
+        if constexpr (BIG)
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more16, dpct_kernel_scalar<1>>>(
+                nr, sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
+                                                                sycl::ext::intel::experimental::grf_size<256>}, body);
+        else
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_more16, dpct_kernel_scalar<0>>>(
+                nr, sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync}, body);
+        return;
+    }
     const sycl::nd_range<3> nr(sycl::range(1, 1, UPM_BLOCKS_MORE) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
     auto body = [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<UPM_COLS_MORE, false, true>(m); };
     if constexpr (BIG)
