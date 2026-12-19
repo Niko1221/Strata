@@ -1,6 +1,8 @@
 """serve/server.py: the run settings' "gpu_roles" (Main / Helper / Off) become the engine's card list, Main LAST, Off left out."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -10,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.server import card_roles_lines, child_env, gpu_list, map_hip_devices_by_cards, ordered_gpus  # noqa: E402
+from serve.server import card_roles_lines, child_env, gpu_list, map_hip_devices_by_cards, ordered_gpus, parse_hip_devices  # noqa: E402
 
 
 class Roles(unittest.TestCase):
@@ -74,12 +76,89 @@ class Roles(unittest.TestCase):
         self.assertEqual(map_hip_devices_by_cards([0, 1], cards, devices), [1, 0])
         cards_bus = {"0": "RX 6700S|0000:03:00.0", "1": "RX 9060 XT|0000:04:00.0"}
         self.assertEqual(map_hip_devices_by_cards([1], cards_bus, devices), [0])
+        # Identical duplicate names without PCI bus IDs are ambiguous and must not be guessed
         dup_devs = [
             {"index": 0, "name": "AMD Radeon RX 7900 XTX"},
             {"index": 1, "name": "AMD Radeon RX 7900 XTX"},
         ]
-        self.assertEqual(map_hip_devices_by_cards([0, 1], {"0": "RX 7900 XTX", "1": "RX 7900 XTX"}, dup_devs), [0, 1])
+        dup_cards = {"0": "RX 7900 XTX|0000:03:00.0", "1": "RX 7900 XTX|0000:04:00.0"}
+        self.assertIsNone(map_hip_devices_by_cards([0], dup_cards, dup_devs))
+        self.assertIsNone(map_hip_devices_by_cards([1], dup_cards, dup_devs))
+        self.assertIsNone(map_hip_devices_by_cards([0, 1], dup_cards, dup_devs))
+        # Reversed identical duplicate names resolve cleanly when PCI bus IDs are supplied by both sides
+        dup_devs_pci = [
+            {"index": 0, "name": "AMD Radeon RX 7900 XTX", "bus": "0000:04:00.0"},
+            {"index": 1, "name": "AMD Radeon RX 7900 XTX", "bus": "0000:03:00.0"},
+        ]
+        self.assertEqual(map_hip_devices_by_cards([1], dup_cards, dup_devs_pci), [0])
+        self.assertEqual(map_hip_devices_by_cards([0], dup_cards, dup_devs_pci), [1])
+        self.assertEqual(map_hip_devices_by_cards([0, 1], dup_cards, dup_devs_pci), [1, 0])
+        # Domain-padded and short BDF spellings normalize to the same PCI identity
+        dup_devs_mixed_bdf = [
+            {"index": 0, "name": "AMD Radeon RX 7900 XTX", "bus": "00000000:04:00.0"},
+            {"index": 1, "name": "AMD Radeon RX 7900 XTX", "bus": "03:00.0"},
+        ]
+        self.assertEqual(map_hip_devices_by_cards([0, 1], dup_cards, dup_devs_mixed_bdf), [1, 0])
+        # Mixed rig (2x identical + 1x unique) without PCI IDs: selecting only the unique card still maps
+        mixed_cards = {"0": "RX 7900 XTX", "1": "RX 7900 XTX", "2": "RX 9060 XT"}
+        mixed_devs = [
+            {"index": 0, "name": "AMD Radeon RX 9060 XT"},
+            {"index": 1, "name": "AMD Radeon RX 7900 XTX"},
+            {"index": 2, "name": "AMD Radeon RX 7900 XTX"},
+        ]
+        self.assertEqual(map_hip_devices_by_cards([2], mixed_cards, mixed_devs), [0])
+        self.assertIsNone(map_hip_devices_by_cards([0], mixed_cards, mixed_devs))
+        self.assertIsNone(map_hip_devices_by_cards([0, 2], mixed_cards, mixed_devs))
         self.assertIsNone(map_hip_devices_by_cards([1], {"0": "RX 6700S"}, devices))
+
+    def test_parse_hip_devices_and_child_env_duplicate_cards(self):
+        parsed = parse_hip_devices(
+            "device 0: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32, pci 0000:04:00.0\n"
+            "device 1: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32\n"
+            "  pci: 0000:03:00.0\n"
+        )
+        self.assertEqual([d["bus"] for d in parsed], ["0000:04:00.0", "0000:03:00.0"])
+        probe_no_pci = (
+            "device 0: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32\n"
+            "device 1: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32\n"
+        )
+        probe_with_pci = (
+            "device 0: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32, pci 0000:04:00.0\n"
+            "device 1: AMD Radeon RX 7900 XTX\n"
+            "  arch gfx1100, 24.0 GiB, wave32, pci 0000:03:00.0\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / ("strata.exe" if os.name == "nt" else "strata")
+            probe = Path(td) / ("strata-device.exe" if os.name == "nt" else "strata-device")
+            exe.write_bytes(b"")
+            probe.write_bytes(b"")
+            base = {
+                "backend": "hip",
+                "exe": str(exe),
+                "gpu_cards": {"0": "RX 7900 XTX|0000:03:00.0", "1": "RX 7900 XTX|0000:04:00.0"},
+                "args": [],
+            }
+            # Without PCI IDs from strata-device: skip automatic remapping and warn to set an explicit ordinal
+            buf = io.StringIO()
+            with mock.patch("serve.server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=probe_no_pci, stderr="")), \
+                    contextlib.redirect_stdout(buf):
+                env = child_env({**base, "gpu_roles": {"0": "off", "1": "main"}})
+            self.assertEqual(env["HIP_VISIBLE_DEVICES"], "1")
+            out = buf.getvalue()
+            self.assertIn("cannot map OS [1] automatically", out)
+            self.assertIn("hip_ordinal", out)
+            self.assertIn("HIP_VISIBLE_DEVICES", out)
+            # With PCI IDs from strata-device: reversed duplicate cards map accurately
+            with mock.patch("serve.server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=probe_with_pci, stderr="")):
+                env_one = child_env({**base, "gpu_roles": {"0": "off", "1": "main"}})
+                env_two = child_env({**base, "gpu_roles": {"0": "helper", "1": "main"}})
+            self.assertEqual(env_one["HIP_VISIBLE_DEVICES"], "0")
+            self.assertEqual(env_two["HIP_VISIBLE_DEVICES"], "1,0")
 
     def test_child_env_hip_translates_gpu_cards_via_strata_device(self):
         probe_out = (

@@ -239,6 +239,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     engine_has_text,
     engine_silence_s,
     experts_loading_words,
+    explain_hip_device_map,
     gpu_all_off,
     gpu_list,
     gpu_roles_active,
@@ -4377,7 +4378,16 @@ def hip_resolve_card_devices(cfg: dict, env: dict, selected: list[int]) -> list[
     if done.returncode != 0:
         return None
     devices = parse_hip_devices(done.stdout)
-    mapped = map_hip_devices_by_cards(selected, gpu_cards, devices)
+    mapped, reason = explain_hip_device_map(selected, gpu_cards, devices)
+    if reason:
+        keep = ",".join(str(i) for i in selected)
+        print(
+            f"[strata] HIP device order: cannot map OS {selected} automatically ({reason}); "
+            f'keeping HIP_VISIBLE_DEVICES={keep} - set "hip_ordinal" or "env": {{"HIP_VISIBLE_DEVICES": "..."}} '
+            f"in the config if HIP orders the cards differently",
+            flush=True,
+        )
+        return None
     if mapped is None or mapped == selected:
         return None
     by_hip = {d["index"]: d["name"] for d in devices}
