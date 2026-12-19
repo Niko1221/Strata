@@ -2183,44 +2183,52 @@ k_strata_tc_w1_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
+    __shared__ __nv_bfloat16 s_A[4][16][32];
     __shared__ __nv_bfloat16 s_W[32][32];
     __shared__ float         s_C[16][32];
 
     const __nv_bfloat16* x_src = (w1_code == 9) ? latent_bf16 : latent_fwht_bf16;
     const int n_blocks = latent_dim >> 5;
+    const int n_tiles  = (cnt + 15) >> 4; // 1..4
 
-    for (int t0 = 0; t0 < cnt; t0 += 16) {
-        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
-        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        nvcuda::wmma::fill_fragment(c_frag[s], 0.0f);
+    }
 
-        for (int blk = 0; blk < n_blocks; ++blk) {
-            {
-                const int r = tid >> 2;
-                const int c = (tid & 3) << 3;
-                if (r < tc) {
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = __ldg(reinterpret_cast<const uint4*>(
-                        x_src + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
-                } else {
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
-                }
+    const int a_r = tid >> 2;
+    const int a_c = (tid & 3) << 3;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        d_load_strata_w_tile32(w1_code, w1_ptr, s_e8p, s_W, row0, inter_dim, latent_dim, blk, tid);
+        for (int s = 0; s < n_tiles; ++s) {
+            const int t_idx = s * 16 + a_r;
+            if (t_idx < cnt) {
+                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
+                    x_src + (int64_t)s_toks[t_idx] * latent_dim + blk * 32 + a_c));
+            } else {
+                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
             }
-            d_load_strata_w_tile32(w1_code, w1_ptr, s_e8p, s_W, row0, inter_dim, latent_dim, blk, tid);
-            __syncthreads();
-
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
-            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
-            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
-            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
-            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
-            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
-            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
-            __syncthreads();
         }
+        __syncthreads();
 
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+        nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
+        nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+        for (int s = 0; s < n_tiles; ++s) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[s][0][0], 32);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[s][0][16], 32);
+            nvcuda::wmma::mma_sync(c_frag[s], a0, b0, c_frag[s]);
+            nvcuda::wmma::mma_sync(c_frag[s], a1, b1, c_frag[s]);
+        }
+        __syncthreads();
+    }
+
+    for (int s = 0; s < n_tiles; ++s) {
+        const int t0 = s * 16;
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
         for (int idx = tid; idx < tc * 32; idx += 64) {
@@ -2272,44 +2280,52 @@ k_strata_tc_w2_grouped(const NcStrataMoeGroup* __restrict__ groups, int n_groups
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
+    __shared__ __nv_bfloat16 s_A[4][16][32];
     __shared__ __nv_bfloat16 s_W[32][32];
     __shared__ float         s_C[16][32];
 
     const __nv_bfloat16* x_src = (w2_code == 9) ? inter_bf16 : inter_fwht_bf16;
     const int n_blocks = inter_dim >> 5;
+    const int n_tiles  = (cnt + 15) >> 4; // 1..4
 
-    for (int t0 = 0; t0 < cnt; t0 += 16) {
-        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag;
-        nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_frag[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        nvcuda::wmma::fill_fragment(c_frag[s], 0.0f);
+    }
 
-        for (int blk = 0; blk < n_blocks; ++blk) {
-            {
-                const int r = tid >> 2;
-                const int c = (tid & 3) << 3;
-                if (r < tc) {
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = __ldg(reinterpret_cast<const uint4*>(
-                        x_src + (int64_t)(tok_start + t0 + r) * inter_dim + blk * 32 + c));
-                } else {
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
-                }
+    const int a_r = tid >> 2;
+    const int a_c = (tid & 3) << 3;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        d_load_strata_w_tile32(w2_code, w2_ptr, s_e8p, s_W, row0, latent_dim, inter_dim, blk, tid);
+        for (int s = 0; s < n_tiles; ++s) {
+            const int t_idx = s * 16 + a_r;
+            if (t_idx < cnt) {
+                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = __ldg(reinterpret_cast<const uint4*>(
+                    x_src + (int64_t)(tok_start + t_idx) * inter_dim + blk * 32 + a_c));
+            } else {
+                *reinterpret_cast<uint4*>(&s_A[s][a_r][a_c]) = make_uint4(0, 0, 0, 0);
             }
-            d_load_strata_w_tile32(w2_code, w2_ptr, s_e8p, s_W, row0, latent_dim, inter_dim, blk, tid);
-            __syncthreads();
-
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
-            nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
-            nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
-            nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
-            nvcuda::wmma::load_matrix_sync(a1, &s_A[0][16], 32);
-            nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
-            nvcuda::wmma::mma_sync(c_frag, a1, b1, c_frag);
-            __syncthreads();
         }
+        __syncthreads();
 
-        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag, 32, nvcuda::wmma::mem_row_major);
+        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+        nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
+        nvcuda::wmma::load_matrix_sync(b1, &s_W[wid * 16][16], 32);
+        for (int s = 0; s < n_tiles; ++s) {
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::load_matrix_sync(a0, &s_A[s][0][0], 32);
+            nvcuda::wmma::load_matrix_sync(a1, &s_A[s][0][16], 32);
+            nvcuda::wmma::mma_sync(c_frag[s], a0, b0, c_frag[s]);
+            nvcuda::wmma::mma_sync(c_frag[s], a1, b1, c_frag[s]);
+        }
+        __syncthreads();
+    }
+
+    for (int s = 0; s < n_tiles; ++s) {
+        const int t0 = s * 16;
+        const int tc = (cnt - t0 < 16) ? (cnt - t0) : 16;
+        nvcuda::wmma::store_matrix_sync(&s_C[0][wid * 16], c_frag[s], 32, nvcuda::wmma::mem_row_major);
         __syncthreads();
 
         for (int idx = tid; idx < tc * 32; idx += 64) {
