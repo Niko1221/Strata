@@ -1,2 +1,14 @@
 # Optional terminal monitor only. The core server and `strata status` use stdlib.
 textual==8.2.8
+# its dependencies, pinned like requirements.txt's (#214): without them a source install takes the newest
+# release of each on the day it runs. The versions are the ones in tools/packaging/locks (Python 3.12).
+rich==15.0.0
+pygments==2.21.0
+markdown-it-py==4.2.0
+mdurl==0.1.2
+mdit-py-plugins==0.6.1
+linkify-it-py==2.2.0
+# platformdirs 4.13 needs Python 3.11; 4.12.4 is the newest for 3.10
+platformdirs==4.13.0; python_version >= "3.11"
+platformdirs==4.12.4; python_version < "3.11"
+typing-extensions==4.16.0
