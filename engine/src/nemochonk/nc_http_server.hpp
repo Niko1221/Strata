@@ -1006,7 +1006,55 @@ inline int run_openai_http_server(NcEngine& eng,
         const int split_pos = nc_prefix_split_pos(
             prompt_ids.data(), (int)prompt_ids.size(), cache_n,
             TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
-        if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
+        int inst_split = -1;
+        if (!image_urls.empty() && eng.has_mmproj()) {
+            for (int i = (int)prompt_ids.size() - 1; i >= cache_n; --i) {
+                if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+            }
+        }
+        if (inst_split > cache_n) {
+            bool img_ok = true;
+            if (split_pos > cache_n && split_pos <= inst_split) {
+                img_ok = eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err);
+                if (img_ok) {
+                    eng.save_prefix_checkpoint();
+                    if (inst_split > split_pos) {
+                        img_ok = eng.forward_tokens(prompt_ids.data() + split_pos, inst_split - split_pos, false, nullptr, nullptr, err);
+                    }
+                }
+            } else {
+                img_ok = eng.forward_tokens(prompt_ids.data() + cache_n, inst_split - cache_n, false, nullptr, nullptr, err);
+            }
+            for (const auto& u : image_urls) {
+                if (!img_ok) break;
+                std::vector<uint16_t> img_bf16;
+                int img_toks = 0;
+                img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
+                         eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                if (img_ok) {
+                    const int img_end_id = 13; // [IMG_END]
+                    img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
+                }
+            }
+            if (img_ok) {
+                if (split_pos > inst_split && split_pos < (int)prompt_ids.size()) {
+                    img_ok = eng.forward_tokens(prompt_ids.data() + inst_split, split_pos - inst_split, false, nullptr, nullptr, err);
+                    if (img_ok) {
+                        eng.save_prefix_checkpoint();
+                        img_ok = eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                                        temp, top_p, min_p, top_k, rng(), &next_id, err);
+                    }
+                } else {
+                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
+                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
+                }
+            }
+            if (!img_ok) {
+                send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                nc_close_sock(cli);
+                continue;
+            }
+        } else if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
@@ -1020,34 +1068,8 @@ inline int run_openai_http_server(NcEngine& eng,
                 continue;
             }
         } else {
-            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
-                int inst_split = 1;
-                for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
-                    if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
-                }
-                bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
-                for (const auto& u : image_urls) {
-                    if (!img_ok) break;
-                    std::vector<uint16_t> img_bf16;
-                    int img_toks = 0;
-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
-                    if (img_ok) {
-                        const int img_end_id = 13; // [IMG_END]
-                        img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
-                    }
-                }
-                if (img_ok) {
-                    img_ok = eng.forward_and_sample(prompt_ids.data() + inst_split, (int)prompt_ids.size() - inst_split,
-                                                    temp, top_p, min_p, top_k, rng(), &next_id, err);
-                }
-                if (!img_ok) {
-                    send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                    nc_close_sock(cli);
-                    continue;
-                }
-            } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
-                                               temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+            if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                        temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
                 nc_close_sock(cli);
                 continue;
