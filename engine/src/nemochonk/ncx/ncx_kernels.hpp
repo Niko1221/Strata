@@ -35,7 +35,6 @@ extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
-void dm_register_streams(cudaStream_t a, cudaStream_t b);  // scratch slots of the windowed dp4a trunk GEMV (ncx_sm86_trunk.cuh), one per stream of a decode step
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,

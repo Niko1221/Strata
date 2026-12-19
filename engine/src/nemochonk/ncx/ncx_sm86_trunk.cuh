@@ -87,120 +87,6 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
     }
 }
 
-// ---- sp-moe 12-19: windows of 2..8 rows. The fused kernel above makes EVERY block of the GEMV re-quantise all M activation rows (FWHT128 + 16-bit planes: M * K per block,
-// N / 8 blocks), so an extra window row cost ~0.45 ms per token more than with the float GEMV (PRO 6000 tprof: T=4 window 8.6 vs 7.3 ms). Here one tiny kernel quantises
-// each (row, 128-chunk) ONCE into global scratch and the GEMV reads the planes from L2. Same quantiser, same integer dots, same fmaf order per row: bit-identical to the
-// fused kernel for every row count (so plain step == window row still holds). One scratch per registered stream (the routed branch and the mixer run on two streams).
-__device__ int8_t g_dm_xh[2][8 * 6144];
-__device__ int8_t g_dm_xl[2][8 * 6144];
-__device__ float g_dm_xs[2][8 * 48];
-static cudaStream_t g_dm_stream[2] = {nullptr, nullptr};
-static int8_t* g_dm_hp[2] = {nullptr, nullptr};
-static int8_t* g_dm_lp[2] = {nullptr, nullptr};
-static float* g_dm_sp[2] = {nullptr, nullptr};
-static int g_dm_prep_on = std::getenv("NCX_DM_PREP") ? std::atoi(std::getenv("NCX_DM_PREP")) : 1;
-static int dm_slot(cudaStream_t st) {
-    if (!g_dm_prep_on) return -1;
-    for (int i = 0; i < 2; ++i) if (g_dm_stream[i] == st && g_dm_hp[i]) return i;
-    return -1;
-}
-static void dm_register_stream(int slot, cudaStream_t st) {
-    if (slot < 0 || slot > 1 || !st) return;
-    if (cudaGetSymbolAddress((void**)&g_dm_hp[slot], g_dm_xh) != cudaSuccess) { g_dm_hp[slot] = nullptr; return; }
-    g_dm_hp[slot] += (size_t)slot * 8 * 6144;
-    if (cudaGetSymbolAddress((void**)&g_dm_lp[slot], g_dm_xl) != cudaSuccess) { g_dm_hp[slot] = nullptr; return; }
-    g_dm_lp[slot] += (size_t)slot * 8 * 6144;
-    if (cudaGetSymbolAddress((void**)&g_dm_sp[slot], g_dm_xs) != cudaSuccess) { g_dm_hp[slot] = nullptr; return; }
-    g_dm_sp[slot] += (size_t)slot * 8 * 48;
-    g_dm_stream[slot] = st;
-}
-
-template <int KT, bool ACT>
-__global__ void __launch_bounds__(128) k_dm_prep(const __nv_bfloat16* __restrict__ x, int M, int fwht, float clamp_scale, int8_t* __restrict__ xh, int8_t* __restrict__ xl,
-                                                 float* __restrict__ xsc) {
-    constexpr int NCH = KT / 128;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    ncpdl::trigger();
-    ncpdl::wait();  // x is the previous kernel's output; the scratch below may still be read by the previous GEMV
-    const int it = blockIdx.x * 4 + warp;
-    if (it >= M * NCH) return;
-    const int m = it / NCH, ch = it % NCH;
-    float v[4];
-    const __nv_bfloat16* xr = x + (size_t)m * KT + ch * 128 + lane * 4;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float f = __bfloat162float(xr[i]);
-        v[i] = ACT ? act_relu2(f, clamp_scale) : f;
-    }
-    if (fwht) warp_fwht128(v, lane);
-    float s;
-    uint32_t wh, wl;
-    quant128<true>(v, s, wh, wl);
-    *reinterpret_cast<uint32_t*>(xh + m * KT + ch * 128 + lane * 4) = wh;
-    *reinterpret_cast<uint32_t*>(xl + m * KT + ch * 128 + lane * 4) = wl;
-    if (lane == 0) xsc[m * NCH + ch] = s;
-}
-
-template <int KT, int MT, typename OutT>
-__global__ void __launch_bounds__(256) k_gemv_q8dm2(const int8_t* __restrict__ q, const float* __restrict__ sc, const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
-                                                    const float* __restrict__ xsc, int M, int N, OutT* __restrict__ y) {
-    constexpr int K = KT, NC = K / 512, NCH = K / 128;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + warp;
-    uint4 qq[NC];
-    float e[NC];
-    if (row < N) {
-        const int8_t* qr = q + (size_t)row * K;
-        const float* sr = sc + (size_t)row * (K >> 6);
-        #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            const int base = c * 512 + lane * 16;
-            qq[c] = __ldcs(reinterpret_cast<const uint4*>(qr + base));
-            e[c] = sr[base >> 6];
-        }
-    }
-    ncpdl::trigger();
-    ncpdl::wait();  // the planes are written by k_dm_prep, directly before this kernel
-    if (row >= N) return;
-    float acc[MT];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.f;
-    #pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        const int base = c * 512 + lane * 16;
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const uint4 h4 = __ldg(reinterpret_cast<const uint4*>(xh + m * K + base));
-                const uint4 l4 = __ldg(reinterpret_cast<const uint4*>(xl + m * K + base));
-                int sh = __dp4a((int)qq[c].x, (int)h4.x, 0), sl = __dp4a((int)qq[c].x, (int)l4.x, 0);
-                sh = __dp4a((int)qq[c].y, (int)h4.y, sh); sl = __dp4a((int)qq[c].y, (int)l4.y, sl);
-                sh = __dp4a((int)qq[c].z, (int)h4.z, sh); sl = __dp4a((int)qq[c].z, (int)l4.z, sl);
-                sh = __dp4a((int)qq[c].w, (int)h4.w, sh); sl = __dp4a((int)qq[c].w, (int)l4.w, sl);
-                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], (float)(sh * 256 + sl), acc[m]);
-            }
-        }
-    }
-    #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        float a = acc[m];
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (lane == 0 && m < M) y[(size_t)m * N + row] = cvt_out<OutT>(a);
-    }
-}
-
-template <int KT, bool ACT, typename OutT>
-static bool launch_dm_prep(int slot, const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
-    constexpr int NCH = KT / 128;
-    ncpdl::launch(k_dm_prep<KT, ACT>, dim3((M * NCH + 3) / 4), dim3(128), 0, st, x, M, fwht ? 1 : 0, cs, g_dm_hp[slot], g_dm_lp[slot], g_dm_sp[slot]);
-    const dim3 grid((N + 7) / 8);
-    if (M <= 2) ncpdl::launch(k_gemv_q8dm2<KT, 2, OutT>, grid, dim3(256), 0, st, q, sc, g_dm_hp[slot], g_dm_lp[slot], g_dm_sp[slot], M, N, y);
-    else if (M <= 4) ncpdl::launch(k_gemv_q8dm2<KT, 4, OutT>, grid, dim3(256), 0, st, q, sc, g_dm_hp[slot], g_dm_lp[slot], g_dm_sp[slot], M, N, y);
-    else ncpdl::launch(k_gemv_q8dm2<KT, 8, OutT>, grid, dim3(256), 0, st, q, sc, g_dm_hp[slot], g_dm_lp[slot], g_dm_sp[slot], M, N, y);
-    return true;
-}
-
 template <int KT, int MT, bool ACT, typename OutT>
 static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const size_t bytes = (size_t)MT * KT * 2 + (size_t)MT * (KT / 128) * 4;
@@ -214,10 +100,6 @@ static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16
 template <int KT, bool ACT, typename OutT>
 static void launch_dm_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     // rows are processed in groups of at most 4 (K = 6144: 2) so the planes of a group fit the 99 KiB of shared memory
-    if (M >= 2 && M <= 8) {
-        const int slot = dm_slot(st);
-        if (slot >= 0) { launch_dm_prep<KT, ACT, OutT>(slot, q, sc, x, M, N, fwht, cs, y, st); return; }
-    }
     const int gmax = KT >= 6144 ? 2 : 4;
     for (int m0 = 0; m0 < M; m0 += gmax) {
         const int mm = M - m0 < gmax ? M - m0 : gmax;

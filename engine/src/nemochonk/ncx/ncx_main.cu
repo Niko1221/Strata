@@ -695,7 +695,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
-    ncx::dm_register_streams(st, st2);
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_rd, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
