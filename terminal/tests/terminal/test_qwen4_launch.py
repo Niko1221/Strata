@@ -177,6 +177,47 @@ class InstalledGguf(unittest.TestCase):
         self.assertEqual(value(args, "--gguf-dir"), str(self.own))
         self.assertCountEqual([args[i + 1] for i, a in enumerate(args) if a == "--gguf-file"], [f"{k}={v}" for k, v in self.files.items()])
 
+    def test_custom_build_reprepare_uses_saved_files_for_pictures(self):
+        from strata_cli.launch import custom
+
+        self.path.unlink()
+        name = "qwen4-35b-a3b-custom-sis-q8"
+        path = self.path.with_name(f"strata-{name}.json")
+        shard = self.own / "Qwen4-35B-A3B-Q8_0.gguf"
+        shard.touch()
+        files = {**self.files, "shard1": str(shard)}
+        base_model = "UD-Q4_K_XL"
+        trunk = self.data / "prepared" / "Qwen4-35B-A3B-Q8_0-trunk40.gguf"
+        trunk.parent.mkdir()
+        trunk.touch()
+        run_args = list(self.cfg["args"])
+        run_args[run_args.index("--native") + 1] = str(trunk)
+        for source in (self.own, shard):
+            with self.subTest(source=source):
+                cfg = {**self.cfg, "model_name": name, "custom": True, "base_family": FAM,
+                       "base_model": base_model, "display_name": "sis-q8", "custom_source": str(source),
+                       "args": run_args, "vision": None, "own_gguf_files": files}
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                custom.use_installed(self.r.s, custom.read_custom(path))
+                self.r.s.vision = "on"
+                args = self.r.setup_args()
+                self.assertEqual(value(args, "--vision"), "yes")
+                self.assertEqual(value(args, "--gguf-dir"), str(source))
+                self.assertCountEqual([args[i + 1] for i, a in enumerate(args) if a == "--gguf-file"],
+                                      [f"{k}={v}" for k, v in files.items()])
+
+        self.r.s.model_path = str(self.data)
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(self.data))
+        self.assertNotIn("--gguf-file", args)
+
+        self.r.s.model_path = str(shard)
+        del cfg["own_gguf_files"]
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(shard))
+        self.assertNotIn("--gguf-file", args)
+
     def test_explicit_folders_win_over_the_installed_files(self):
         self.r.s.model_path = str(self.data)
         args = self.r.setup_args()

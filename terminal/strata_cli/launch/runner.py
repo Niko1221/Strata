@@ -1896,14 +1896,15 @@ class Runner:
                 args.append("--move-data")
             if s.data_dir:                                # a folder the person chose is remembered for the next start and for the app
                 args.append("--set-default-data-dir")
-        if s.model_path:
+        saved_gguf = self.installed_gguf_args(model) if self.is_qwen4() else []
+        if saved_gguf:
+            args += saved_gguf
+        elif s.model_path:
             p = Path(s.model_path)
             if (fam == "inkling-2-mini" or s.custom_label) and p.is_file():
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
-        elif self.is_qwen4():
-            args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
@@ -1939,15 +1940,28 @@ class Runner:
         if not qwen4_family.is_gguf_build(model):
             return []
         try:
-            path = self.catalog.installed_config(self.catalog.tag_of(self.s.family, model, self.s.custom_id))
-            if path is None or not self.installed_serves_request(path):
+            s = self.s
+            path = self.catalog.installed_config(self.catalog.tag_of(s.family, model, s.custom_id))
+            if path is None:
                 return []
             cfg = read_config(path)
             folder = cfg.get("own_gguf_dir")
             if not isinstance(folder, str) or not folder or not Path(folder).is_dir() or qwen4_family.build_of_config(cfg) != model:
                 return []
-            args = ["--gguf-dir", folder]
             files = cfg.get("own_gguf_files")
+            if s.model_path:
+                # Selecting a saved custom build supplies its source as model_path. The prepared trunk can live elsewhere.
+                source = cfg.get("custom_source")
+                shard = files.get("shard1") if isinstance(files, dict) else None
+                if not (s.custom_id and cfg.get("custom") is True
+                        and isinstance(source, str) and source and Path(source).resolve() == Path(s.model_path).resolve()
+                        and isinstance(shard, str) and Path(shard).is_file()
+                        and (not s.data_dir or self.installed_serves_request(path))):
+                    return []
+                folder = source                       # setup uses this spelling to keep the same custom config ID
+            elif not self.installed_serves_request(path):
+                return []
+            args = ["--gguf-dir", folder]
             if isinstance(files, dict):
                 for role in ("shard1", "shard2", "mmproj", "mtp"):
                     if isinstance(files.get(role), str) and files[role]:
