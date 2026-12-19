@@ -59,7 +59,13 @@ public:
         if (head) ::munmap(raw, head);
         const size_t tail = huge - head;
         if (tail) ::munmap(reinterpret_cast<void*>(a + bytes), tail);
-        return reinterpret_cast<void*>(a);
+        void* base = reinterpret_cast<void*>(a);
+#ifdef MADV_NOHUGEPAGE
+        // The pool populates and releases 256 KiB granules; opt out of Linux transparent huge pages so
+        // 256 KiB MADV_DONTNEED does not repeatedly split 2 MiB PMDs under enabled=always.
+        (void) ::madvise(base, bytes, MADV_NOHUGEPAGE);
+#endif
+        return base;
     }
     void unreserve(void* base, size_t bytes) override { ::munmap(base, bytes); }
     bool commit(void*, size_t) override { return true; }

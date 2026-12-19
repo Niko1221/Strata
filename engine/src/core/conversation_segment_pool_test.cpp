@@ -10,6 +10,13 @@
 #include <set>
 #include <thread>
 #include <vector>
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+#include <cerrno>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -289,6 +296,68 @@ int main() {
         segment_pool_uninstall_for_test();
         check(segment_pool() == nullptr, "uninstalled by the test");
     }
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+    // LinuxSegmentPoolOs::reserve() marks its mapping MADV_NOHUGEPAGE so 256 KiB granule populate/release avoids THP compaction/splits.
+    {
+        constexpr size_t bytes = 2 * MiB;
+        void* base = segment_pool_os().reserve(bytes);
+        check(base != nullptr, "LinuxSegmentPoolOs::reserve returns a 2 MiB mapping");
+        check((reinterpret_cast<uintptr_t>(base) % bytes) == 0, "LinuxSegmentPoolOs::reserve returns a 2 MiB aligned mapping");
+        bool nh_supported = true;
+        {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            const size_t probe_bytes = ps > 0 ? static_cast<size_t>(ps) : size_t(4096);
+            void* probe = ::mmap(nullptr, probe_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (probe != MAP_FAILED) {
+                if (::madvise(probe, probe_bytes, MADV_NOHUGEPAGE) != 0 && errno == EINVAL) {
+                    nh_supported = false;
+                    std::fprintf(stderr, "conversation_segment_pool_test: skipped: MADV_NOHUGEPAGE unsupported (EINVAL)\n");
+                }
+                ::munmap(probe, probe_bytes);
+            }
+        }
+        if (nh_supported) {
+            std::ifstream smaps("/proc/self/smaps");
+            if (!smaps.is_open()) {
+                std::fprintf(stderr, "conversation_segment_pool_test: skipped: /proc/self/smaps unavailable\n");
+            } else {
+                const unsigned long long want_lo = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(base));
+                const unsigned long long want_hi = want_lo + bytes;
+                bool in_vma = false;
+                bool saw_vmflags = false;
+                bool has_nh = false;
+                std::string line;
+                while (std::getline(smaps, line)) {
+                    const size_t dash = line.find('-');
+                    const size_t space = line.find(' ');
+                    const size_t colon = line.find(':');
+                    if (dash != std::string::npos && dash > 0 && space != std::string::npos && dash < space &&
+                        (colon == std::string::npos || colon > space)) {
+                        char* e1 = nullptr;
+                        char* e2 = nullptr;
+                        const unsigned long long lo = std::strtoull(line.c_str(), &e1, 16);
+                        const unsigned long long hi = std::strtoull(line.c_str() + dash + 1, &e2, 16);
+                        in_vma = (e1 == line.c_str() + dash && e2 == line.c_str() + space && lo <= want_lo && want_hi <= hi);
+                    } else if (in_vma && line.rfind("VmFlags:", 0) == 0) {
+                        saw_vmflags = true;
+                        std::istringstream iss(line.substr(8));
+                        std::string flag;
+                        while (iss >> flag) {
+                            if (flag == "nh") { has_nh = true; break; }
+                        }
+                        break;
+                    }
+                }
+                if (!saw_vmflags) {
+                    std::fprintf(stderr, "conversation_segment_pool_test: skipped: /proc/self/smaps VmFlags unavailable\n");
+                } else {
+                    check(has_nh, "LinuxSegmentPoolOs::reserve sets MADV_NOHUGEPAGE (VmFlags contains nh)");
+                }
+            }
+        }
+        segment_pool_os().unreserve(base, bytes);
+    }
+#endif
     std::printf("conversation_segment_pool_test: %d checks passed\n", checks);
     return 0;
 }
