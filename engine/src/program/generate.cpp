@@ -10965,6 +10965,10 @@ int main(int argc, char** argv) {
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
+    // #8724: set where an integrated GPU's auto cache is sized from the RAM the OS has left (HIP, not Windows).  The native-pack
+    // sizing further down reads the device's free figure again (the GTT pool, nearly all of the RAM) and must keep this size.
+    bool uma_clamped = false;
+    int64_t uma_cache_cap_b = -1;   // the bytes the auto sizing gave the cache on such a GPU (-1: no clamp)
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
@@ -11051,6 +11055,7 @@ int main(int argc, char** argv) {
                                  (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
                                  (double) reserve / 1073741824.0, (double) room / 1073741824.0);
                     free_b = (size_t) room;
+                    uma_clamped = true;
                 }
             } else {
                 (void) cudaGetLastError();
@@ -11184,10 +11189,12 @@ int main(int argc, char** argv) {
         int rtx30_cur_dev = 0;
         if (cudaGetDevice(&rtx30_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rtx30_cur_dev = 0; }
         const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, rtx30_lazy_mod);
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
+        int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
 #else  // not STRATA_RTX30_CUDA: the base text
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
 #endif  // STRATA_RTX30_CUDA
+        // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
+        if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -11196,6 +11203,7 @@ int main(int argc, char** argv) {
         const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0)
             ? (int64_t) g.n_layers * (int64_t) g.n_expert : 0;
         int64_t slots = strata::core::cap_auto_cache_slots(auto_slots.slots, (int64_t) profile.size(), model_experts);
+        if (uma_clamped) uma_cache_cap_b = std::max<int64_t>(slots, 0) * blob;   // in the blob the slots were counted in (the mean one on a mixed pack)
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -11482,7 +11490,8 @@ int main(int argc, char** argv) {
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
                                  (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
-        const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+        // #8724: with auto the room is the device's free figure again, the GTT pool on an integrated GPU: keep the UMA sizing's bytes there
+        const uint64_t cap = strata::core::native_cache_cap_bytes(auto_cache, budget, (uint64_t) free_room, uma_cache_cap_b);
         for (const auto& pr : profile) {
 #if defined(STRATA_HAVE_Q4S)
             const int64_t sb = lay.sk ? (int64_t) lay.blob_bytes(pr.first, pr.second) : (int64_t) nib::slot_bytes(pr.first);
