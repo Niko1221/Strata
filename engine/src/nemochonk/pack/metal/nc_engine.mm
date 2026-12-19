@@ -104,6 +104,10 @@ struct Engine {
     bool xs_fuse = getenv("NC_NOXS3") == nullptr, xs_ready = false;  // shortcut read of the next MoE block computed inside the previous write_read
     bool mv3_on = getenv("NC_MV3") != nullptr;  // opt-in (no gain measured): shared expert w1 inside the gate/down GEMV dispatch (fused path)
     uint32_t rb_mpp = getenv("NC_RB") ? uint32_t(atoi(getenv("NC_RB"))) : 64u;
+    bool gs8 = getenv("NC_NOGS8") == nullptr;  // 8-lane-per-row gdp scan
+    int fuse_wr = getenv("NC_FWR") ? atoi(getenv("NC_FWR")) : 3;  // prefill: wide write + next wide read + rotation in one kernel (the decode path's nc_write_read)
+    bool half_act = getenv("NC_NOHALFACT") == nullptr;  // prefill: stage-1 activations stored in half for the tensor-op stage 2
+    id<MTLBuffer> AQH = nil, AHQH = nil;
     bool s1gen = getenv("NC_S1OLD") == nullptr;  // stage 1 through the generic expert GEMV + act kernel (faster than the 1024-thread fused s1)
     bool fused_moe = getenv("NC_NOFUSED") == nullptr;  // T == 1: routed stage + shared matrix in one dispatch
     uint32_t fix_exp = getenv("NC_FIXEXP") ? uint32_t(atoi(getenv("NC_FIXEXP"))) : 0u;  // debug: route to experts 0..9 (memory-locality probe; wrong output)
@@ -208,6 +212,7 @@ struct Engine {
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
         HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
+        AQH = nb((T * 10 + 8) * 4096 * 2); AHQH = nb((T * 10 + 8) * 4096 * 2);
         ZN = nb(T * 768 * 4); XSH = nb(T * 3072 * 4); ZNH = nb(T * 768 * 4); UPD2 = nb(T * 3072 * 4);
         HD = nb(T * 12288 * 4); HDH = nb(T * 12288 * 4); SH = nb(T * 4096 * 4); SHH = nb(T * 4096 * 4);
         MCNT = nb(512 * 4); MCUR = nb(512 * 4); MOFF = nb(513 * 4); MMETA = nb(16);
@@ -495,21 +500,42 @@ struct Engine {
         }
         id<MTLBuffer> a = Sa, b = Sb;
         int nblk = 0;
-        for (int lid : lids) {
+        bool x_ready = false;  // X / XH already hold the next block-input read (produced by the preceding write_read)
+        auto first_read = [&](size_t i) -> std::pair<std::string, std::string> {
+            const std::string pf = "layers." + std::to_string(lids[i]) + ".";
+            if (has(pf + "attention_norm.weight")) return {pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight"};
+            return {pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight"};
+        };
+        for (size_t i = 0; i < lids.size(); ++i) {
+            const int lid = lids[i];
             const std::string pf = "layers." + std::to_string(lid) + ".";
             id<MTLBuffer> cur = a;
+            const bool has_ffn = has(pf + "ffn_norm.weight");
             if (has(pf + "attention_norm.weight")) {
-                wide_read_rms(a, 0, pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight", X, 0, T);
-                fwht(X, XH, 3072, T, false);
+                if (!x_ready) {
+                    wide_read_rms(a, 0, pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight", X, 0, T);
+                    fwht(X, XH, 3072, T, false);
+                }
+                x_ready = false;
                 if (has(pf + "attention.w_gdp_in.weight")) { if (!skip_g) encode_gdp(lid, T); }
                 else { if (!skip_a) encode_dsa(lid, T, pos0); }
-                wide_write(a, b, pf + "attention_connection.writer.write_logit",
-                           pf + "attention_connection.writer.discount.retention_logit", T);
+                if (has_ffn && (fuse_wr & 1)) {
+                    // attention write + the ffn read of the new stream (+ its rotation) in one pass
+                    write_read(a, b, pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit",
+                               pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", T);
+                    x_ready = true;
+                } else {
+                    wide_write(a, b, pf + "attention_connection.writer.write_logit",
+                               pf + "attention_connection.writer.discount.retention_logit", T);
+                }
                 cur = b;
             }
-            if (has(pf + "ffn_norm.weight")) {
-                wide_read_rms(cur, 0, pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", X, 0, T);
-                fwht(X, XH, 3072, T, false);
+            if (has_ffn) {
+                if (!x_ready) {
+                    wide_read_rms(cur, 0, pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", X, 0, T);
+                    fwht(X, XH, 3072, T, false);
+                }
+                x_ready = false;
                 if (has(pf + "ffn.ffn.w1.weight")) {
                     gemv_t(T_(pf + "ffn.ffn.w1.weight"), X, XH, 3072, HD, 12288, T, false);
                     fwht(HD, HDH, 12288, T, true);
@@ -517,7 +543,15 @@ struct Engine {
                 } else {
                     encode_moe(lid, T, a);
                 }
-                wide_write(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", T);
+                if ((fuse_wr & 2) && i + 1 < lids.size()) {
+                    // ffn write + the next block's first read in one pass
+                    auto nx = first_read(i + 1);
+                    write_read(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", nx.first,
+                               nx.second, T);
+                    x_ready = true;
+                } else {
+                    wide_write(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", T);
+                }
             } else if (cur == b) {
                 std::swap(a, b);
             }
@@ -563,7 +597,7 @@ struct Engine {
         [E setBuffer:CONVALL offset:size_t(gdp_idx[lid]) * 16896 * 3 * 4 atIndex:2];
         [E setBuffer:CO offset:0 atIndex:3];
         set_u32(T, 4);
-        [E dispatchThreads:MTLSizeMake(16896, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreads:MTLSizeMake(16896, (T + 127) / 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         PSO_SET("nc_gdp_prep");
         [E setBuffer:CO offset:0 atIndex:0];
         [E setBuffer:PROJ offset:0 atIndex:1];
@@ -574,7 +608,7 @@ struct Engine {
         [E setBuffer:BETA offset:0 atIndex:6];
         [E setBuffer:DECAY offset:0 atIndex:7];
         [E dispatchThreadgroups:MTLSizeMake(T, 24, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        PSO_SET("nc_gdp_scan");
+        PSO_SET(gs8 ? "nc_gdp_scan8" : "nc_gdp_scan");
         [E setBuffer:QN offset:0 atIndex:0];
         [E setBuffer:KN offset:0 atIndex:1];
         [E setBuffer:CO offset:0 atIndex:2];
@@ -583,7 +617,8 @@ struct Engine {
         [E setBuffer:RECALL offset:size_t(gdp_idx[lid]) * 196608 * 4 atIndex:5];
         [E setBuffer:OG offset:0 atIndex:6];
         set_u32(T, 7);
-        [E dispatchThreadgroups:MTLSizeMake(8, 24, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (gs8) [E dispatchThreadgroups:MTLSizeMake(4, 24, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        else [E dispatchThreadgroups:MTLSizeMake(8, 24, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         PSO_SET("nc_gdp_post");
         [E setBuffer:OG offset:0 atIndex:0];
         [E setBuffer:PROJ offset:0 atIndex:1];
@@ -704,8 +739,8 @@ struct Engine {
         const uint32_t avg_tok = T * 10 / 512;
         uint32_t ts = use_mpp ? 32u : (tile128 ? 64u : 32u);
         if (force_ts) ts = force_ts;
-        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y) {
-            PSO_SET(use_mpp ? (ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
+        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y, bool half_in = false) {
+            PSO_SET(use_mpp ? (half_in ? "nc_expert_gemm_mpp_32h" : ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : ts == 16 ? "nc_expert_gemm_mpp_16" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
             [E setBuffer:sec4 offset:0 atIndex:0];
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:MTILES offset:0 atIndex:2];
@@ -751,12 +786,13 @@ struct Engine {
         } else {
             expert_stage(1, ZIN, ZINH, HQ);
         }
-        PSO_SET("nc_expert_act");
+        const bool act_half = grouped && use_mpp && ts == 32 && half_act;  // half activations into the tensor-op stage 2 (it converts to half anyway)
+        PSO_SET(act_half ? "nc_expert_act_h" : "nc_expert_act");
         [E setBuffer:HQ offset:0 atIndex:0];
-        [E setBuffer:AQ offset:0 atIndex:1];
-        [E setBuffer:AHQ offset:0 atIndex:2];
+        [E setBuffer:(act_half ? AQH : AQ) offset:0 atIndex:1];
+        [E setBuffer:(act_half ? AHQH : AHQ) offset:0 atIndex:2];
         [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        if (grouped) { if (!skip_e) grouped_stage(2, AQ, AHQ, YQ); }
+        if (grouped) { if (!skip_e) { if (act_half) grouped_stage(2, AQH, AHQH, YQ, true); else grouped_stage(2, AQ, AHQ, YQ); } }
         else expert_stage(2, AQ, AHQ, YQ);
         PSO_SET("nc_moe_combine");
         [E setBuffer:YQ offset:0 atIndex:0];

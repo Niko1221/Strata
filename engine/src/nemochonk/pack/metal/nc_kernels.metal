@@ -425,6 +425,17 @@ kernel void nc_expert_act(device const float* h [[buffer(0)]], device float* a [
     *(device float4*)(a + base) = v;
     *(device float4*)(ah + base) = nc_fwht128_sg(v, lane);
 }
+// prefill: the tensor-op stage 2 converts its activations to half anyway, so store them in half (identical values, a third less traffic)
+kernel void nc_expert_act_h(device const float* h [[buffer(0)]], device half* a [[buffer(1)]],
+                            device half* ah [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint g = gid >> 5, lane = gid & 31u;
+    const ulong base = ulong(g >> 5) * 4096 + ulong(g & 31u) * 128u + lane * 4u;
+    float4 v = *(device const float4*)(h + base);
+    v = float4(nc_relu2(v.x), nc_relu2(v.y), nc_relu2(v.z), nc_relu2(v.w));
+    const float4 r = nc_fwht128_sg(v, lane);
+    *(device half4*)(a + base) = half4(half(v.x), half(v.y), half(v.z), half(v.w));
+    *(device half4*)(ah + base) = half4(half(r.x), half(r.y), half(r.z), half(r.w));
+}
 
 // out[i] = relu2(in[i]) (plain, used when no rotation is wanted)
 kernel void nc_relu2(device const float* in [[buffer(0)]], device float* out [[buffer(1)]],
@@ -507,17 +518,28 @@ kernel void nc_embed(device const uchar* W [[buffer(0)]], device const int* ids 
 // ----------------------------------------------------------------------------------------------
 // proj [T,18528]: qkv = [0,16896), z = [16896,18432), a = [18432,18456), b = [18456,18528)
 // causal depthwise conv (kernel 4) + silu on the 16896 channels; state [16896,3] persists.
+// grid (16896, ceil(T / 128)): chunk ci handles tokens [128 ci, 128 ci + 128); its history is the three previous raw inputs (the persistent state for the
+// first chunk). The first chunk also writes the new state (the last three inputs), read from proj, so no chunk waits for another.
 kernel void nc_gdp_conv(device const float* proj [[buffer(0)]], device const uchar* wconv [[buffer(1)]],
                         device float* state [[buffer(2)]], device float* co [[buffer(3)]],
-                        constant uint& T [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+                        constant uint& T [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint c = gid.x;
     if (c >= 16896u) return;
+    const uint t0 = gid.y * 128u;
+    if (t0 >= T) return;
     device const ushort* wq = (device const ushort*)wconv;
     const float w0 = as_type<float>(uint(wq[c * 4 + 0]) << 16);
     const float w1 = as_type<float>(uint(wq[c * 4 + 1]) << 16);
     const float w2 = as_type<float>(uint(wq[c * 4 + 2]) << 16);
     const float w3 = as_type<float>(uint(wq[c * 4 + 3]) << 16);
-    float p0 = state[c * 3 + 0], p1 = state[c * 3 + 1], p2 = state[c * 3 + 2];
-    for (uint t = 0; t < T; ++t) {
+    float p0, p1, p2;
+    if (t0 == 0u) {
+        p0 = state[c * 3 + 0]; p1 = state[c * 3 + 1]; p2 = state[c * 3 + 2];
+    } else {
+        p0 = proj[ulong(t0 - 3u) * 18528 + c]; p1 = proj[ulong(t0 - 2u) * 18528 + c]; p2 = proj[ulong(t0 - 1u) * 18528 + c];
+    }
+    const uint t1 = min(t0 + 128u, T);
+    for (uint t = t0; t < t1; ++t) {
         const float x = proj[ulong(t) * 18528 + c];
         const float v = p0 * w0 + p1 * w1 + p2 * w2 + x * w3;
         co[ulong(t) * 16896 + c] = nc_silu(v);
@@ -525,9 +547,18 @@ kernel void nc_gdp_conv(device const float* proj [[buffer(0)]], device const uch
         p1 = p2;
         p2 = x;
     }
-    state[c * 3 + 0] = p0;
-    state[c * 3 + 1] = p1;
-    state[c * 3 + 2] = p2;
+    if (t0 == 0u) {
+        // new state: the last three inputs (older ones from the old state when T < 3)
+        float s0, s1, s2;
+        const float o0 = state[c * 3 + 0], o1 = state[c * 3 + 1], o2 = state[c * 3 + 2];
+        const float xa = (T >= 3u) ? proj[ulong(T - 3u) * 18528 + c] : 0.0f;
+        const float xb = (T >= 2u) ? proj[ulong(T - 2u) * 18528 + c] : 0.0f;
+        const float xc = proj[ulong(T - 1u) * 18528 + c];
+        if (T >= 3u) { s0 = xa; s1 = xb; s2 = xc; }
+        else if (T == 2u) { s0 = o2; s1 = xb; s2 = xc; }
+        else { s0 = o1; s1 = o2; s2 = xc; }
+        state[c * 3 + 0] = s0; state[c * 3 + 1] = s1; state[c * 3 + 2] = s2;
+    }
 }
 
 // q/k L2 normalization, beta, decay.  grid (T, 24), 128 threads
@@ -559,6 +590,73 @@ kernel void nc_gdp_prep(device const float* co [[buffer(0)]], device const float
 }
 
 // sequential scan; one simdgroup per value row, 8 rows per threadgroup; grid (8, 24)
+// Same recurrence as nc_gdp_scan with 8 lanes per state row (a simdgroup holds 4 rows, a lane 16 of the 128 floats): the four dependent
+// reductions per token are 3 xor-shuffles instead of a 32-lane simd_sum, and the FMA / load work per row is shared 4 rows to a simdgroup.
+// grid (4, 24), 128 threads: row = tg.x * 16 + simdgroup * 4 + lane / 8. The inputs of step t + 1 are loaded while step t computes.
+kernel void nc_gdp_scan8(device const float* qn [[buffer(0)]], device const float* kn [[buffer(1)]],
+                         device const float* co [[buffer(2)]], device const float* beta [[buffer(3)]],
+                         device const float* decay [[buffer(4)]], device float* state [[buffer(5)]],
+                         device float* o [[buffer(6)]], constant uint& T [[buffer(7)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = tg.y;
+    const uint part = lane & 7u;
+    const uint row = tg.x * 16u + sg * 4u + (lane >> 3);
+    device float4* sp4 = (device float4*)(state + (ulong(h) * 64 + row) * 128) + part * 4u;
+    float4 s[4];
+    for (uint j = 0; j < 4u; ++j) s[j] = sp4[j];
+    float4 kn_[3][4], qn_[4];
+    float dec_n = 0.0f, v_n[3] = {0.0f, 0.0f, 0.0f}, b_n[3] = {0.0f, 0.0f, 0.0f};
+    if (T > 0u) {
+        device const float4* k4 = (device const float4*)(kn + (ulong(0) * 24 + h) * 3 * 128) + part * 4u;
+        device const float4* q4 = (device const float4*)(qn + (ulong(0) * 24 + h) * 128) + part * 4u;
+        dec_n = decay[h];
+        for (uint p = 0; p < 3u; ++p) {
+            for (uint j = 0; j < 4u; ++j) kn_[p][j] = k4[p * 32u + j];
+            v_n[p] = co[12288 + (h * 3 + p) * 64 + row];
+            b_n[p] = beta[h * 3 + p];
+        }
+        for (uint j = 0; j < 4u; ++j) qn_[j] = q4[j];
+    }
+    for (uint t = 0; t < T; ++t) {
+        const float dec = dec_n;
+        float4 kc[3][4], qc[4];
+        float vc[3], bc[3];
+        for (uint p = 0; p < 3u; ++p) {
+            for (uint j = 0; j < 4u; ++j) kc[p][j] = kn_[p][j];
+            vc[p] = v_n[p];
+            bc[p] = b_n[p];
+        }
+        for (uint j = 0; j < 4u; ++j) qc[j] = qn_[j];
+        if (t + 1u < T) {
+            const uint tn = t + 1u;
+            device const float4* k4 = (device const float4*)(kn + (ulong(tn) * 24 + h) * 3 * 128) + part * 4u;
+            device const float4* q4 = (device const float4*)(qn + (ulong(tn) * 24 + h) * 128) + part * 4u;
+            dec_n = decay[ulong(tn) * 24 + h];
+            for (uint p = 0; p < 3u; ++p) {
+                for (uint j = 0; j < 4u; ++j) kn_[p][j] = k4[p * 32u + j];
+                v_n[p] = co[ulong(tn) * 16896 + 12288 + (h * 3 + p) * 64 + row];
+                b_n[p] = beta[(ulong(tn) * 24 + h) * 3 + p];
+            }
+            for (uint j = 0; j < 4u; ++j) qn_[j] = q4[j];
+        }
+        for (uint j = 0; j < 4u; ++j) s[j] *= dec;
+        for (uint p = 0; p < 3u; ++p) {
+            float d = dot(s[0], kc[p][0]) + dot(s[1], kc[p][1]) + dot(s[2], kc[p][2]) + dot(s[3], kc[p][3]);
+            d += simd_shuffle_xor(d, 1u);
+            d += simd_shuffle_xor(d, 2u);
+            d += simd_shuffle_xor(d, 4u);
+            const float coef = (vc[p] - d) * bc[p];
+            for (uint j = 0; j < 4u; ++j) s[j] += coef * kc[p][j];
+        }        float ov = dot(s[0], qc[0]) + dot(s[1], qc[1]) + dot(s[2], qc[2]) + dot(s[3], qc[3]);
+        ov += simd_shuffle_xor(ov, 1u);
+        ov += simd_shuffle_xor(ov, 2u);
+        ov += simd_shuffle_xor(ov, 4u);
+        if (part == 0u) o[ulong(t) * 1536 + h * 64 + row] = ov;
+    }
+    for (uint j = 0; j < 4u; ++j) sp4[j] = s[j];
+}
+
 kernel void nc_gdp_scan(device const float* qn [[buffer(0)]], device const float* kn [[buffer(1)]],
                         device const float* co [[buffer(2)]], device const float* beta [[buffer(3)]],
                         device const float* decay [[buffer(4)]], device float* state [[buffer(5)]],
@@ -765,27 +863,42 @@ kernel void nc_dsa_attn(device const float* q [[buffer(0)]], device const half* 
     float acc[8];
     for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
     const float scale = 0.0625f;
-    for (uint i = 0; i < cnt; ++i) {
-        const uint kj = use_sel ? uint(sel[ulong(t + 0) * 2048 + i]) : i;
-        device const half4* kp = (device const half4*)(kc + ulong(kj) * 256 + lane * 8);
-        const float4 k0 = float4(kp[0]), k1 = float4(kp[1]);
-        float d = qv[0] * k0.x + qv[1] * k0.y + qv[2] * k0.z + qv[3] * k0.w + qv[4] * k1.x + qv[5] * k1.y +
-                  qv[6] * k1.z + qv[7] * k1.w;
-        d = simd_sum(d) * scale;
-        const float mn = max(m, d);
+    // four keys per iteration: the four K/V loads and the four 32-lane reductions are independent (they overlap), and the running
+    // softmax maximum / rescale is updated once per group (one exp for the rescale, four for the weights) instead of once per key
+    for (uint i = 0; i < cnt; i += 4u) {
+        float dd[4];
+        float4 v0[4], v1[4];
+        for (uint g = 0; g < 4u; ++g) {
+            const uint ii = min(i + g, cnt - 1u);
+            const uint kj = use_sel ? uint(sel[ulong(t) * 2048 + ii]) : ii;
+            device const half4* kp = (device const half4*)(kc + ulong(kj) * 256 + lane * 8);
+            const float4 k0 = float4(kp[0]), k1 = float4(kp[1]);
+            dd[g] = qv[0] * k0.x + qv[1] * k0.y + qv[2] * k0.z + qv[3] * k0.w + qv[4] * k1.x + qv[5] * k1.y + qv[6] * k1.z + qv[7] * k1.w;
+            device const half4* vp = (device const half4*)(vc + ulong(kj) * 256 + lane * 8);
+            v0[g] = float4(vp[0]);
+            v1[g] = float4(vp[1]);
+        }
+        float mn = m;
+        for (uint g = 0; g < 4u; ++g) {
+            dd[g] = simd_sum(dd[g]) * scale;
+            if (i + g >= cnt) dd[g] = -INFINITY;
+            mn = max(mn, dd[g]);
+        }
         const float corr = exp(m - mn);
-        const float p = exp(d - mn);
-        l = l * corr + p;
-        device const half4* vp = (device const half4*)(vc + ulong(kj) * 256 + lane * 8);
-        const float4 v0 = float4(vp[0]), v1 = float4(vp[1]);
-        acc[0] = acc[0] * corr + p * v0.x;
-        acc[1] = acc[1] * corr + p * v0.y;
-        acc[2] = acc[2] * corr + p * v0.z;
-        acc[3] = acc[3] * corr + p * v0.w;
-        acc[4] = acc[4] * corr + p * v1.x;
-        acc[5] = acc[5] * corr + p * v1.y;
-        acc[6] = acc[6] * corr + p * v1.z;
-        acc[7] = acc[7] * corr + p * v1.w;
+        float pw[4];
+        float psum = 0.0f;
+        for (uint g = 0; g < 4u; ++g) {
+            pw[g] = exp(dd[g] - mn);
+            psum += pw[g];
+        }
+        l = l * corr + psum;
+        float4 a0 = float4(acc[0], acc[1], acc[2], acc[3]) * corr, a1 = float4(acc[4], acc[5], acc[6], acc[7]) * corr;
+        for (uint g = 0; g < 4u; ++g) {
+            a0 += pw[g] * v0[g];
+            a1 += pw[g] * v1[g];
+        }
+        acc[0] = a0.x; acc[1] = a0.y; acc[2] = a0.z; acc[3] = a0.w;
+        acc[4] = a1.x; acc[5] = a1.y; acc[6] = a1.z; acc[7] = a1.w;
         m = mn;
     }
     const float inv = 1.0f / l;
@@ -1889,7 +2002,7 @@ kernel void nc_dequant_h(device const uchar* W [[buffer(0)]], device half* out [
     device const uchar* rp = W + ulong(row) * rb;
     device const uchar* sp = W + ulong(p.rows) * rb + ulong(row) * (p.K >> 5);
     float w[8];
-    nc_dec8(p.code, rp, sp, c >> 5, c & 31u, e8p, w);
+    { const float sc = nc_dec8e(p.code, rp, sp, c >> 5, c & 31u, e8p, w); for (int j = 0; j < 8; ++j) w[j] *= sc; }
     half4 a = half4(half(w[0]), half(w[1]), half(w[2]), half(w[3]));
     half4 b = half4(half(w[4]), half(w[5]), half(w[6]), half(w[7]));
     device half4* o = (device half4*)(out + ulong(row) * p.K + c * 8u);
@@ -1912,9 +2025,11 @@ kernel void nc_f2h(device const float* x [[buffer(0)]], device half* out [[buffe
 // Tensor-op (matmul2d, neural accelerator) version of the tiled GEMM core: same gather / decode / scatter structure,
 // the K loop runs on threadgroup tensors. BM tokens x 64 rows, K step 64, 4 simdgroups.
 // ==============================================================================================
-template <int BM>
+inline float4 nc_ld4(device const float* p) { return *(device const float4*)p; }
+inline float4 nc_ld4(device const half* p) { return float4(*(device const half4*)p); }
+template <int BM, typename AT>
 inline void nc_gemm_core_mpp(uint code, device const uchar* W, uint rows, uint K, uint row0, device const uchar* e8p,
-                             device const float* A, uint lda, threadgroup const uint* qlist, uint nq, uint a_div,
+                             device const AT* A, uint lda, threadgroup const uint* qlist, uint nq, uint a_div,
                              threadgroup half* smem, device float* Y, uint ldy, uint acc, uint tid, uint sg, uint lane) {
     constexpr int BK = NC_BKM;
     constexpr int AST = BK + 8;
@@ -1958,7 +2073,7 @@ inline void nc_gemm_core_mpp(uint code, device const uchar* W, uint rows, uint K
             const uint ai = tid + i * uint(NC_NTH);
             const uint tk = ai / uint(BK / 4), c4 = ai % uint(BK / 4);
             float4 v = float4(0.0f);
-            if (tk < nq) v = *(device const float4*)(A + ulong(qlist[tk] / a_div) * lda + kb + c4 * 4u);
+            if (tk < nq) v = nc_ld4(A + ulong(qlist[tk] / a_div) * lda + kb + c4 * 4u);
             *(threadgroup half4*)(As + tk * AST + c4 * 4u) = half4(half(v.x), half(v.y), half(v.z), half(v.w));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1982,11 +2097,11 @@ inline void nc_gemm_core_mpp(uint code, device const uchar* W, uint rows, uint K
     }
 }
 
-template <int BM>
+template <int BM, typename AT>
 kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
                                device const MoeTile* tiles [[buffer(2)]], device const uint* meta [[buffer(3)]],
-                               device const uint* order [[buffer(4)]], device const float* x_raw [[buffer(5)]],
-                               device const float* x_rot [[buffer(6)]], device float* y [[buffer(7)]],
+                               device const uint* order [[buffer(4)]], device const AT* x_raw [[buffer(5)]],
+                               device const AT* x_rot [[buffer(6)]], device float* y [[buffer(7)]],
                                constant ExpertP& p [[buffer(8)]], device const uchar* e8p [[buffer(9)]],
                                uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
@@ -2004,16 +2119,20 @@ kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device co
     device const uchar* W = sec4 + e.body_offset + (s1 ? 0u : e.w2_offset);
     const uint rows = s1 ? 4096u : 768u;
     const uint K = s1 ? 768u : 4096u;
-    nc_gemm_core_mpp<BM>(code, W, rows, K, tg.x * uint(NC_RB), e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, smem, y, rows, 0u,
+    nc_gemm_core_mpp<BM, AT>(code, W, rows, K, tg.x * uint(NC_RB), e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, smem, y, rows, 0u,
                          tid, sg, lane);
 }
-template [[host_name("nc_expert_gemm_mpp_32")]] kernel void nc_expert_gemm_mpp<32>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_32")]] kernel void nc_expert_gemm_mpp<32, float>(device const uchar*, device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_128")]] kernel void nc_expert_gemm_mpp<128>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_128")]] kernel void nc_expert_gemm_mpp<128, float>(device const uchar*, device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_64")]] kernel void nc_expert_gemm_mpp<64>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_32h")]] kernel void nc_expert_gemm_mpp<32, half>(device const uchar*, device const ExpertEntry*,    device const MoeTile*, device const uint*, device const uint*, device const half*, device const half*, device float*,    constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
+template [[host_name("nc_expert_gemm_mpp_16")]] kernel void nc_expert_gemm_mpp<16, float>(device const uchar*, device const ExpertEntry*,
+    device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
+    constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
+template [[host_name("nc_expert_gemm_mpp_64")]] kernel void nc_expert_gemm_mpp<64, float>(device const uchar*, device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
 
@@ -2037,7 +2156,7 @@ kernel void nc_dequant_f(device const uchar* W [[buffer(0)]], device float* out 
     device const uchar* rp = W + ulong(row) * rb;
     device const uchar* sp = W + ulong(p.rows) * rb + ulong(row) * (p.K >> 5);
     float w[8];
-    nc_dec8(p.code, rp, sp, c >> 5, c & 31u, e8p, w);
+    { const float sc = nc_dec8e(p.code, rp, sp, c >> 5, c & 31u, e8p, w); for (int j = 0; j < 8; ++j) w[j] *= sc; }
     device float4* o = (device float4*)(out + ulong(row) * p.K + c * 8u);
     o[0] = float4(w[0], w[1], w[2], w[3]);
     o[1] = float4(w[4], w[5], w[6], w[7]);
