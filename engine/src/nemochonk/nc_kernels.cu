@@ -1049,6 +1049,19 @@ __device__ __forceinline__ float d_fp8_e4m3_to_f32(uint8_t b) {
     return __uint_as_float(bits);
 }
 
+// 4 packed e4m3 bytes -> 4 floats equal to fp8/256, branch-free: each byte lands in an fp16 (sign at 15, eeee mmm at
+// 13..7), whose exponent bias is 8 above e4m3's. Exact for normals and subnormals (fp16 subnormals are not flushed).
+__device__ __forceinline__ void d_fp8x4_e4m3_div256(uint32_t w, float2& lo, float2& hi) {
+    const uint32_t t0 = __byte_perm(w, 0u, 0x1404u), t1 = __byte_perm(w, 0u, 0x3424u);
+    const uint32_t h0 = (t0 & 0x80008000u) | ((t0 & 0x7F007F00u) >> 1);
+    const uint32_t h1 = (t1 & 0x80008000u) | ((t1 & 0x7F007F00u) >> 1);
+    __half2 a, b;
+    memcpy(&a, &h0, 4);
+    memcpy(&b, &h1, 4);
+    lo = __half22float2(a);
+    hi = __half22float2(b);
+}
+
 template <typename OutT>
 __global__ void k_fp8_block32_gemv_m1(const __nv_bfloat16* __restrict__ A,
                                       const uint8_t* __restrict__ W_fp8,
@@ -1068,7 +1081,8 @@ __global__ void k_fp8_block32_gemv_m1(const __nv_bfloat16* __restrict__ A,
     float acc = 0.0f;
     for (int j = lane; j < K16; j += 32) {
         uint4 wv = __ldg(w_row + j);
-        float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1)));
+        // x256: the weights below are decoded as fp8/256 (exact), the power of two goes back through the block scale.
+        float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1))) * 256.0f;
         uint4 av0 = __ldg(a_row + (j << 1) + 0);
         uint4 av1 = __ldg(a_row + (j << 1) + 1);
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
@@ -1078,23 +1092,19 @@ __global__ void k_fp8_block32_gemv_m1(const __nv_bfloat16* __restrict__ A,
         float bacc = 0.0f;
         #pragma unroll
         for (int u = 0; u < 2; ++u) {
-            uint32_t wp = w32[u];
+            float2 w01, w23;
+            d_fp8x4_e4m3_div256(w32[u], w01, w23);
             float2 a01 = nc_bf162_to_f32x2_dev(a32_0[2 * u + 0]);
             float2 a23 = nc_bf162_to_f32x2_dev(a32_0[2 * u + 1]);
-            bacc = fmaf(d_fp8_e4m3_to_f32(wp & 0xFFu), a01.x,
-                   fmaf(d_fp8_e4m3_to_f32((wp >> 8) & 0xFFu), a01.y,
-                   fmaf(d_fp8_e4m3_to_f32((wp >> 16) & 0xFFu), a23.x,
-                   fmaf(d_fp8_e4m3_to_f32(wp >> 24), a23.y, bacc))));
+            bacc = fmaf(w01.x, a01.x, fmaf(w01.y, a01.y, fmaf(w23.x, a23.x, fmaf(w23.y, a23.y, bacc))));
         }
         #pragma unroll
         for (int u = 0; u < 2; ++u) {
-            uint32_t wp = w32[2 + u];
+            float2 w01, w23;
+            d_fp8x4_e4m3_div256(w32[2 + u], w01, w23);
             float2 a01 = nc_bf162_to_f32x2_dev(a32_1[2 * u + 0]);
             float2 a23 = nc_bf162_to_f32x2_dev(a32_1[2 * u + 1]);
-            bacc = fmaf(d_fp8_e4m3_to_f32(wp & 0xFFu), a01.x,
-                   fmaf(d_fp8_e4m3_to_f32((wp >> 8) & 0xFFu), a01.y,
-                   fmaf(d_fp8_e4m3_to_f32((wp >> 16) & 0xFFu), a23.x,
-                   fmaf(d_fp8_e4m3_to_f32(wp >> 24), a23.y, bacc))));
+            bacc = fmaf(w01.x, a01.x, fmaf(w01.y, a01.y, fmaf(w23.x, a23.x, fmaf(w23.y, a23.y, bacc))));
         }
         acc = fmaf(bacc, sc, acc);
     }
