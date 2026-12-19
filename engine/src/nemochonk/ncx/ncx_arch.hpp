@@ -69,6 +69,12 @@ struct ArchConfig {
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
     // --- drafting policy ---
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
+    // sp-draft: lossless speculative decode of `ncx serve` (verify windows, greedy output identical to plain). Lookup / predicted-output drafts are
+    // on wherever the pool covers enough experts; the DMTP-5 chain (spec_mtp) only where its measured window cost pays.
+    bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
+    int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
+    double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
+    double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
     float dcut = 0.22f;
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
@@ -143,11 +149,17 @@ inline ArchConfig arch_table(ArchClass c) {
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             // sp-moe 12-19: the dp4a expert path (ncx_sm86_experts.cuh, 16-bit activation planes) was Ampere-only; on the PRO 6000 it is 2x faster than the float
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
-            k.expert_i8 = 1;
             k.trunk_dp = true;  // sp-trunk 12-19: dp4a trunk GEMV (ncx_sm86_trunk.cuh) on BW-big: Compact decode 194 -> 200.8, Ultra 176.9 -> 210.8 tok/s (PRO 6000); decode-path golden (--tmax 1) Compact top-1 0.9305 KL 0.0673 vs 0.9291 / 0.0674 without
             k.default_tmax = 1024;  // sp-trunk: PRO 6000 Compact prefill 4096: tmax 512 2454, 1024 2921, 2048 3196, 4096 3334 tok/s (decode unchanged in full mode); 5090 pool mode 1024 is the compromise (scratch grows with tmax and takes pool slots: 2048 cost 1.2 GiB of experts, decode -4..-8%)
             k.expert_i8 = 1;  // sp-moe 12-19: int8 activations (one dp4a plane) instead of 16-bit: golden unchanged (PRO 6000 36 prompts: Compact 0.9297 / KL 0.0675, Ultra 0.9730 / 0.0117 vs 0.9299 / 0.0675, 0.9736 / 0.0117), identity kept; 3090 +2.5% decode (87.7 vs 85.6), drafted +3%
-            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
+            // sp-draft 12-19 (lossless drafting, greedy output identical to plain in every run): with the dp4a experts a verify row costs 0.12 of a step on the
+            // 5090 / PRO 6000 (T2 6.3 ms vs T1 5.6), so ONE DMTP-5 draft per cycle pays: serve drafts it every cycle (gate 0) and does not run the 4-slot second
+            // pass (dcut > 1: it costs 0.6 ms and its extra drafts are almost never accepted). Compact chat prompts, spec2 plain -> drafting: PRO 6000 181 -> 231,
+            // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 1.01f;
+            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts; sp-draft 12-19: one MTP draft per cycle";
             break;
         case ArchClass::BW_SMALL:
             // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
@@ -256,6 +268,12 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
+    if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;
+    k.spec_max_t = env_int("NCX_SPEC_MAXT", k.spec_max_t);
+    if (k.spec_max_t < 1) k.spec_max_t = 1;
+    if (k.spec_max_t > 8) k.spec_max_t = 8;
+    if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
+    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) k.spec_gate = std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);

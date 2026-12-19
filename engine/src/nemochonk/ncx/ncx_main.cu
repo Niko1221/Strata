@@ -268,6 +268,7 @@ struct Engine {
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
+    double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
     double vision_gib_plan = 0;  // Vision pack VRAM counted in the plan when the encoder runs on the GPU (>= 22 GiB budget)
     bool want_golden = false;
     bool want_hist = false;
@@ -706,7 +707,7 @@ struct Engine {
         p.scratch = sc / GIB;
         const double budget = (cap_gib > 0 ? std::min(total_gib, cap_gib) : total_gib);
         p.budget = budget;
-        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan;
+        const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
         const double avail = budget - fixed - acfg.reserve_gib;
         if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
         else {
@@ -1073,7 +1074,7 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)(vision_gib_plan * 1073741824.0);
+    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
     const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -2246,12 +2247,13 @@ int main(int argc, char** argv) {
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
         if (!vision_pack.empty() && vision_gpu) e.vision_gib_plan = 1.9;
     }
+    if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.40 ? 1 : 0);
+        g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         NcxVision vision_enc;

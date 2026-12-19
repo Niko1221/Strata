@@ -21,6 +21,10 @@ struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
     std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
     uint64_t used = 0;
+    // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
+    // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
+    bool mtp_ok = false;
+    std::vector<uint16_t> hprev;
 };
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
@@ -39,6 +43,11 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         off += ncx_ckpt_layer_bytes();
     }
     c.blob.resize(off);
+    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
+    if (c.mtp_ok) {
+        c.hprev.resize((size_t)H);
+        CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
+    } else c.hprev.clear();
     CK(cudaStreamSynchronize(e.st));
 }
 
@@ -52,6 +61,10 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
+    }
+    if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
+        CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
+        e.mtp.mpos = (int)c.toks.size() - 1;
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
@@ -124,9 +137,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         q.cv.notify_all();
     });
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
-                "expert_cache_mib=%d mtp=0 images=%d prefix_cache=%d\n",
+                "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -142,7 +155,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     };
     bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
     auto add_ckpt = [&]() {
-        if (!prefix_cache || cur_img || e.pos < 16) return;
+        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
@@ -262,7 +275,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const double t0 = now_s();
+        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_img;  // the MTP cells are kept in step through this request
+        bool have_prev = false;
         if (best) {
+            if (!best->mtp_ok) mtp_live = false;
+            have_prev = true;
             ncx_ckpt_restore(e, *best);
             reused = (int)best->toks.size();
             const_cast<NcxCkpt*>(best)->used = ++clock;
@@ -271,6 +288,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else {
             e.reset();
+            e.mtp.mpos = 0;
             live.clear();
             cks.clear();
         }
@@ -285,6 +303,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
             e.forward(ids.data() + o, T);
+            if (mtp_live) {
+                Engine::Mtp& mm = e.mtp;
+                if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
+                if (T > 1) mtp_kv_only(e, ids.data() + o + 1, e.d_final_h, T - 1);
+                CK(cudaMemcpyAsync(mm.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                have_prev = true;
+            }
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
@@ -328,8 +353,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
-            S.cfg.use_mtp = false;  // MTP cells are not kept across requests yet
-            S.cfg.max_t = 8;
+            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+            S.cfg.rho0 = e.acfg.spec_rho0;
+            S.cfg.max_t = e.acfg.spec_max_t;
             std::vector<int> pred;
             {
                 const char* p = predcsv.c_str();
@@ -355,7 +381,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (y == 2) finish = "stop";
             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
-                S.cfg.max_t = std::max(1, std::min(8, e.max_ctx - e.pos - 1));
+                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
                 live.push_back(y);  // y was fed
@@ -367,6 +393,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
             }
             e.cpu_experts_on = cpu_prev;
+            if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
             next = -1;
