@@ -11,13 +11,19 @@
 // a restore refills cells that already exist).
 #pragma once
 
+#include "strata/core/conversation_memory.hpp"
+
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace strata::core {
 
-struct SessionState;   // session.hpp: the mark is host bookkeeping on the carves
+struct SessionState;      // session.hpp: the mark is host bookkeeping on the carves
+struct ConversationCheckpoint;   // conversation_cache.hpp
+class ConversationCache;         // conversation_cache.hpp
 
 struct SessionStreamConfig {
     uint64_t piece_bytes = 16ull << 20;   // the format's segment size — the ring's piece
@@ -89,5 +95,20 @@ struct SessionRestoreMark {
 SessionRestoreMark session_restore_mark_capture(const std::vector<SessionState*>& sessions);
 bool session_restore_mark_abort(const SessionRestoreMark& mark, const std::vector<SessionState*>& sessions,
                                 std::string& error);
+
+// The session-read RAM ladder, lifted from the serve handler so the streaming branch's behavior is
+// testable without the serve loop: admit against the telemetry; on refusal the opt-in reclaim
+// cascade — AT MOST ONCE per restore (`reclaimed`, the caller's guard across attempts: a demoted
+// v3 candidate re-asks the bounded need, and the cascade must not run twice); re-probe; the final
+// refusal's wording marks the path (", streaming staging" inside the parens; the whole-image line
+// stays byte-identical).  `sample` injects the first probe's telemetry (the handler binds
+// sample_host_memory; the test binds a chosen reading); `reprobe` the RAM probe of the reclaim
+// ladder's internal steps and of the final re-probe (empty = available_host_bytes, as today).  The checks/conversations/tail_ckpt_len are the reclaim targets
+// (the chain's own checkpoints from the back, the oldest unpinned parked conversations, the
+// retained K/V reuse — never the live device state).
+bool session_read_admit(uint64_t need, uint64_t floor, bool reclaim_enabled, bool streaming, bool& reclaimed,
+                        std::vector<ConversationCheckpoint>& checks, ConversationCache& conversations,
+                        int64_t& tail_ckpt_len, const std::function<std::optional<HostMemoryReading>()>& sample,
+                        const std::function<std::optional<uint64_t>()>& reprobe, std::string& why);
 
 } // namespace strata::core

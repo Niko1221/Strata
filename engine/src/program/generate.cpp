@@ -32052,14 +32052,16 @@ int main(int argc, char** argv) {
                         limits.progress = moving;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session load)
-                        limits.admit = [floor, &o](uint64_t need, std::string& why) {
-                            const auto mem = strata::core::sample_host_memory();
-                            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
-                                  ram_note(mem) + ")";
-                            return false;
+                        // The RAM ladder (session_read_admit, spec §3): admit against the telemetry;
+                        // the opt-in reclaim cascade ONCE per restore (a demoted v3 candidate re-asks
+                        // the bounded need; the cascade must not run twice); the refusal's wording
+                        // marks the path.  The whole-image line stays byte-identical.
+                        bool reclaimed = false;
+                        limits.admit = [&reclaimed, floor, &o, &conversations, &checks, &tail_ckpt_len, streaming](
+                                               uint64_t need, std::string& why) {
+                            return strata::core::session_read_admit(
+                                need, floor, o.session_save_reclaim, streaming, reclaimed, checks, conversations,
+                                tail_ckpt_len, [] { return strata::core::sample_host_memory(); }, {}, why);
                         };
                         if (!strata::core::conversation_session_read_limits(
                                 limits, ss, g, draft0, (uint64_t) o.max_context,
