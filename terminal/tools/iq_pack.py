@@ -45,6 +45,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -170,6 +171,33 @@ class Model:
                 if t.name in self.where:
                     raise ValueError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, mm, p)
+        self.split_fused()
+
+    def split_fused(self):
+        """The published Qwen4-35B-A3B file fuses three pairs of projections (tools/qwen4_fused.py): each part is a run of
+        whole rows of the fused tensor, so it is listed as a tensor of its own that points into it - read in place,
+        as the engine reads it (strata::GgufFile on q4_lite builds).  No trunk-view file is needed."""
+        meta = self.files[0].metadata
+        if meta.get("general.architecture") != "qwen4exp" or not any(n.endswith(".attn_qkv_gate.weight") for n in self.where):
+            return
+        from qwen4_fused import fused_parts
+        split = fused_parts(meta)
+        where = {}                      # rebuilt in file order, each part where its fused tensor was
+        for name, (g, t, mm, p) in self.where.items():
+            parts = split.get(name)
+            if parts is None:
+                where[name] = (g, t, mm, p)
+                continue
+            rows = int(t.shape[1]) if len(t.shape) == 2 else 0
+            if rows != parts[-1][2]:
+                raise ValueError(f"{p.name}: {name} has {rows} rows, but the metadata splits it at {parts}")
+            row_bytes = t.expected_bytes() // rows
+            for part_name, r0, r1 in parts:
+                if part_name in self.where or part_name in where:
+                    raise ValueError(f"{p.name}: {name} and {part_name} are both in the model")
+                part = dataclasses.replace(t, name=part_name, shape=[int(t.shape[0]), r1 - r0], offset=t.offset + r0 * row_bytes)
+                where[part_name] = (g, part, mm, p)
+        self.where = where
 
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
@@ -280,12 +308,21 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
-        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
-              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
+        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject) and is not "
+              "a qwen4exp file whose metadata says where they part")
         return 1
+    # An in-file MTP block (Qwen4-35B-A3B: blk.40) is not a trunk layer: the engine has no row for it in the pack, and
+    # the drafter has its own copy.  A trunk-view file has no such block, so this keeps every tensor there.
+    meta = model.files[0].metadata
+    trunk = None
+    if int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0) > 0:
+        from qwen4_fused import trunk_layers
+        trunk = trunk_layers(meta)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
+            continue
+        if trunk is not None and t.name.startswith("blk.") and int(t.name.split(".")[1]) >= trunk:
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
