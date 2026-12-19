@@ -1235,6 +1235,30 @@ int main() {
         rebuilt.kv = std::move(collected);
         check(same(original, rebuilt), "streaming: the reassembled image is identical");
 
+        // the small parts are in `small` BEFORE the first callback: the handler validates them
+        // before the first pool write (spec §1 — a malformed checkpoint fails before a pool cell)
+        {
+            SavedConversation peek;
+            bool saw_geometry = false, kv_empty = true;
+            std::vector<int32_t> seen_ids;
+            size_t read_peek = 0;
+            SessionStatus st_peek;
+            std::string serr_peek;
+            check(session_file_read_streaming(good.string(), id, peek,
+                    [&](const ConversationKv&, uint64_t j) {
+                        if (j == 0) {
+                            saw_geometry = !peek.geometry.empty();
+                            kv_empty = peek.kv.empty();
+                            seen_ids = peek.live.ids;
+                        }
+                        return true;
+                    },
+                    read_peek, serr_peek, lim, &st_peek),
+                  "streaming: the small parts precede the first layer");
+            check(saw_geometry && kv_empty && seen_ids == original.live.ids,
+                  "streaming: the callback sees geometry, the live ids and an empty kv");
+        }
+
         // the callback aborts the stream: layer 1 refuses, the read fails, layer 2 never arrives
         SavedConversation small2;
         std::vector<ConversationKv> got2;

@@ -2455,6 +2455,11 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
             parsed.live.stage_parts[k].ids = std::move(w.parts[k].ids);
             parsed.live.stage_parts[k].imgs = std::move(w.parts[k].imgs);
         }
+        // The small parts are in the CALLER's `small` BEFORE the first layer callback fires (the
+        // chain verified in phase 1): the handler validates them against the runtime before the
+        // first pool write (spec §1).  A failed read leaves `small` filled — the contract says it
+        // must not be used.
+        small = std::move(parsed);
         // Phase 2 — assembly: the verified window bytes re-read per layer, one layer resident.
         // A fresh descriptor, deliberately buffered: the window offsets are not alignment-guaranteed
         // (the random reads do not benefit from O_DIRECT, as the checkpoint probes' rule goes).
@@ -2477,14 +2482,13 @@ bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, S
                 }
             }
         } else {
-            parsed.kv.resize(w.layers);  // the parity-oracle mode: every layer into the image
+            small.kv.resize(w.layers);  // the parity-oracle mode: every layer into the image
             for (uint64_t j = 0; j < w.layers; ++j)
-                if (!assemble_v3_layer(rf2, w, j, parsed.kv[(size_t) j], error)) {
+                if (!assemble_v3_layer(rf2, w, j, small.kv[(size_t) j], error)) {
                     st.error = rf2.kind();
                     return false;
                 }
         }
-        small = std::move(parsed);
         bytes = (size_t) covered;  // the trusted chain's coverage (garbage past it is never read)
         st.error = SessionError::none;
         return true;
@@ -3134,9 +3138,12 @@ bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, Sa
             return false;
         }
     }
-    SavedConversation parsed;
+    // The parse fills the CALLER's `small` directly: the small parts (geometry, live, checkpoints,
+    // stage table) are in place BEFORE the first layer callback fires, so the handler can validate
+    // them against the runtime before the first pool write (spec §1).  A failed read leaves `small`
+    // partially filled — the contract says it must not be used.
     In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed, kv_layer)) {
+    if (!get_payload(in, small, kv_layer)) {
         st.error = in.kind;
         return false;
     }
@@ -3160,7 +3167,6 @@ bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, Sa
         error = "session file: bad end marker";
         return false;
     }
-    small = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;
     return true;

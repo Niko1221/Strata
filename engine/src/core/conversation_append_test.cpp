@@ -2072,6 +2072,30 @@ void stream_v3_parity(uint8_t seed) {
     check(same_conv(rebuilt, c3), "stream v3: the reassembled image equals gen 3");
     check(same_conv(rebuilt, whole), "stream v3: parity with the whole-image oracle");
 
+    // the small parts are in `small` BEFORE the first callback (v3: phase 1 verified the chain,
+    // then the layers deliver — the handler validates the small parts before the first pool write)
+    {
+        SavedConversation peek;
+        bool saw_geometry = false, kv_empty = true;
+        std::vector<int32_t> seen_ids;
+        size_t read_peek = 0;
+        SessionStatus st_peek;
+        std::string serr_peek;
+        const bool peeked = session_file_read_streaming(p.string(), id, peek,
+                [&](const ConversationKv&, uint64_t j) {
+                    if (j == 0) {
+                        saw_geometry = !peek.geometry.empty();
+                        kv_empty = peek.kv.empty();
+                        seen_ids = peek.live.ids;
+                    }
+                    return true;
+                },
+                read_peek, serr_peek, base, &st_peek);
+        if (!peeked) std::fprintf(stderr, "DEBUG peek: [%s]\n", serr_peek.c_str());
+        check(peeked && saw_geometry && kv_empty && seen_ids == c3.live.ids,
+              "stream v3: the callback sees geometry, the live ids and an empty kv");
+    }
+
     // a null callback: whole-image semantics (the parity-oracle mode) — every layer into small.kv
     StreamAdmit fake2;
     base.admit = [&fake2](uint64_t need, std::string& why) { return fake2(need, why); };
