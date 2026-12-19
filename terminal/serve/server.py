@@ -7206,8 +7206,14 @@ class Service:
                             routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
-                            seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
-                            if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
+                            # Inkling's, Ling-3.2-Air's and NemoChonk's pictures are one placeholder id each in `ids`; the
+                            # engine's DONE counts the prompt with the pictures' tokens, and so do its reused tokens
+                            # (NemoChonk reuses a prefix through pictures): the record counts the same prompt, or the
+                            # Monitor shows more tokens reused than the prompt has.
+                            expanded_images = bool(inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False))))
+                            prompt_base = max(len(ids), int(last.get("prompt_tokens") or 0)) if expanded_images else len(ids)
+                            seen = 0 if admission_rejected else prompt_tokens_seen(prompt_base, last)   # #471: < the prompt when cancelled mid-read; #3040
+                            if expanded_images and not admission_rejected and finish != "cancel":
                                 # Inkling's, Ling-3.2-Air's, and NemoChonk's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
@@ -7220,7 +7226,7 @@ class Service:
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
-                                "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
+                                "prompt_total": prompt_base, "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),

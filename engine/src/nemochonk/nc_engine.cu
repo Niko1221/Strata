@@ -1241,6 +1241,7 @@ struct NcEngine::Impl {
         std::string err;
         int copied = 0;
         size_t ci = 0;
+        bool new_entry = false;
         if (bi >= 0 && blcp == (int)ram_convs[(size_t)bi].tokens.size()) {
             // The same conversation, grown: copy only the new rows.
             ci = (size_t)bi;
@@ -1300,6 +1301,7 @@ struct NcEngine::Impl {
             copied = P - r0;
             ram_convs.push_back(std::move(nc));
             ci = ram_convs.size() - 1;
+            new_entry = true;
         }
 
         RamConv& c = ram_convs[ci];
@@ -1333,10 +1335,13 @@ struct NcEngine::Impl {
         }
         ram_evictions += (uint64_t)evicted;
         if (copied > 0 || evicted > 0) {
-            // The server's Monitor card parses "conversation cache: parked N tokens ... parked=P bytes=B evictions=E".
+            // The server's Monitor card counts "conversation cache: parked N tokens ... parked=P bytes=B evictions=E"
+            // lines as parks: only a new entry is one. A conversation's entry growing with its next checkpoints (three
+            // or four times a request) is logged as "grown", which the card does not count.
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "[nc] conversation cache: parked %d tokens (%d new rows, %.1f ms) parked=%zu bytes=%zu evictions=%llu\n",
-                         P, copied, ms, ram_convs.size(), total, (unsigned long long)ram_evictions);
+            std::fprintf(stderr, "[nc] conversation cache: %s %d tokens (%d new rows, %.1f ms) parked=%zu bytes=%zu evictions=%llu\n",
+                         new_entry ? "parked" : "grown", P, copied, ms, ram_convs.size(), total,
+                         (unsigned long long)ram_evictions);
         }
     }
 
