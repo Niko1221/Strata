@@ -22,10 +22,11 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     }
 }
 
+static double g_last_prefill_s = 0;  // seconds of the last prefill (spec2_generate / plain_generate)
 static int spec2_generate(Engine& e, Spec2& S, const std::vector<int>& prompt, int max_new, std::vector<int>& out) {
     const int EOS = 2;
     out.clear();
-    spec2_prefill(e, prompt, e.mtp.loaded);
+    { const double tp0 = now_s(); spec2_prefill(e, prompt, e.mtp.loaded); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
     int y = e.argmax_row0();
     out.push_back(y);
     S.begin(prompt, y);
@@ -43,7 +44,7 @@ static int spec2_generate(Engine& e, Spec2& S, const std::vector<int>& prompt, i
 static int plain_generate(Engine& e, const std::vector<int>& prompt, int max_new, std::vector<int>& out) {
     const int EOS = 2;
     out.clear();
-    spec2_prefill(e, prompt, false);
+    { const double tp0 = now_s(); spec2_prefill(e, prompt, false); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
     int y = e.argmax_row0();
     out.push_back(y);
     while ((int)out.size() < max_new && y != EOS) {
@@ -79,6 +80,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         }
     }
     e.cpu_experts_on = false;  // identical expert arithmetic in windows and plain steps
+    gdp_hist_setup(e);
     Spec2 S(e);
     S.cfg.use_mtp = !no_mtp && e.mtp.loaded;
     S.cfg.use_look = !no_look;
@@ -95,6 +97,7 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         double t0 = now_s();
         plain_generate(e, ids, gen, o1);
         double t1 = now_s();
+        const double pf_plain = g_last_prefill_s;
         if (predict == "self") S.set_prediction(o1);
         else if (predict == "noisy") {  // the plain output with ~5% of the tokens replaced and a few dropped: an edited file
             std::vector<int> pn;
@@ -111,17 +114,19 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
         else S.set_prediction({});
         spec2_generate(e, S, ids, gen, o2);
         double t2 = now_s();
+        const double pf_spec = g_last_prefill_s;
+        const double dp = (t1 - t0) - pf_plain, ds = (t2 - t1) - pf_spec;  // decode only: the prefill (same for both) is left out
         size_t k = 0;
         while (k < o1.size() && k < o2.size() && o1[k] == o2[k]) ++k;
-        tp += t1 - t0; ts += t2 - t1; ntp += o1.size(); nts += o2.size(); same += k; cmp += std::max(o1.size(), o2.size());
+        tp += dp; ts += ds; ntp += o1.size(); nts += o2.size(); same += k; cmp += std::max(o1.size(), o2.size());
         if (o1 == o2) ++full_same;
         const auto& st = S.st;
         std::printf("SPEC2 %-18s plain %3zu tok %.3fs (%.1f t/s) | spec %3zu tok %.3fs (%.1f t/s) x%.2f | identical %s (prefix %zu/%zu) | cycles %llu tau %.2f plain-cycles %llu | "
-                    "pred used %llu %llu/%llu | look used %llu %llu/%llu | mtp used %llu %llu/%llu\n",
-                    id.c_str(), o1.size(), t1 - t0, o1.size() / (t1 - t0), o2.size(), t2 - t1, o2.size() / (t2 - t1), (o2.size() / (t2 - t1)) / (o1.size() / (t1 - t0)),
+                    "pred used %llu %llu/%llu | look used %llu %llu/%llu (tries %llu found %llu long-enough %llu meanL %.1f) | mtp used %llu %llu/%llu\n",
+                    id.c_str(), o1.size(), dp, o1.size() / (dp), o2.size(), ds, o2.size() / (ds), (o2.size() / (ds)) / (o1.size() / (dp)),
                     o1 == o2 ? "YES" : "NO", k, std::max(o1.size(), o2.size()), (unsigned long long)st.cycles, st.cycles ? (double)st.emitted / (double)st.cycles : 0.0,
                     (unsigned long long)st.plain, (unsigned long long)st.used[0], (unsigned long long)st.accepted[0], (unsigned long long)st.drafted[0],
-                    (unsigned long long)st.used[1], (unsigned long long)st.accepted[1], (unsigned long long)st.drafted[1],
+                    (unsigned long long)st.used[1], (unsigned long long)st.accepted[1], (unsigned long long)st.drafted[1], (unsigned long long)st.look_try, (unsigned long long)st.look_found, (unsigned long long)st.look_minlen, st.look_minlen ? (double)st.look_Lsum / (double)st.look_minlen : 0.0,
                     (unsigned long long)st.used[2], (unsigned long long)st.accepted[2], (unsigned long long)st.drafted[2]);
         std::fflush(stdout);
     }

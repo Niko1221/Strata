@@ -13,6 +13,33 @@
 //   MTP    the DMTP-5 block (needs --dmtp5): chain of up to 5 drafts, costs ~1 ms, accepted ~25% of the time on free text
 // The window size follows measured times: expected tokens / (window cost + draft cost) against a plain step.
 
+
+// GDP state history + rollback descriptors for verify windows (the same buffers load_dmtp makes), for runs without the DMTP-5 pack
+static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
+static void gdp_hist_setup(Engine& e) {
+    Engine::Mtp& m = e.mtp;
+    if (m.d_rb) return;
+    std::vector<NcRollbackDesc> desc;
+    for (auto& L2 : e.L) {
+        if (L2.mixer != 1) continue;
+        Gdp& g = L2.gdp;
+        if (!g.ssm_hist) {
+            g.q_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DQ * 3, &e.bytes_state);
+            g.k_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DK * 3, &e.bytes_state);
+            g.v_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DV * 3, &e.bytes_state);
+            g.ssm_hist = e.dalloc<float>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK, &e.bytes_state);
+        }
+        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2});
+        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2});
+        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2});
+        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
+    }
+    m.n_rb = (int)desc.size();
+    m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;
+    m.d_rb = e.dalloc<NcRollbackDesc>(desc.size());
+    CK(cudaMemcpy(m.d_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+    if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
+}
 struct NgramLast {  // most recent end position of each n-gram of a growing token history
     int n = 3;
     std::unordered_map<uint64_t, int> last;
@@ -62,6 +89,8 @@ struct Spec2 {
     // measured costs (ms): verify window of t rows (forward + argmax + rollback), by t
     double cw[9] = {0};
     int cn[9] = {0};
+    char seen[9] = {0};
+    long last[9] = {0}, tick = 0;
     double mtp_draft_ms = 1.5;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
     struct Bin { double acc = 0, dr = 0; };
@@ -71,7 +100,7 @@ struct Spec2 {
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
-        uint64_t plain = 0;
+        uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -133,7 +162,7 @@ struct Spec2 {
     // cost of a verify window of t rows (ms)
     double cost(int t) const {
         t = std::max(1, std::min(8, t));
-        if (cn[t] >= 2) return cw[t];
+        if (cn[t] >= 2 && tick - last[t] < 96) return cw[t];  // a size not measured for a while is priced from the model again, so it gets tried
         double c1 = cn[1] >= 1 ? cw[1] : 7.5, rho = cfg.rho0;
         int hi = 0;
         for (int u = 8; u >= 2; --u) if (cn[u] >= 2) { hi = u; break; }
@@ -142,8 +171,10 @@ struct Spec2 {
     }
     void measured(int t, double ms) {
         t = std::max(1, std::min(8, t));
+        if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
         cw[t] = cn[t] == 0 ? ms : 0.8 * cw[t] + 0.2 * ms;
         ++cn[t];
+        last[t] = tick;
     }
     // best k for a chain with per-token acceptance q: expected tokens per ms
     static double best_k(const Spec2& s, double q, int avail, double extra_ms, int kmax, int& k_out) {
@@ -180,11 +211,15 @@ struct Spec2 {
         Cand c;
         if (!cfg.use_look) return c;
         look.sync(H, H.size() >= 2 ? H.size() - 2 : 0);
+        ++st.look_try;
         const int end = look.find(H);
         if (end < 0 || end + 1 >= (int)H.size()) return c;
+        ++st.look_found;
         int L = 0;
         while (L < 64 && end - L >= 0 && H[(size_t)(end - L)] == H[H.size() - 1 - (size_t)L]) ++L;
         if (L < cfg.look_min) return c;
+        ++st.look_minlen;
+        st.look_Lsum += (uint64_t)L;
         const int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
         const int b = look_bin(L);
         const double q = bin_q(lb[b], b == 0 ? 0.3 : (b == 1 ? 0.45 : (b == 2 ? 0.6 : 0.75)));
@@ -313,13 +348,16 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const int EOS = 2;
     emitted.clear();
     stop = false;
-    const bool have_mtp = m.loaded;
+    const bool have_mtp = m.loaded && S.cfg.use_mtp;
     const double c1 = S.cn[1] ? S.cw[1] : 7.5;
     const double plain_rate = 1.0 / c1;
     ++S.st.cycles;
+    ++S.tick;
     const double td0 = now_s();
-    Spec2::Cand c = S.cand_pred(plain_rate);
-    if (c.src < 0) c = S.cand_look(plain_rate);
+    Spec2::Cand c;
+    const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
+    if (!calibrating && budget > 1) c = S.cand_pred(plain_rate);
+    if (!calibrating && budget > 1 && c.src < 0) c = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     bool mtp_cell_done = false;
@@ -327,9 +365,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c.toks;
         src = c.src;
         bin = c.bin;
-    } else if (have_mtp && S.cfg.use_mtp && budget > 1) {
+    } else if (have_mtp && !calibrating && budget > 1) {
         ++S.since_mtp;
-        if (S.mtp_rate_ratio >= 1.0 - S.cfg.margin || S.since_mtp >= S.cfg.mtp_probe_every) {
+        if (S.mtp_rate_ratio >= 1.0 || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
             float p1 = 0;
@@ -354,6 +392,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         mtp_kv_only(e, &y_cur, m.h_prev, 1);
     }
     S.st.t_draft += now_s() - td0;
+    if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
     const int K = (int)chain.size();
     // verify window [y_cur, chain...]
     const double tv0 = now_s();

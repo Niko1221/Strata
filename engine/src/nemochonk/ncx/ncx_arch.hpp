@@ -68,11 +68,13 @@ struct ArchConfig {
     float dcut = 0.22f;
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
+    float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
+    bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
@@ -117,10 +119,25 @@ inline ArchConfig arch_table(ArchClass c) {
     switch (c) {
         case ArchClass::BW_BIG:
             k.measured = true;
+            k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             break;
-        case ArchClass::BW_SMALL: k.source = "COPY of BW-big (PRO 6000), not measured: fewer SMs / smaller L2 (nc-vast)"; break;
-        case ArchClass::ADA: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast)"; break;
+        case ArchClass::BW_SMALL:
+            // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
+            // experts), so time goes to expert copies/misses, not to launch shapes: W1R/W2P/scratch/reserve sweeps moved < 5% (noise) and stay at the defaults.
+            // 5080: tmax 512/1024/2048/4096 = prefill 316/380/427/458 tok/s but decode 67/66/65/59 (a bigger chunk takes pool slots) -> 1024.
+            // NCX_PIN_FRAC experiment (LRU never evicts the top-prior slots) lowered the hit rate (5080 0.829 -> 0.677 at 90%): not kept.
+            k.measured = true;
+            k.default_tmax = 1024;
+            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
+            break;
+        case ArchClass::ADA:
+            // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
+            k.measured = true;
+            k.default_tmax = 1024;
+            k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
+            k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
+            break;
         case ArchClass::AMPERE:
             // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
             // golden unchanged); the launch shapes only matter for the float path (kept at the measured best 2 / 2); default_tmax is re-measured below.
@@ -133,9 +150,22 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
             break;
         case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
+        // Measured by nc-vast2 on Vast rentals 12-18 (Compact pack, pool mode, bench prefill 2048 / decode 128, 2 repeats; golden = 10 teacher prompts, 1403 positions).
+        // Expert-kernel shapes (W1R/W2P), graphs (pool mode never captures), scratch policy move decode by <= 3% on these cards: decode is bound by PCIe expert
+        // fetches and the int8 trunk. What does move: the prefill chunk (tmax) and the int8-activation dp4a expert kernels. Golden with int8 experts:
+        // top-1 91.9-92.0% / KL 0.085-0.086, same as without (91.95% / 0.0859).
         case ArchClass::TURING:
+            k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
+            break;
         case ArchClass::VOLTA:
-        case ArchClass::PASCAL: k.source = "COPY of BW-big (PRO 6000), not measured (nc-vast2)"; k.default_tmax = 256; break;
+            k.w1_rows_per_warp = 2; k.w2_passes = 2; k.default_tmax = 2048; k.expert_int8 = true; k.measured = true;
+            k.source = "Tesla V100-SXM2 16 GB (Vast, PCIe 3.0) 12-18: tmax 2048 + int8 experts prefill 109 -> 160 tok/s (+46%), decode +1-3%, W1R=2/W2P=2 +2%; DMTP-5 x0.74 so off";
+            break;
+        case ArchClass::PASCAL:
+            k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens; DMTP-5 x0.88 on the 1080 Ti so off";
+            break;
         case ArchClass::HOPPER: k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane)"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
@@ -157,9 +187,11 @@ inline void arch_apply_env(ArchConfig& k) {
     k.scratch_max = env_int("NCX_SCRATCH_MAX", k.scratch_max);
     if (const char* v = std::getenv("NCX_RESERVE_GIB")) k.reserve_gib = std::atof(v);
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
+    if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
     k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;

@@ -114,7 +114,7 @@ __device__ __forceinline__ float mx_val(uint32_t w, int2 xh, int2 xl, uint32_t e
         t = __dp4a(m1, xl.y, t);
         s = s * 256 + t;
     }
-    return (float)s * (0.5f * __uint_as_float(e << 23));
+    return (float)s * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));  // the pack defines UE8M0 255 as 0 (not inf)
 }
 
 // ------------------------------------------------------------------------------------------------

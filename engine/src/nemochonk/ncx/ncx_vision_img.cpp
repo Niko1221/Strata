@@ -15,6 +15,8 @@
 
 namespace {
 
+constexpr long long kMaxImagePixels = 64LL * 1000 * 1000;  // 64 MP: above this ncx_load_image_rgb refuses the file
+
 double cubic(double x) {
     const double a = -0.5;
     x = std::fabs(x);
@@ -54,6 +56,8 @@ inline float clip8(double v) { return (float)std::min(255.0, std::max(0.0, std::
 
 bool ncx_load_image_rgb(const std::string& path, int th, int tw, std::vector<float>& chw, int* out_h, int* out_w, int max_side) {
     int w = 0, h = 0, comp = 0;
+    // refuse a huge picture before it is decoded: the RGBA decode plus the float copy cost 16 bytes per pixel (20000 x 20000 = 6.4 GB)
+    if (!stbi_info(path.c_str(), &w, &h, &comp) || w <= 0 || h <= 0 || (long long)w * (long long)h > kMaxImagePixels) return false;
     unsigned char* px = stbi_load(path.c_str(), &w, &h, &comp, 4);
     if (!px || w <= 0 || h <= 0) {
         if (px) stbi_image_free(px);
