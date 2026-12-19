@@ -23,6 +23,31 @@ strata launch --family qwen36 --model ud-q4_k_xl --vision on --parallel 2
 | `--parallel N` | How many requests are answered at once, 1 to 8. Source setup has the same option. |
 | `--prefill 512` | Engine flag in the config's `args`, not a `strata launch` option: the prompt chunk size ([Prompt chunk](#prompt-chunk)). |
 
+## DFlash2 in a source build
+
+This experimental option is for one GPU, one text request at a time and greedy decoding. It is off by default.
+Use a build of `strata-q36` or `strata` from this checkout. Use the Qwen3.6 target GGUF and the
+[incoai Qwen3.6 draft model](https://modelscope.cn/models/incoai/Qwen3.6-35B-A3B-DFlash2).
+Keep the draft model's `model.safetensors` and `config.json` together. From the repository root, make its pack
+once with Python and NumPy. Replace the paths with your own.
+
+```sh
+python terminal/tools/dflash2_pack.py draft/model.safetensors draft/config.json q36.pack --q4_0-selector
+strata-q36 --model target.gguf --draft dflash2 --draft-model q36.pack --spec 6 --tokens 248045,846,198,9707,248046,198,248045,74455,198 --n 32
+```
+
+`--spec` counts the current token and the proposals together (2 to 8, default 8).
+`--draft-conf` optionally stops at the first proposal whose cumulative probability falls below the
+threshold (0 to 1, default 0). The target checks each proposal. The engine reports how many it accepted.
+The extra draft weights and buffers can leave fewer experts in graphics memory.
+
+For the Python server, set `"drafting": "manual"` and `"parallel": 1` in a copy of your Qwen3.6
+run config. Omit the vision section and remove `--mtp N` and `--vision` from the engine arguments.
+Append `"--draft", "dflash2", "--draft-model", "/path/to/q36.pack", "--spec", "6"` to the
+`args` array. Send `temperature: 0` with no repeat, frequency or presence penalties. Requests that
+need sampling or penalties use ordinary decoding. The engine still reserves the GGUF's MTP block
+when present, as it does with `--mtp 0`. It uses only DFlash2 for proposals.
+
 ## Pictures
 
 The vision encoder is Unsloth's `mmproj-F16.gguf` (0.9 GB, pinned revision, SHA-256 checked by setup): a 27-layer ViT

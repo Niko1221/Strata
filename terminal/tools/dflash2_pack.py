@@ -152,7 +152,9 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
-    if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
+    if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [1, 6, 11, 16, 22, 27, 32, 37]:
+        src_label = "incoai/Qwen3.6-35B-A3B-DFlash2"
+    elif cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
         src_label = "RadixArk/Qwen4-35B-A3B-Dflash2"
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
