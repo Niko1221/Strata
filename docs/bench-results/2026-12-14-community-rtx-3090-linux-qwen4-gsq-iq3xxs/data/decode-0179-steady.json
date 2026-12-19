@@ -1,0 +1,16 @@
+{
+  "engine": "0.1.79",
+  "app": "0.2.30",
+  "measured": "2026-12-14",
+  "card": "RTX 3090 24 GB, sm_86",
+  "conditions": "steady state after warm-up, empty card, expert cache 10240 slots, driver 620.70.10",
+  "harness": "speed_probe.py N=6 MT=512, temperature 0, 37-token prompt",
+  "client_runs": [264.0, 265.4, 265.2, 265.1, 265.1, 264.9],
+  "client_median": 265.1,
+  "client_min": 264.0,
+  "client_max": 265.4,
+  "engine_view": [267.1, 267.6, 267.4, 267.3, 267.3, 267.0],
+  "drafts_accepted": 271,
+  "drafts_offered": 545,
+  "acceptance": 0.497
+}

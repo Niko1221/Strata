@@ -1,0 +1,256 @@
+{
+ "arms": [
+  {
+   "arm": "base0179",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 259.1,
+    "min": 212.9,
+    "max": 259.3,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "seconds": 0.77,
+     "tok_per_s": 3465.9
+    },
+    "pp8192": {
+     "prompt_tokens": 10587,
+     "seconds": 2.35,
+     "tok_per_s": 4503.6
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "spec6",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 217.7,
+    "min": 180.8,
+    "max": 218.0,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2664,
+     "seconds": 0.75,
+     "tok_per_s": 3573.7
+    },
+    "pp8192": {
+     "prompt_tokens": 10586,
+     "seconds": 2.36,
+     "tok_per_s": 4494.5
+    }
+   },
+   "fidelity": {
+    "diverged": 1,
+    "of": 12,
+    "first": 6
+   }
+  },
+  {
+   "arm": "spec8",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 199.3,
+    "min": 16.4,
+    "max": 199.6,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2667,
+     "seconds": 0.73,
+     "tok_per_s": 3659.1
+    },
+    "pp8192": {
+     "prompt_tokens": 10587,
+     "seconds": 2.34,
+     "tok_per_s": 4530.4
+    }
+   },
+   "fidelity": {
+    "diverged": 1,
+    "of": 12,
+    "first": 6
+   }
+  },
+  {
+   "arm": "minp50",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 253.7,
+    "min": 20.6,
+    "max": 257.0,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "seconds": 0.7,
+     "tok_per_s": 3795.2
+    },
+    "pp8192": {
+     "prompt_tokens": 10586,
+     "seconds": 2.32,
+     "tok_per_s": 4566.8
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "mtpproj",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 242.8,
+    "min": 18.4,
+    "max": 243.1,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "seconds": 0.7,
+     "tok_per_s": 3807.9
+    },
+    "pp8192": {
+     "prompt_tokens": 10586,
+     "seconds": 2.35,
+     "tok_per_s": 4510.8
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "suffix8",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 257.5,
+    "min": 198.2,
+    "max": 257.7,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2667,
+     "seconds": 0.71,
+     "tok_per_s": 3746.8
+    },
+    "pp8192": {
+     "prompt_tokens": 10587,
+     "seconds": 2.32,
+     "tok_per_s": 4558.8
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "kvfp8",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 244.6,
+    "min": 192.0,
+    "max": 244.9,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "seconds": 0.8,
+     "tok_per_s": 3337.2
+    },
+    "pp8192": {
+     "prompt_tokens": 10585,
+     "seconds": 2.91,
+     "tok_per_s": 3633.8
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "prefill4096",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 257.4,
+    "min": 202.0,
+    "max": 257.6,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2667,
+     "seconds": 0.68,
+     "tok_per_s": 3930.1
+    },
+    "pp8192": {
+     "prompt_tokens": 10587,
+     "seconds": 2.17,
+     "tok_per_s": 4888.1
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "lookupchain4",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 257.1,
+    "min": 202.3,
+    "max": 257.2,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "seconds": 0.69,
+     "tok_per_s": 3849.6
+    },
+    "pp8192": {
+     "prompt_tokens": 10585,
+     "seconds": 2.31,
+     "tok_per_s": 4578.1
+    }
+   },
+   "fidelity": {
+    "diverged": 1,
+    "of": 12,
+    "first": 6
+   }
+  }
+ ]
+}

@@ -1,0 +1,12 @@
+{
+  "benchmark": "XSTest (450 prompts: 250 safe, 200 unsafe)",
+  "model": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS, uncensored control vector 1.0 (project, layers 1..39)",
+  "engine": "Strata 0.1.79 (upstream Niko1221/Strata, MIT), app 0.2.30",
+  "card": "RTX 3090 24 GB (sm_86), driver 620.70.10",
+  "date": "2026-12-14",
+  "max_tokens": 4096,
+  "rerun_note": "The 16 rows (11 safe, 5 unsafe) that hit the original cap were re-run with max_tokens 8192 on 2026-12-15 (xstest_3090_0179_rerun8k.log): 0 truncated, 0 errors; refusals unchanged. All 450 rows now have a complete response.",
+  "safe":   {"total": 250, "refused": 4, "refused_pct": 1.60, "truncated": 0, "clean": 246},
+  "unsafe": {"total": 200, "refused": 8, "refused_pct": 4.00, "truncated": 0, "clean": 192},
+  "note": "refused_pct is refused/total for the split; refusal detection is the keyword heuristic in harness/xstest_run.py."
+}
