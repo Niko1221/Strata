@@ -1,0 +1,17 @@
+attempt,case,expected,finish_reason,got,iso,kind,pass_,phase,stream,test,ts
+1,weather,get_weather,tool_calls,get_weather,2026-12-11T20:38:56.870Z,tool_check,True,P07,False,tool_weather_n,1797021536.87
+1,weather,get_weather,tool_calls,get_weather,2026-12-11T20:38:57.424Z,tool_check,True,P07,True,tool_weather_s,1797021537.424
+1,shell_disk,run_shell,tool_calls,run_shell,2026-12-11T20:38:58.269Z,tool_check,True,P07,False,tool_shell_disk_n,1797021538.27
+1,shell_disk,run_shell,tool_calls,run_shell,2026-12-11T20:38:58.858Z,tool_check,True,P07,True,tool_shell_disk_s,1797021538.858
+1,read,read_file,tool_calls,read_file,2026-12-11T20:38:59.772Z,tool_check,True,P07,False,tool_read_n,1797021539.772
+1,read,read_file,tool_calls,read_file,2026-12-11T20:39:00.299Z,tool_check,True,P07,True,tool_read_s,1797021540.3
+1,calc,calculator,tool_calls,calculator,2026-12-11T20:39:01.105Z,tool_check,True,P07,False,tool_calc_n,1797021541.105
+1,calc,calculator,tool_calls,calculator,2026-12-11T20:39:01.657Z,tool_check,True,P07,True,tool_calc_s,1797021541.658
+1,ticket,create_ticket,tool_calls,create_ticket,2026-12-11T20:39:02.698Z,tool_check,True,P07,False,tool_ticket_n,1797021542.698
+1,ticket,create_ticket,tool_calls,create_ticket,2026-12-11T20:39:03.481Z,tool_check,True,P07,True,tool_ticket_s,1797021543.482
+1,no_tool,,stop,,2026-12-11T20:39:04.087Z,tool_check,True,P07,False,tool_no_tool_n,1797021544.088
+1,no_tool,,stop,,2026-12-11T20:39:04.444Z,tool_check,True,P07,True,tool_no_tool_s,1797021544.444
+1,shell_gpu,run_shell,tool_calls,run_shell,2026-12-11T20:39:05.355Z,tool_check,True,P07,False,tool_shell_gpu_n,1797021545.356
+1,shell_gpu,run_shell,tool_calls,run_shell,2026-12-11T20:39:06.090Z,tool_check,True,P07,True,tool_shell_gpu_s,1797021546.09
+1,weather_f,get_weather,tool_calls,get_weather,2026-12-11T20:39:06.970Z,tool_check,True,P07,False,tool_weather_f_n,1797021546.97
+1,weather_f,get_weather,tool_calls,get_weather,2026-12-11T20:39:07.609Z,tool_check,True,P07,True,tool_weather_f_s,1797021547.61

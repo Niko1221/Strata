@@ -1,0 +1,210 @@
+session,turn,prompt_tokens,t_cache_n,t_prompt_n,ttft_s,wall_s,tel_eng_rss_gb_max,tel_ram_avail_gb_mean
+no side requests (parallel 1),0,522.0,0.0,522.0,0.3536,0.5265,23.147,6.569
+no side requests (parallel 1),1,578.0,542.0,36.0,0.1999,0.4231,23.213,6.334
+no side requests (parallel 1),2,636.0,601.0,35.0,0.1869,0.3266,23.213,6.294
+no side requests (parallel 1),3,696.0,659.0,37.0,0.2023,0.3356,23.279,6.257
+no side requests (parallel 1),4,757.0,719.0,38.0,0.2048,0.3382,23.345,6.19
+no side requests (parallel 1),5,818.0,780.0,38.0,0.2013,0.3271,23.478,6.058
+no side requests (parallel 1),6,880.0,841.0,39.0,0.2059,0.3256,23.478,6.024
+no side requests (parallel 1),7,942.0,903.0,39.0,0.205,0.326,23.478,6.024
+no side requests (parallel 1),8,1001.0,965.0,36.0,0.1988,0.3187,23.478,6.025
+no side requests (parallel 1),9,1061.0,1024.0,37.0,0.2018,0.3221,23.478,6.027
+no side requests (parallel 1),10,1117.0,1084.0,33.0,0.1822,0.2989,23.478,6.029
+no side requests (parallel 1),11,1176.0,1140.0,36.0,0.2009,0.3196,23.478,6.029
+no side requests (parallel 1),12,1237.0,1199.0,38.0,0.2038,0.3378,23.478,6.031
+no side requests (parallel 1),13,1300.0,1260.0,40.0,0.2113,0.3306,23.478,6.033
+no side requests (parallel 1),14,1364.0,1323.0,41.0,0.2245,0.345,23.478,6.033
+no side requests (parallel 1),15,1420.0,1387.0,33.0,0.1843,0.3019,23.478,6.034
+no side requests (parallel 1),16,1479.0,1443.0,36.0,0.2028,0.3206,23.478,6.034
+no side requests (parallel 1),17,1540.0,1502.0,38.0,0.2067,0.3266,23.482,6.034
+no side requests (parallel 1),18,1609.0,1563.0,46.0,0.2505,0.3737,23.482,6.034
+no side requests (parallel 1),19,1672.0,1632.0,40.0,0.214,0.3327,23.482,6.034
+no side requests (parallel 1),20,1731.0,1695.0,36.0,0.2052,0.3254,23.482,6.033
+no side requests (parallel 1),21,1793.0,1754.0,39.0,0.2125,0.3325,23.482,6.027
+no side requests (parallel 1),22,1853.0,1816.0,37.0,0.2099,0.3298,23.482,6.017
+no side requests (parallel 1),23,1915.0,1876.0,39.0,0.2135,0.3333,23.482,6.013
+no side requests (parallel 1),24,1976.0,1938.0,38.0,0.2057,0.3269,23.482,6.017
+no side requests (parallel 1),25,2035.0,1999.0,36.0,0.2068,0.3271,23.482,6.02
+no side requests (parallel 1),26,2107.0,2058.0,49.0,0.2601,0.3846,23.483,6.021
+no side requests (parallel 1),27,2167.0,2130.0,37.0,0.2115,0.3331,23.483,6.023
+no side requests (parallel 1),28,2228.0,2190.0,38.0,0.2141,0.3349,23.483,6.024
+no side requests (parallel 1),29,2300.0,2251.0,49.0,0.2595,0.3822,23.483,6.027
+no side requests (parallel 1),30,2361.0,2323.0,38.0,0.214,0.3352,23.483,6.029
+no side requests (parallel 1),31,2423.0,2384.0,39.0,0.2151,0.3361,23.483,6.031
+no side requests (parallel 1),32,2484.0,2446.0,38.0,0.2135,0.3335,23.483,6.031
+no side requests (parallel 1),33,2547.0,2507.0,40.0,0.2179,0.3417,23.483,6.033
+no side requests (parallel 1),34,2619.0,2570.0,49.0,0.2593,0.3806,23.483,6.037
+no side requests (parallel 1),35,2687.0,2642.0,45.0,0.2399,0.3598,23.483,6.039
+no side requests (parallel 1),36,2747.0,2710.0,37.0,0.2119,0.3327,23.483,6.04
+no side requests (parallel 1),37,2811.0,2770.0,41.0,0.2315,0.3516,23.483,6.04
+no side requests (parallel 1),38,2874.0,2834.0,40.0,0.2174,0.3378,23.483,6.042
+no side requests (parallel 1),39,2934.0,2897.0,37.0,0.2117,0.3322,23.483,6.044
+no side requests (parallel 1),40,2998.0,2957.0,41.0,0.2281,0.3498,23.483,6.044
+no side requests (parallel 1),41,3062.0,3021.0,41.0,0.2316,0.3522,23.483,6.044
+no side requests (parallel 1),42,3122.0,3085.0,37.0,0.2111,0.3313,23.484,6.045
+no side requests (parallel 1),43,3191.0,3145.0,46.0,0.2535,0.3729,23.484,6.046
+no side requests (parallel 1),44,6180.0,3214.0,2966.0,1.0334,1.1874,23.54,6.022
+no side requests (parallel 1),45,7583.0,6203.0,1380.0,0.581,0.701,23.544,5.996
+no side requests (parallel 1),46,7800.0,7606.0,194.0,0.2428,0.3641,23.544,5.992
+no side requests (parallel 1),47,8184.0,7823.0,361.0,0.2848,0.4069,23.544,5.991
+no side requests (parallel 1),48,9330.0,8207.0,1123.0,0.5159,0.6367,23.547,5.991
+no side requests (parallel 1),49,11368.0,9353.0,2015.0,0.8036,0.9246,23.547,5.991
+no side requests (parallel 1),50,12476.0,11391.0,1085.0,0.4963,0.6183,23.549,5.991
+no side requests (parallel 1),51,17076.0,12499.0,4577.0,1.5201,1.6431,23.575,5.973
+no side requests (parallel 1),52,18126.0,17099.0,1027.0,0.4933,0.616,23.579,5.965
+no side requests (parallel 1),53,20985.0,18149.0,2836.0,1.0015,1.1252,23.583,5.958
+no side requests (parallel 1),54,23388.0,21008.0,2380.0,0.8625,0.9862,23.583,5.957
+no side requests (parallel 1),55,27377.0,23411.0,3966.0,1.3303,1.4557,23.589,5.956
+no side requests (parallel 1),56,33310.0,27400.0,5910.0,1.8599,1.9866,23.612,5.946
+no side requests (parallel 1),57,34322.0,33333.0,989.0,0.4615,0.5885,23.614,5.929
+no side requests (parallel 1),58,38591.0,34345.0,4246.0,1.4297,1.5563,23.62,5.926
+no side requests (parallel 1),59,42849.0,38614.0,4235.0,1.4629,1.5906,23.63,5.903
+no side requests (parallel 1),60,48349.0,42872.0,5477.0,1.7772,1.905,23.637,5.897
+no side requests (parallel 1),61,53321.0,48372.0,4949.0,1.6485,1.7763,23.654,5.888
+no side requests (parallel 1),62,55677.0,53344.0,2333.0,0.9027,1.0303,23.66,5.882
+no side requests (parallel 1),63,57347.0,55700.0,1647.0,0.6785,0.8071,23.661,5.879
+no side requests (parallel 1),64,58475.0,57370.0,1105.0,0.5252,0.6532,23.661,5.877
+no side requests (parallel 1),65,61131.0,58498.0,2633.0,0.9522,1.0813,23.663,5.875
+no side requests (parallel 1),66,63525.0,61154.0,2371.0,0.9127,1.0411,23.664,5.875
+no side requests (parallel 1),67,64513.0,63548.0,965.0,0.4939,0.6222,23.664,5.872
+no side requests (parallel 1),68,66901.0,64536.0,2365.0,0.8644,0.9929,23.667,5.869
+no side requests (parallel 1),69,69140.0,66924.0,2216.0,0.8164,0.9451,23.669,5.865
+no side requests (parallel 1),70,69877.0,69163.0,714.0,0.4241,0.5529,23.672,5.857
+no side requests (parallel 1),71,70826.0,69900.0,926.0,0.4755,0.6046,23.709,5.825
+no side requests (parallel 1),72,71689.0,70849.0,840.0,0.468,0.597,23.71,5.801
+no side requests (parallel 1),73,75418.0,71712.0,3706.0,1.2137,1.3433,23.718,5.8
+no side requests (parallel 1),74,78015.0,75441.0,2574.0,0.903,1.0322,23.721,5.797
+no side requests (parallel 1),75,80310.0,78038.0,2272.0,0.8915,1.0209,23.723,5.798
+no side requests (parallel 1),76,83400.0,80333.0,3067.0,1.2031,1.3323,23.729,5.777
+no side requests (parallel 1),77,83979.0,83423.0,556.0,0.4165,0.5461,23.73,5.771
+no side requests (parallel 1),78,88910.0,84002.0,4908.0,1.7303,1.8602,23.735,5.766
+no side requests (parallel 1),79,91249.0,88933.0,2316.0,0.8849,1.0148,23.739,5.765
+with side requests (parallel 1),0,11135.0,0.0,11135.0,2.9546,3.3339,23.739,6.116
+with side requests (parallel 1),1,13376.0,11176.0,2200.0,0.7853,1.1101,23.492,6.093
+with side requests (parallel 1),2,16227.0,13407.0,2820.0,1.0513,1.4403,23.501,6.017
+with side requests (parallel 1),3,16778.0,16264.0,514.0,0.353,0.6905,23.77,5.847
+with side requests (parallel 1),4,23166.0,16811.0,6355.0,1.8476,2.2527,23.847,5.762
+with side requests (parallel 1),5,25445.0,23205.0,2240.0,0.8171,1.1106,23.915,5.671
+with side requests (parallel 1),6,29304.0,25479.0,3825.0,1.2332,1.5223,23.931,5.624
+with side requests (parallel 1),7,32917.0,29330.0,3587.0,1.1773,1.6493,23.938,5.592
+with side requests (parallel 1),8,36925.0,32959.0,3966.0,1.1957,1.5882,23.947,5.587
+with side requests (parallel 1),9,41564.0,36965.0,4599.0,1.6204,1.9018,23.965,5.549
+with side requests (parallel 1),10,42696.0,41594.0,1102.0,0.4738,0.7405,24.031,5.502
+with side requests (parallel 1),11,44888.0,42721.0,2167.0,0.8899,1.2563,24.037,5.482
+with side requests (parallel 1),12,45126.0,44927.0,199.0,0.2935,0.5697,24.137,5.414
+with side requests (parallel 1),13,46871.0,45153.0,1718.0,0.7088,0.9606,24.137,5.393
+with side requests (parallel 1),14,49541.0,46899.0,2642.0,1.0497,1.3975,24.209,5.363
+with side requests (parallel 1),15,49607.0,49569.0,38.0,0.2716,0.6016,24.269,5.281
+with side requests (parallel 1),16,50879.0,49642.0,1237.0,0.5703,1.0143,24.271,5.254
+with side requests (parallel 1),17,54814.0,50924.0,3890.0,1.203,1.6736,24.282,5.242
+with side requests (parallel 1),18,59877.0,54862.0,5015.0,1.6563,1.9921,24.293,5.205
+with side requests (parallel 1),19,63233.0,59911.0,3322.0,1.2123,1.5823,24.369,5.135
+with side requests (parallel 1),20,63308.0,63270.0,38.0,0.2343,0.5691,24.37,5.13
+with side requests (parallel 1),21,68127.0,63341.0,4786.0,1.7696,2.0282,24.472,5.067
+with side requests (parallel 1),22,70906.0,68150.0,2756.0,1.0454,1.493,24.489,5.039
+with side requests (parallel 1),23,75298.0,70954.0,4344.0,1.5771,1.9614,24.499,5.022
+with side requests (parallel 1),24,80225.0,75334.0,4891.0,1.756,2.2392,24.662,4.879
+with side requests (parallel 1),25,80316.0,80280.0,36.0,0.2339,0.5208,24.663,4.852
+with side requests (parallel 1),26,83581.0,80349.0,3232.0,1.1403,1.5741,24.669,4.842
+with side requests (parallel 1),27,89572.0,0.0,89572.0,22.5639,22.9562,24.29,5.258
+with side requests (parallel 1),28,91959.0,89617.0,2342.0,0.9295,1.3166,24.362,5.162
+with side requests (parallel 1),29,92468.0,92005.0,463.0,0.3352,0.7241,24.362,5.142
+with side requests (parallel 1),30,95897.0,0.0,95897.0,24.2886,24.6877,24.619,5.146
+with side requests (parallel 1),31,100522.0,95936.0,4586.0,1.7074,2.1333,24.625,4.893
+with side requests (parallel 1),32,104139.0,100568.0,3571.0,1.1848,1.6114,24.63,4.892
+with side requests (parallel 1),33,104984.0,0.0,104984.0,26.6872,26.9954,24.687,5.041
+with side requests (parallel 1),34,105969.0,105015.0,954.0,0.5168,0.826,24.753,4.783
+with side requests (parallel 1),35,109225.0,106004.0,3221.0,1.2418,1.6429,24.761,4.755
+with side requests (parallel 1),36,112103.0,0.0,112103.0,28.859,29.2088,25.236,4.744
+with side requests (parallel 1),37,116042.0,112152.0,3890.0,1.3109,1.6931,25.243,4.282
+with side requests (parallel 1),38,122016.0,116073.0,5943.0,1.9926,2.5361,25.251,4.266
+with side requests (parallel 1),39,123444.0,0.0,123444.0,31.9278,32.336,25.45,4.406
+with side requests (parallel 1),40,125160.0,123482.0,1678.0,0.7417,1.2113,25.454,4.063
+with side requests (parallel 1),41,130727.0,125203.0,5524.0,1.9316,2.3416,25.455,4.049
+with side requests (parallel 1),42,135458.0,0.0,135458.0,35.2976,35.7003,25.64,4.13
+with side requests (parallel 1),43,138426.0,135496.0,2930.0,1.1395,1.5764,25.712,3.859
+with side requests (parallel 1),44,143411.0,138468.0,4943.0,1.7491,2.2402,25.713,3.863
+with side requests (parallel 1),45,146314.0,0.0,146314.0,38.2531,38.7686,25.896,3.925
+with side requests (parallel 1),46,149976.0,146366.0,3610.0,1.3451,2.0778,25.904,3.617
+with side requests (parallel 1),47,156363.0,149971.0,6392.0,2.0939,2.4543,25.911,3.614
+with side requests (parallel 1),48,157968.0,0.0,157968.0,41.3627,41.7601,26.729,3.11
+with side requests (parallel 1),49,161381.0,158007.0,3374.0,1.1451,1.4981,26.735,2.785
+with side requests (parallel 1),50,168681.0,161418.0,7263.0,2.3723,2.745,26.746,2.771
+with side requests (parallel 1),51,170285.0,0.0,170285.0,44.8894,45.3459,27.022,2.785
+with side requests (parallel 2),0,8118.0,0.0,8118.0,2.8599,3.5922,23.306,6.396
+with side requests (parallel 2),1,14833.0,8185.0,6648.0,2.2506,2.9388,23.346,6.177
+with side requests (parallel 2),2,20278.0,14897.0,5381.0,2.073,2.5482,23.521,6.067
+with side requests (parallel 2),3,25754.0,20324.0,5430.0,1.9816,3.1747,23.795,5.861
+with side requests (parallel 2),4,32584.0,25872.0,6712.0,2.3851,3.0595,23.817,5.701
+with side requests (parallel 2),5,38893.0,32651.0,6242.0,2.2228,3.2685,23.92,5.613
+with side requests (parallel 2),6,46152.0,38995.0,7157.0,2.4146,3.4632,24.108,5.461
+with side requests (parallel 2),7,51056.0,46264.0,4792.0,2.0472,2.8565,24.191,5.336
+with side requests (parallel 2),8,53099.0,51132.0,1967.0,0.8718,1.6125,24.203,5.306
+with side requests (parallel 2),9,59644.0,53171.0,6473.0,2.4371,3.1963,24.301,5.146
+with side requests (parallel 2),10,65162.0,59724.0,5438.0,2.1226,3.2395,24.461,5.063
+with side requests (parallel 2),11,69402.0,65272.0,4130.0,1.627,2.5702,24.477,5.034
+with side requests (parallel 2),12,88475.0,69493.0,18982.0,5.6372,6.3185,24.761,4.944
+with side requests (parallel 2),13,94130.0,88541.0,5589.0,2.1244,3.5956,24.794,4.701
+with side requests (parallel 2),14,101537.0,94272.0,7265.0,2.5055,3.7269,24.966,4.603
+with side requests (parallel 2),15,106113.0,0.0,106113.0,29.346,30.1897,24.641,4.976
+with side requests (parallel 2),16,113986.0,106200.0,7786.0,2.6009,4.1897,24.843,4.689
+with side requests (parallel 2),17,117920.0,114149.0,3771.0,1.5391,2.6368,24.857,4.645
+with side requests (parallel 2),18,120747.0,0.0,120747.0,34.227,35.1696,25.338,4.534
+with side requests (parallel 2),19,124649.0,120837.0,3812.0,1.378,2.2852,25.561,3.984
+with side requests (parallel 2),20,125904.0,124746.0,1158.0,0.7092,1.5912,25.567,3.938
+with side requests (parallel 2),21,127073.0,0.0,127073.0,36.5367,37.4274,25.782,4.094
+with side requests (parallel 2),22,130040.0,127170.0,2870.0,1.2239,2.3144,25.811,3.696
+with side requests (parallel 2),23,134768.0,130145.0,4623.0,2.1114,3.2109,26.395,3.451
+with side requests (parallel 2),24,140504.0,0.0,140504.0,41.313,42.5125,26.852,3.061
+with side requests (parallel 2),25,146197.0,140636.0,5561.0,2.1953,3.5677,26.882,2.64
+with side requests (parallel 2),26,150535.0,146322.0,4213.0,1.8766,3.1781,26.9,2.609
+with side requests (parallel 2),27,151808.0,0.0,151808.0,45.6586,46.5559,27.415,2.528
+side requests + SSD tier (parallel 1),0,10663.0,0.0,10663.0,2.9201,3.5497,23.106,6.498
+side requests + SSD tier (parallel 1),1,15158.0,10720.0,4438.0,1.5595,1.8876,23.208,6.407
+side requests + SSD tier (parallel 1),2,18203.0,15215.0,2988.0,1.0697,1.3709,23.393,6.25
+side requests + SSD tier (parallel 1),3,24344.0,18260.0,6084.0,1.8663,2.1723,23.603,6.07
+side requests + SSD tier (parallel 1),4,25387.0,24401.0,986.0,0.501,0.8015,23.689,5.942
+side requests + SSD tier (parallel 1),5,28181.0,25444.0,2737.0,1.028,1.3296,23.756,5.863
+side requests + SSD tier (parallel 1),6,34092.0,28238.0,5854.0,1.9061,2.2109,23.762,5.821
+side requests + SSD tier (parallel 1),7,39549.0,34149.0,5400.0,1.7992,2.1046,23.786,5.773
+side requests + SSD tier (parallel 1),8,43400.0,39606.0,3794.0,1.1732,1.6694,23.791,5.769
+side requests + SSD tier (parallel 1),9,44755.0,43466.0,1289.0,0.6195,0.9745,23.948,5.641
+side requests + SSD tier (parallel 1),10,51984.0,44821.0,7163.0,2.0584,2.4154,23.958,5.616
+side requests + SSD tier (parallel 1),11,57710.0,52050.0,5660.0,1.8755,2.234,24.004,5.575
+side requests + SSD tier (parallel 1),12,61912.0,57776.0,4136.0,1.54,1.8982,24.204,5.398
+side requests + SSD tier (parallel 1),13,66689.0,61978.0,4711.0,1.545,1.9044,24.213,5.351
+side requests + SSD tier (parallel 1),14,68565.0,66755.0,1810.0,0.7555,1.1163,24.217,5.348
+side requests + SSD tier (parallel 1),15,71198.0,68631.0,2567.0,1.1131,1.4736,24.357,5.224
+side requests + SSD tier (parallel 1),16,75727.0,71264.0,4463.0,1.4205,1.7813,24.369,5.203
+side requests + SSD tier (parallel 1),17,79218.0,75793.0,3425.0,1.1774,1.5393,24.378,5.192
+side requests + SSD tier (parallel 1),18,81834.0,0.0,81834.0,20.2781,20.642,24.117,5.586
+side requests + SSD tier (parallel 1),19,83432.0,81900.0,1532.0,0.6864,1.0502,24.117,5.432
+side requests + SSD tier (parallel 1),20,84932.0,83498.0,1434.0,0.6403,1.0032,24.183,5.37
+side requests + SSD tier (parallel 1),21,86061.0,0.0,86061.0,21.7884,22.1528,24.301,5.574
+side requests + SSD tier (parallel 1),22,92383.0,86127.0,6256.0,2.0051,2.3692,24.444,5.138
+side requests + SSD tier (parallel 1),23,97528.0,92449.0,5079.0,1.7563,2.1208,24.452,5.103
+side requests + SSD tier (parallel 1),24,98913.0,0.0,98913.0,25.1303,25.497,24.441,5.366
+side requests + SSD tier (parallel 1),25,101893.0,98979.0,2914.0,1.1109,1.479,24.579,5.006
+side requests + SSD tier (parallel 1),26,104742.0,101959.0,2783.0,1.0904,1.4572,24.583,4.972
+side requests + SSD tier (parallel 1),27,111035.0,0.0,111035.0,28.4312,28.7997,24.783,5.14
+side requests + SSD tier (parallel 1),28,116777.0,111101.0,5676.0,1.9841,2.3526,24.792,4.761
+side requests + SSD tier (parallel 1),29,120284.0,116843.0,3441.0,1.0938,1.4714,24.794,4.751
+side requests + SSD tier (parallel 1),30,127275.0,0.0,127275.0,32.953,33.3228,25.215,4.677
+side requests + SSD tier (parallel 1),31,129128.0,127341.0,1787.0,0.7823,1.153,25.285,4.3
+side requests + SSD tier (parallel 1),32,132875.0,129194.0,3681.0,1.3172,1.6885,25.3,4.272
+side requests + SSD tier (parallel 1),33,138411.0,0.0,138411.0,35.9523,36.3237,25.523,4.406
+side requests + SSD tier (parallel 1),34,144404.0,138477.0,5927.0,1.9281,2.3014,25.532,4.027
+side requests + SSD tier (parallel 1),35,149964.0,144470.0,5494.0,1.9744,2.3468,25.543,4.02
+side requests + SSD tier (parallel 1),36,157079.0,0.0,157079.0,41.1586,41.5326,25.751,4.121
+side requests + SSD tier (parallel 1),37,160912.0,157145.0,3767.0,1.4072,1.7817,25.76,3.794
+side requests + SSD tier (parallel 1),38,167259.0,160978.0,6281.0,2.1782,2.554,25.769,3.784
+side requests + SSD tier (parallel 1),39,174601.0,0.0,174601.0,46.2063,46.5839,26.61,3.474
+side requests + SSD tier (parallel 1),40,180122.0,174667.0,5455.0,2.0461,2.4239,26.628,2.956
+side requests + SSD tier (parallel 1),41,186799.0,180188.0,6611.0,2.3054,2.6838,26.64,2.974
+side requests + SSD tier (parallel 1),42,194835.0,0.0,194835.0,52.0367,52.4161,26.961,2.896
+side requests + SSD tier (parallel 1),43,200157.0,194901.0,5256.0,1.9669,2.3464,26.974,2.575
+side requests + SSD tier (parallel 1),44,208037.0,200223.0,7814.0,2.5166,2.899,26.986,2.563
+side requests + SSD tier (parallel 1),45,214675.0,0.0,214675.0,58.1285,58.5122,27.161,2.678
+side requests + SSD tier (parallel 1),46,222279.0,214741.0,7538.0,2.5672,2.9517,27.077,2.587
+side requests + SSD tier (parallel 1),47,228720.0,222345.0,6375.0,2.2836,2.6691,27.101,2.558
+side requests + SSD tier (parallel 1),48,241179.0,0.0,241179.0,65.9227,66.3084,27.497,2.476

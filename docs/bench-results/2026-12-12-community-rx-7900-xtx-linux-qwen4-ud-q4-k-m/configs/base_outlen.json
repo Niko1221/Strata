@@ -1,0 +1,42 @@
+{
+ "exe": "<strata>/bin/strata",
+ "cwd": "<models>/strata/qwen4-35b-a3b",
+ "args": [
+  "--pack",
+  "pack-trunk40",
+  "--native",
+  "qwen4-35b-a3b-trunk40.gguf",
+  "--native-dense-gguf",
+  "qwen4-35b-a3b-trunk40.gguf",
+  "--ple-gguf",
+  "<models>/qwen4-35b-a3b-UD-Q4_K_M-00002-of-00002.gguf",
+  "--expert-profile",
+  "expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "4096",
+  "--max-context",
+  "262144",
+  "--kv",
+  "int8",
+  "--mtp",
+  "mtp-rt-blk40",
+  "--spec",
+  "3",
+  "--spec-min-p",
+  "0.5",
+  "--vram-reserve-mib",
+  "1024"
+ ],
+ "vision": {
+  "exe": "<strata>/bin/strata-vision",
+  "mmproj": "<models>/qwen4-35b-a3b-mmproj-BF16.gguf",
+  "model": "<models>/strata/qwen4-35b-a3b/qwen4-35b-a3b-trunk40.gguf",
+  "gpu": false,
+  "max_tokens": 300,
+  "threads": 16
+ },
+ "tokenizer": "<models>/strata/qwen4-35b-a3b/pack-trunk40/tokenizer",
+ "log": "<run>/logs/base_outlen.1797021159.engine.log"
+}

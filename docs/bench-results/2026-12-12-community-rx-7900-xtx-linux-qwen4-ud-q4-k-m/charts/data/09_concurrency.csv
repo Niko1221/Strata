@@ -1,0 +1,20 @@
+series,clients,aggregate_tok_s,total_tokens,wall_s,ok
+parallel 1,1,109.41,256,2.34,1
+parallel 1,2,121.84,512,4.2,2
+parallel 1,4,114.34,975,8.53,4
+parallel 1,8,123.61,1865,15.09,8
+parallel 1,16,123.8,3673,29.67,16
+parallel 2,1,91.36,256,2.8,1
+parallel 2,2,95.9,512,5.34,2
+parallel 2,4,96.92,975,10.06,4
+parallel 2,8,95.3,1849,19.4,8
+parallel 2,16,98.5,3652,37.08,16
+parallel 4,1,79.41,256,3.22,1
+parallel 4,2,79.71,512,6.42,2
+parallel 4,4,90.82,959,10.56,4
+parallel 4,8,89.36,1835,20.53,8
+parallel 4,16,98.32,3631,36.93,16
+parallel 2 + --batch-mtp,1,92.87,256,2.76,1
+parallel 2 + --batch-mtp,2,114.34,512,4.48,2
+parallel 2 + --batch-mtp,4,110.33,960,8.7,4
+parallel 2 + --batch-mtp,8,112.36,1840,16.38,8

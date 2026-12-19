@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-12: AMD Radeon RX 7900 XTX 24 GiB (gfx1100), Ryzen 9 9950X, 32 GiB RAM, Linux ROCm 7.1 source build](bench-results/2026-12-12-community-rx-7900-xtx-linux-qwen4-ud-q4-k-m/README.md):
+  Qwen4-35B-A3B `UD-Q4_K_M`, engine 0.1.78 (`7db5058`), 262,144-token context, int8 KV, MTP spec 3; prompt 3,420 / 4,059 / 3,882 / 3,619 tok/s at 4K / 32K / 128K / 258K, decode 116.1 → 86.3 tok/s, needle code found in 106/106 trials to 250K (given in 91, the rest refused as prompt injection); `standard-v1` short decode 114.0 tok/s.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
