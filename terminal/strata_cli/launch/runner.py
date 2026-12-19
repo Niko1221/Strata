@@ -1356,6 +1356,38 @@ def _elapsed(seconds: float) -> str:
     return f"{seconds} s" if seconds < 90 else f"{seconds // 60} min"
 
 
+def renamed_qwen4_shards(path: Path, model: str | None = None) -> tuple[str, dict[str, str]] | None:
+    """Use scan's match only when it describes the selected Qwen4 trunk and its same-name PLE shard."""
+    from strata_control import model_scan, models, qwen4_family
+
+    if path.suffix.lower() != ".gguf" or not path.stem.endswith("-00001-of-00002") or not path.is_file():
+        return None
+    if model is not None:
+        if not qwen4_family.is_gguf_build(model):
+            return None
+        canonical = Path(qwen4_family.gguf_files(model)["shard1"][0]).name
+        if path.name.casefold() == canonical.casefold():
+            return None
+    shard1 = Path(models.absolute(str(path)))
+    shard2 = shard1.with_name(shard1.stem.removesuffix("-00001-of-00002") + "-00002-of-00002" + shard1.suffix)
+    if not shard2.is_file():
+        return None
+    scan = model_scan.scan(shard1, wants={"vision": False, "mtp": False, "loop": False})
+    rows = {Path(r["path"]): r for r in scan["files"]}
+    if rows.get(shard1, {}).get("arch") != "qwen4exp" or rows.get(shard2, {}).get("role") != "ple":
+        return None
+    matches = []
+    for build in scan["builds"]:
+        candidate = build["model"]
+        if (build["family"] != qwen4_family.FAMILY or not build["can_start"] or not qwen4_family.is_gguf_build(candidate)
+                or (model is not None and candidate != model)):
+            continue
+        files = {f["role"]: Path(f["path"]) for f in build["files"]}
+        if files.get("shard1") == shard1 and files.get("shard2") == shard2:
+            matches.append(candidate)
+    return (matches[0], {"shard1": str(shard1), "shard2": str(shard2)}) if len(matches) == 1 else None
+
+
 class Runner:
     def __init__(self, s: S.LaunchSettings, *, catalog: Catalog | None = None, emit: Callable[[Event], None] | None = None,
                  cancel: threading.Event | None = None, feed: str | None = None, python: str | None = None,
@@ -1390,6 +1422,7 @@ class Runner:
         self.tune_result: dict | None = None
         self.config_path: Path | None = None
         self._own_checked = False
+        self._own_qwen4_files: dict[str, str] = {}
         self.look_up_feed = False             # the plan asks the signed feed whether the small tuned drafter is listed (only the real screens and --plan turn this on; a unit test never reaches the network)
         self.tuned_offered: dict = {}         # (engine family, tuned file) -> True / False / None: what the feed said (drafting_fetch.tuned_offered)
         self.tuned_wanted: tuple | None = None   # the (engine family, tuned file) the last plan could not size without the feed
@@ -1902,6 +1935,8 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+            for role, file in self._own_qwen4_files.items():
+                args += ["--gguf-file", f"{role}={file}"]
         elif self.is_qwen4():
             args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
@@ -2712,6 +2747,18 @@ class Runner:
             if given and not S.is_hy4_gguf(s):
                 return
             raise LaunchError(f"These model files cannot be used: {e}.", "Pick the folder with every shard of one model, or a .gguf file of it.", 5) from None
+        if plan.get("issues") == ["unrecognized_or_unsupported_model_variant"] and s.family in (None, "qwen4-35b-a3b"):
+            files = plan.get("files", [])
+            if path.is_dir() and len(files) == 2:
+                path = Path(files[0]["path"])
+            renamed = renamed_qwen4_shards(path, s.model)
+            if renamed is not None:
+                s.family = "qwen4-35b-a3b"
+                s.model, self._own_qwen4_files = renamed
+                s.model_path = self._own_qwen4_files["shard1"]
+                label = self.name_custom_build(s.custom_label or path.stem)
+                self.emit("model", f"These files are a custom build of Qwen4-35B-A3B (settings of {s.model}); it is listed as '{label}'.", None)
+                return
         if given:
             sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):

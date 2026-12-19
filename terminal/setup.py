@@ -12184,6 +12184,18 @@ def own_file_map(a) -> dict:
     return out
 
 
+def qwen4_gguf_path(a, role: str, folder: Path, own: bool, build: str | None, mapped: dict) -> Path:
+    """Use the same local filename when checking space and when fetching a Qwen4 file."""
+    name, size, _sha = qwen4_family.gguf_files(build)[role]
+    path = folder / name.rsplit("/", 1)[-1]
+    if own:
+        if role in mapped:
+            return mapped[role]
+        if not qwen4_gguf_have(a, path, size):
+            return qwen4_gguf_own_file(role, folder, build) or path
+    return path
+
+
 def qwen4_prepared_folder(a, folder: Path, own: bool, data: Path, build: str | None) -> Path:
     """Where the files an install of a GGUF build makes (the model view for the engine, the expert table, the draft layer's runtime) are written.  The person's own folder gets none of them
     unless asked (`--prepared-beside-files`) or an earlier install already put the model view there (it is reused, not made twice); the default is ONE stable folder per build under Strata's
@@ -12200,15 +12212,10 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     earlier = qwen4_family.gguf_earlier_shas(build, role)
     base = name.rsplit("/", 1)[-1]
     also_note = f"  {base} is Unsloth's earlier 2026-12-04 revision (identical blk.0..39 trunk); it is used as it is" if earlier else None
-    dst = folder / base
-    mapped = own_file_map(a).get(role) if own else None        # strata scan found this file by its content: it may have any name
-    if mapped is not None:
-        dst, base = mapped, mapped.name
-    elif own and not qwen4_gguf_have(a, dst, size):
-        alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
-        if alt is not None:
-            dst, base = alt, alt.name
-    if own and mapped is None and role in {"shard2", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())} and not qwen4_gguf_have(a, dst, size):
+    mapped = own_file_map(a) if own else {}
+    dst = qwen4_gguf_path(a, role, folder, own, build, mapped)
+    base = dst.name
+    if own and role not in mapped and role in {"shard2", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())} and not qwen4_gguf_have(a, dst, size):
         # a word table (the build's own shard 2, or the one the person CHOSE: --ple bf16) that is not in their folder: downloaded from its pinned public repo into Strata's family folder, never
         # into theirs (resumable, checked against its pin), as the Mac draft layer is (4090 live check, 12-15: an own-folder install stopped with "...-ngram-BF16.gguf is missing", and the
         # kquants exist only as own-folder installs for now; the coordinator: the same for the standard table)
@@ -13076,12 +13083,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     left = 0.0
     roles = ["shard1", ple_role, "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says; the PLE table is the one chosen
     files = qwen4_family.gguf_files(model)
-    main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    for r in ("shard1", ple_role):
-        p = folder / files[r][0].rsplit("/", 1)[-1]
-        if own and not qwen4_gguf_have(a, p, files[r][1]):
-            p = qwen4_gguf_own_file(r, folder, model) or p
-        main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
+    mapped = own_file_map(a) if own else {}
+    local_paths = {r: qwen4_gguf_path(a, r, folder, own, model, mapped) for r in roles}
+    main_here = all(qwen4_gguf_have(a, local_paths[r], files[r][1]) for r in ("shard1", ple_role))
     mac_gguf = str(backend or "").lower() == "metal"                                # the Metal engine reads the draft layer as mtp-q2_0.gguf beside a runtime folder, not the CUDA-style mtp-rt: qwen4_gguf_metal_mtp
     sidecar_path, _sidecar_src = qwen4_mtp_sidecar(a, own=own)
     sidecar_kind = None
@@ -13090,11 +13094,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if sidecar_err:
             fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     defer_mtp = mtp_mode != "off" and sidecar_path is None and not qwen4_family.gguf_mtp_in_file(model) and qwen4_defer_drafter(a, mtp_mode, main_here)          # (a draft layer that is in the model file or supplied as an explicit sidecar is never fetched, so never deferred)
-    for r in roles:
-        base = files[r][0].rsplit("/", 1)[-1]
-        p = folder / base
-        if own and not qwen4_gguf_have(a, p, files[r][1]):
-            p = qwen4_gguf_own_file(r, folder, model) or p        # the person's own folder: shard 2 under its quant's name (#7881)
+    for r, p in local_paths.items():
         if not qwen4_gguf_have(a, p, files[r][1]):
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9

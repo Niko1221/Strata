@@ -180,6 +180,71 @@ class RenamedAndMissing(Base):
         self.assertEqual({f["pinned_name"] for f in r["files"]}, set(contents))
         self.assertTrue(all(f["matched_by"] == "size+header" for f in r["files"]))
 
+    def test_launch_uses_the_two_renamed_qwen4_shards(self):
+        from strata_cli.launch.runner import Runner
+        from strata_cli.launch.settings import LaunchSettings
+        from strata_control import models
+
+        contents = self.shards()
+        shard1, shard2 = [self.put(f"Local-Qwen4-0000{i}-of-00002.gguf", data)
+                          for i, data in enumerate(contents.values(), 1)]
+        reg = scaled_registry(contents)
+        plan = {"issues": ["unrecognized_or_unsupported_model_variant"],
+                "files": [{"path": str(shard1)}, {"path": str(shard2)}]}
+        custom_ids = set()
+        with mock.patch.object(models, "plan_import", return_value=plan), mock.patch.object(model_scan, "Registry", return_value=reg):
+            for picked in (shard1, self.folder):
+                for explicit in (False, True):
+                    with self.subTest(picked=picked, explicit=explicit):
+                        settings = LaunchSettings(model_path=str(picked), family=q4.FAMILY if explicit else None,
+                                                  model="UD-Q4_K_XL" if explicit else None, mtp="off")
+                        runner = Runner(settings, emit=lambda event: None)
+                        runner.check_own_files()
+                        self.assertEqual((settings.family, settings.model), (q4.FAMILY, "UD-Q4_K_XL"))
+                        self.assertTrue(settings.custom_id)
+                        custom_ids.add(settings.custom_id)
+                        args = runner.setup_args()
+                        self.assertEqual(args[args.index("--gguf-dir") + 1], str(shard1))
+                        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--gguf-file"],
+                                         [f"shard1={shard1}", f"shard2={shard2}"])
+        self.assertEqual(len(custom_ids), 1)
+
+    def test_launch_does_not_pick_a_renamed_qwen4_pair_from_an_ambiguous_folder(self):
+        from strata_cli.launch.runner import LaunchError, Runner
+        from strata_cli.launch.settings import LaunchSettings
+        from strata_control import models
+
+        first, second = self.shards().values()
+        for prefix in ("Local-Qwen4-A", "Local-Qwen4-B"):
+            self.put(f"{prefix}-00001-of-00002.gguf", first)
+            self.put(f"{prefix}-00002-of-00002.gguf", second)
+        self.assertIn("multiple_model_groups", models.plan_import(str(self.folder))["issues"])
+        settings = LaunchSettings(model_path=str(self.folder), family=q4.FAMILY, mtp="off")
+        runner = Runner(settings, emit=lambda event: None)
+        with mock.patch.object(model_scan, "scan") as scan:
+            with self.assertRaisesRegex(LaunchError, "folder holds more than one model"):
+                runner.check_own_files()
+            scan.assert_not_called()
+
+    def test_launch_never_pairs_a_renamed_qwen4_trunk_with_another_prefix(self):
+        from strata_cli.launch.runner import LaunchError, Runner
+        from strata_cli.launch.settings import LaunchSettings
+        from strata_control import models
+
+        contents = self.shards()
+        first, second = contents.values()
+        shard1 = self.put("Local-Qwen4-00001-of-00002.gguf", first)
+        self.put("Unrelated-00002-of-00002.gguf", second)
+        reg = scaled_registry(contents)
+        plan = {"issues": ["unrecognized_or_unsupported_model_variant"]}
+        with mock.patch.object(models, "plan_import", return_value=plan), mock.patch.object(model_scan, "Registry", return_value=reg):
+            automatic = Runner(LaunchSettings(model_path=str(shard1)), emit=lambda event: None)
+            with self.assertRaises(LaunchError):
+                automatic.check_own_files()
+            explicit = Runner(LaunchSettings(family=q4.FAMILY, model="UD-Q4_K_XL", model_path=str(shard1)), emit=lambda event: None)
+            explicit.check_own_files()
+            self.assertNotIn("--gguf-file", explicit.setup_args())
+
     def test_missing_files_say_where_they_would_go_and_nothing_is_written(self):
         contents = self.shards()
         name1 = q4.gguf_files("UD-Q4_K_XL")["shard1"][0]
