@@ -37,7 +37,7 @@ class VersionBump(unittest.TestCase):
         # 0.2.16 (the layout, own-stack and GUI / TUI release): the app and the Terminal are 0.2.16, Control and the engine packages 0.1.62 (0.1.61 went out as Control with 0.2.15 and is skipped as an engine number).
         # 0.2.21.1 (Control-only: the Inkling planner on HIP #7022, the install folder #7012): the Terminal is 0.2.21.1 and Control 0.1.68; the app stays 0.2.21 and every engine package 0.1.67 (the v0.2.21 files).
         # 0.2.21.2 (Control-only again: Inkling reads the config's thinking level #7035 and names its tool results #7051, the engine READY wait follows the load #7060, the page says where the API key comes from #7063, the conversation cache grows with the RAM #7044): the Terminal is 0.2.21.2 and Control 0.1.68.1 (0.1.68.1, not 0.1.69: the next engine number stays free, as 0.1.60.1 did); the app stays 0.2.21 and every engine package 0.1.67.
-        # 0.2.35.1 (Control-only: NemoChonk DMTP-5 drafting on by default on NVIDIA / AMD cards of 24 GiB or more and Strix Halo): the Terminal is 0.2.35.1 and Control 0.1.86; the app stays 0.2.35, the Mac Control 0.1.85 and every engine package as v0.2.35 shipped it.
+        # 0.2.35.1 (Control-only: NemoChonk DMTP-5 drafting on by default on the cards whose engine drafts: RTX 5090, RTX PRO 6000 Blackwell, R9700 / RX 9070): the Terminal is 0.2.35.1 and Control 0.1.86; the app stays 0.2.35, the Mac Control 0.1.85 and every engine package as v0.2.35 shipped it.
         self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.35.1")
         self.assertEqual(strata_cli.version(), "0.1.86")             # the CMake project version: Control
         self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.86")

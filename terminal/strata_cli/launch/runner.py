@@ -2346,6 +2346,8 @@ class Runner:
         except (OSError, ValueError):
             installed = None                                    # setup can recreate an unreadable saved config
         desc = with_installed_mtp(desc, installed, s.family)
+        if self.is_nemochonk() and s.mtp == "on" and isinstance(desc, dict) and desc.get("mtp") == "off" and not self.nemochonk_drafts_here(installed):
+            desc = {**desc, "mtp": "on"}                        # `--mtp on` on a card that does not draft is refused (said at the start), never fetched: setup would only refuse it again
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
                 and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)

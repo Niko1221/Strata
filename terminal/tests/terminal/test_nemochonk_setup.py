@@ -231,8 +231,8 @@ class OwnPackFolder(unittest.TestCase):
     """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").
     Setup now fetches what the folder lacks into Strata's own folder (<models>/nemochonk), pinned; the person's files are used where they are and never downloaded again."""
 
-    def run_own(self, beside=(), vram=8.0):
-        nv = {"index": 0, "name": f"{vram:g} GB card", "vram_gb": vram, "arch": "86"}
+    def run_own(self, beside=(), vram=8.0, name=None, arch="86"):
+        nv = {"index": 0, "name": name or f"{vram:g} GB card", "vram_gb": vram, "arch": arch}
         td = tempfile.TemporaryDirectory(prefix="strata-nemo-own-")
         self.addCleanup(td.cleanup)
         home_dir = Path(td.name)
@@ -287,10 +287,10 @@ class OwnPackFolder(unittest.TestCase):
         self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(own / F.VISION_FILE))
 
     def test_a_planned_drafter_is_fetched_too_and_one_beside_is_used(self):
-        cfg, own, store, fetched = self.run_own(vram=23.6, beside=(F.TOKENIZER_DIR,))
-        self.assertIn((F.DMTP5_FILE, store, False), fetched)                      # drafting on by default on a 24 GB card (bea64f5f01): planned, so fetched
+        cfg, own, store, fetched = self.run_own(vram=31.4, name="NVIDIA GeForce RTX 5090", arch="120", beside=(F.TOKENIZER_DIR,))
+        self.assertIn((F.DMTP5_FILE, store, False), fetched)                      # drafting on by default on an RTX 5090 (BW_BIG): planned, so fetched
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(store / F.DMTP5_FILE))
-        cfg2, own2, _s2, fetched2 = self.run_own(vram=23.6, beside=(F.TOKENIZER_DIR, F.VISION_FILE, F.DMTP5_FILE))
+        cfg2, own2, _s2, fetched2 = self.run_own(vram=31.4, name="NVIDIA GeForce RTX 5090", arch="120", beside=(F.TOKENIZER_DIR, F.VISION_FILE, F.DMTP5_FILE))
         self.assertEqual(fetched2, [])
         self.assertEqual(cfg2[F.DMTP5_CONFIG_KEY], str(own2 / F.DMTP5_FILE))
 
