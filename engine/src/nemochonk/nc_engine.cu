@@ -3081,6 +3081,23 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, shared_out, T, g.d_fp8_deq, g.stream, sh_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
+    // NC_PROF_HOST=1: per decode token (T == 1), host time spent waiting on the router event and on the CPU experts.
+    struct HostProf { double router_us = 0, cpu_us = 0, dispatch_us = 0; long calls = 0, gpu_behind = 0;
+                      std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); };
+    static HostProf& host_prof() { static HostProf hp; return hp; }
+    static bool host_prof_on() { static const bool on = std::getenv("NC_PROF_HOST") != nullptr; return on; }
+    void host_prof_tick(int n_moe) {
+        auto& hp = host_prof();
+        if (++hp.calls % ((long)n_moe * 256) != 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        const double tok = 256.0, wall = std::chrono::duration<double, std::micro>(now - hp.t0).count();
+        std::fprintf(stderr, "[nc] host prof /token: wall %.0f us | router wait %.0f | dispatch %.0f | cpu experts wait %.0f us"
+                             " | gpu busy at cpu done %.0f%%\n",
+                     wall / tok, hp.router_us / tok, hp.dispatch_us / tok, hp.cpu_us / tok,
+                     100.0 * hp.gpu_behind / ((double)n_moe * tok));
+        hp.router_us = hp.cpu_us = hp.dispatch_us = 0; hp.gpu_behind = 0; hp.t0 = now;
+    }
+
     // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
     void sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
@@ -3089,7 +3106,10 @@ struct NcEngine::Impl {
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
 
+        const bool hprof = host_prof_on() && T == 1;
+        const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         cudaEventSynchronize(g.ev_router);
+        if (hprof) host_prof().router_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count();
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -4111,7 +4131,14 @@ struct NcEngine::Impl {
             if (!plan.cpu_groups.empty()) {
                 float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
                 if (plan.cpu_async_started) {
+                    const bool hprof = host_prof_on() && T == 1;
+                    const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     cpu_pool->wait_groups_async();
+                    if (hprof) {
+                        host_prof().cpu_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count();
+                        // GPU still running this layer's mixer / shared / hit experts when the CPU experts are done?
+                        if (cudaStreamQuery(g.stream) == cudaErrorNotReady) ++host_prof().gpu_behind;
+                    }
                     plan.cpu_async_started = false;
                 } else {
                     const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
@@ -6206,10 +6233,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 }
 
                 if (spec.ffn == FfnKind::MOE) {
+                    const bool hprof = Impl::host_prof_on() && chunk == 1;
+                    const double r_before = hprof ? Impl::host_prof().router_us : 0.0;
+                    const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
                                                  stats_, moe_plan);
+                    if (hprof) Impl::host_prof().dispatch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count()
+                                                                - (Impl::host_prof().router_us - r_before);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
+                    if (hprof) impl_->host_prof_tick(cfg_.num_moe_layers);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
