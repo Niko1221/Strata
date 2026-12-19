@@ -557,7 +557,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
+        if (done) {
+            // The next request can reuse these rows, so write their MTP cells before leaving the window.
+            if (!df2) {
+                e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p);
+                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+            }
+            break;
+        }
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
