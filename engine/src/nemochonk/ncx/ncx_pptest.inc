@@ -1,9 +1,8 @@
-// ncx_pptest.inc - `ncx pptest`: unit test + microbench of the INT8 tensor-core trunk prefill GEMM (sp-pp-trunk lane), no model.
+// ncx_pptest.inc - `ncx pptest`: unit test + microbench of the INT8 trunk prefill GEMM (NCX_PP_DP4A=1 selects DP4A), no model.
 // Random S8_K-like weights (int8 q[N][K], float scale per 64 columns) and random bf16 activations; compares, for the shapes of the trunk matrices,
-//   old = k_dequant_q8 -> BF16 cuBLAS (what qlin did for M >= 9)   and   new = launch_pp_gemm_bf16 (x16 and x8 planes)
+//   old = k_dequant_q8 -> nc_bf16_linear   and   new = INT8 GEMM (x16 and x8 planes)
 // against a double-precision host reference on a few rows, and times old and new.
 // Included by ncx_main.cu before main().
-#if !defined(STRATA_USE_HIP)
 static void pp_fwht128_host(double* v) {
     for (int len = 1; len < 128; len <<= 1)
         for (int i = 0; i < 128; ++i)
@@ -11,6 +10,10 @@ static void pp_fwht128_host(double* v) {
     for (int i = 0; i < 128; ++i) v[i] *= 0.08838834764831845;
 }
 static int cmd_pptest() {
+    const bool dp4a = pp_dp4a_requested();
+#if defined(STRATA_USE_HIP)
+    if (!dp4a) { std::printf("pptest: CUDA only\n"); return 2; }
+#endif
     cublasHandle_t cb;
     cublasCreate(&cb);
     cudaStream_t st = nullptr;
@@ -23,7 +26,7 @@ static int cmd_pptest() {
         {2048, 12288, 3072, false, "dense w1 M2048"},
     };
     const int MAXM = 2048, MAXK = 12288;
-    if (!ncx::pp_trunk_init(MAXM, MAXK, 1)) { std::printf("pp_trunk_init failed (needs sm_80+)\n"); return 2; }
+    if (!dp4a && !ncx::pp_trunk_init(MAXM, MAXK, 1)) { std::printf("pp_trunk_init failed (needs sm_80+)\n"); return 2; }
     uint32_t rng = 12345;
     auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return (float)((rng >> 8) & 0xffff) / 65536.f; };
     int bad = 0;
@@ -45,7 +48,7 @@ static int cmd_pptest() {
         CK(cudaMalloc(&dx, hx.size() * 2));
         CK(cudaMalloc(&dy_old, (size_t)M * N * 2));
         CK(cudaMalloc(&dy_new, (size_t)M * N * 2));
-        CK(cudaMalloc(&dscr, (size_t)N * K * 2));
+        CK(cudaMalloc(&dscr, std::max((size_t)N * K * 2, dp4a ? ncx::pp_dp4a_bytes(M, K, true) : 0)));
         CK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dsc, hsc.data(), hsc.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
@@ -78,22 +81,29 @@ static int cmd_pptest() {
                 ref[ri][n] = a;
             }
         }
-        auto err = [&](const std::vector<uint16_t>& h, double& rms_rel) {
+        auto err = [&](const std::vector<uint16_t>& h, double& rms_rel, bool vs_old = false) {
             double se = 0, sr = 0;
             for (int ri = 0; ri < 3; ++ri)
                 for (int n = 0; n < N; ++n) {
-                    const double d = bf2f_host(h[(size_t)rows[ri] * N + n]) - ref[ri][n];
+                    const size_t idx = (size_t)rows[ri] * N + n;
+                    const double target = vs_old ? bf2f_host(hold[idx]) : ref[ri][n];
+                    const double d = bf2f_host(h[idx]) - target;
                     se += d * d;
-                    sr += ref[ri][n] * ref[ri][n];
+                    sr += target * target;
                 }
             rms_rel = std::sqrt(se / (sr + 1e-30));
         };
         double e_old = 0;
         err(hold, e_old);
-        std::printf("%-22s M=%d N=%d K=%d  old(bf16 dequant+cublas) rel-rms vs double ref %.3e\n", s.name, M, N, K, e_old);
+        std::printf("%-22s M=%d N=%d K=%d  old(%s) rel-rms vs double ref %.3e\n", s.name, M, N, K,
+                    dp4a ? "dequant_q8+nc_bf16_linear" : "bf16 dequant+cublas", e_old);
         for (int x16 = 1; x16 >= 0; --x16) {
-            ncx::pp_trunk_init(MAXM, MAXK, x16);
-            ncx::launch_pp_gemm_bf16(dq, dsc, dx, M, N, K, true, s.act, CL, dy_new, st);
+            if (!dp4a) ncx::pp_trunk_init(MAXM, MAXK, x16);
+            auto run_new = [&]() {
+                if (dp4a) ncx::launch_pp_dp4a_gemm_bf16(dq, dsc, dx, M, N, K, true, s.act, CL, dy_new, x16, dscr, st);
+                else ncx::launch_pp_gemm_bf16(dq, dsc, dx, M, N, K, true, s.act, CL, dy_new, st);
+            };
+            run_new();
             CK(cudaDeviceSynchronize());
             CK(cudaMemcpy(hnew.data(), dy_new, hnew.size() * 2, cudaMemcpyDeviceToHost));
             double e_new = 0;
@@ -101,9 +111,9 @@ static int cmd_pptest() {
             // timing: 20 reps each, old without the in-place relu (it would change x every rep)
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
-            for (int w = 0; w < 3; ++w) ncx::launch_pp_gemm_bf16(dq, dsc, dx, M, N, K, true, s.act, CL, dy_new, st);
+            for (int w = 0; w < 3; ++w) run_new();
             cudaEventRecord(e0, st);
-            for (int r = 0; r < 20; ++r) ncx::launch_pp_gemm_bf16(dq, dsc, dx, M, N, K, true, s.act, CL, dy_new, st);
+            for (int r = 0; r < 20; ++r) run_new();
             cudaEventRecord(e1, st);
             CK(cudaEventSynchronize(e1));
             float ms_new = 0;
@@ -118,9 +128,17 @@ static int cmd_pptest() {
             cudaEventElapsedTime(&ms_old, e0, e1);
             ms_old /= 20;
             const double tf = 2.0 * M * N * K / 1e12;
+            bool high = e_new > 3 * e_old + 2e-3;
+            if (dp4a) {
+                double vs_old = 0;
+                err(hnew, vs_old, true);
+                const double limit = x16 ? 3 * e_old + 2e-3 : 0.03;
+                high = !(e_new <= limit && vs_old <= limit && e_old < 0.01);
+                std::printf("    DP4A rel-rms vs old %.3e", vs_old);
+            }
             std::printf("    %s planes: rel-rms vs double ref %.3e   new %.3f ms (%.1f TOPS)   old %.3f ms   speedup %.2fx %s\n", x16 ? "x16" : "x8 ", e_new, ms_new,
-                        tf / (ms_new * 1e-3), ms_old, ms_old / ms_new, e_new > 3 * e_old + 2e-3 ? "  <-- ERROR HIGH" : "");
-            if (e_new > 3 * e_old + 2e-3 && x16) ++bad;
+                        tf / (ms_new * 1e-3), ms_old, ms_old / ms_new, high ? "  <-- ERROR HIGH" : "");
+            if (high && (dp4a || x16)) ++bad;
             cudaEventDestroy(e0); cudaEventDestroy(e1);
         }
         cudaFree(dq); cudaFree(dsc); cudaFree(dx); cudaFree(dy_old); cudaFree(dy_new); cudaFree(dscr);
@@ -128,6 +146,3 @@ static int cmd_pptest() {
     std::printf("pptest %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }
-#else
-static int cmd_pptest() { std::printf("pptest: CUDA only\n"); return 2; }
-#endif
