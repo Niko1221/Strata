@@ -279,25 +279,86 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
-        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
-              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
-        return 1
-    todo, problems = [], []
+    # A published llama.cpp qwen4exp file fuses attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject and carries an in-file MTP block.
+    # No forward reads a merged name (they read separate refs from index.txt), so expand each fused tensor into its parts - byte-exact
+    # whole-row slices of the source, exactly as terminal/tools/qwen4_split_gguf.py does - and drop blk.<trunk>.* (the drafter's own
+    # block, served by NativeHead). A file that already carries separate names yields no expansions and is packed unchanged.  The widths
+    # are the same products native_merged.merged_widths derives from geometry, so a merged-sourced pack matches split packs byte for byte.
+    meta = model.files[0].metadata
+    arch = str(meta.get("general.architecture", ""))
+    p = arch + "." if arch else ""
+
+    def _i(key):   # an int metadata key with the architecture prefix; 0 when absent (a non-qwen4exp or trunk-only file)
+        v = meta.get(p + key)
+        return int(v) if isinstance(v, int) and v > 0 else 0
+
+    n_mtp = _i("nextn_predict_layers")
+    mtp_from = (_i("block_count") - n_mtp) if n_mtp > 0 else None   # blk.<mtpFrom>.* is the drafter's block, not a trunk layer
+    qkv_w = gate_w = beta_w = hc_lr = hc_n = 0
+    state, group, inner = _i("ssm.state_size"), _i("ssm.group_count"), _i("ssm.inner_size")
+    if state and group and inner:   # the widths a merged split needs; zero on any file without them (no expansion happens)
+        qkv_w, gate_w, beta_w = 2 * state * group + inner, inner, inner // state
+        hc_lr, hc_n = _i("hyper_connection.low_rank"), _i("hyper_connection.count")
+
+    def merged_parts(name):
+        """The separate (name, first_row, end_rows) a fused qwen4exp tensor becomes, or None if it is not fused."""
+        if qkv_w and name.endswith(".attn_qkv_gate.weight"):
+            base = name[: -len("attn_qkv_gate.weight")]   # "blk.<l>." (the block prefix the parts keep)
+            return [(base + "attn_qkv.weight", 0, qkv_w), (base + "attn_gate.weight", qkv_w, qkv_w + gate_w)]
+        if beta_w and name.endswith(".ssm_beta_alpha.weight"):
+            base = name[: -len("ssm_beta_alpha.weight")]
+            return [(base + "ssm_beta.weight", 0, beta_w), (base + "ssm_alpha.weight", beta_w, 2 * beta_w)]
+        if hc_lr and hc_n and name.endswith("_down_inject.weight"):   # hc_attn_ / hc_ffn_: the group prefix is preserved
+            pre = name[: -len("down_inject.weight")]                   # "blk.<l>.hc_<attn|ffn>_"
+            return [(pre + "down.weight", 0, hc_lr), (pre + "inject.weight", hc_lr, hc_lr + hc_n)]
+        return None
+
+    def in_mtp(name):   # a tensor of the drafter's block (never a trunk layer; NativeHead serves it)
+        if mtp_from is None or not name.startswith("blk."):
+            return False
+        try:
+            return int(name.split(".")[1]) >= mtp_from
+        except ValueError:
+            return False
+
+    todo, problems = [], []   # (name, type_name, shape3, read(), shard_path) for the tensors to write or mark served
+    merged_read = {}          # id(tensor) -> its bytes, so a large fused source is read once and sliced per part
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or in_mtp(name):   # experts and the drafter's block are not packed here; PLE stays out too
             continue
-        if len(t.shape) > 3:
-            print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
-            return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
-        form = form_of(name)
-        native = t.type_name not in FLOAT and (form is None or (
-            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-        if t.type_name not in FLOAT and not native and not compat_bf16:
-            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        parts = merged_parts(name)
+        if parts is None:                                                 # an ordinary (already-separate) tensor, packed exactly as before
+            form = form_of(name)
+            native = t.type_name not in FLOAT and (form is None or (name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+            if len(t.shape) > 3:                                          # the index holds at most three dimensions
+                print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
+                return 1
+            if t.type_name not in FLOAT and not native and not compat_bf16:   # the engine reads a float form it cannot get without --compat-bf16
+                problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+            ne0 = int(t.shape[0]); ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0; ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
+            todo.append((t.name, t.type_name, (ne0, ne1, ne2), lambda mm=mm, g=g, t=t: tensor_bytes(mm, g, t), p, native))
+        else:                                                             # a fused qwen4exp tensor -> its separate parts as whole-row byte slices
+            if len(t.shape) != 2 or int(t.shape[1]) <= 0:                 # must be [in, out-rows] to split along output rows (never re-quantized)
+                print("fused tensor %s is not a 2-D matrix of output rows; cannot split it" % name)
+                return 1
+            total_rows = int(t.shape[1]); full_bytes = t.expected_bytes()
+            if full_bytes is None or full_bytes % total_rows != 0:        # every output row must be a whole number of bytes (a quantized row blocks along ne0 only)
+                print("fused tensor %s has no whole-row byte stride; cannot split it" % name)
+                return 1
+            row_bytes = full_bytes // total_rows
+
+            def read_source(mm=mm, g=g, t=t):                             # the source's bytes, read once and shared by its parts
+                raw = merged_read.get(id(t))
+                if raw is None:                                           # a per-source cache so attn_qkv_gate (large) is not re-read for each part
+                    raw = tensor_bytes(mm, g, t); merged_read[id(t)] = raw
+                return raw
+
+            for pname, r0, r1 in parts:
+                form = form_of(pname)                                     # the engine's read-form of the PART name decides native vs arena, exactly as a split pack would
+                native = t.type_name not in FLOAT and (form is None or (pname == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+                if t.type_name not in FLOAT and not native and not compat_bf16:
+                    problems.append(f"{pname} (from {name}) is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+                todo.append((pname, t.type_name, (int(t.shape[0]), r1 - r0, 0), lambda rd=read_source, a=r0 * row_bytes, b=r1 * row_bytes: rd()[a:b], p, native))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -309,19 +370,15 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
-            ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
-            # Use zero for an absent third dimension, as for absent ne1.
-            ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
-            if native:
+        for name, type_name, shape, read, p, native in todo:   # an ordinary tensor or one whole-row part of a fused qwen4exp tensor
+            ne0, ne1, ne2 = shape
+            if native:                                         # served from the GGUF by native dense: index it as a shape-only row (attn_qkv/attn_gate for a merged file)
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
-                            + ["0"] * 7)
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"] + ["0"] * 7)
                 continue
-            raw = tensor_bytes(mm, g, t)
+            raw = read()                                       # the tensor's bytes, or a fused source's contiguous whole-row slice for this part
             try:
-                got = convert(name, t.type_name, raw, compat_bf16)
+                got = convert(name, type_name, raw, compat_bf16)   # form_of(name) inside decides the engine's read-form; for parts name is the separate canonical name
             except ValueError as e:
                 got = str(e)
             if isinstance(got, str):
@@ -335,8 +392,8 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                        "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
-                    converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+                    converted.append({"name": name, "source_type": type_name, "bytes": len(data)})
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          str(ne2), "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
