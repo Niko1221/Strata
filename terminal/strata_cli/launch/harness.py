@@ -39,6 +39,10 @@ class Target:
         return self.url.rstrip("/") + "/v1"
 
     @property
+    def input_modalities(self) -> list[str]:
+        return ["text", "image"] if self.vision else ["text"]
+
+    @property
     def input_limit(self) -> int:
         return max(1024, self.context - OUTPUT_CAP)
 
@@ -136,7 +140,7 @@ def opencode_file(t: Target) -> str:
                                             "type": "chat",
                                             "capabilities": {
                                                 "tools": True,
-                                                "input": ["text", "image"] if t.vision else ["text"],
+                                                "input": t.input_modalities,
                                                 "output": ["text"],
                                                 "reasoning": {"supported": not _is_inkling(t), "effort": ["low", "medium", "high"],
                                                               "toggle": not _is_inkling(t)},
@@ -160,7 +164,7 @@ def codex_file(t: Target) -> str:
 
 def cline_file(t: Target) -> str:
     return _j({"apiProvider": "openai", "openAiBaseUrl": t.base, "openAiApiKey": t.key, "openAiModelId": t.model,
-               "openAiModelInfo": {"maxTokens": t.output_cap, "contextWindow": t.context, "supportsImages": True,
+               "openAiModelInfo": {"maxTokens": t.output_cap, "contextWindow": t.context, "supportsImages": t.vision,
                                    "supportsPromptCache": True, "inputPrice": 0, "outputPrice": 0}})
 
 
@@ -177,16 +181,17 @@ def claude_file(t: Target) -> str:
 
 
 def omp_models(t: Target) -> str:
+    inputs = ", ".join(t.input_modalities)
     if _is_inkling(t):
         return ("providers:\n  strata:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
                 "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: " + _display_name(t) + "\n"
-                "        reasoning: false\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) + "\n"
+                f"        reasoning: false\n        input: [{inputs}]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) + "\n"
                 "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
     efforts = "[high, max]" if _is_hy4(t) else "[minimal, low, medium, high]"
     default_level = "high" if _is_hy4(t) else "medium"
     return ("providers:\n  strata:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
             "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: " + _display_name(t) + "\n"
-            "        reasoning: true\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) +
+            f"        reasoning: true\n        input: [{inputs}]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(t.output_cap) +
             f"\n        thinking:\n          mode: effort\n          efforts: {efforts}\n          defaultLevel: {default_level}\n"
             "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
 
@@ -201,7 +206,7 @@ def pi_models(t: Target) -> str:
     return _j({"providers": {"strata": {"baseUrl": t.base, "api": "openai-completions", "apiKey": t.key,
                                         "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
                                         "models": [{"id": t.model, "name": _display_name(t), "reasoning": not _is_inkling(t),
-                                                    "input": ["text"], "contextWindow": t.context, "maxTokens": t.output_cap,
+                                                    "input": t.input_modalities, "contextWindow": t.context, "maxTokens": t.output_cap,
                                                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}})
 
 
@@ -220,7 +225,7 @@ def openclaw_file(t: Target) -> str:
     return _j({"models": {"mode": "merge", "providers": {"strata": {
         "baseUrl": t.base, "apiKey": t.key, "api": "openai-completions",
         "models": [{"id": t.model, "name": f"{t.model} (Strata)", "contextWindow": t.context,
-                    "contextTokens": int(t.context * 23192 / 32768), "maxTokens": t.output_cap, "reasoning": not _is_inkling(t), "input": ["text"],
+                    "contextTokens": int(t.context * 23192 / 32768), "maxTokens": t.output_cap, "reasoning": not _is_inkling(t), "input": t.input_modalities,
                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}},
         "agents": {"defaults": {"model": {"primary": f"strata/{t.model}"},
                                 "compaction": {"enabled": True, "notifyUser": True, "keepRecentTokens": 4000}}}})

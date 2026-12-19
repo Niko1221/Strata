@@ -105,7 +105,7 @@ class HarnessAndConnectTrack5A(unittest.TestCase):
         self.assertEqual(cfg["openAiModelId"], "strata")
         self.assertEqual(cfg["openAiModelInfo"]["contextWindow"], 131072)
         self.assertEqual(cfg["openAiModelInfo"]["maxTokens"], 16384)
-        self.assertTrue(cfg["openAiModelInfo"]["supportsImages"])
+        self.assertFalse(cfg["openAiModelInfo"]["supportsImages"])
 
     def test_connect_dry_run_writes_nothing_and_reports_planned_action(self):
         with Home() as home:

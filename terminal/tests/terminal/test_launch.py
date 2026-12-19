@@ -1367,6 +1367,33 @@ class ConnectCommand(unittest.TestCase):
                 model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
                 self.assertEqual(model["capabilities"]["input"], expected)
 
+    def test_image_input_follows_the_served_model(self):
+        import yaml
+        from strata_cli.client import Endpoint
+
+        for app, model in (("pi", "m1"), ("omp", "m1"), ("oh-my-pi", "inkling-2-mini"), ("openclaw", "m1"), ("cline", "m1")):
+            for images in (True, False):
+                health = {"service": "strata", "model": model, "images": images}
+                with self.subTest(app=app, images=images), mock.patch.object(Endpoint, "get", return_value=health):
+                    code, out, err = run_cli(["connect", app, "--model", model, "--output", "json"])
+                    self.assertEqual(code, 0, err)
+                    file = json.loads(out)["files"][0]
+                    cfg = yaml.safe_load(file["text"]) if file["kind"] == "yaml" else json.loads(file["text"])
+                    if app == "cline":
+                        self.assertIs(cfg["openAiModelInfo"]["supportsImages"], images)
+                    else:
+                        providers = cfg["models"]["providers"] if app == "openclaw" else cfg["providers"]
+                        self.assertEqual(providers["strata"]["models"][0]["input"], ["text", "image"] if images else ["text"])
+
+    def test_apps_without_an_image_setting_do_not_probe_health(self):
+        from strata_cli.client import Endpoint
+
+        for app in ("codex", "claude-code", "hermes", "deepseek-harness"):
+            with self.subTest(app=app), mock.patch.object(Endpoint, "get") as get:
+                code, _, err = run_cli(["connect", app, "--output", "json"])
+                self.assertEqual(code, 0, err)
+                get.assert_not_called()
+
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])
         self.assertIn("ANTHROPIC_BASE_URL", out)
