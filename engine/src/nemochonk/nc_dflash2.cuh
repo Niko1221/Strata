@@ -42,7 +42,7 @@ __global__ void k_df2_capture_taps(const float* __restrict__ streams,
     for (int r = 0; r < 3; ++r) {
         if (r < R) mix = fmaf(st[(size_t)r * H + i], sf[r], mix);
     }
-    taps_out[((size_t)t * 5 + tap_idx) * H + i] = __float2bfloat16_rn(mix);
+    taps_out[((size_t)t * 5 + tap_idx) * H + i] = __float2bfloat16(mix);
 }
 
 __global__ void k_df2_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
@@ -72,7 +72,7 @@ __global__ void k_df2_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
     float inv = smem[0];
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float v = __bfloat162float(xr[i]) * inv * __bfloat162float(w[i]);
-        yr[i] = __float2bfloat16_rn(v);
+        yr[i] = __float2bfloat16(v);
     }
 }
 
@@ -100,7 +100,7 @@ __global__ void k_df2_conv4_pre(const __nv_bfloat16* __restrict__ z,
                 acc = fmaf(bw + dw, zv, acc);
             }
         }
-        out[(size_t)t * H + c] = __float2bfloat16_rn(acc);
+        out[(size_t)t * H + c] = __float2bfloat16(acc);
     }
 }
 
@@ -129,7 +129,7 @@ __global__ void k_df2_conv4_post_add(const __nv_bfloat16* __restrict__ z,
                 acc = fmaf(bw + dw, zv, acc);
             }
         }
-        x[(size_t)t * H + c] = __float2bfloat16_rn(acc);
+        x[(size_t)t * H + c] = __float2bfloat16(acc);
     }
 }
 
@@ -182,7 +182,7 @@ __global__ void k_df2_qk_norm_rope(__nv_bfloat16* __restrict__ q,
             v = tmp[i - half] * s + tmp[i] * c;
         }
     }
-    vec[i] = __float2bfloat16_rn(v);
+    vec[i] = __float2bfloat16(v);
 }
 
 // K RMSNorm + optional RoPE + write K and V into ring KV cache at (pos0 + t) % window
@@ -231,7 +231,7 @@ __global__ void k_df2_kv_ingest_write(const __nv_bfloat16* __restrict__ k_in,
     }
     int slot = (pos0 + t) % window;
     size_t dst_off = ((size_t)slot * n_kv_heads + h) * head_dim + i;
-    k_ring[dst_off] = __float2bfloat16_rn(v);
+    k_ring[dst_off] = __float2bfloat16(v);
     v_ring[dst_off] = v_in[((size_t)t * n_kv_heads + h) * head_dim + i];
 }
 
@@ -287,7 +287,7 @@ __global__ void k_df2_ring_attn(const __nv_bfloat16* __restrict__ q,
     }
 
     float res = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
-    out[((size_t)t * n_heads + h) * head_dim + i] = __float2bfloat16_rn(res);
+    out[((size_t)t * n_heads + h) * head_dim + i] = __float2bfloat16(res);
 }
 
 // Single-pass top-32 candidates + exact tail (m_all, l_all) per logit row for CandidateSelector.
@@ -516,7 +516,7 @@ __global__ void k_df2_swiglu(const __nv_bfloat16* __restrict__ g,
     float gv = __bfloat162float(g[i]);
     float uv = __bfloat162float(u[i]);
     float s = gv / (1.0f + expf(-gv));
-    out[i] = __float2bfloat16_rn(s * uv);
+    out[i] = __float2bfloat16(s * uv);
 }
 
 // Optional Q8_0-style drafter weights (group 64, fp32 scale): halves drafter VRAM. Only the drafter's
@@ -541,7 +541,7 @@ __global__ void k_df2_dequant_q8_g64(const int8_t* __restrict__ q, const float* 
                                      __nv_bfloat16* __restrict__ out, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    out[i] = __float2bfloat16_rn((float)q[i] * s[i >> 6]);
+    out[i] = __float2bfloat16((float)q[i] * s[i >> 6]);
 }
 
 struct NcDFlash2 {
@@ -787,7 +787,9 @@ struct NcDFlash2 {
         d_mu    = dev_alloc<__nv_bfloat16>((size_t)block_size * I, err);
         d_h_out = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
         d_prob = dev_alloc<float>(16, err);
-        if (!d_h_out || !d_prob) return false;
+        if (!d_taps_chunk || !d_ctx_tmp || !d_ctx || !d_k_ing || !d_v_ing ||
+            !d_x || !d_xn || !d_dyn || !d_c || !d_q || !d_k || !d_v ||
+            !d_attn || !d_proj || !d_mg || !d_mu || !d_h_out || !d_prob) return false;
 
         // Optional CandidateSelector (loaded if present in model.safetensors and STRATA_NC_DF2_SEL != 0)
         const char* se = std::getenv("STRATA_NC_DF2_SEL");

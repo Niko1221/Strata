@@ -658,6 +658,9 @@ struct GpuCtx {
         rb_max_bytes = 0;
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
+        if (ev_df2_tap) { cudaEventDestroy(ev_df2_tap); ev_df2_tap = nullptr; }
+        d_df2_taps_tmp = nullptr;
+        d_df2_readout_tmp = nullptr;
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -5669,7 +5672,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                if (opts.load_mtp || opts.lookup_min_match > 0) {
+                if (opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) {
                     if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
                     if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
                     if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
@@ -7284,7 +7287,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const int Vlen = (int)verify_in.size();
 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
-    const auto df2_v0 = std::chrono::steady_clock::now();
+    const auto df2_v0 = impl_->dflash2.loaded ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     impl_->defer_final_sync = true;   // the lm_head + argmax below go on the same stream and end in one sync
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
     impl_->defer_final_sync = false;
