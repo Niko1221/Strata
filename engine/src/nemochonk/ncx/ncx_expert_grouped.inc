@@ -1,3 +1,4 @@
+// Provenance: own code (nc-spark / sp-pp lanes, no llama.cpp or ggml code); the mma.sync operand lists follow the PTX ISA syntax (the same operand syntax every CUDA tensor-core wrapper uses).
 // ncx_expert_grouped.inc - prefill path of the routed experts on tensor cores: one weight decode per EXPERT, not per (token, expert) pair
 // (nc-spark lane).
 //
@@ -16,6 +17,8 @@
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 
 #if !defined(STRATA_USE_HIP)
+#include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
+#include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -59,7 +62,8 @@ __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[
     }
 }
 
-__global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
+template <int GPCV>
+__global__ void k_group_pairs_t(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
                               int* __restrict__ wl_c, int* __restrict__ ng_out) {
     __shared__ int cnt[512], start[512], fill[512], gstart[512];
     const int tid = threadIdx.x;
@@ -73,7 +77,7 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
             start[e] = s;
             s += cnt[e];
             gstart[e] = g;
-            g += (cnt[e] + NCX_GPC - 1) / NCX_GPC;
+            g += (cnt[e] + GPCV - 1) / GPCV;
         }
         *ng_out = g;
     }
@@ -85,11 +89,11 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
     }
     for (int e = tid; e < 512; e += blockDim.x) {
         const int c = cnt[e];
-        for (int k = 0; k * NCX_GPC < c; ++k) {
+        for (int k = 0; k * GPCV < c; ++k) {
             const int g = gstart[e] + k;
             wl_e[g] = e;
-            wl_s[g] = start[e] + k * NCX_GPC;
-            wl_c[g] = min(NCX_GPC, c - k * NCX_GPC);
+            wl_s[g] = start[e] + k * GPCV;
+            wl_c[g] = min(GPCV, c - k * GPCV);
         }
     }
 }
@@ -102,13 +106,14 @@ constexpr int NCX_XST2 = 1024 + 4;   // smem row stride of one w2 activation til
 __global__ void __launch_bounds__(256) k_expert_w1_m(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                       const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                       const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
-                                                      float* __restrict__ h) {
+                                                      float* __restrict__ h, int skip_mx) {
     constexpr int ROWS = 4096, COLS = 768;
     const int it = blockIdx.y;
     if (it >= *ng) return;
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., false>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (warp < COLS / 128) {  // warp w owns latent chunk w of every token row
         for (int q = 0; q < NCX_GPC; ++q) {
@@ -161,7 +166,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_m(const ExpDesc* __restrict__
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p), a from k_expert_act; grid (768 / 64, work items), 256 threads; dynamic smem 16 * NCX_XST2 floats
 __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                       const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
-                                                      const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+                                                      const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y, int skip_mx) {
     constexpr int ROWS = 768, COLS = 4096;
     const int it = blockIdx.y;
     if (it >= *ng) return;
@@ -169,6 +174,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
     const uint8_t* base = d.base + d.w2off;
+    if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., true>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int row = blockIdx.x * 64 + warp * 8 + g;
     float c[4] = {0.f, 0.f, 0.f, 0.f};
@@ -214,6 +220,8 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
         *reinterpret_cast<float2*>(&y[(size_t)p * ROWS + rbase]) = make_float2(c[2], c[3]);
     }
 }
+
+#include "ncx_expert_grouped_i8.inc"
 
 #else
 #include "ncx_expert_grouped_hip.inc"
@@ -268,18 +276,57 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
-    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
-    #if defined(STRATA_USE_HIP)
-    k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+#if !defined(STRATA_USE_HIP)
+    // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
+    const bool bw = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
+    uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
+    if (!bw && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
+        static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
+        int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
+        if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
+#define NCX_I8_GO(NTV)                                                                                                                                       \
+    k_group_pairs_t<8 * NTV><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);                \
+    if (g_grouped_i8 >= 2) launch_i8_chain<true, NTV>(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, st);  \
+    else launch_i8_chain<false, NTV>(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, st);
+        if (nt >= 8) { NCX_I8_GO(8) }
+        else if (nt >= 4) { NCX_I8_GO(4) }
+        else if (nt >= 2) { NCX_I8_GO(2) }
+        else { NCX_I8_GO(1) }
+#undef NCX_I8_GO
+        return true;
+    }
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    bool big = false;  // sp-basalt-pp: big-chunk item lists built (ncx_expert_bw_big.inc)
+    if (bw) {
+        static const uint8_t* s_e8_src[16] = {};
+        int bwdev = 0;
+        cudaGetDevice(&bwdev);
+        bwdev &= 15;
+        if (e8p == nullptr || e8p != s_e8_src[bwdev]) {  // decode tables of S3_K / E8P (e8p is the pack's lattice table)
+            k_bw_tabs_init<<<16, 256, 0, st>>>(e8p);
+            s_e8_src[bwdev] = e8p;
+        }
+        k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8, g_bw_x2);
+        big = ncx_bw_big_prepare(d_ids, d_pairs, np, g_bw_x2, st);  // sp-basalt-pp: experts with >= 24 pairs in items of 64 (k_bw_mm_big), the rest below
+        ncx_bw_mm_all(big, false, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.h, g_bw_x2, st);
+    }
+    k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
 #else
-    k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
 #endif
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
-#if defined(STRATA_USE_HIP)
-    k_expert_w2_w<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+#if !defined(STRATA_USE_HIP)
+    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
+    if (bw) {
+        k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8, g_bw_x2);
+        ncx_bw_mm_all(big, true, tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, need2, np, aq8, as8, sc.y, g_bw_x2, st);
+    }
+    k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
 #else
-    k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+    k_expert_w2_w<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
 #endif
     if (g_probe) g_probe("x_w2");
     return true;

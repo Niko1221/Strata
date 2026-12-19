@@ -50,6 +50,11 @@ __device__ __forceinline__ void warp_fwht128(float (&v)[4], int lane) {
     for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
 }
 
+// sp-pp-bw: experts whose two matrices are MXFP4 / S3_K / E8P can run on the sm_120 block-scaled MMA kernels (ncx_expert_bw.inc)
+__device__ __forceinline__ bool ncx_bw_ok(const ExpDesc& d) {
+    return (d.c1 == DC_MX || d.c1 == DC_S3 || d.c1 == DC_E8P) && (d.c2 == DC_MX || d.c2 == DC_S3 || d.c2 == DC_E8P);
+}
+
 __device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
     const float c = clamp_scale * tanhf(x / clamp_scale);
     const float r = c > 0.f ? c : 0.f;
@@ -178,11 +183,12 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
 
 // a = clamped relu^2 of h, then (when the w2 matrix wants it) FWHT128 over the 4096; block per pair, 128 threads
 __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                             const float* __restrict__ h, float clamp_scale, float* __restrict__ a) {
+                             const float* __restrict__ h, float clamp_scale, float* __restrict__ a, int skip_mx = 0) {
     __shared__ float s[128];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int tid = threadIdx.x;
 
+    if (skip_mx && ncx_bw_ok(tab[ids[p]])) return;  // sp-pp-bw: that expert's activation is made by k_bw_act
     const bool fw = (tab[ids[p]].flags & 2) != 0;
     {
         const int cb = blockIdx.x * 128;
@@ -396,14 +402,49 @@ int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
-#include "ncx_expert_grouped.inc"  // NVIDIA: TF32 mma.sync experts; AMD: f16 WMMA experts (ncx_expert_grouped_hip.inc)
+static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
+static int g_bw_x2 = 1;       // sp-pp-bw: 1 = activations as two fp8 planes (value + residual), 2x the MMAs, ~5 more bits (default; NCX_BW_X2=0 = one plane, per-pair relL2 0.034 instead of 0.0009)
+#include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: f16 WMMA experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_gemm.cuh"  // AMD: f16 WMMA GEMM of the int8 trunk for prefill chunks
+void set_grouped_f16(bool) {}
+static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
+#else
+#include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
+void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
 
 void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
+#if !defined(STRATA_USE_HIP)
+void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
+#else
+void set_grouped_i8(int) {}
+#endif
+void set_bw_experts(bool on) {
+    g_bw_on = 0;
+    if (!on) return;
+#if !defined(STRATA_USE_HIP)
+    int dev = 0, major = 0, minor = 0, flag = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major != 12 || minor != 0) return;  // sm_120 (RTX 50, PRO 6000); GB10 (sm_121) would need its own image
+    {   // does the image loaded for this GPU carry the sm_120a instructions? (a tiny kernel reports the feature macro of the pass it was compiled in)
+        int* d = nullptr;
+        if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); return; }
+        cudaMemset(d, 0, sizeof(int));
+        k_bw_feat<<<1, 1>>>(d);
+        if (cudaMemcpy(&flag, d, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); flag = 0; }
+        cudaFree(d);
+    }
+    std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
+    if (flag != 1) return;
+    g_bw_on = 1;
+    g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
+#endif
+}
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
@@ -415,6 +456,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (np <= 0) return;
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
+    if (launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
@@ -733,6 +775,10 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
+#if !defined(STRATA_USE_HIP)
+#include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
+#endif
+#include "ncx_pp_trunk.cuh"
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
