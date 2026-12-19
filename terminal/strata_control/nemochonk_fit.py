@@ -499,6 +499,8 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
     """The build this PC should get: Ultra (the better one) unless more than RECOMMEND_SSD_GIB of it would be read from the SSD; then Compact (it reads less)."""
+    if mac:
+        kw.setdefault("backend", "metal")                # a Mac is judged by the Metal rule (the whole pack must fit the pool): a 64 GB Mac is recommended Compact, not an Ultra its row says does not fit
     ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)
     return "Ultra" if (ultra["fits"] and ultra["ssd_gib"] <= RECOMMEND_SSD_GIB) else "Compact"
 

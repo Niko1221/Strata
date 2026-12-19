@@ -304,6 +304,10 @@ class Plan(unittest.TestCase):
         self.assertTrue(row("Ultra", 128)["fits"])
         self.assertEqual(N.recommend([], 64.0, unified=True, mac=True, backend="metal", ram_available_gib=58.0), "Compact")
         self.assertEqual(N.recommend([], 96.0, unified=True, mac=True, backend="metal", ram_available_gib=90.0), "Ultra")
+        # the callers (strata_mcp.nemochonk_fit_row, setup.install_nemochonk) pass unified/mac only: the Mac rule must still apply
+        self.assertEqual(N.recommend([], 64.0, unified=True, mac=True, ram_available_gib=58.0), "Compact")
+        self.assertEqual(N.recommend([], 48.0, unified=True, mac=True, ram_available_gib=42.0), "Compact")
+        self.assertEqual(N.recommend([], 96.0, unified=True, mac=True, ram_available_gib=90.0), "Ultra")
 
     def test_launch_plan_writes_the_flags(self):
         p = N.launch_plan("Ultra", [card(0, 24.0)], 64.0, profile="performance", ram_available_gib=60.0)
