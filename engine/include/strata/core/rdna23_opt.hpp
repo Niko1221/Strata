@@ -1,5 +1,5 @@
 // include/strata/core/rdna23_opt.hpp - Phase 1 opt-in optimization guard & helpers for RDNA3 (RX 7900 XT gfx1100)
-// and RDNA2 (RX 6700 XT gfx1031) + Zen 5 AVX-512 host.
+// and RDNA2 (RX 6700 XT gfx1031, RX 6800 XT gfx1030) + Zen 5 AVX-512 host.
 //
 // Master switch: STRATA_RDNA23=1 (OFF by default: when unset or "0", every engine path runs identically to upstream).
 // Exact switch : STRATA_RDNA23_EXACT=1 (the RDNA23 paths whose kernels compute the switch-off bits; the lossy FAST-only paths stay off).  Not bit for bit
@@ -23,7 +23,7 @@ namespace strata::core {
 enum class Rdna23Card : uint8_t {
     None = 0,
     Rx7900Xt = 1,
-    Rx6700Xt = 2,
+    Rx6700Xt = 2,   // the RDNA2 path: the RX 6700 XT (gfx1031) and the RX 6800 XT (gfx1030) take it alike
 };
 
 struct Rdna23Props {
@@ -93,6 +93,15 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         p.totalGlobalMem >= (10ull << 30) && p.totalGlobalMem <= (14ull << 30)) {
         const bool name_ok = p.name != nullptr && std::strstr(p.name, "6700 XT") != nullptr;
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73dfu)) return Rdna23Card::Rx6700Xt;
+    }
+
+    // Navi 21 RX 6800 XT: 72 CUs (36 WGPs as HIP counts them on Windows), 16 GB.  It takes the RX 6700 XT's RDNA2 path.  Its PCI ID 0x73BF is
+    // also the RX 6800 (60 CUs) and the RX 6900 XT (80 CUs), which are not measured: the counts keep them out when the name is generic.
+    if (arch_eq(p.gcnArchName, "gfx1030") &&
+        (p.multiProcessorCount == 36 || p.multiProcessorCount == 72) &&
+        p.totalGlobalMem >= (14ull << 30) && p.totalGlobalMem <= (18ull << 30)) {
+        const bool name_ok = p.name != nullptr && std::strstr(p.name, "6800 XT") != nullptr;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73bfu)) return Rdna23Card::Rx6700Xt;
     }
 
     return Rdna23Card::None;
@@ -174,7 +183,7 @@ inline Rdna23Card rdna23_device_card(int dev) noexcept {
         std::fprintf(stderr,
                      "strata rdna23: STRATA_RDNA23=1 refused on device %d "
                      "(name='%s' arch='%s' warp=%d mp=%d vram=%.2f GiB int=%d pci=0x%04x); "
-                     "only RX 7900 XT (gfx1100) and RX 6700 XT (gfx1031) are supported\n",
+                     "only RX 7900 XT (gfx1100), RX 6700 XT (gfx1031) and RX 6800 XT (gfx1030) are supported\n",
                      dev, p.name, p.gcnArchName, p.warpSize, p.multiProcessorCount,
                      (double) p.totalGlobalMem / (double) (1ull << 30), p.integrated, (unsigned) rp.pci_device_id);
     }
@@ -212,7 +221,7 @@ inline Rdna23Card rdna23_device_card(int dev) noexcept {
     static std::atomic<bool> refused_once{false};
     if (!refused_once.exchange(true, std::memory_order_acq_rel)) {
         std::fprintf(stderr,
-                     "strata rdna23: STRATA_RDNA23=1 refused on device %d (requires non-gfx906 AMD HIP build with RX 7900 XT or RX 6700 XT)\n",
+                     "strata rdna23: STRATA_RDNA23=1 refused on device %d (requires non-gfx906 AMD HIP build with RX 7900 XT, RX 6700 XT or RX 6800 XT)\n",
                      dev);
     }
     return Rdna23Card::None;
