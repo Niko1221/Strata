@@ -9980,9 +9980,10 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     # 2. Companion tokenizer.json / tokenizer.hf.json + chat_template.jinja
     search_dirs: list[Path] = []
     if model_path is not None:
-        if is_nemo and model_path.parent.name.lower() != "tokenizer":
-            search_dirs.append(model_path.parent / "tokenizer")     # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
-        search_dirs.append(model_path.parent)
+        home = model_path if (is_nemo and model_path.is_dir()) else model_path.parent       # NemoChonk: the model is a folder (the original safetensors: params.json + tekken.json) or a pack / GGUF file in one
+        if is_nemo and home.name.lower() != "tokenizer":
+            search_dirs.append(home / "tokenizer")                  # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
+        search_dirs.append(home)
     for d in (tpath, tpath.parent):
         if d not in search_dirs:
             search_dirs.append(d)
@@ -10003,6 +10004,20 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                         return True
                 except Exception:                       # noqa: BLE001
                     pass
+    # 2b. NemoChonk: Mistral's own tekken.json alone (the original model folder has no tokenizer.json); the template beside it or the pack's bundled one (tools/nemochonk_tokenizer.convert_tekken)
+    if is_nemo:
+        for base in search_dirs:
+            tk = base / "tekken.json"
+            if not tk.is_file():
+                continue
+            try:
+                ct = base / "chat_template.jinja"
+                tok_mod.convert_tekken(tk, tpath, ct.read_text(encoding="utf-8") if ct.is_file() else None)
+                if (tpath / "vocab.json").exists():
+                    print(f"[strata] generated missing tokenizer from {tk} -> {tpath}", flush=True)
+                    return True
+            except Exception:                           # noqa: BLE001
+                pass
     # 3. Export via the shape engine binary (`--export-tokenizer`)
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
@@ -10279,7 +10294,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]       # (a blank line is no merge)
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
