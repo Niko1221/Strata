@@ -217,9 +217,19 @@ def installed_shapes(components: Path | None = None) -> list[str]:
     return [name for name in names if installed(name, components)]
 
 
-def newest_version(shape: str, components: Path | None = None) -> str | None:
+def newest_version(shape: str, components: Path | None = None, *, backend: str | None = None, variant: str | None = None) -> str | None:
     found = installed(shape, components)
+    if backend is not None:
+        found = [item for item in found if item.backend == backend]
+    if variant is not None:
+        found = [item for item in found if item.variant == variant]
     return found[-1].version if found else None
+
+
+def _version_for_package(shape: str, components: Path, package) -> str | None:
+    """The version for a candidate's backend and, for HIP builds, its GPU variant."""
+    variant = (package.variant or None) if package.backend == "hip" else None
+    return newest_version(shape, components, backend=package.backend, variant=variant)
 
 
 def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None) -> ec.EngineComponent:
@@ -400,12 +410,15 @@ def planned_package(shape: str, components: Path | None = None, hardware: dict |
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them, or the shape's
-    `.updates/state.json` names them: the package a rollback or `strata components use` pinned, and the previous one a rollback returns to (#10015:
-    an update deleted the pinned package and left the pin naming nothing)."""
+    """Keep the newest builds of this engine variant and any pinned, previous or in-use package."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
-    ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    current = next((item for item in found if item.root.name == keep_name), None)
+    if current is None:
+        return []
+    same_variant = [item for item in found if item.backend == current.backend and item.platform == current.platform
+                    and (item.variant or "") == (current.variant or "")]
+    ordered = sorted(same_variant, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
     kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
     for item in ordered[KEEP_VERSIONS:]:
@@ -421,12 +434,15 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
     from strata_control import feed as feedmod
     name = shown(shape, title or title_from_feed(feed, shape))
-    have = newest_version(shape, ctx.components)
+    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
     row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return row
+    have = _version_for_package(shape, ctx.components, pkg)
+    if have is not None:
+        row["installed"] = have
     row["offered"] = pkg.version
     if not newer_or_other_build(shape, ctx.components, pkg, have):
         row["status"] = "current"
@@ -469,7 +485,7 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
     if why:
         raise updater.UpdateError("this file is not an engine for this PC: " + "; ".join(why), 5)
-    have = newest_version(shape, ctx.components)
+    have = _version_for_package(shape, ctx.components, pkg)
     result = {"component": comp, "shape": shape, "title": name, "status": "installed" if not have else "updated", "changed": False, "installed_before": have, "source": "file"}
     if have and feedmod.version_key(have) >= feedmod.version_key(pkg.version) and not ctx.force:
         result.update(status="current", note=f"The engine for {name} {have} is already installed and is not older than this file ({pkg.version}); nothing was changed.")
@@ -536,7 +552,7 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     from strata_control import feed as feedmod, longpath, updater
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
-    have = newest_version(shape, ctx.components)
+    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
     result = {"component": comp, "shape": shape, "title": name, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
     if not have and not install_missing:
         return result
@@ -544,6 +560,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
+    have = _version_for_package(shape, ctx.components, pkg)
+    result["installed_before"] = have
     if not newer_or_other_build(shape, ctx.components, pkg, have):
         result["note"] = WORDS["current"].format(model=name)
         return result
@@ -684,7 +702,8 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
-    have = newest_version(shape, components)
+    backend = hw.get("backend") or "cpu"
+    have = newest_version(shape, components, backend=backend)
     name = shown(shape, title)
     if not have:
         emit(WORDS["fetching"].format(model=name))
@@ -703,7 +722,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                         feed = updater.open_feed(ctx, state)
                     except feedmod.FeedError as exc:
                         if have:                                          # offline with an engine installed: the engine runs, nothing to say
-                            return find(shape, components, full=False, title=title).exe
+                            return find(shape, components, backend=backend, full=False, title=title).exe
                         emit(WORDS["fetch_failed"].format(model=name, why=exc))
                         return None
                     state.save()
@@ -723,7 +742,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
             if isinstance(exc, (updater.UpdateError, signing.SignatureError)):         # the feed was read and the newer package was refused or did not start: said, the old one runs
                 emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=have))
             try:
-                return find(shape, components, full=False, title=title).exe
+                return find(shape, components, backend=backend, full=False, title=title).exe
             except ec.EngineMissing:
                 pass
         emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
@@ -731,7 +750,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     if result["status"] == "none-for-this-pc":
         if have:                                                      # the feed is readable but holds nothing for this shape / PC (a platform whose entry lands later): an engine that is installed
             try:                                                      # and passes the version and binary check keeps running, with one line
-                kept = find(shape, components, full=False, title=title).exe
+                kept = find(shape, components, backend=backend, full=False, title=title).exe
             except ec.EngineMissing:
                 kept = None
             if kept is not None:
@@ -740,9 +759,9 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
         emit(result["note"])
         return None
     if result.get("changed") or not quiet_when_current:
-        emit(result.get("note") or WORDS["ready"].format(model=name, version=newest_version(shape, components), backend=""))
+        emit(result.get("note") or WORDS["ready"].format(model=name, version=newest_version(shape, components, backend=backend), backend=""))
     try:
-        return find(shape, components, full=False, title=title).exe
+        return find(shape, components, backend=backend, full=False, title=title).exe
     except ec.EngineMissing as exc:
         emit(str(exc))
         return None
