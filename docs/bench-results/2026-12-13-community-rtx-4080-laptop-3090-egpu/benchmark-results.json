@@ -1,0 +1,2219 @@
+{
+  "terminal_commit": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+  "engine_build": "bda530469671+cuda13.0",
+  "engine_sha256": "ecf8efc4d11e4a7799895ac23f958cbcfb02744642ea7df308c6be6bb1656154",
+  "inputs": [
+    {
+      "file": "Qwen4-35B-A3B-Compact.strata",
+      "bytes": 15262613504,
+      "sha256": "8719B8A8062958B26345759020C6F72317EF1A1ACD83DF2387CA032CF226CBF7"
+    },
+    {
+      "file": "Qwen4-35B-A3B-MTP.strata",
+      "bytes": 375226368,
+      "sha256": "33251C4B0D37C7F1DAAE070C85D27636310A097A7353F5595F6E9114A4632248"
+    },
+    {
+      "file": "Qwen4-35B-A3B-PLE-Q4.gguf",
+      "bytes": 11520226288,
+      "sha256": "2D98FE1C307FA80497DFC5E10AC47AFDDEE0154A210F420431FE51831CDA2C60"
+    }
+  ],
+  "conversion_seconds": 233.4857860000011,
+  "hardware_index": [
+    "RTX 4080 Laptop (display)",
+    "RTX 3090 (Thunderbolt)"
+  ],
+  "memory_units": "MiB. All two-value telemetry arrays use physical GPU order: 4080, 3090.",
+  "summary_order": [
+    "median",
+    "minimum",
+    "maximum"
+  ],
+  "orders": {
+    "A1": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 0,
+          "last": 23
+        },
+        {
+          "cuda": 1,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 24,
+          "last": 39
+        }
+      ],
+      "startup_s": 48.453,
+      "cuda_visible_devices": "0,1",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "4096",
+        "--vram-reserve-later-mib",
+        "16384",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 0=helper,1=main --access local --port 18971 --no-tui --yes --set vram-reserve-mib=4096 --set vram-reserve-later-mib=16384 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 4085,
+        "experts": 10240,
+        "expert_cache_mib": 4935,
+        "expert_slots_primary": 724,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 89,
+        "min_ram_free_mib": 9586,
+        "min_commit_free_mib": 6775,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          10663,
+          24326
+        ],
+        "ready_free_mib": [
+          7047,
+          17079
+        ],
+        "min_free_mib": [
+          6869,
+          17055
+        ],
+        "max_temp_c": [
+          42.0,
+          49.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          59.7,
+          186.89
+        ],
+        "peak_utilization_pct": [
+          100.0,
+          100.0
+        ],
+        "released_free_mib": [
+          10659,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 12.8 GB/s host->device (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA0 has 10.70 GiB free and a layer split card needs about 22.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 24) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-23 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 24-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 2.4 GB/s (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07",
+        "strata generate: layer split: CUDA1 holds its weights; 21.42 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [24, 40) and the head; 20.85 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.30 s (1248 MiB/s)",
+        "strata generate: expert cache 724 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 20.32 GiB free of 24.00, room for experts 3.97 GiB",
+        "strata generate: layer split: CUDA1 runs layers 24-39, expert cache 3361 slots (3.97 GiB), 3361 of its 4096 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-23",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 8.5 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-23 (CUDA0), 24-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (4085 of 10240 slots, 39.9%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 7499 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 16330 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.47501,
+          "end_s": 1.68073,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 1347.7,
+          "decode_ms": 285.2,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 1.428,
+          "hit_rate": 0.76,
+          "prompt_tps": 21.5,
+          "decode_tps": 7.0,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 1348 ms (21.5 tok/s), 2 generated in 285 ms (7.0 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 3.0813,
+          "end_s": 7.87515,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 2963.8,
+          "decode_ms": 4864.2,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 3.036,
+          "hit_rate": 0.778,
+          "prompt_tps": 19.2,
+          "decode_tps": 14.4,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 2964 ms (19.2 tok/s), 70 generated in 4864 ms (14.4 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 4.22242,
+          "end_s": 5.43622,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 4146.6,
+          "decode_ms": 1255.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 4.19,
+          "hit_rate": 0.889,
+          "prompt_tps": 313.8,
+          "decode_tps": 55.8,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 4147 ms (313.8 tok/s), 70 generated in 1255 ms (55.8 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.60281,
+          "end_s": 3.19721,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1534.3,
+          "decode_ms": 1628.8,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.572,
+          "hit_rate": 0.88,
+          "prompt_tps": 37.2,
+          "decode_tps": 43.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1534 ms (37.2 tok/s), 70 generated in 1629 ms (43.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.90553,
+          "end_s": 2.96786,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 1842.3,
+          "decode_ms": 1093.0,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.875,
+          "hit_rate": 0.905,
+          "prompt_tps": 706.2,
+          "decode_tps": 64.0,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 1842 ms (706.2 tok/s), 70 generated in 1093 ms (64.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.67816,
+          "end_s": 3.18643,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1599.9,
+          "decode_ms": 1546.5,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.639,
+          "hit_rate": 0.882,
+          "prompt_tps": 35.6,
+          "decode_tps": 45.3,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1600 ms (35.6 tok/s), 70 generated in 1546 ms (45.3 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.73615,
+          "end_s": 2.759,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 1668.8,
+          "decode_ms": 1054.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.702,
+          "hit_rate": 0.905,
+          "prompt_tps": 779.6,
+          "decode_tps": 66.4,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 1669 ms (779.6 tok/s), 70 generated in 1054 ms (66.4 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            35.6,
+            19.2,
+            37.2
+          ],
+          "decode_tps": [
+            43.0,
+            14.4,
+            45.3
+          ],
+          "ttft_s": [
+            1.67816,
+            1.60281,
+            3.0813
+          ],
+          "end_s": [
+            3.19721,
+            3.18643,
+            7.87515
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            706.2,
+            313.8,
+            779.6
+          ],
+          "decode_tps": [
+            64.0,
+            55.8,
+            66.4
+          ],
+          "ttft_s": [
+            1.90553,
+            1.73615,
+            4.22242
+          ],
+          "end_s": [
+            2.96786,
+            2.759,
+            5.43622
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    },
+    "B1": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 0,
+          "last": 22
+        },
+        {
+          "cuda": 1,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 23,
+          "last": 39
+        }
+      ],
+      "startup_s": 34.406,
+      "cuda_visible_devices": "1,0",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "16384",
+        "--vram-reserve-later-mib",
+        "4096",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 1=helper,0=main --access local --port 18972 --no-tui --yes --set vram-reserve-mib=16384 --set vram-reserve-later-mib=4096 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 4009,
+        "experts": 10240,
+        "expert_cache_mib": 4851,
+        "expert_slots_primary": 722,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 71,
+        "min_ram_free_mib": 9895,
+        "min_commit_free_mib": 6900,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          10647,
+          24326
+        ],
+        "ready_free_mib": [
+          3456,
+          20613
+        ],
+        "min_free_mib": [
+          3433,
+          20593
+        ],
+        "max_temp_c": [
+          41.0,
+          55.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          51.06,
+          193.1
+        ],
+        "peak_utilization_pct": [
+          76.0,
+          100.0
+        ],
+        "released_free_mib": [
+          10658,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 2.4 GB/s host->device (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA1 has 10.70 GiB free and a layer split card needs about 10.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 23) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-22 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 23-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 12.8 GB/s (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35",
+        "strata generate: layer split: CUDA1 holds its weights; 9.37 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [23, 40) and the head; 8.79 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.20 s (1881 MiB/s)",
+        "strata generate: expert cache 722 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 8.24 GiB free of 11.99, room for experts 3.89 GiB",
+        "strata generate: layer split: CUDA1 runs layers 23-39, expert cache 3287 slots (3.89 GiB), 3287 of its 4352 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-22",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 8.4 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-22 (CUDA0), 23-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (4009 of 10240 slots, 39.2%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 19870 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 4043 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.11051,
+          "end_s": 1.3743,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 994.8,
+          "decode_ms": 347.6,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 1.08,
+          "hit_rate": 0.769,
+          "prompt_tps": 29.2,
+          "decode_tps": 5.8,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 995 ms (29.2 tok/s), 2 generated in 348 ms (5.8 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.38336,
+          "end_s": 4.33329,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1325.4,
+          "decode_ms": 2975.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.352,
+          "hit_rate": 0.792,
+          "prompt_tps": 43.0,
+          "decode_tps": 23.5,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1325 ms (43.0 tok/s), 70 generated in 2975 ms (23.5 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 3.66183,
+          "end_s": 4.863,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 3606.4,
+          "decode_ms": 1222.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 3.629,
+          "hit_rate": 0.898,
+          "prompt_tps": 360.7,
+          "decode_tps": 57.3,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 3606 ms (360.7 tok/s), 70 generated in 1222 ms (57.3 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.27433,
+          "end_s": 2.75167,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1213.2,
+          "decode_ms": 1505.0,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.243,
+          "hit_rate": 0.891,
+          "prompt_tps": 47.0,
+          "decode_tps": 46.5,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1213 ms (47.0 tok/s), 70 generated in 1505 ms (46.5 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 3.82577,
+          "end_s": 4.89204,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 3767.0,
+          "decode_ms": 1091.2,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 3.794,
+          "hit_rate": 0.913,
+          "prompt_tps": 345.4,
+          "decode_tps": 64.1,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 3767 ms (345.4 tok/s), 70 generated in 1091 ms (64.1 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.24388,
+          "end_s": 2.71374,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1167.3,
+          "decode_ms": 1498.8,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.197,
+          "hit_rate": 0.893,
+          "prompt_tps": 48.8,
+          "decode_tps": 46.7,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1167 ms (48.8 tok/s), 70 generated in 1499 ms (46.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.95204,
+          "end_s": 3.9989,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 2885.7,
+          "decode_ms": 1072.0,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.912,
+          "hit_rate": 0.913,
+          "prompt_tps": 450.8,
+          "decode_tps": 65.3,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 2886 ms (450.8 tok/s), 70 generated in 1072 ms (65.3 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            47.0,
+            43.0,
+            48.8
+          ],
+          "decode_tps": [
+            46.5,
+            23.5,
+            46.7
+          ],
+          "ttft_s": [
+            1.27433,
+            1.24388,
+            1.38336
+          ],
+          "end_s": [
+            2.75167,
+            2.71374,
+            4.33329
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            360.7,
+            345.4,
+            450.8
+          ],
+          "decode_tps": [
+            64.1,
+            57.3,
+            65.3
+          ],
+          "ttft_s": [
+            3.66183,
+            2.95204,
+            3.82577
+          ],
+          "end_s": [
+            4.863,
+            3.9989,
+            4.89204
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    },
+    "B2": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 0,
+          "last": 22
+        },
+        {
+          "cuda": 1,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 23,
+          "last": 39
+        }
+      ],
+      "startup_s": 34.578,
+      "cuda_visible_devices": "1,0",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "16384",
+        "--vram-reserve-later-mib",
+        "4096",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 1=helper,0=main --access local --port 18972 --no-tui --yes --set vram-reserve-mib=16384 --set vram-reserve-later-mib=4096 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 4009,
+        "experts": 10240,
+        "expert_cache_mib": 4851,
+        "expert_slots_primary": 722,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 72,
+        "min_ram_free_mib": 9472,
+        "min_commit_free_mib": 6907,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          10664,
+          24326
+        ],
+        "ready_free_mib": [
+          3461,
+          20613
+        ],
+        "min_free_mib": [
+          3436,
+          20593
+        ],
+        "max_temp_c": [
+          41.0,
+          56.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          52.18,
+          192.96
+        ],
+        "peak_utilization_pct": [
+          85.0,
+          93.0
+        ],
+        "released_free_mib": [
+          10716,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 2.4 GB/s host->device (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA1 has 10.70 GiB free and a layer split card needs about 10.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 23) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-22 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 23-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 12.8 GB/s (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35",
+        "strata generate: layer split: CUDA1 holds its weights; 9.37 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [23, 40) and the head; 8.79 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.19 s (1969 MiB/s)",
+        "strata generate: expert cache 722 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 8.24 GiB free of 11.99, room for experts 3.89 GiB",
+        "strata generate: layer split: CUDA1 runs layers 23-39, expert cache 3287 slots (3.89 GiB), 3287 of its 4352 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-22",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 8.5 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-22 (CUDA0), 23-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (4009 of 10240 slots, 39.2%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 19870 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 4043 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 0.9156,
+          "end_s": 1.13506,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 839.5,
+          "decode_ms": 251.3,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 0.873,
+          "hit_rate": 0.769,
+          "prompt_tps": 34.5,
+          "decode_tps": 8.0,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 839 ms (34.5 tok/s), 2 generated in 251 ms (8.0 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.24653,
+          "end_s": 4.47303,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1170.9,
+          "decode_ms": 3254.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.2,
+          "hit_rate": 0.792,
+          "prompt_tps": 48.7,
+          "decode_tps": 21.5,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1171 ms (48.7 tok/s), 70 generated in 3254 ms (21.5 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 4.40822,
+          "end_s": 5.62111,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 4352.2,
+          "decode_ms": 1235.0,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 4.376,
+          "hit_rate": 0.898,
+          "prompt_tps": 298.9,
+          "decode_tps": 56.7,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 4352 ms (298.9 tok/s), 70 generated in 1235 ms (56.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.22369,
+          "end_s": 2.75147,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1172.6,
+          "decode_ms": 1556.9,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.203,
+          "hit_rate": 0.891,
+          "prompt_tps": 48.6,
+          "decode_tps": 45.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1173 ms (48.6 tok/s), 70 generated in 1557 ms (45.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.91159,
+          "end_s": 3.98127,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 2837.6,
+          "decode_ms": 1095.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.865,
+          "hit_rate": 0.912,
+          "prompt_tps": 458.5,
+          "decode_tps": 63.9,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 2838 ms (458.5 tok/s), 70 generated in 1095 ms (63.9 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.22274,
+          "end_s": 2.6848,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1170.3,
+          "decode_ms": 1491.2,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.201,
+          "hit_rate": 0.893,
+          "prompt_tps": 48.7,
+          "decode_tps": 46.9,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1170 ms (48.7 tok/s), 70 generated in 1491 ms (46.9 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.92643,
+          "end_s": 3.98199,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 2852.4,
+          "decode_ms": 1081.9,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.88,
+          "hit_rate": 0.912,
+          "prompt_tps": 456.1,
+          "decode_tps": 64.7,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 2852 ms (456.1 tok/s), 70 generated in 1082 ms (64.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            48.7,
+            48.6,
+            48.7
+          ],
+          "decode_tps": [
+            45.0,
+            21.5,
+            46.9
+          ],
+          "ttft_s": [
+            1.22369,
+            1.22274,
+            1.24653
+          ],
+          "end_s": [
+            2.75147,
+            2.6848,
+            4.47303
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            456.1,
+            298.9,
+            458.5
+          ],
+          "decode_tps": [
+            63.9,
+            56.7,
+            64.7
+          ],
+          "ttft_s": [
+            2.92643,
+            2.91159,
+            4.40822
+          ],
+          "end_s": [
+            3.98199,
+            3.98127,
+            5.62111
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    },
+    "A2": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 0,
+          "last": 23
+        },
+        {
+          "cuda": 1,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 24,
+          "last": 39
+        }
+      ],
+      "startup_s": 35.187,
+      "cuda_visible_devices": "0,1",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "4096",
+        "--vram-reserve-later-mib",
+        "16384",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 0=helper,1=main --access local --port 18971 --no-tui --yes --set vram-reserve-mib=4096 --set vram-reserve-later-mib=16384 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 4085,
+        "experts": 10240,
+        "expert_cache_mib": 4935,
+        "expert_slots_primary": 724,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 71,
+        "min_ram_free_mib": 9553,
+        "min_commit_free_mib": 7028,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          10658,
+          24326
+        ],
+        "ready_free_mib": [
+          7315,
+          17079
+        ],
+        "min_free_mib": [
+          7206,
+          17055
+        ],
+        "max_temp_c": [
+          44.0,
+          57.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          56.62,
+          194.39
+        ],
+        "peak_utilization_pct": [
+          100.0,
+          97.0
+        ],
+        "released_free_mib": [
+          10982,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 12.8 GB/s host->device (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA0 has 10.70 GiB free and a layer split card needs about 22.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 24) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-23 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 24-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 2.4 GB/s (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07",
+        "strata generate: layer split: CUDA1 holds its weights; 21.42 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [24, 40) and the head; 20.85 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.27 s (1392 MiB/s)",
+        "strata generate: expert cache 724 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 20.32 GiB free of 24.00, room for experts 3.97 GiB",
+        "strata generate: layer split: CUDA1 runs layers 24-39, expert cache 3361 slots (3.97 GiB), 3361 of its 4096 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-23",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 8.7 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-23 (CUDA0), 24-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (4085 of 10240 slots, 39.9%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 7499 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 16330 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.01559,
+          "end_s": 1.154,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 924.5,
+          "decode_ms": 196.9,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 0.984,
+          "hit_rate": 0.76,
+          "prompt_tps": 31.4,
+          "decode_tps": 10.2,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 925 ms (31.4 tok/s), 2 generated in 197 ms (10.2 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.0023,
+          "end_s": 5.82413,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1926.5,
+          "decode_ms": 3873.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.98,
+          "hit_rate": 0.778,
+          "prompt_tps": 29.6,
+          "decode_tps": 18.1,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1926 ms (29.6 tok/s), 70 generated in 3873 ms (18.1 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 3.42019,
+          "end_s": 4.65156,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 3369.4,
+          "decode_ms": 1257.5,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 3.397,
+          "hit_rate": 0.89,
+          "prompt_tps": 386.1,
+          "decode_tps": 55.7,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 3369 ms (386.1 tok/s), 70 generated in 1257 ms (55.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.67471,
+          "end_s": 3.38682,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1604.9,
+          "decode_ms": 1749.5,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.644,
+          "hit_rate": 0.88,
+          "prompt_tps": 35.5,
+          "decode_tps": 40.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1605 ms (35.5 tok/s), 70 generated in 1749 ms (40.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.72087,
+          "end_s": 2.795,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 1657.6,
+          "decode_ms": 1104.9,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.69,
+          "hit_rate": 0.904,
+          "prompt_tps": 784.9,
+          "decode_tps": 63.4,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 1658 ms (784.9 tok/s), 70 generated in 1105 ms (63.4 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.63318,
+          "end_s": 3.18545,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1547.8,
+          "decode_ms": 1590.4,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.587,
+          "hit_rate": 0.881,
+          "prompt_tps": 36.8,
+          "decode_tps": 44.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1548 ms (36.8 tok/s), 70 generated in 1590 ms (44.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.72216,
+          "end_s": 2.86493,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 1642.1,
+          "decode_ms": 1174.4,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.676,
+          "hit_rate": 0.905,
+          "prompt_tps": 792.3,
+          "decode_tps": 59.6,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 1642 ms (792.3 tok/s), 70 generated in 1174 ms (59.6 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            35.5,
+            29.6,
+            36.8
+          ],
+          "decode_tps": [
+            40.0,
+            18.1,
+            44.0
+          ],
+          "ttft_s": [
+            1.67471,
+            1.63318,
+            2.0023
+          ],
+          "end_s": [
+            3.38682,
+            3.18545,
+            5.82413
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            784.9,
+            386.1,
+            792.3
+          ],
+          "decode_tps": [
+            59.6,
+            55.7,
+            63.4
+          ],
+          "ttft_s": [
+            1.72216,
+            1.72087,
+            3.42019
+          ],
+          "end_s": [
+            2.86493,
+            2.795,
+            4.65156
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    },
+    "A6": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 0,
+          "last": 17
+        },
+        {
+          "cuda": 1,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 18,
+          "last": 39
+        }
+      ],
+      "startup_s": 34.594,
+      "cuda_visible_devices": "0,1",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "6144",
+        "--vram-reserve-later-mib",
+        "16384",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 0=helper,1=main --access local --port 18971 --no-tui --yes --set vram-reserve-mib=6144 --set vram-reserve-later-mib=16384 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 3691,
+        "experts": 10240,
+        "expert_cache_mib": 4448,
+        "expert_slots_primary": 716,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 67,
+        "min_ram_free_mib": 10096,
+        "min_commit_free_mib": 7606,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          11075,
+          24326
+        ],
+        "ready_free_mib": [
+          7812,
+          17077
+        ],
+        "min_free_mib": [
+          7705,
+          17055
+        ],
+        "max_temp_c": [
+          42.0,
+          55.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          53.0,
+          201.15
+        ],
+        "peak_utilization_pct": [
+          89.0,
+          94.0
+        ],
+        "released_free_mib": [
+          11075,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 12.8 GB/s host->device (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA0 has 10.70 GiB free and a layer split card needs about 22.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 18) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-17 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 18-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 2.4 GB/s (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07",
+        "strata generate: layer split: CUDA1 holds its weights; 20.97 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [18, 40) and the head; 20.37 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.27 s (1374 MiB/s)",
+        "strata generate: expert cache 716 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 19.84 GiB free of 24.00, room for experts 3.49 GiB",
+        "strata generate: layer split: CUDA1 runs layers 18-39, expert cache 2975 slots (3.49 GiB), 2975 of its 5632 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-17",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 9.0 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-17 (CUDA0), 18-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (3691 of 10240 slots, 36.0%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 7985 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 16332 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 0.74746,
+          "end_s": 0.87344,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 681.7,
+          "decode_ms": 158.2,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 0.715,
+          "hit_rate": 0.784,
+          "prompt_tps": 42.5,
+          "decode_tps": 12.6,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 682 ms (42.5 tok/s), 2 generated in 158 ms (12.6 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.60166,
+          "end_s": 3.61481,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1529.8,
+          "decode_ms": 2039.8,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.558,
+          "hit_rate": 0.843,
+          "prompt_tps": 37.3,
+          "decode_tps": 34.3,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1530 ms (37.3 tok/s), 70 generated in 2040 ms (34.3 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 4.6059,
+          "end_s": 5.57856,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 4553.3,
+          "decode_ms": 992.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 4.574,
+          "hit_rate": 0.937,
+          "prompt_tps": 285.7,
+          "decode_tps": 70.6,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 4553 ms (285.7 tok/s), 70 generated in 992 ms (70.6 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.23576,
+          "end_s": 2.30495,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1178.6,
+          "decode_ms": 1093.2,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.204,
+          "hit_rate": 0.94,
+          "prompt_tps": 48.4,
+          "decode_tps": 64.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1179 ms (48.4 tok/s), 70 generated in 1093 ms (64.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.52658,
+          "end_s": 3.32079,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 2471.5,
+          "decode_ms": 816.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.495,
+          "hit_rate": 0.952,
+          "prompt_tps": 526.4,
+          "decode_tps": 85.8,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 2471 ms (526.4 tok/s), 70 generated in 816 ms (85.8 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.14208,
+          "end_s": 2.09689,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1073.3,
+          "decode_ms": 976.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.096,
+          "hit_rate": 0.941,
+          "prompt_tps": 53.1,
+          "decode_tps": 71.7,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1073 ms (53.1 tok/s), 70 generated in 976 ms (71.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.46532,
+          "end_s": 3.23166,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 2410.7,
+          "decode_ms": 788.5,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.434,
+          "hit_rate": 0.955,
+          "prompt_tps": 539.7,
+          "decode_tps": 88.8,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 2411 ms (539.7 tok/s), 70 generated in 789 ms (88.8 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            48.4,
+            37.3,
+            53.1
+          ],
+          "decode_tps": [
+            64.0,
+            34.3,
+            71.7
+          ],
+          "ttft_s": [
+            1.23576,
+            1.14208,
+            1.60166
+          ],
+          "end_s": [
+            2.30495,
+            2.09689,
+            3.61481
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            526.4,
+            285.7,
+            539.7
+          ],
+          "decode_tps": [
+            85.8,
+            70.6,
+            88.8
+          ],
+          "ttft_s": [
+            2.52658,
+            2.46532,
+            4.6059
+          ],
+          "end_s": [
+            3.32079,
+            3.23166,
+            5.57856
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    },
+    "B6": {
+      "layers": [
+        {
+          "cuda": 0,
+          "physical": 1,
+          "gpu": "NVIDIA GeForce RTX 3090",
+          "bus": "0000:22:00.0",
+          "first": 0,
+          "last": 30
+        },
+        {
+          "cuda": 1,
+          "physical": 0,
+          "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+          "bus": "0000:01:00.0",
+          "first": 31,
+          "last": 39
+        }
+      ],
+      "startup_s": 35.359,
+      "cuda_visible_devices": "1,0",
+      "engine_args": [
+        "--serve",
+        "--pack",
+        "data/models/qwen4-35b-a3b/main/compact/pack",
+        "--native",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--native-dense-gguf",
+        "data/models/qwen4-35b-a3b/main/compact/Compact.gguf",
+        "--ple-gguf",
+        "data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q4.gguf",
+        "--expert-profile",
+        "data/models/qwen4-35b-a3b/main/compact/profile.bin",
+        "--ple-io",
+        "direct",
+        "--kv-grow",
+        "--kv",
+        "int8",
+        "--max-context",
+        "8192",
+        "--vram-reserve-mib",
+        "16384",
+        "--vram-reserve-later-mib",
+        "6144",
+        "--expert-cache",
+        "512",
+        "--prefill",
+        "512",
+        "--conversation-cache-mib",
+        "0",
+        "--layer-split",
+        "auto",
+        "--conversation-cache-min-free-mib",
+        "7168",
+        "--mtp",
+        "data/models/qwen4-35b-a3b/main/compact/mtp/rt",
+        "--spec",
+        "2"
+      ],
+      "launch": "strata launch --family qwen4-35b-a3b --model Compact --context 8192 --kv int8 --parallel 1 --vision off --mtp auto --ple q4 --effort off --gpu-roles 1=helper,0=main --access local --port 18972 --no-tui --yes --set vram-reserve-mib=16384 --set vram-reserve-later-mib=6144 --set expert-cache=512 --set prefill=512 --set conversation-cache-mib=0",
+      "engine": {
+        "max_context": 8192,
+        "images": false,
+        "version": "0.1.79",
+        "kv": "int8",
+        "expert_slots": 2812,
+        "experts": 10240,
+        "expert_cache_mib": 3448,
+        "expert_slots_primary": 716,
+        "mtp_max": 2,
+        "lookup": 3,
+        "arena_mib": 11610,
+        "pool_workers": 15,
+        "pcie_frac": "0.10",
+        "conversation_cache_mib": 0,
+        "vram_elastic": 0,
+        "prefill_cap": 512,
+        "prefill_stages": 2,
+        "prefill_pipe": 0,
+        "drafting": "mtp"
+      },
+      "memory_and_link": {
+        "samples": 83,
+        "min_ram_free_mib": 9627,
+        "min_commit_free_mib": 8444,
+        "commit_limit_mib": 35659,
+        "before_free_mib": [
+          11059,
+          24326
+        ],
+        "ready_free_mib": [
+          5924,
+          19961
+        ],
+        "min_free_mib": [
+          5814,
+          19943
+        ],
+        "max_temp_c": [
+          39.0,
+          57.0
+        ],
+        "max_gen": [
+          4.0,
+          3.0
+        ],
+        "max_link_width": [
+          8.0,
+          4.0
+        ],
+        "peak_power_w": [
+          29.05,
+          195.45
+        ],
+        "peak_utilization_pct": [
+          77.0,
+          96.0
+        ],
+        "released_free_mib": [
+          11023,
+          24326
+        ]
+      },
+      "log": [
+        "strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)",
+        "strata generate: PCIe probe: 2.4 GB/s host->device (best of 2.4 2.4 2.4 2.4) -> pcie_frac 0.07 (default 0.55)",
+        "strata generate: short of GPU memory: CUDA1 has 10.70 GiB free and a layer split card needs about 12.71 GiB beside a full copy of the dense weights (1.79 GiB): the split is chosen from what each card has free (--layer-split 31) and every card loads only the dense weights of its own layers (STRATA_STAGE_TRIM=0 keeps the copies)",
+        "strata generate: layer split: CUDA0 loads the dense weights of layers 0-30 only",
+        "strata generate: layer split: CUDA1 loads the dense weights of layers 31-39 only",
+        "strata generate: layer split: CUDA1 PCIe probe 12.8 GB/s (best of 12.8 12.8 12.8 12.8) -> pcie_frac 0.35",
+        "strata generate: layer split: CUDA1 holds its weights; 9.97 GiB free (its session follows the split search)",
+        "strata generate: layer split: CUDA1 holds its weights, session [31, 40) and the head; 9.42 GiB free",
+        "strata mtp: draft layer loaded (Q4S .strata), 387 MiB of VRAM (experts 308, dense 65), files read in 0.20 s (1833 MiB/s)",
+        "strata generate: expert cache 716 slots, 0.85 GiB of VRAM; policy is",
+        "strata generate: layer split, CUDA1: 8.86 GiB free of 11.99, room for experts 2.52 GiB",
+        "strata generate: layer split: CUDA1 runs layers 31-39, expert cache 2096 slots (2.52 GiB), 2096 of its 2304 profiled pairs; slot 0 verified",
+        "strata generate: layer split: CUDA0 runs layers 0-30",
+        "strata generate: 15 expert-pool workers + the host thread",
+        "strata generate: session is up (engine 0.1.79)",
+        "strata serve: Windows commit: 10.1 GiB left of a 34.8 GiB limit (RAM + page file)",
+        "strata serve: layer split: layers 0-30 (CUDA0), 31-39 (CUDA1), one hand-off per window",
+        "strata serve: #4870 mid-coverage expert cache (2812 of 10240 slots, 27.5%): adaptive defaults every 4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92",
+        "strata serve: 19224 MiB of VRAM free with everything loaded",
+        "strata serve: CUDA1: 6091 MiB of VRAM free with everything loaded"
+      ],
+      "timings": [
+        {
+          "size": "warmup",
+          "index": 0,
+          "input_sha256": "5bdaa4288ebb4f0c34e14494df58edc6e3d2459bbc70e0512e1854cd129da14f",
+          "output": "OK",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.22805,
+          "end_s": 1.49273,
+          "prompt_tokens": 29,
+          "reused": 0,
+          "prompt_read": 29,
+          "output_tokens": 2,
+          "prompt_ms": 1102.2,
+          "decode_ms": 366.8,
+          "drafts_accepted": 0,
+          "drafts_offered": 1,
+          "first_engine_token_s": 1.205,
+          "hit_rate": 0.627,
+          "prompt_tps": 26.3,
+          "decode_tps": 5.5,
+          "engine_line": "strata serve: prompt 29 tokens = 0 reused + 29 read in 1102 ms (26.3 tok/s), 2 generated in 367 ms (5.5 tok/s), drafts accepted 0 of 1, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 1,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 2.21943,
+          "end_s": 5.00293,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 2117.8,
+          "decode_ms": 2853.1,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 2.189,
+          "hit_rate": 0.663,
+          "prompt_tps": 26.9,
+          "decode_tps": 24.5,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 2118 ms (26.9 tok/s), 70 generated in 2853 ms (24.5 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 2,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 6.43091,
+          "end_s": 8.08357,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 6373.7,
+          "decode_ms": 1684.8,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 6.407,
+          "hit_rate": 0.807,
+          "prompt_tps": 204.1,
+          "decode_tps": 41.5,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 6374 ms (204.1 tok/s), 70 generated in 1685 ms (41.5 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 3,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.76252,
+          "end_s": 3.91012,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1686.7,
+          "decode_ms": 2190.3,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.731,
+          "hit_rate": 0.79,
+          "prompt_tps": 33.8,
+          "decode_tps": 32.0,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1687 ms (33.8 tok/s), 70 generated in 2190 ms (32.0 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 4,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 4.17844,
+          "end_s": 5.72236,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 4093.6,
+          "decode_ms": 1580.9,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 4.132,
+          "hit_rate": 0.828,
+          "prompt_tps": 317.8,
+          "decode_tps": 44.3,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 4094 ms (317.8 tok/s), 70 generated in 1581 ms (44.3 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "short",
+          "index": 5,
+          "input_sha256": "f01ff84a22e40414fcced37f4b425b09ad3f559556e12d2158f1f687efca3148",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 1.78325,
+          "end_s": 3.94766,
+          "prompt_tokens": 57,
+          "reused": 0,
+          "prompt_read": 57,
+          "output_tokens": 70,
+          "prompt_ms": 1691.4,
+          "decode_ms": 2209.4,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 1.737,
+          "hit_rate": 0.793,
+          "prompt_tps": 33.7,
+          "decode_tps": 31.7,
+          "engine_line": "strata serve: prompt 57 tokens = 0 reused + 57 read in 1691 ms (33.7 tok/s), 70 generated in 2209 ms (31.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        },
+        {
+          "size": "long",
+          "index": 6,
+          "input_sha256": "557f4415fe7b60fccc443814ec37d4583d912f806d4719a25f699118b336f918",
+          "output": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20",
+          "exact": true,
+          "correct": true,
+          "finish": "stop",
+          "ttft_s": 5.74719,
+          "end_s": 7.23891,
+          "prompt_tokens": 1301,
+          "reused": 0,
+          "prompt_read": 1301,
+          "output_tokens": 70,
+          "prompt_ms": 5662.3,
+          "decode_ms": 1530.4,
+          "drafts_accepted": 34,
+          "drafts_offered": 35,
+          "first_engine_token_s": 5.702,
+          "hit_rate": 0.828,
+          "prompt_tps": 229.8,
+          "decode_tps": 45.7,
+          "engine_line": "strata serve: prompt 1301 tokens = 0 reused + 1301 read in 5662 ms (229.8 tok/s), 70 generated in 1530 ms (45.7 tok/s), drafts accepted 34 of 35, 1 checkpoints"
+        }
+      ],
+      "summary": {
+        "short": {
+          "prompt_tps": [
+            33.7,
+            26.9,
+            33.8
+          ],
+          "decode_tps": [
+            31.7,
+            24.5,
+            32.0
+          ],
+          "ttft_s": [
+            1.78325,
+            1.76252,
+            2.21943
+          ],
+          "end_s": [
+            3.94766,
+            3.91012,
+            5.00293
+          ]
+        },
+        "long": {
+          "prompt_tps": [
+            229.8,
+            204.1,
+            317.8
+          ],
+          "decode_tps": [
+            44.3,
+            41.5,
+            45.7
+          ],
+          "ttft_s": [
+            5.74719,
+            4.17844,
+            6.43091
+          ],
+          "end_s": [
+            7.23891,
+            5.72236,
+            8.08357
+          ]
+        }
+      },
+      "working_set_cap_mib": 12288,
+      "cuda_device_order": "PCI_BUS_ID"
+    }
+  }
+}
