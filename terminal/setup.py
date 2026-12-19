@@ -3966,6 +3966,184 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
     return len(stats["pieces"]), st.n
 
 
+# ---- delta update: bring a whole file up to a new pin without re-reading it all ---------------------------------------
+# A pinned model file can move to a new revision of the same repository under the same file name: the Gyro
+# re-quantizations change 2.7 GB of expert bytes out of 92 (measured, v1 -> v2 of Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf:
+# 2,759 of 87,706 1 MiB blocks), a rebuilt chat template changes a few KB.  A published manifest
+# (terminal/tools/delta_manifest.py, listed in DELTA_MANIFESTS) names the exact old -> new SHA-256 pair, the SHA-256
+# of every piece of both files, and of every sub-block of the pieces that differ.  The client proves piece by piece
+# that the file on disk IS the manifest's FROM file (it aborts at the first piece that differs, so a wrong file is
+# rejected cheaply), copies it with a reflink so only written bytes land on disk, fetches the differing sub-blocks by
+# byte range from the same pinned URL downloads use, checks every sub-block hash as it arrives, and finishes with the
+# whole-file SHA-256 against the new pin — the completion proof is the pin itself, so a patch that does not hash to
+# it is discarded and today's repair path runs instead.  Nothing about the default path changes: this only runs
+# behind STRATA_DELTA_UPDATE=1, for a file whose manifest Strata ships, and only into a copy.
+
+#: {file name: manifest URL}.  Filled when Strata ships a delta (see terminal/tools/delta_manifest.py); it stays
+#: empty for every file without one, and download() then behaves exactly as it does today.
+DELTA_MANIFESTS: dict = {}
+
+
+def delta_allowed() -> bool:
+    """STRATA_DELTA_UPDATE=1: the opt-in.  Off by default, so an unattended launch never fetches anything extra."""
+    return os.environ.get("STRATA_DELTA_UPDATE", "") == "1"
+
+
+def _delta_fetch_range(url: str, start: int, end: int) -> bytes:
+    """The bytes [start, end) of a URL, from one ranged GET.  Anything but a 206 of exactly those bytes is a failure:
+    a partial or wrong range is a failure, not a shorter answer, because each range's bytes are hash-checked below."""
+    req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={start}-{end - 1}"})
+    with _open_net(req) as r:
+        if r.status != 206:
+            raise _NoRange(f"HTTP {r.status} for bytes {start}-{end - 1}")
+        data = r.read(end - start)
+        if len(data) != end - start:
+            raise OSError(f"the server sent {len(data)} bytes of the range {start}-{end - 1}, not {end - start}")
+        return data
+
+
+def _delta_manifest(name: str) -> dict | None:
+    """The published manifest for the file `name`, or None when there is none or it cannot be read or does not
+    describe what Strata needs (the checks are strict: a manifest that names nothing applies to nothing)."""
+    url = DELTA_MANIFESTS.get(name)
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup"})
+        with _urlopen(req, timeout=netpolicy.FIRST_CONNECT_S) as r:
+            man = json.loads(r.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    try:
+        total, piece, sub = int(man["total"]), int(man["piece"]), int(man["sub"])
+        n = -(-total // piece)
+        if (man["format"] != 1 or not (total and piece and sub) or piece % sub
+                or len(man["piece_from"]) != n or len(man["piece_to"]) != n
+                or not re.fullmatch(r"[0-9a-f]{64}", str(man["from_sha256"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(man["to_sha256"]))):
+            return None
+        for k, s in man["sub_hashes"].items():
+            i = int(k)
+            pieces_of = -(-min(total - i * piece, piece) // sub)   # sub-blocks of piece i; the last piece may be short
+            if not (0 <= i < n) or len(s["from"]) != pieces_of or len(s["to"]) != pieces_of:
+                return None
+            for h in s["from"] + s["to"]:
+                if not re.fullmatch(r"[0-9a-f]{64}", str(h)):
+                    return None
+        return man
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def delta_plan(path: Path, man: dict) -> list | None:
+    """The ranges (offset, length) that must be fetched to turn the file at `path` into the manifest's TO file, or
+    None when it is not the FROM file.  Every piece of the local file is hashed against the manifest's FROM side, so
+    the answer is about every byte, not only about the bytes the manifest names; a file that differs at the start is
+    rejected after one piece."""
+    total, piece, sub = int(man["total"]), int(man["piece"]), int(man["sub"])
+    if path.stat().st_size != total:
+        return None
+    ranges = []
+    with open(path, "rb") as f:
+        for i in range(-(-total // piece)):
+            start = i * piece
+            ba = f.read(piece)
+            if hashlib.sha256(ba).hexdigest() != man["piece_from"][i]:
+                return None                            # the file on disk is not the file the manifest was built from
+            if man["piece_from"][i] == man["piece_to"][i]:
+                continue                               # the piece is identical in both versions
+            s = man["sub_hashes"].get(str(i))
+            if s is None:
+                return None                            # a manifest with a differing piece and no sub-blocks does not apply
+            run = None                                 # (start, end) of consecutive differing sub-blocks, absolute
+            for j in range(len(s["to"])):
+                a, b = start + j * sub, start + min((j + 1) * sub, len(ba))
+                if hashlib.sha256(ba[j * sub:min((j + 1) * sub, len(ba))]).hexdigest() == s["to"][j]:
+                    if run is not None:
+                        ranges.append((run[0], run[1] - run[0]))
+                        run = None
+                elif run is not None and run[1] == a:
+                    run = (run[0], b)                  # the run continues: one fetch instead of several
+                else:
+                    if run is not None:
+                        ranges.append((run[0], run[1] - run[0]))
+                    run = (a, b)
+            if run is not None:
+                ranges.append((run[0], run[1] - run[0]))
+    return ranges
+
+
+def _delta_clone(src: Path, dst: Path) -> bool:
+    """A copy that shares its bytes until they are written over (APFS and btrfs/XFS reflinks).  A filesystem without
+    one costs a full 90 GB copy before the first fetched byte, more than a download: then there is no delta."""
+    try:
+        if hasattr(os, "reflink"):
+            os.reflink(dst, src)                       # 3.12+; on btrfs/XFS/APFS only the written bytes are new
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def delta_update(url: str, dst: Path, pin: tuple) -> bool:
+    """A complete file at an older pin updated to the pinned bytes, fetching only the differing sub-blocks named by
+    its manifest.  Returns False and touches nothing when the file is not the manifest's source, the manifest is
+    absent or does not name this pin, or the fetch fails part way (the copy is discarded); the caller then proceeds
+    exactly as it does today (repair against the server, or a full download)."""
+    if not delta_allowed():
+        return False
+    man = _delta_manifest(dst.name)
+    if not man or int(man["total"]) != pin[0] or str(man["to_sha256"]) != pin[1]:
+        return False                                   # no delta for this file at this pinned version
+    say(f"  checking {dst.name} against its update manifest ...")
+    ranges = delta_plan(dst, man)
+    if ranges is None:
+        say(f"  {dst.name} is not the file the manifest updates from; carrying on as before")
+        return False
+    if not ranges:
+        return False                                   # nothing to fetch is not a delta (the builder rejects that too)
+    part = dst.with_name(dst.name + ".delta.part")
+    try:
+        if not _delta_clone(dst, part):
+            say(f"  {dst.name}: this disk cannot copy without duplicating it, no delta")
+            return False
+        src = _Source(url, int(man["total"]))
+        try:
+            src.resolve()                              # the redirect the download would use (a signed CDN address)
+        except (_NoRange, _Changed, OSError, http.client.HTTPException):
+            return False
+        piece, sub = int(man["piece"]), int(man["sub"])
+        want = {int(k): v["to"] for k, v in man["sub_hashes"].items()}
+        fetched = 0
+        with open(part, "r+b", buffering=0) as g:
+            for off, length in ranges:
+                data = _delta_fetch_range(src.get(), off, off + length)
+                i = off // piece
+                base, si, got = i * piece, (off - i * piece) // sub, 0
+                while got < length:
+                    chunk = data[got: got + min(sub, length - got)]
+                    if hashlib.sha256(chunk).hexdigest() != want[i][si]:
+                        raise OSError(f"the bytes for {dst.name} at {off + got} are not the bytes the manifest names")
+                    _write_all(g, off + got, chunk)    # seeks, and takes every byte it is given on an unbuffered file
+                    got += len(chunk)
+                    si += 1
+                fetched += length
+                print(f"\r  {dst.name}: {fetched / 1e6:7.1f} MB fetched (of {sum(r[1] for r in ranges) / 1e6:.1f} MB differ)",
+                      end="", flush=True)
+        print()
+        with open(part, "rb") as g:
+            os.fsync(g.fileno())
+        if _hash_file(part, int(man["total"])) != man["to_sha256"]:
+            raise OSError("the whole file is not the pinned file after the update")
+        atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program has it open; waiting ..."))
+        mark(dst, f"sha256 {man['to_sha256']}")
+        return True
+    except (_NoRange, _Changed, _DiskError, OSError, http.client.HTTPException) as e:
+        part.unlink(missing_ok=True)                   # the original file was never opened for writing
+        warn(f"the delta update of {dst.name} did not finish ({e}); carrying on as before")
+        return False
+
+
 def download_single(url: str, part: Path, total: int, label: str):
     """One stream with a Range resume from the size of `part` (the way every download worked before parallel pieces).
     A resumed answer is used only when it is a 206 that starts at the byte asked for; anything else starts the file over."""
@@ -4051,10 +4229,16 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     `switch_below` (bytes/s): see parallel_download (SourceTooSlow).  `min_parallel`: the size from which the file comes over several connections (default DL_MIN_PARALLEL; a Hugging Face "cold" file read in one
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() and done(dst):
-        ok(f"{what or dst.name} already downloaded")
-        return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
+    if dst.exists() and done(dst):
+        kept = mark_text(dst) or ""
+        if pin_here is None or "sha256" not in kept or f"sha256 {pin_here[1]}" in kept:
+            ok(f"{what or dst.name} already downloaded")
+            return
+        # the mark names a SHA-256 and it is not this release's pin: Strata's pin has moved (a newer release pins a
+        # new revision of the same file).  The mark of the old version says nothing about this file anymore, so fall
+        # through to the size and hash checks below — delta update, repair, or re-download — instead of declaring a
+        # stale file done.  Marks that name no hash (installed before the pin tables) stay the offline skip they are.
     if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
         # but no internet can start
@@ -4145,6 +4329,10 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     again = (lambda: repair_download(url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
     if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
         if fixed:                                      # a file that has a fixed hash is checked, not just marked
+            if delta_allowed() and delta_update(url, dst, fixed):
+                drop_bad(dst)
+                ok(f"{what or dst.name} updated to the pinned version (only the changed parts fetched)")
+                return
             verify_sha256(dst, *fixed, repair=again, also=also, also_note=also_note)
             drop_bad(dst)
         else:
