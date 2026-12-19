@@ -68,6 +68,10 @@ MIN_DRIVER = {"cuda13": "580.65", "cuda12": "575.51"}
 TOOLKIT_MAJOR = {"cuda13": "13", "cuda12": "12"}
 HIP_ARCHS = "gfx1030;gfx1100;gfx1151;gfx1201"
 SYCL_TARGETS = "spir64,intel_gpu_bmg_g31"
+#: the SYCL engine that is shipped: nc-sycl's own CMake project (engine/src/nemochonk/sycl/ncsy, target ncsy, OUTPUT_NAME strata-nemochonk, --version / --info / --serve), built ahead of time
+#: for Battlemage only (no SPIR-V image: its XMX joint_matrix and sub-group-16 kernels are proved on the Arc Pro B70 alone), so the manifest says bmg-g31, Control's word for an AOT-only build
+NCSY_DIR = ("sycl", "ncsy")
+NCSY_TARGETS = "intel_gpu_bmg_g31"
 #: the release's rule for the AMD cards (docs/AMD_HIP.md): only the archs of the list are compiled; the CMake default of the engine is the same list
 
 
@@ -126,6 +130,39 @@ def cmake_dialect(src: Path) -> str:
     except OSError:
         return "pack"
     return "pack" if "NEMOCHONK_CUDA" in text else "pr"
+
+
+def ncsy_source(src: Path) -> Path | None:
+    """nc-sycl's SYCL engine (its own CMake project under engine/src/nemochonk/sycl/ncsy) when the tree has it, else None."""
+    d = Path(src).joinpath(*NCSY_DIR)
+    return d if has_option(d, "add_executable(ncsy ") else None
+
+
+def engine_source(backend: str, src: Path, dialect: str | None) -> tuple[Path, str | None]:
+    """The CMake source folder and dialect of each backend's shipped engine:
+      cuda / hip / cpu - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
+      sycl             - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
+                         the forward pass nc-sycl checked);
+      metal            - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
+    An explicit --dialect pack / pr keeps the old meaning (the root CMake) for every backend."""
+    if backend == "sycl" and dialect in (None, "ncsy"):
+        ncsy = ncsy_source(src)
+        if ncsy is not None:
+            return ncsy, "ncsy"
+        if dialect == "ncsy":
+            raise SystemExit(f"--dialect ncsy: no nc-sycl engine in {Path(src).joinpath(*NCSY_DIR)} (CMakeLists.txt with add_executable(ncsy ...))")
+    return src, dialect
+
+
+def ncsy_arch_words(targets: str) -> list[str]:
+    """intel_gpu_bmg_g31 -> bmg-g31 (Control's word for an ahead-of-time build, feed.engine_fit_reasons / intel_app.INTEL_DEVICE_ARCH); spir64 -> spir64 (a JIT image: no arch gate)."""
+    out = []
+    for t in targets.replace(";", ",").split(","):
+        t = t.strip()
+        word = t if t == "spir64" else t.replace("intel_gpu_", "").replace("_", "-")
+        if t and word not in out:
+            out.append(word)
+    return out
 
 
 def cmake_target(src: Path) -> str:
@@ -216,7 +253,8 @@ def finalize_build_id(plan: "Plan", toolkit_version: str) -> None:
 
 def make_plan(*, backend: str, platform: str | None = None, variant: str | None = None, cuda_archs: str = "", hip_archs: str = "", sycl_targets: str = "",
               ptx_mxf4: bool = False, extra_cmake: list[str] | None = None, build_dir: Path | None = None, out: Path | None = None, repo: Path | None = None,
-              version: str | None = None, dialect: str | None = None, commit: str | None = None, toolkit_version: str = "", target: str | None = None) -> Plan:
+              version: str | None = None, dialect: str | None = None, commit: str | None = None, toolkit_version: str = "", target: str | None = None,
+              jobs: int | None = None) -> Plan:
     repo = Path(repo or REPO)
     platform = platform or host_platform()
     if platform not in PLATFORMS:
@@ -244,9 +282,12 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     tag = "-".join(x for x in (platform.split("-")[0], backend, variant) if x)
     build = Path(build_dir) if build_dir else repo / f"build-nemochonk-{tag}"
     outdir = Path(out) if out else repo / f"out-nemochonk-{tag}"
+    src, dialect = engine_source(backend, src, dialect)
     dialect = dialect or cmake_dialect(src)
-    if dialect not in ("pack", "pr"):
+    if dialect not in ("pack", "pr", "ncsy"):
         raise SystemExit(f"unknown dialect {dialect!r}")
+    if dialect == "ncsy" and backend != "sycl":
+        raise SystemExit("--dialect ncsy is the SYCL engine's tree: --backend sycl only")
     cfg = ["cmake", "-G", "Ninja", "-S", str(src), "-B", str(build), *release_flags(platform, dialect)]
     notes: list[str] = []
     manifest_archs: list[str]
@@ -274,6 +315,13 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         manifest_archs = manifest_hip_archs(cmake_archs)
         cfg += ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}"]
         toolkit = "rocm"
+    elif backend == "sycl" and dialect == "ncsy":
+        cmake_archs = sycl_targets or NCSY_TARGETS
+        manifest_archs = ncsy_arch_words(cmake_archs)
+        cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), f"-DNCSY_TARGETS={cmake_archs}", f"-DNCSY_VERSION={ver}",
+                "-DNCSY_WITH_PACK_KERNELS=OFF"]       # the pack's own sycl/nemochonk_sy_*.cpp: only for `--spills` (not the forward pass), and the release tree (ncx root) does not have them
+        toolkit = "oneapi"
+        target = target or "ncsy"
     elif backend == "sycl":
         cmake_archs = sycl_targets or SYCL_TARGETS
         manifest_archs = sycl_arch_words(cmake_archs)
@@ -289,7 +337,9 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         toolkit = "xcode-clt"
     cfg += list(extra_cmake or [])
     target = target or cmake_target(src)
-    build_cmd = ["cmake", "--build", str(build), "--target", target, "-j", str(os.cpu_count() or 4)] if backend != "metal" else []
+    build_cmd = ["cmake", "--build", str(build), "--target", target, "-j", str(jobs or os.cpu_count() or 4)] if backend != "metal" else []
+    # the file the build makes: ncsy sets OUTPUT_NAME strata-nemochonk (an older ncsy tree without it makes ncsy[.exe]: execute() looks for both)
+    built = [PROGRAM, target] if dialect == "ncsy" else [target]
     commit = commit or source_commit(repo)
     build_id = make_build_id(commit, platform, backend, variant, toolkit_version)
     # the arguments in order: arch words, driver floor, variant, platform, id, shape, entry, includes
@@ -309,7 +359,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
                   "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect, "commit": commit}
     return Plan(version=ver, platform=platform, backend=backend, variant=variant, program=exe, build_dir=str(build), out=str(outdir), configure=cfg, build=build_cmd,
                 package=package_cmd, manifest_archs=manifest_archs, cmake_archs=cmake_archs, min_driver=({"nvidia": MIN_DRIVER[variant]} if backend == "cuda" else {}),
-                build_id=build_id, commit=commit, target=target, build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
+                build_id=build_id, commit=commit, target=target, built=built, source_dir=str(src), build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
 
 
 # ------------------------------------------------------------------------------------------------ execution (never reached by --dry-run)
@@ -413,7 +463,11 @@ def execute(plan: Plan, args) -> int:
     else:
         sh(plan["configure"], vcvars=vcvars)
         sh(plan["build"], vcvars=vcvars)
-        exe = find_exe(build, plan["target"] + (".exe" if plat.startswith("windows") else ""))
+        exe = None
+        for name in plan.get("built") or [plan["target"]]:
+            exe = find_exe(build, name + (".exe" if plat.startswith("windows") else ""))
+            if exe is not None:
+                break
     if exe is None or not exe.is_file():
         print(f"build.py: {plan['program']} was not built in {build}", file=sys.stderr)
         return 1
@@ -490,7 +544,9 @@ def main(argv=None) -> int:
     ap.add_argument("--rocm", default="")
     ap.add_argument("--oneapi", default=os.environ.get("ONEAPI_ROOT") or "")
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
-    ap.add_argument("--dialect", choices=("pack", "pr"), default=None, help="the engine tree's CMake: default read from engine/src/nemochonk/CMakeLists.txt (see cmake_dialect)")
+    ap.add_argument("--dialect", choices=("pack", "pr", "ncsy"), default=None,
+                    help="the engine tree's CMake: default = sycl/ncsy for --backend sycl when the tree has it (engine_source), else read from engine/src/nemochonk/CMakeLists.txt (see cmake_dialect)")
+    ap.add_argument("--jobs", type=int, default=None, help="parallel compile jobs (default: the CPU count; a SYCL AOT compile takes GiBs of RAM per job)")
     ap.add_argument("--commit", default=None, help="the 12-hex source commit for the build id (default: git HEAD of the source tree, with -dirty when engine/ or the packaging changed)")
     ap.add_argument("--toolkit-version", default="", help="the toolchain version for the build id of a dry run (a real build reads it: nvcc 13.0, ROCm, icpx)")
     ap.add_argument("--cmake-target", default=None, help="the CMake target whose program is shipped as strata-nemochonk (default: ncx when the tree has the ncx .strata runtime, else strata-nemochonk)")
@@ -499,7 +555,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     a.extra = a.extra_cmake.split()
     plan = make_plan(backend=a.backend, platform=a.platform, variant=a.variant, cuda_archs=a.cuda_archs, hip_archs=a.hip_archs, sycl_targets=a.sycl_targets, ptx_mxf4=a.ptx_mxf4,
-                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo, dialect=a.dialect, commit=a.commit, toolkit_version=a.toolkit_version, target=a.cmake_target)
+                     extra_cmake=a.extra, build_dir=a.build_dir, out=a.out, version=a.version or None, repo=a.repo, dialect=a.dialect, commit=a.commit, toolkit_version=a.toolkit_version, target=a.cmake_target, jobs=a.jobs)
     if a.dry_run:
         print(json.dumps(plan, indent=1))
         return 0

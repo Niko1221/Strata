@@ -231,7 +231,8 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
                     notes.append(f"WARN: --version said {first!r} (exit {out.returncode}); the program answers --help / no arguments, so it runs: the version is not checked")
                 else:
                     problems.append(f"--version said {first!r} (exit {out.returncode}), not '{PROGRAM} <version> ...', and --help / no arguments did not run it cleanly either")
-            ncx = "(ncx runtime" in first                                          # the .strata v3.1 pack runtime (nc-cuda): --version, --info FILE, --serve; no --help / --doctor
+            # the .strata v3.1 pack runtimes: ncx (nc-cuda) and ncsy (nc-sycl, the same command line: --version, --info FILE [--kv], --serve --model PACK); no --help / --doctor
+            ncx = "(ncx runtime" in first or "(ncsy runtime" in first
             if ncx:
                 # the ncx runtime is judged by its --version line (above) and by --info: without a file it must answer that the pack is missing (the command exists), and with
                 # the fixture it must read the file (exit 0).  rc0235-lin 12-19 (release packaging of the ncx runtime; nc-control's tool, edited for the 0.2.35 release).
