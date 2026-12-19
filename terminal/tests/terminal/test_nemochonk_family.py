@@ -6,6 +6,7 @@ import json
 import struct
 import sys
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
@@ -97,17 +98,39 @@ class Tokens(unittest.TestCase):
 
 
 class Sources(unittest.TestCase):
+    def setUp(self):
+        # the by-hand and on-disk cases are about a build whose shipped file says released:false; the real file is released:true (0.2.35)
+        self._tmp = tempfile.TemporaryDirectory()
+        unreleased = Path(self._tmp.name) / "nemochonk-sources-unreleased.json"
+        unreleased.write_text(json.dumps({"released": False, "sources": []}), encoding="utf-8")
+        self._real = F.SOURCES_FILE
+        self._unreleased = unreleased
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _patched(self):
+        return mock.patch.object(F, "SOURCES_FILE", self._unreleased)
+
+    def test_the_shipped_file_is_released_and_lists_the_three_sources(self):
+        self.assertTrue(F.released())
+        self.assertEqual([s.get("site") for s in F.sources(env={})], ["huggingface.co", "modelscope.cn", "modelscope.ai"])
+        self.assertTrue(F.shown(env={}))
+
     def test_not_released_uses_no_shipped_source(self):
-        self.assertFalse(F.released())
-        self.assertEqual(F.sources(env={}), [])
-        self.assertFalse(F.shown(env={}))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.json"
+            p.write_text(json.dumps({"released": False, "sources": json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))["sources"]}), encoding="utf-8")
+            self.assertFalse(F.released(p))
+            self.assertEqual(F.sources(env={}, shipped=p), [])
 
     def test_a_source_by_hand_and_the_show_switch(self):
         env = {F.SOURCE_ENV: "https://example.org/nc/"}
-        self.assertEqual(F.sources(env=env), [{"kind": "http", "base": "https://example.org/nc", "files": {}}])
-        self.assertTrue(F.shown(env=env))
-        self.assertTrue(F.shown(env={F.SHOW_ENV: "1"}))
-        self.assertFalse(F.shown(env={F.SHOW_ENV: "0"}))
+        with self._patched():
+            self.assertEqual(F.sources(env=env), [{"kind": "http", "base": "https://example.org/nc", "files": {}}])
+            self.assertTrue(F.shown(env=env))
+            self.assertTrue(F.shown(env={F.SHOW_ENV: "1"}))
+            self.assertFalse(F.shown(env={F.SHOW_ENV: "0"}))
 
     def test_released_file_gives_hf_and_two_modelscope_urls(self):
         with tempfile.TemporaryDirectory() as d:
@@ -123,7 +146,7 @@ class Sources(unittest.TestCase):
             self.assertTrue(tok.endswith("/tokenizer/tekken.json"))
 
     def test_files_on_disk_make_it_show(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, self._patched():
             self.assertFalse(F.shown(env={}, folder=d))
             name = F.DMTP5_FILE
             with open(Path(d) / name, "wb") as f:

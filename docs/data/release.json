@@ -7,7 +7,7 @@
  "control_version": "0.1.85",
  "engines_from": "v0.2.35",
  "engine_version": "0.1.85",
- "planned_families": ["ling32"],
+ "planned_families": ["ling32", "nemochonk"],
   "assets": [
   "SHA256SUMS.txt",
   "Strata-0.2.35-linux-x86_64.AppImage",
