@@ -228,18 +228,32 @@ class Session:
             self.rate()
 
 
+def _resolve_exe(value: str | None, cfg: dict) -> str | None:
+    if not isinstance(value, str) or not value:
+        return value
+    from strata_control import engine_component
+    if engine_component.is_reference(value):
+        return engine_component.expand(value, cfg)
+    if os.path.isabs(value):
+        return value
+    return os.path.abspath(os.path.join(cfg.get("cwd") or ".", value))
+
+
 def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=None) -> dict:
     """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
     `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests).
     A supplied factory manages its own auxiliary resources."""
+    exe = _resolve_exe(cfg.get("exe"), cfg)
     with contextlib.ExitStack() as resources:
         if start_engine is None:
             from serve.server import StrataEngine, Vision, child_env, vision_env
             env = child_env(cfg)
             if cfg.get("vision"):
                 vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-                            if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                            if k in ("mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                         for k, v in cfg["vision"].items()}
+                if "exe" in vcfg:
+                    vcfg["exe"] = _resolve_exe(vcfg["exe"], cfg)
                 if vcfg.get("elastic") is True and cfg.get("vram_elastic") is not True:
                     vcfg["elastic"] = False     # as serving: without "vram_elastic" the encoder starts with the model
                 log = resources.enter_context(open(cfg["log"], "a", encoding="utf-8")) if cfg.get("log") else None
@@ -249,7 +263,7 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
             def start_engine(args, env=None):
                 e = child_env(cfg)
                 e.update(env or {})
-                return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
+                return StrataEngine(exe, args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
         import strata_tokenizer as ST
         tpath = Path(cfg["tokenizer"])
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
@@ -259,14 +273,15 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
         tok = ST.Tokenizer(toks, (tpath / "merges.txt").read_text(encoding="utf-8").split("\n"),
                            json.loads((tpath / "token_type.json").read_text()))
         ids_list = [chat_ids(tok, p) for p in PROMPTS]
+        args = engine_args(cfg, exe=exe)
         if progress is None and cancel_event is None:
-            return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
+            return measure(args, ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
                            hip=cfg.get("backend") == "hip")
-        return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
+        return measure(args, ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
                        hip=cfg.get("backend") == "hip", progress=progress, cancel_event=cancel_event)
 
 
-def engine_args(cfg: dict) -> list[str]:
+def engine_args(cfg: dict, exe: str | None = None) -> list[str]:
     """The arguments the server starts this config's engine with (serve.server.engine_args), so the tuning measures
     the engine as it runs.  #447: this used to read any "gpu" list as a layer split and add --layer-split auto, which
     broke a one-card config with a helper card for the expert tier ("gpu": [0] + --expert-cache-device1: the engine
@@ -274,7 +289,7 @@ def engine_args(cfg: dict) -> list[str]:
     #5720: with the engine program, as the server passes it: the drafter pack follows the program (a selector-Q4 pack
     only for one that reads it), so without it the sweep engines started with another pack than the server's."""
     from serve.server import engine_args as server_args
-    return server_args(cfg, cfg.get("exe"))
+    return server_args(cfg, exe if exe is not None else _resolve_exe(cfg.get("exe"), cfg))
 
 
 def engine_error(log: str | None, since: int = 0) -> str | None:
