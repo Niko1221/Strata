@@ -848,10 +848,14 @@ export function addAgentAsk(sessionId: string, frame: { callId?: unknown; questi
   setAsks(sessionId, [...(state.agentAsks[sessionId] ?? []).filter(a => a.callId !== ask.callId), ask]);
   // #5617: a question waits for the person like an approval does: the same opt-in notification, once per question
   if (!known) void questionAsked(state.approvalNotify);
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('strata:tasks'));
 }
 export function removeAgentAsk(sessionId: string, callId?: string) {
   const rest = callId === undefined ? [] : (state.agentAsks[sessionId] ?? []).filter(a => a.callId !== callId);
-  if ((state.agentAsks[sessionId]?.length ?? 0) !== rest.length) setAsks(sessionId, rest);
+  if ((state.agentAsks[sessionId]?.length ?? 0) !== rest.length) {
+    setAsks(sessionId, rest);
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('strata:tasks'));
+  }
 }
 /** Sends the person's answer to the agent, or a skip (answers null). A refusal comes back as an error for the card to say in words.
  *  A 409 (already answered / assistant moved on) clears the stale card instead of leaving a dead card behind (#6668). */

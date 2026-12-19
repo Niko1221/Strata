@@ -1,4 +1,5 @@
 import type { Ask } from './ask';
+import type { AgentAsk } from './agent-ask';
 import type { Session, ToolCall } from './types';
 import type { Task } from './tasks';
 
@@ -60,7 +61,8 @@ export interface BoardCard {
   approve?: { messageId: string; toolId: string };
 }
 
-export interface BoardPending { chatId: string; callIds: string[]; at?: number; folder?: string | null }
+export interface BoardPendingItem { callId: string; tool?: string; reason?: string | null; at?: number; kind?: string }
+export interface BoardPending { chatId: string; callIds: string[]; at?: number; folder?: string | null; items?: readonly BoardPendingItem[] }
 
 export interface BoardInput {
   tasks: readonly Task[];
@@ -74,6 +76,8 @@ export interface BoardInput {
   activeSession: string | null;
   now: number;
   days?: number;
+  /** Questions the agent asked the person in this browser (#8995). */
+  agentAsks?: Readonly<Record<string, readonly AgentAsk[]>>;
 }
 
 export interface BoardResult {
@@ -153,7 +157,7 @@ export function plainLine(text: string | undefined | null, max = 160): string {
 }
 
 /** Fast O(N) badge count (Waiting for you + Needs attention) for the sidebar without running plainLine() or building BoardCard objects. */
-export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'pending' | 'now' | 'days'>): number {
+export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'pending' | 'now' | 'days' | 'agentAsks'>): number {
   const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
   const live = new Set(input.liveChats), loops = new Set(input.loopChats);
   let need = 0;
@@ -178,6 +182,9 @@ export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'l
       if (hasProposed) break;
     }
     if (hasProposed) { need++; continue; }
+    const questionItem = held?.items?.find(it => it.kind === 'question' || it.tool === 'ask_user_question');
+    const localAsk = input.agentAsks?.[s.id]?.[0];
+    if (questionItem || (input.pending === null && localAsk)) { need++; continue; }
     if ((loops.has(s.id) && s.loop) || live.has(s.id)) continue;
     if (s.loop) {
       const l = s.loop;
@@ -261,6 +268,17 @@ export function boardCards(input: BoardInput): BoardResult {
       columns.waiting.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'waiting', at: held?.at || time(s.updatedAt), timeKind: 'waiting',
         reason: { tone: 'ask', kind: 'ask', ...(tool.ask ? { ask: tool.ask } : {}), fallback: tool.effect || tool.preview || tool.name },
         primary: ok ? 'approve' : 'open-chat', menu: ok ? ['deny', 'open-chat'] : [], ...(ok ? { approve: { messageId, toolId: tool.id } } : {}) });
+      continue;
+    }
+
+    // Waiting for you: an agent question (ask_user_question) the host or browser holds (#8995).
+    const questionItem = held?.items?.find(it => it.kind === 'question' || it.tool === 'ask_user_question');
+    const localAsk = input.agentAsks?.[s.id]?.[0];
+    if (questionItem || (input.pending === null && localAsk)) {
+      const fallback = questionItem?.reason || localAsk?.questions?.[0]?.question || 'Question waiting for your answer';
+      columns.waiting.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'waiting', at: questionItem?.at || held?.at || time(s.updatedAt), timeKind: 'waiting',
+        reason: { tone: 'ask', kind: 'ask', fallback },
+        primary: 'open-chat', menu: [] });
       continue;
     }
 

@@ -7,7 +7,7 @@ import { createTaskService } from '../server/tasks.mjs';
 import { lastLine } from '../server/task-report.mjs';
 
 const compiled = await build({ stdin: { contents: "export * from './src/lib/board'; export * from './src/lib/loop-runner'; export * from './src/lib/task-handover'; export * from './src/lib/i18n';", resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
-const { boardCards, isInside, canApproveOnBoard, plainLine, folderName, LoopScheduler, chatHandoverMessage } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
+const { boardCards, boardNeedCount, isInside, canApproveOnBoard, plainLine, folderName, LoopScheduler, chatHandoverMessage } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 
 const NOW = Date.parse('2026-10-19T12:00:00Z');
 const ago = ms => new Date(NOW - ms).toISOString();
@@ -255,4 +255,27 @@ test('createTaskService.remove deletes a saved task cleanly unless it is current
   assert.deepEqual(svc.remove(created.id), { removed: created.id });
   assert.equal(svc.list().length, 0);
   assert.equal(db().length, 0);
+});
+
+test('a chat waiting on an agent question (ask_user_question) appears in Waiting for you (#8995)', () => {
+  const s = chat({ id: 'c-ask', title: 'Pick an option', messages: [msg('user', 'help'), msg('assistant', '', { streaming: true })] });
+  const qPending = [{ chatId: 'c-ask', callIds: ['call-q1'], at: NOW - 2 * MIN, items: [{ callId: 'call-q1', tool: 'ask_user_question', reason: 'Which color?', at: NOW - 2 * MIN, kind: 'question' }] }];
+  const b = boardCards(input({ sessions: [s], liveChats: ['c-ask'], pending: qPending }));
+  assert.equal(b.columns.running.length, 0, 'a question-waiting chat is not also running');
+  assert.equal(b.columns.waiting.length, 1);
+  const card = b.columns.waiting[0];
+  assert.equal(card.id, 'c-ask');
+  assert.equal(card.primary, 'open-chat');
+  assert.deepEqual(card.menu, []);
+  assert.equal(card.at, NOW - 2 * MIN);
+  assert.deepEqual(card.reason, { tone: 'ask', kind: 'ask', fallback: 'Which color?' });
+  assert.equal(boardNeedCount({ tasks: [], sessions: [s], liveChats: ['c-ask'], loopChats: [], pending: qPending, now: NOW }), 1);
+
+  // When the host reports no pending items, stale browser agentAsks do not linger; when host state is unknown (null), browser agentAsks are trusted.
+  const localAsks = { 'c-ask': [{ callId: 'call-q1', questions: [{ id: 'q1', question: 'Local question?', options: [], multiSelect: false }] }] };
+  assert.equal(boardCards(input({ sessions: [s], pending: [], agentAsks: localAsks })).columns.waiting.length, 0);
+  const fallback = boardCards(input({ sessions: [s], liveChats: ['c-ask'], pending: null, agentAsks: localAsks }));
+  assert.equal(fallback.columns.waiting.length, 1);
+  assert.equal(fallback.columns.waiting[0].reason.fallback, 'Local question?');
+  assert.equal(boardNeedCount({ tasks: [], sessions: [s], liveChats: ['c-ask'], loopChats: [], pending: null, agentAsks: localAsks, now: NOW }), 1);
 });
