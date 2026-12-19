@@ -1,0 +1,33 @@
+# Sanitized excerpt from the A1 cold-start engine log of the suffix-draft 4 vs 8 A/B test (2026-12-15).
+# Local paths, launch command, and unrelated prompt content are omitted; see config-sanitized.json.
+# These lines are engine output; the client-side TTFT was not measured.
+
+strata: WARNING --prefill auto:16384: prompt chunks of 8192 tokens or more crashed the engine on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, #1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at 6144
+strata generate: KV streaming: 32768 of 131072 cells per QSA layer in VRAM, the K/V in 1.29 GiB of pinned RAM
+strata: STRATA_HIP_WMMA: the prompt attention on matrix cores on (gfx1201)
+strata generate: expert cache 3848 slots, 9.25 GiB of VRAM; policy is
+strata serve: --lookup-max-t 16: MTP windows up to 5 tokens, window sizes 1,2,3,4,5,8,12,16
+strata serve: prompt 63 tokens = 0 reused + 63 read in 383 ms (164.3 tok/s), 400 generated in 4716 ms (84.8 tok/s), drafts accepted 204 of 295, 1 checkpoints
+strata serve: decode expert cache hit rate: 82.2% (129139 hits / 157120 lookups)
+strata serve: prompt 63 tokens = 59 reused + 4 read in 37 ms (107.4 tok/s), 400 generated in 3796 ms (105.4 tok/s), drafts accepted 223 of 320, 1 checkpoints
+strata serve: decode expert cache hit rate: 92.4% (146932 hits / 159040 lookups)
+strata serve: prompt 63 tokens = 59 reused + 4 read in 32 ms (123.1 tok/s), 400 generated in 3896 ms (102.7 tok/s), drafts accepted 213 of 305, 1 checkpoints
+strata serve: decode expert cache hit rate: 91.9% (144723 hits / 157440 lookups)
+strata serve: prompt 63 tokens = 59 reused + 4 read in 38 ms (105.9 tok/s), 400 generated in 3904 ms (102.5 tok/s), drafts accepted 209 of 303, 1 checkpoints
+strata serve: decode expert cache hit rate: 92.1% (145552 hits / 158080 lookups)
+strata serve: prompt 63 tokens = 59 reused + 4 read in 32 ms (126.6 tok/s), 400 generated in 3936 ms (101.6 tok/s), drafts accepted 222 of 311, 1 checkpoints
+strata serve: decode expert cache hit rate: 91.0% (142442 hits / 156480 lookups)
+strata serve: prompt 32164 tokens = 0 reused + 32164 read in 10576 ms (3041.3 tok/s), 256 generated in 3085 ms (83.0 tok/s), drafts accepted 158 of 248, 1 checkpoints
+strata serve: decode expert cache hit rate: 86.6% (95869 hits / 110720 lookups)
+strata serve: prompt 32164 tokens = 0 reused + 32164 read in 10195 ms (3154.8 tok/s), 256 generated in 3129 ms (81.8 tok/s), drafts accepted 124 of 203, 1 checkpoints
+strata serve: decode expert cache hit rate: 94.3% (101081 hits / 107200 lookups)
+strata serve: prompt 70650 tokens = 0 reused + 70650 read in 21868 ms (3230.7 tok/s), 400 generated in 4879 ms (82.0 tok/s), drafts accepted 208 of 310, 4 checkpoints
+strata serve: decode expert cache hit rate: 92.3% (148199 hits / 160640 lookups)
+strata serve: prompt 70649 tokens = 0 reused + 70649 read in 21973 ms (3215.2 tok/s), 400 generated in 4717 ms (84.8 tok/s), drafts accepted 245 of 362, 4 checkpoints
+strata serve: decode expert cache hit rate: 91.2% (150835 hits / 165440 lookups)
+strata serve: prompt 1452 tokens = 0 reused + 1452 read in 1609 ms (902.5 tok/s), 1388 generated in 9262 ms (149.9 tok/s), drafts accepted 1239 of 1354, 1 checkpoints
+strata serve: decode expert cache hit rate: 76.5% (367819 hits / 480960 lookups)
+strata serve: prompt 204 tokens = 0 reused + 204 read in 495 ms (412.4 tok/s), 165 generated in 1220 ms (135.2 tok/s), drafts accepted 129 of 136, 1 checkpoints
+strata serve: decode expert cache hit rate: 81.2% (44716 hits / 55040 lookups)
+strata serve: prompt 163 tokens = 0 reused + 163 read in 472 ms (345.2 tok/s), 122 generated in 1447 ms (84.3 tok/s), drafts accepted 79 of 100, 1 checkpoints
+strata serve: decode expert cache hit rate: 68.7% (31443 hits / 45760 lookups)

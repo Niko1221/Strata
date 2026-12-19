@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-15: AMD Radeon RX 9070 16 GB (gfx1201), Ryzen 7 7700, 32 GB DDR5-6000, Windows 11](bench-results/2026-12-15-community-rx-9070-qwen4-q6-k-xl/README.md):
+  Qwen4-35B-A3B abliterated UD-Q6_K_XL (SC117) with chain-v5 MTP, engine 0.1.79 (Strata 0.2.30), HIP, 131,072-token context;
+  PLE/n-gram table on the SSD and an 18 GiB RAM expert arena. Custom optimization A/B record, not a standard-protocol run:
+  final short decode 105.1 tok/s (400 tokens), 32K/96K prefill 2,948.9 / 3,103.6 tok/s, 80K decode 84.9 tok/s,
+  41-item quality 38/41. Adopted WMMA matrix-core prompt attention, `--prefill auto:16384`, lookup windows,
+  chain-v5 MTP spec 5 and suffix-draft 4; detailed adopted/rejected tests and raw A/B data are in the folder.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
