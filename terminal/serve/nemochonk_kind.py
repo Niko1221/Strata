@@ -197,13 +197,16 @@ def _ram_now() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def _card_gib(index: int) -> float | None:
-    """The video memory (GiB) of card `index` (NVML), None when it cannot be read."""
+def _card_gib(index: int, amd: bool = False) -> float | None:
+    """The video memory (GiB) of card `index` (NVML; the amdgpu files / the driver's ADL2 for an AMD card), None when it cannot be read."""
     try:
-        from serve.telemetry import gpu_reader
-        g = gpu_reader(index, amd=False)
-        total = g.read().get("mem_total") if g.ok() else None
-        return float(total) / (1 << 30) if total else None
+        from serve.telemetry import gpu_reader, monitor_reader
+        for make in ((gpu_reader, monitor_reader) if amd else (gpu_reader,)):
+            g = make(index, amd=amd)
+            total = g.read().get("mem_total") if g.ok() else None
+            if total:
+                return float(total) / (1 << 30)
+        return None
     except Exception:  # noqa: BLE001
         return None
 
@@ -275,11 +278,12 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             args = [*args, "--ram-gib", f"{gib:g}"]
     if reserve_mib and "--vram-gib" not in args:
         cards = _gpu_indices(cfg)
-        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0]), reserve_mib)
+        amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
+        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib)
         if lead:
             args = [*args, "--vram-gib", f"{lead:g}"]
             if len(cards) > 1 and "--vram-gib1" not in args:
-                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1]), reserve_mib)
+                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1], amd), reserve_mib)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
     return args

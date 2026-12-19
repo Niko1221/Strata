@@ -11,6 +11,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -50,7 +51,7 @@ class Start:
     def args(self, c, mine=None, environ=None):
         old = (K._ram_now, K._card_gib)
         K._ram_now = lambda: (self.total, self.avail)
-        K._card_gib = lambda i: self.cards[i] if i < len(self.cards) else None
+        K._card_gib = lambda i, amd=False: self.cards[i] if i < len(self.cards) else None
         try:
             c = dict(c)
             if mine:
@@ -145,6 +146,39 @@ class Pack(unittest.TestCase):
         self.assertGreater(float(value(perf, "--ram-gib")), float(value(work, "--ram-gib")))
         strip = lambda a: [x for i, x in enumerate(a) if x != "--ram-gib" and (i == 0 or a[i - 1] != "--ram-gib")]
         self.assertEqual(strip(perf), strip(work))
+
+    def test_an_amd_card_is_read_through_the_amd_reader_not_nvml(self):
+        """rc0235 boxia finding: _card_gib read NVML only, so on an AMD card the person's 'GPU memory for other apps' never became --vram-gib."""
+        import types
+        calls = []
+
+        class Reader:
+            def __init__(self, ok, total): self._ok, self._total = ok, total
+            def ok(self): return self._ok
+            def read(self): return {"mem_total": self._total}
+
+        def fake_gpu_reader(index=0, amd=False):
+            calls.append(("gpu_reader", amd))
+            return Reader(bool(amd), 20 << 30) if amd else Reader(False, 0)             # NVML has nothing on an AMD PC
+
+        def fake_monitor_reader(index=0, amd=False):
+            calls.append(("monitor_reader", amd))
+            return fake_gpu_reader(index, amd)
+
+        with mock.patch.dict(sys.modules, {"serve.telemetry": types.SimpleNamespace(gpu_reader=fake_gpu_reader, monitor_reader=fake_monitor_reader)}):
+            self.assertIsNone(K._card_gib(0))
+            self.assertEqual(K._card_gib(0, True), 20.0)
+        old = K._ram_now
+        K._ram_now = lambda: (64.0, 60.0)
+        try:
+            with mock.patch.dict(sys.modules, {"serve.telemetry": types.SimpleNamespace(gpu_reader=fake_gpu_reader, monitor_reader=fake_monitor_reader)}):
+                c = dict(cfg("performance", vram_reserve_mib=4096, backend="hip"))
+                a = K.engine_args(c)
+                self.assertEqual(float(value(a, "--vram-gib")), 16.0)                      # 20 GiB card less 4 GiB
+                c = dict(cfg("performance", vram_reserve_mib=4096, backend="cuda"))
+                self.assertNotIn("--vram-gib", K.engine_args(c))                           # NVML only: nothing to read in this fake
+        finally:
+            K._ram_now = old
 
     def test_the_persons_gpu_memory_number_is_the_only_vram_held_back(self):
         for profile in ("performance", "work"):
