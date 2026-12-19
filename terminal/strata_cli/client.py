@@ -15,6 +15,21 @@ from typing import Any
 
 
 MAX_BODY = 2 * 1024 * 1024
+# Python up to 3.13 raises RecursionError near 1000 levels; 3.14 parses far deeper, so the bound is explicit.
+MAX_JSON_DEPTH = 1000
+
+
+def _json_too_deep(value: Any) -> bool:
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        for child in children:
+            if isinstance(child, (dict, list)):
+                if depth + 1 > MAX_JSON_DEPTH:
+                    return True
+                stack.append((child, depth + 1))
+    return False
 
 
 def complete_slots(work: dict) -> list[dict] | None:
@@ -141,6 +156,8 @@ class Endpoint:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError, RecursionError) as e:
             raise ClientError("server returned malformed JSON telemetry") from e
+        if _json_too_deep(data):
+            raise ClientError("server returned malformed JSON telemetry")
         if not isinstance(data, dict):
             raise ClientError("server returned a non-object telemetry response")
         return data
