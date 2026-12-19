@@ -678,6 +678,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(switch_point_rule_test PRIVATE include)
   add_test(NAME switch_point_rule_test COMMAND switch_point_rule_test)
 
+  # STRATA_PREFILL_DENSE_DP4A (on by default for GTX 16xx non-TC sm_75, opt-in =1 on sm_61+, =0 off): header-only rule
+  add_executable(dense_dp4a_rule_test tests/prefill/dense_dp4a_rule_test.cpp)
+  target_include_directories(dense_dp4a_rule_test PRIVATE include)
+  add_test(NAME dense_dp4a_rule_test COMMAND dense_dp4a_rule_test)
+
   # whether the CUDA fused prompt kernels take the Gyro trellis experts by default (STRATA_PF_FUSED_TQ unset: the sm_86 cards with 80+ SMs; =1 any card; =0 off): the pure
   # rule, pinned for every card class (header-only, no GPU)
   add_executable(fused_tq_default_test tests/prefill/fused_tq_default_test.cpp)
