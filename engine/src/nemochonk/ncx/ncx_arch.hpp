@@ -153,6 +153,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;
             k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
+            k.spec_mtp = true;  // sp-draft 12-19: self-gating policy (measured verify-window cost decides per cycle): sp-fleet 5080 x1.10, 5060 Ti x1.06, 5070 x1.02 (identical output); serve drafts only when no CPU experts are in play
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::ADA:
