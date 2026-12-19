@@ -187,6 +187,7 @@
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/core/decensor.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -1459,6 +1460,11 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Opt-in runtime orthogonal-projection decensoring (strata/core/decensor.hpp). Empty = OFF (default).
+    std::string decensor_spec;
+    std::string decensor_dir;
+    float decensor_strength = 1.0f;
+    bool decensor_set = false;
 #ifdef STRATA_WITH_LOOP
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
@@ -1654,6 +1660,10 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --decensor [auto|off|PATH.gguf]  opt-in runtime orthogonal-projection decensoring (default: off;\n"
+                 "                       bare --decensor = auto, checks local cache by model fingerprint; also STRATA_DECENSOR)\n"
+                 "  --decensor-dir DIR   cache directory override for --decensor (default: platform cache or STRATA_DECENSOR_CACHE)\n"
+                 "  --decensor-strength SCALE  linear projection scale for --decensor (default: 1.0; 0.0 = identity)\n"
 #ifdef STRATA_WITH_LOOP
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8; 2..3 for the Qwen4 dual-coda file)\n"
@@ -3136,6 +3146,109 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     // the line llama.cpp's patched build prints, so a log shows the same thing
     std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    return true;
+}
+
+bool load_decensor_vectors(const Options& o, const strata::core::ModelGeometry& g, std::string& summary,
+                           uint64_t& digest, std::string& err) {
+    if (!std::isfinite(o.decensor_strength)) {
+        err = "--decensor-strength must be finite";
+        return false;
+    }
+    const auto parsed = strata::decensor::parse_spec(o.decensor_spec);
+    if (parsed.kind == strata::decensor::SpecKind::Off) {
+        return true;
+    }
+    if (o.decensor_strength == 0.0f) {
+        std::fprintf(stderr, "strata generate: decensor strength=0.0, projection disabled (identity)\n");
+        return true;
+    }
+    if (parsed.kind == strata::decensor::SpecKind::RemotePull ||
+        parsed.kind == strata::decensor::SpecKind::RemoteHf) {
+        err = "remote map download ('pull'/'hf:') is not built into the C++ engine; pass a local .gguf map path "
+              "or place it in the decensor cache directory";
+        return false;
+    }
+
+    const std::string model_path = !o.native_shards.empty() ? o.native_shards.front()
+                                 : (!o.native_preset.empty() ? o.native_preset : o.pack);
+    strata::decensor::ModelMeta meta;
+    meta.n_embd = g.n_embd;
+    meta.n_layer = g.n_layers;
+    meta.n_vocab = g.n_vocab;
+    if (!o.native_shards.empty() || !o.native_preset.empty()) {
+        try {
+            const strata::GgufFile f(model_path);
+            auto get_str = [&](const char* key) -> std::string {
+                const strata::MetaValue* mv = f.get(key);
+                if (!mv) return {};
+                if (mv->type == strata::MetaType::STRING) return mv->s;
+                if (mv->is_num()) return std::to_string(mv->u);
+                return {};
+            };
+            meta.architecture = get_str("general.architecture");
+            meta.name = get_str("general.name");
+            meta.basename = get_str("general.basename");
+            meta.file_type = get_str("general.file_type");
+            meta.quantization_version = get_str("general.quantization_version");
+            meta.chat_template = get_str("tokenizer.chat_template");
+        } catch (const std::exception&) {
+            // Fall back to geometry + path fingerprinting when metadata shard cannot be opened here.
+        }
+    }
+
+    std::string map_path;
+    if (parsed.kind == strata::decensor::SpecKind::LocalFile) {
+        map_path = parsed.value;
+    } else {
+        const std::string cdir = strata::decensor::cache_dir(o.decensor_dir);
+        const std::string fp = strata::decensor::model_hash(meta, model_path);
+        const std::filesystem::path cached = std::filesystem::path(cdir) / (fp + ".gguf");
+        std::error_code ec;
+        if (!std::filesystem::exists(cached, ec) || ec) {
+            err = "cache miss at " + cached.string() +
+                  " (automatic contrast-prompt extraction requires tokenized prompts via strata::decensor::extract_map; "
+                  "this binary has no built-in tokenizer)";
+            return false;
+        }
+        map_path = cached.string();
+    }
+
+    strata::decensor::Map map;
+    if (!strata::decensor::read_map_gguf(map_path, map, err)) {
+        return false;
+    }
+    if (map.n_embd != g.n_embd) {
+        err = map_path + ": n_embd mismatch (map=" + std::to_string(map.n_embd) +
+              ", model=" + std::to_string((long long) g.n_embd) + ")";
+        return false;
+    }
+
+    const int32_t first = o.cvec_first <= 0 ? 1 : o.cvec_first;
+    const int32_t last = (o.cvec_last <= 0 || o.cvec_last >= g.n_layers) ? (int32_t) g.n_layers - 1 : o.cvec_last;
+    std::vector<float> dir, s;
+    int32_t steered = 0;
+    if (!map.to_single_dir_tables((int32_t) g.n_layers, first, last, o.decensor_strength, dir, s, steered, err)) {
+        return false;
+    }
+    if (!strata::kernels::cvec_upload(dir, s, /*project=*/0, first, last, g.n_embd, g.hc, err)) {
+        return false;
+    }
+    {
+        strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
+        b.i64("mode", 0);
+        b.i64("first", first);
+        b.i64("last", last);
+        b.i64("single", -1);
+        b.bytes("dir", dir.data(), dir.size() * sizeof(float));
+        b.bytes("scale", s.data(), s.size() * sizeof(float));
+        digest = b.digest();
+        if (digest == 0) digest = 1;
+    }
+    summary = "project:" + std::to_string(first) + "-" + std::to_string(last) + ":decensor";
+    std::fprintf(stderr, "strata generate: decensor map = %s (method=%s, n_dir=%d, strength=%.2f, layers %d..%d, %d steered)\n",
+                 map_path.c_str(), map.method.empty() ? "unknown" : map.method.c_str(),
+                 map.n_dir, o.decensor_strength, first, last, steered);
     return true;
 }
 
@@ -4692,6 +4805,27 @@ int main(int argc, char** argv) {
             if (d == "per-layer") o.cvec_single = -1;
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
+        }
+        else if (a == "--decensor" || a == "--auto-decensor") {
+            o.decensor_set = true;
+            std::string val = "auto";
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                val = argv[++i];
+            }
+            const auto parsed = strata::decensor::parse_spec(val);
+            if (parsed.kind == strata::decensor::SpecKind::Off) o.decensor_spec.clear();
+            else o.decensor_spec = val;
+        }
+        else if (a == "--decensor-dir" || a == "--auto-decensor-dir") o.decensor_dir = next("--decensor-dir");
+        else if (a == "--decensor-strength" || a == "--auto-decensor-strength") {
+            const char* v = next("--decensor-strength");
+            char* end = nullptr;
+            const float sc = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(sc)) {
+                std::fprintf(stderr, "strata generate: --decensor-strength expects a finite float, got '%s'\n", v);
+                return 2;
+            }
+            o.decensor_strength = sc;
         }
 #ifdef STRATA_WITH_LOOP
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
@@ -7037,10 +7171,25 @@ int main(int argc, char** argv) {
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    if (!o.decensor_set) {
+        if (const char* env_dec = std::getenv("STRATA_DECENSOR")) {
+            const auto parsed = strata::decensor::parse_spec(env_dec);
+            if (parsed.kind != strata::decensor::SpecKind::Off) o.decensor_spec = env_dec;
+        }
+    }
     if (!o.cvec_files.empty()) {
         std::string ce;
         if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
+            return 2;
+        }
+        if (!o.decensor_spec.empty()) {
+            std::fprintf(stderr, "strata generate: explicit --control-vector supplied; skipping --decensor\n");
+        }
+    } else if (!o.decensor_spec.empty()) {
+        std::string ce;
+        if (!load_decensor_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+            std::fprintf(stderr, "strata generate: decensor: %s\n", ce.c_str());
             return 2;
         }
     }
