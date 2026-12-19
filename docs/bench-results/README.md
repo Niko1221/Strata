@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 187 folders and 3 loose files, 2634 files in all.
 
 
 ## 2026-09
@@ -209,6 +209,10 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d](2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti, Quadro P6000 | 7 |
 | [2026-12-06-standard-rtx-3090-qwen4-ultra](2026-12-06-standard-rtx-3090-qwen4-ultra/) | [Benchmark] Qwen4-35B-A3B Ultra on RTX 3090 (Ampere, sm_86): standard results + Loop silently off when model_name is changed | 1 |
 | [2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd](2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 9 |
+| [2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl](2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q4-k-xl/) | Community benchmark: RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q4_K_XL (setup default) | 3 |
+| [2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q8_0](2026-12-11-community-rtx-5060-ti-qwen4-35b-a3b-ple-q8_0/) | Community benchmark: RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q8_0 | 3 |
+| [2026-12-11-standard-rtx-5060-ti-20261211T201714Z-fc98bbdc](2026-12-11-standard-rtx-5060-ti-20261211T201714Z-fc98bbdc/) | Strata standard benchmark (draft, nonconforming): RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q8_0 | 9 |
+| [2026-12-11-standard-rtx-5060-ti-20261211T231858Z-d98647ea](2026-12-11-standard-rtx-5060-ti-20261211T231858Z-d98647ea/) | Strata standard benchmark (draft, nonconforming): RTX 5060 Ti 16 GB / Qwen4-35B-A3B UD-IQ3_XXS + PLE Q4_K_XL (setup default) | 9 |
 
 ## Loose files
 
