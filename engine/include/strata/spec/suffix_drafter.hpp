@@ -159,6 +159,13 @@ public:
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
+    /// Total occupied slots across the 3-gram and 6-gram hash tables (diagnostic/test helper).
+    size_t occupied_slots() const {
+        size_t n = 0;
+        for (const Slot& s : table_) if (s.key != 0) ++n;
+        for (const Slot& s : table6_) if (s.key != 0) ++n;
+        return n;
+    }
 
 private:
     struct Slot {
@@ -169,7 +176,8 @@ private:
     struct ShadowState;
     struct SamEngine;
 
-    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert);
+    Slot* find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                    std::vector<uint32_t>* touched = nullptr, bool* dense = nullptr);
     uint64_t key3_at(size_t end) const;
     uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
@@ -188,6 +196,10 @@ private:
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;         // 3-gram index
     std::vector<Slot> table6_;        // 6-gram index (unique matches in long code files!)
+    std::vector<uint32_t> touched3_;  // occupied indices in table_ while sparse (< 12.5% load) for O(n) reset
+    std::vector<uint32_t> touched6_;  // occupied indices in table6_ while sparse (< 12.5% load) for O(n) reset
+    bool dense3_ = false;
+    bool dense6_ = false;
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;

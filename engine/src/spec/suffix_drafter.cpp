@@ -1736,16 +1736,20 @@ void SuffixDrafter::set_sam_mode(bool on) {
             table_.assign(cap, Slot{});
             if (v2_) table6_.assign(cap, Slot{});
             mask_ = cap - 1;
+            touched3_.clear();
+            touched6_.clear();
+            dense3_ = false;
+            dense6_ = false;
             for (size_t end = 0; end < hist_.size(); ++end) {
                 if (end >= 2) {
-                    if (Slot* s = find_slot(table_, key3_at(end), true)) {
+                    if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
                         for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                         s->pos[0] = (uint32_t) end;
                         if (s->n < ways_) ++s->n;
                     }
                 }
                 if (v2_ && end >= 5) {
-                    if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+                    if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
                         for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                         s6->pos[0] = (uint32_t) end;
                         if (s6->n < WAYS) ++s6->n;
@@ -1829,8 +1833,24 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    if (!table_.empty()) std::fill(table_.begin(), table_.end(), Slot{});
-    if (!table6_.empty()) std::fill(table6_.begin(), table6_.end(), Slot{});
+    if (!table_.empty()) {
+        if (!dense3_ && touched3_.size() < table_.size() / 8) {
+            for (uint32_t idx : touched3_) table_[idx] = Slot{};
+        } else {
+            std::fill(table_.begin(), table_.end(), Slot{});
+        }
+    }
+    touched3_.clear();
+    dense3_ = false;
+    if (!table6_.empty()) {
+        if (!dense6_ && touched6_.size() < table6_.size() / 8) {
+            for (uint32_t idx : touched6_) table6_[idx] = Slot{};
+        } else {
+            std::fill(table6_.begin(), table6_.end(), Slot{});
+        }
+    }
+    touched6_.clear();
+    dense6_ = false;
     if (sam_) sam_->reset();
     last_match_ = 0;
     last_source_ = 0;
@@ -1856,13 +1876,24 @@ uint64_t SuffixDrafter::key6_at(size_t end) const {
     return h | 1ull;
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert) {
+SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                                              std::vector<uint32_t>* touched, bool* dense) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = tab[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+            if (touched != nullptr && dense != nullptr && !*dense) {
+                // Switch to dense std::fill above 1/8 load: 48-byte random scatter writes overtake streaming memset around ~15-18%.
+                // Table index fits in uint32_t (Slot::pos[] is already uint32_t).
+                if (touched->size() < tab.size() / 8) {
+                    touched->push_back(static_cast<uint32_t>(i));
+                } else {
+                    *dense = true;
+                    touched->clear();
+                }
+            }
             return &s;
         }
     }
@@ -1882,14 +1913,14 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end >= 2) {
-            if (Slot* s = find_slot(table_, key3_at(end), true)) {
+            if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
                 for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                 s->pos[0] = (uint32_t) end;
                 if (s->n < ways_) ++s->n;
             }
         }
         if (v2_ && end >= 5) {
-            if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+            if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
                 for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                 s6->pos[0] = (uint32_t) end;
                 if (s6->n < WAYS) ++s6->n;
