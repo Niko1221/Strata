@@ -32,6 +32,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import array
 import contextlib
 import collections
 import base64
@@ -1697,6 +1698,48 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died() from None
 
+    BGENB_MIN_TOKENS = 1024
+
+    def _send_bgen_prompt(self, head: str, prompt, embeddings=None) -> bool:
+        """Send a batch prompt using opt-in binary BGENB framing (STRATA_BGENB=1, default OFF)
+        when the engine advertises `INFO bgenb=1` and prompt length >= BGENB_MIN_TOKENS;
+        falls back to standard ASCII BGEN/BGENI otherwise. Returns True iff BGENB was used."""
+        bgenb_on = (
+            not embeddings
+            and head.startswith("BGEN ")
+            and bool((self.info or {}).get("bgenb"))
+            and len(prompt) >= self.BGENB_MIN_TOKENS
+            and os.environ.get("STRATA_BGENB", "").strip().lower() in ("1", "on", "true", "yes")
+        )
+        stdin_obj = getattr(getattr(self, "proc", None), "stdin", None) if bgenb_on else None
+        stdin_buf = getattr(stdin_obj, "buffer", None) if stdin_obj is not None else None
+        if stdin_buf is not None:
+            payload = None
+            try:
+                arr = array.array("i", (int(t) for t in prompt))
+                if arr.itemsize == 4:
+                    if sys.byteorder != "little":
+                        arr.byteswap()
+                    payload = arr.tobytes()
+            except (OverflowError, TypeError, ValueError):
+                payload = None
+            if payload is not None:
+                header = f"BGENB {head[5:]} n={len(prompt)}\n"
+                btrace("send>", header[:60].strip())
+                try:
+                    with self.wlock:
+                        stdin_obj.write(header)
+                        stdin_obj.flush()
+                        stdin_buf.write(payload)
+                        stdin_buf.flush()
+                    return True
+                except (OSError, AttributeError, ValueError):
+                    if getattr(self, "closing", False):
+                        raise EngineClosing("this instance is draining; retry against the next instance") from None
+                    raise self._engine_died() from None
+        self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+        return False
+
     def _send_for(self, born: int, text: str):
         """#4451: a line meant for the engine process `born`.  After a restart the same slot number belongs to another
         request of the new process: a BSTOP or BYIELD that followed the old request would end that one."""
@@ -2523,7 +2566,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send_bgen_prompt(head, prompt, embeddings)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
