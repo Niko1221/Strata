@@ -24,12 +24,15 @@ INKLING = "inkling-2-mini"
 HY4 = "hy4-flash"
 LING32 = "ling-3.2-air"
 QWEN4 = "qwen4-35b-a3b"
+NEMOCHONK = "nemochonk"
 _INKLING_WORDS = re.compile(r"inkling")
 _HY4_WORDS = re.compile(r"hy[-_ ]?4|hy4|hunyuan")
 #: Ling-3.2-Air: the manifest says bailing_moe_v3 / bailing_moe_v3_vl / bailing_hybrid (strata_family, model_type), the file name Ling-3.2-Air-...; checked BEFORE the size guess, since its 86.8 GB would read as HY-4 Flash
 _LING32_WORDS = re.compile(r"bailing|ling[-_ ]?3[._ ]?2")
 #: Qwen4-35B-A3B: the manifest says qwen4_moe (model_type), the file name Qwen4-35B-A3B-Compact / Balanced / Ultra; never the bare "qwen4exp" (Flash-Next's own GGUF architecture)
 _QWEN4_WORDS = re.compile(r"qwen4[-_ ]?(?:moe|35b)")
+#: NemoChonk-Nano-95B-A7B: the manifest says arch nemochonk_nano_v31 (the engine fixtures and the packs), the file name NemoChonk-Nano-95B-A7B-Ultra / Compact; checked BEFORE the size guess (its 47 GiB would read as HY-4 Flash)
+_NEMOCHONK_WORDS = re.compile(r"nemo[-_ ]?chonk")
 #: no zstd module and no hint in the name: a file this big is HY-4 Flash (its smallest build is 62 GB), a file this small is Inkling-2-Mini (its biggest is 20 GB)
 HY4_MIN_BYTES = 45 * 10 ** 9
 INKLING_MAX_BYTES = 30 * 10 ** 9
@@ -150,6 +153,8 @@ def family_of_manifest(manifest: dict) -> str | None:
                                                   *(config.get("architectures") or [] if isinstance(config.get("architectures"), list) else [])) if v)
     if _INKLING_WORDS.search(words):
         return INKLING
+    if _NEMOCHONK_WORDS.search(words):
+        return NEMOCHONK
     if _LING32_WORDS.search(words):
         return LING32
     if _QWEN4_WORDS.search(words):
@@ -164,6 +169,8 @@ def family_from_hints(name: str, size: int) -> str | None:
     low = str(name or "").lower()
     if _INKLING_WORDS.search(low):
         return INKLING
+    if _NEMOCHONK_WORDS.search(low):
+        return NEMOCHONK
     if _LING32_WORDS.search(low):
         return LING32
     if _QWEN4_WORDS.search(low):
@@ -181,10 +188,11 @@ INFO_TIMEOUT = 15.0
 
 
 def _engine_programs() -> list:
-    """[(family, program path)] of the installed engines that read a .strata file (strata-inkling, strata-hy4, strata-ling32); a missing one is left out."""
-    from strata_control import engine_component, hy4_family, inkling_family, ling32_family
+    """[(family, program path)] of the installed engines that read a .strata file (strata-inkling, strata-hy4, strata-ling32, strata-nemochonk); a missing one is left out."""
+    from strata_control import engine_component, hy4_family, inkling_family, ling32_family, nemochonk_family
     found = []
-    for family, component in ((inkling_family.FAMILY, inkling_family.COMPONENT), (hy4_family.FAMILY, hy4_family.COMPONENT), (ling32_family.FAMILY, ling32_family.COMPONENT)):
+    for family, component in ((inkling_family.FAMILY, inkling_family.COMPONENT), (hy4_family.FAMILY, hy4_family.COMPONENT), (ling32_family.FAMILY, ling32_family.COMPONENT),
+                              (nemochonk_family.FAMILY, nemochonk_family.COMPONENT)):
         try:
             exe = engine_component.expand(engine_component.REFERENCE_PREFIX + component, {}, full=False)
         except Exception:                                            # noqa: BLE001 - no such engine installed (or a damaged folder): not asked

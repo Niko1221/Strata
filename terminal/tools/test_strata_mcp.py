@@ -1018,7 +1018,7 @@ class MacCatalog(unittest.TestCase):
         s, hw = self.hw(32)
         with self.ling32_released(True), self.qwen4_released(False):
             fams = s.model_table(hw)
-        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air"],
+        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air"],
                          "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash, Inkling-2-Mini and (released in 0.2.25) Ling-3.2-Air when offered")
         self.assertEqual([x["model"] for x in fams[-1]["sizes"]], ["SQ-96"])
         by = {x["model"]: x for x in fams[0]["sizes"]}
@@ -1038,7 +1038,7 @@ class MacCatalog(unittest.TestCase):
         s, hw = self.hw(128)
         with self.ling32_released(True), self.qwen4_released(False):
             table_128 = s.model_table(hw)
-        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") for x in f["sizes"]}
+        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk") for x in f["sizes"]}
         from strata_control import mac_fit
         for m, v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused
             self.assertEqual(v == "fits", not mac_fit.streams(m, 128.0), m)
@@ -1053,12 +1053,12 @@ class MacCatalog(unittest.TestCase):
     def test_the_model_list_is_without_ling_while_it_is_unreleased(self):
         s, hw = self.hw(32)
         with self.ling32_released(False), self.qwen4_released(False):
-            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini"])
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini"])
 
     def test_the_model_list_ends_with_qwen4_when_it_is_released(self):          # 0.2.26: Qwen4-35B-A3B is released (data/qwen4-sources.json)
         s, hw = self.hw(32)
         with self.ling32_released(True), self.qwen4_released(True):
-            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"])
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "nemochonk", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"])
         with self.ling32_released(True), self.qwen4_released(False):
             self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
