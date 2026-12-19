@@ -51,13 +51,13 @@ __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[
     }
 }
 
-__global__ void k_group_pairs(const int* __restrict__ ids, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
+__global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e, int* __restrict__ wl_s,
                               int* __restrict__ wl_c, int* __restrict__ ng_out) {
     __shared__ int cnt[512], start[512], fill[512], gstart[512];
     const int tid = threadIdx.x;
     for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     __syncthreads();
-    for (int p = tid; p < np; p += blockDim.x) atomicAdd(&cnt[ids[p]], 1);
+    for (int p = tid; p < np; p += blockDim.x) atomicAdd(&cnt[ids[pl ? pl[p] : p]], 1);
     __syncthreads();
     if (tid == 0) {
         int s = 0, g = 0;
@@ -71,8 +71,9 @@ __global__ void k_group_pairs(const int* __restrict__ ids, int np, int* __restri
     }
     __syncthreads();
     for (int p = tid; p < np; p += blockDim.x) {
-        const int e = ids[p];
-        order[start[e] + atomicAdd(&fill[e], 1)] = p;
+        const int pp = pl ? pl[p] : p;
+        const int e = ids[pp];
+        order[start[e] + atomicAdd(&fill[e], 1)] = pp;
     }
     for (int e = tid; e < 512; e += blockDim.x) {
         const int c = cnt[e];
@@ -215,7 +216,7 @@ static GroupedScratch g_gs;
 static bool g_grouped_attr = false;
 
 // true when the grouped path ran
-static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, int np, int K10, float clamp_scale, const uint8_t* e8p,
+static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                         ExpertScratch& sc, cudaStream_t st) {
     if (!g_grouped_on || np < 128 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
@@ -241,10 +242,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, in
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
-    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pl, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
-    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, nullptr, sc.h, clamp_scale, sc.a);
+    k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pl, sc.h, clamp_scale, sc.a);
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
     return true;
