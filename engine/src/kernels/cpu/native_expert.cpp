@@ -6,6 +6,7 @@
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
+#include "strata/kernels/cpu/iq_avx512bw.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
@@ -281,6 +282,24 @@ bool native_experts_available() noexcept { return true; }
 bool iq512_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
 }
+
+#if defined(__x86_64__) || defined(_M_X64)   // the two dispatch sites below are x86 only (the Metal build compiles no wide-ISA file)
+namespace {
+// The formats of the AVX-512BW rows (iq_avx512bw.cpp): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_M.  Answered here, in the
+// baseline TU (#795).
+bool iq512bw_supported(int type) noexcept {
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29;
+}
+// The gate/up formats and group sizes where the AVX-512BW rows are faster than what the dispatch below would otherwise run.
+// A one-token group takes them for IQ3_S and IQ2_S only (the other i-quants keep the one-token dot, as fast there).  From two
+// tokens on, `dot` says what would run instead: the one-token dot for every token (every format takes the tier), or the AVX-2
+// multi-token rows (IQ3_XXS keeps those).
+bool iq512bw_gu(int type, int nt, bool dot) noexcept {
+    if (nt == 1) return type == 21 || type == 22;
+    return iq512bw_supported(type) && (dot || type != 18);
+}
+}  // namespace
+#endif
 
 bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
@@ -792,6 +811,18 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
+    // The AVX-512BW tier (iq_avx512bw.cpp), opt-in on a CPU with AVX-512 F/DQ/BW/VL and no VNNI (cpu_avx512bw_ok,
+    // STRATA_AVX512BW_TIER=1): the i-quant gate/up rows in AVX-512 lanes, 256-bit for up to four tokens and 512-bit from five.
+    // Bit for bit what runs below without the tier: the one-token dot's float order where that runs (ggml_order), the AVX-2
+    // multi-token rows' order where that runs.  STRATA_NO_IQ512=1 drops this tier to the AVX-2 rows, as it drops the AVX-512 one.
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool avx512bw = cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    const bool per_token = singleton_iq || !avx2 || nt < mt_min;   // the rows below then sum every token alone (IQ1_M always does)
+    if (avx512bw && f.tail_off == 0 && flavour_avx2() && iq512bw_gu(f.gu_type, nt, per_token)) {
+        iq512bw_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, per_token || f.gu_type == 29);
+        return;
+    }
+#endif
     // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
@@ -966,6 +997,15 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
 #endif
     }
+    // the AVX-512BW tier's down rows (see native_gu_rows): the one-token dot's bits at every number of tokens
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool avx512bw_dn = cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+    if (avx512bw_dn && f.tail_off == 0 && flavour_avx2() &&
+        (nt == 1 ? (f.d_type == 21 || f.d_type == 22) : iq512bw_supported(f.d_type))) {
+        iq512bw_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {

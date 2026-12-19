@@ -6492,7 +6492,9 @@ int main(int argc, char** argv) {
 #endif
 #else
         std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
-                     !strata::kernels::cpu::cpu_avx2_ok()
+                     strata::kernels::cpu::cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr
+                         ? "AVX-512BW (opt-in tier for AVX-512 without VNNI)"
+                     : !strata::kernels::cpu::cpu_avx2_ok()
                          ? (strata::kernels::cpu::cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr
                             ? "AVX1 (older-CPU build)"
                             : "ggml-cpu (older-CPU build)")

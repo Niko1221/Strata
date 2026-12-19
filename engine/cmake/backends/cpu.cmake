@@ -448,7 +448,7 @@ macro(strata_cpu_native_experts)
     endif()
   endif()
   if(STRATA_CPU_X86)
-    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx512bw.cpp src/kernels/cpu/iq_avx2.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
@@ -459,7 +459,7 @@ macro(strata_cpu_native_experts)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
+    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx512bw.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -477,6 +477,11 @@ macro(strata_cpu_native_experts)
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
+    # the AVX-512BW tier (AVX-512 F/DQ/BW/VL, no VNNI: Skylake-X and its Xeon siblings), called behind cpu_avx512bw_ok().  VNNI, VBMI,
+    # VPOPCNTDQ and IFMA explicitly off: the file must hold no instruction of them, so a -march=native build host must not leak
+    # one into it
+    set_source_files_properties(src/kernels/cpu/iq_avx512bw.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mno-avx512vnni;-mno-avx512vbmi;-mno-avx512vpopcntdq;-mno-avx512ifma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -575,6 +580,15 @@ macro(strata_cpu_native_experts)
       add_test(NAME kq512_parity COMMAND kq512_parity)
       set_tests_properties(kq512_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
+  endif()
+  # the AVX-512BW tier's rows (iq_avx512bw.cpp) against the AVX-2 multi-token rows and against the build's one-token dot, bit for bit,
+  # 1 to 11 tokens and row ranges (the tier switch is set for the test); --bench: their speed against both.  SKIP, rc 77, on a CPU that has
+  # neither the tier nor a VNNI tier: the kernels need AVX-512 F/DQ/BW/VL.  The quant layer's dot is the reference, so it needs no ggml.
+  add_executable(iq_avx512bw_parity src/kernels/cpu/iq_avx512bw_parity.cpp)
+  target_link_libraries(iq_avx512bw_parity PRIVATE strata_kernels_cpu)
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME iq_avx512bw_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_AVX512BW_TIER=1 $<TARGET_FILE:iq_avx512bw_parity>)
+    set_tests_properties(iq_avx512bw_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   if(TARGET ggml-cpu)   # (the programs below compare against ggml-cpu or read its headers: only in a build that has ggml, CMakeLists.txt)
   # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp) bit for bit against each other at 1..8 tokens and

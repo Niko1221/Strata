@@ -3030,7 +3030,8 @@ int main(int argc, char **argv) try {
                      strata::kernels::cpu::cpu_features().avx512_vnni
                          ? "AVX-512 VNNI tier disabled or unavailable"
                          : "this CPU has no AVX512-VNNI",
-                     !strata::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2: the older-CPU build)"
+                     strata::kernels::cpu::cpu_avx512bw_ok() && std::getenv("STRATA_NO_IQ512") == nullptr ? "AVX-512BW (the opt-in tier for AVX-512 without VNNI)"
+                     : !strata::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2: the older-CPU build)"
                      : std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (STRATA_NO_IQ256 set)");
     else if (!strata::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "strata generate: AVX-512 VNNI tier enabled (no VBMI)\n");

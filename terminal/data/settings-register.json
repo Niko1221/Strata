@@ -2351,6 +2351,43 @@
    "retired_in": ""
   },
   {
+   "backends": [
+    "cpu"
+   ],
+   "code_default": null,
+   "default_state": "off",
+   "doc_mentions": [
+    "docs/DETAILS.md:1296",
+    "docs/DETAILS.md:1472",
+    "docs/DETAILS.md:1478"
+   ],
+   "engine_defaults": [],
+   "engine_sets": [],
+   "first_commit": null,
+   "first_date": null,
+   "last_commit": null,
+   "last_date": null,
+   "launch_files": [],
+   "launch_reads": [],
+   "launch_sets": [],
+   "name": "STRATA_AVX512BW_TIER",
+   "note": "[reviewed] opt-in AVX-512BW tier: the i-quant expert rows in AVX-512 lanes on CPUs with AVX-512 F/DQ/BW/VL and no VNNI (engine/src/kernels/cpu/iq_avx512bw.cpp), bit for bit the AVX-2 rows",
+   "owner": "kernels/cpu",
+   "parse": "flag",
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/expert_layout.cpp",
+     "line": 122,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "retire_after": "",
+   "retired_in": "",
+   "since": null,
+   "status": "opt-in"
+  },
+  {
    "name": "STRATA_B6_MMVQ_ROWS",
    "backends": [
     "cuda-hip"

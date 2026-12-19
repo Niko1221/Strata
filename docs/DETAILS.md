@@ -1297,6 +1297,7 @@ them on your own card.
 | `STRATA_Q2_BITPLANE=1` | AVX2 CPUs without AVX-512 | A bit-plane row kernel for Q2_0. Changes the last bits. | |
 | `STRATA_NO_AVXVNNI=1` | CPUs with AVX-VNNI | Turns the AVX-VNNI row forms off (they give the same bits, 4-25% faster rows). | A diagnostic. |
 | `STRATA_VNNI_TIER=1` | Native packs on CPUs with AVX-512 F/DQ/BW/VL and VNNI, without VBMI (e.g. Cascade Lake) | Enables the 512-bit VNNI Q2_0, supported i-quant and Q5_0 rows, and activation quantizer. Set it in the engine's environment before starting. `STRATA_FORCE_AVX2=1` and `STRATA_FORCE_ISA=avx2\|avx\|sse` still cap dispatch. NVFP4 and trellis rows, and the canonical Q2_0 pack, still require VBMI. | Off by default: these rows round differently from the AVX-2 rows. No speed gain is assumed. |
+| `STRATA_AVX512BW_TIER=1` | Native packs on CPUs with AVX-512 F/DQ/BW/VL and no VNNI (Skylake-X, Skylake-SP, Skylake-W: the Xeon W-21xx, the first Xeon Scalable, the Core i9-7xxxXE) | The CPU experts' i-quant rows (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M) run in AVX-512 lanes, 256-bit for up to four tokens a group and 512-bit from five. Bit for bit the AVX-2 rows, so the answers do not change. Set it in the engine's environment before starting. `STRATA_FORCE_AVX2=1`, `STRATA_FORCE_ISA=avx2\|avx\|sse` and `STRATA_NO_IQ512=1` still turn it off. See [CPUs with AVX-512 and no VNNI](#cpus-with-avx-512-and-no-vnni-strata_avx512bw_tier1). | Off by default: one CPU of the class was measured. Xeon W-2135, five threads, experts read from RAM, time per expert 412 → 376 µs at 1 token, 603 → 408 µs at 2, 1,086 → 607 µs at 4, 2,113 → 935 µs at 8 (mean of the six formats). |
 | `STRATA_PREFILL_EQUAL=1` | CUDA | A prompt segment is read in chunks of equal size, not full chunks and a short last one. Changes rounding. | |
 | `STRATA_OWNED_PRICE=exact` | CUDA | The cache sizing prices the prompt path's own buffers by their real allocation. | |
 | `--lookup-max-t N` (up to 16), `--lookup-sizes A,B` | CUDA, one conversation on one GPU (a layer split, batch and pipelined windows stay at 8) | Prompt-lookup windows up to N tokens while the MTP keeps `--spec`. A window past 8 tokens runs as two groups of 8; each size is a CUDA graph of its own (about 20-35 MiB), a size that finds no VRAM is dropped. Same answers on file rewrites. On by default at 12 in the serve engine of the 8-row CUDA build on one GPU (no batch, DFlash2 or layer split); `--lookup-max-t 0` or `STRATA_LOOKUP_MAX_T=0` turns it off. | File rewrites and the edit turns of an agent loop decode +11 to +14% (RTX A6000 IQ3_S, greedy and sampled), +13 to +18% on a Tesla P100 IQ3_XXS; ordinary prose and code are within 1% at 12. 16 gains 1-3 points more on rewrites and costs 3-4% on some prose. A wide-window build (`-DSTRATA_WINDOW_MAX_T=12` or 16) gains less (+7 to +9%) and is not needed. |
@@ -1471,6 +1472,42 @@ moves threads only and never changes a result.
 - Per request: `"strata_tune": {"aux_cpus": 1}` moves the threads to the set; `0` puts them back.
 - It prints `strata aux cpus: threads that are neither pool workers nor the host go to CPUs 24 (on; N threads placed so far)`.
 - Not covered: other processes and the engine's host thread. The measurement is one machine: see [History](#history--older-measurements).
+
+### CPUs with AVX-512 and no VNNI (`STRATA_AVX512BW_TIER=1`)
+
+The first Core and Xeon CPUs with AVX-512 (2017-2018: Skylake-X, Skylake-SP, Skylake-W, such as the Xeon W-21xx, the Xeon Scalable of the
+first generation and the Core i9-7xxxXE) have AVX-512 F, DQ, BW and VL, but not AVX-512 VNNI. The engine's 512-bit CPU expert kernels are
+built on VNNI's dot products, so on these CPUs the experts ran on the AVX-2 kernels and the start line said `CPU expert kernels: AVX-2`.
+
+`STRATA_AVX512BW_TIER=1` runs the i-quant expert rows (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M: gate, up and down) on a second set
+of kernels that uses the wider AVX-512 instructions these CPUs have and no VNNI instruction. Up to four tokens a group, the rows work in
+256-bit lanes, because these CPUs lower their clock under 512-bit operations; from five tokens on, in 512-bit integer lanes. Every row is
+bit for bit what the AVX-2 kernels give: where those sum each token alone, the new rows do too; where they share the weights over the
+tokens, so do the new rows. The answers do not change.
+
+- **Applies to**: a native pack (an i-quant, NVFP4 or Unsloth pack) on a CPU with AVX-512 F/DQ/BW/VL and without VNNI. The start line then
+  says `CPU expert kernels: AVX-512BW (opt-in tier for AVX-512 without VNNI)`. A CPU with VNNI keeps the kernels it has, whatever the
+  switch (`STRATA_VNNI_TIER=1` is for Cascade Lake); a CPU without AVX-512 never reaches the new file.
+- **Turn it off again**: unset it, or set `STRATA_NO_IQ512=1`; `STRATA_FORCE_AVX2=1` and `STRATA_FORCE_ISA=avx2|avx|sse` switch it off too.
+- **Speed** (Xeon W-2135, six cores, AVX-512 without VNNI; upstream's `kq_cpu_bench`, the pool's own row functions, five threads, the
+  rows of the Qwen4-35B-A3B shape (2048 and 512 values), more expert weights than the caches hold; time per expert, tier off → on, the
+  mean of two rounds, each run the median of three repetitions):
+
+| Time per expert, tier off → on | 1 token | 2 tokens | 4 tokens | 8 tokens |
+|---|---|---|---|---|
+| IQ3_S | 554 → 449 µs (1.23x) | 755 → 517 µs (1.46x) | 1,212 → 651 µs (1.86x) | 2,315 → 957 µs (2.42x) |
+| IQ2_S | 339 → 285 µs (1.14x) | 459 → 338 µs (1.36x) | 857 → 507 µs (1.64x) | 1,585 → 705 µs (2.06x) |
+| IQ2_XS | 350 → 340 µs (1.11x) | 485 → 350 µs (1.40x) | 899 → 547 µs (1.65x) | 1,818 → 839 µs (2.18x) |
+| IQ2_XXS | 355 → 310 µs (1.01x) | 452 → 325 µs (1.38x) | 820 → 519 µs (1.58x) | 1,576 → 717 µs (2.15x) |
+| IQ3_XXS | 379 → 378 µs (1.01x) | 547 → 438 µs (1.25x) | 889 → 611 µs (1.47x) | 1,772 → 1,064 µs (1.70x) |
+| IQ1_M | 489 → 466 µs (1.07x) | 927 → 483 µs (1.91x) | 1,842 → 794 µs (2.30x) | 3,655 → 1,297 µs (2.82x) |
+
+It is off by default because one CPU was measured. The gain is in the down rows and in IQ1_M, where the AVX-2 path sums every token on
+its own. Gate/up rows that the AVX-2 path already shares over the tokens gain little while five threads read the experts from RAM: with a
+Q8_0 down (the shape the bench is written for) the time per expert was the same within the bench's spread, about one part in ten either
+way, at 1 to 4 tokens, 9% to 21% less at 8 tokens, and for IQ1_M 1.5 to 2.1 times less. With one thread and the weights in the cache, the
+new rows are 1.1 to 1.2 times as fast as the one-token dot at one token and 2 to 4.5 times at 2 to 8 tokens, and about equal to the AVX-2
+multi-token rows at 2 to 4 tokens. The whole engine was not measured with this switch alone.
 
 ---
 
