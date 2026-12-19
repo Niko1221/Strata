@@ -4814,6 +4814,8 @@ class Service:
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = NemochonkOutputParser if self.nemochonk else parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls)
         self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
+        if self.nemochonk:
+            self._force_text = nemochonk_dialect.to_nemochonk_force
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -4854,6 +4856,7 @@ class Service:
         if family == "nemochonk":
             self.parser_cls = NemochonkOutputParser
             self.think_end = nemochonk_dialect.THINK_CLOSE
+            self._force_text = nemochonk_dialect.to_nemochonk_force
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6855,7 +6858,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
+                                    if force and parser.state == "reasoning" and parser.buf == self.think_end:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
@@ -6914,7 +6917,8 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
+                                    elif (parser.state == "content" and not getattr(parser, "reasoning_now", False)
+                                          and parser.clean and not detok.pending()):
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -7121,7 +7125,7 @@ class Service:
                                 budget = st["thinking_budget"] = None
                             text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = force if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
