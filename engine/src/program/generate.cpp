@@ -14990,14 +14990,17 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // Evict dense.bin (100% uploaded to GPU weight arena), and when all experts are VRAM-resident
-            // also evict the remaining non-expert pages (dense/head/header) of native_dense_gguf.
+            // Evict dense.bin and read-once sidecars (embd_gguf, mtp, draft_model) already uploaded before this point,
+            // and when all experts are VRAM-resident also evict the remaining non-expert pages of native_dense_gguf.
+            std::set<std::string> evicted_paths;
+            std::set<std::pair<dev_t, ino_t>> evicted_inodes;
             auto evict_whole_file = [&](const std::string& p) {
-                if (p.empty()) return;
+                if (p.empty() || !evicted_paths.insert(p).second) return;
                 const int dfd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
                 if (dfd >= 0) {
                     struct stat dst{};
-                    if (::fstat(dfd, &dst) == 0 && dst.st_size > 0) {
+                    if (::fstat(dfd, &dst) == 0 && S_ISREG(dst.st_mode) && dst.st_size > 0 &&
+                        evicted_inodes.insert({dst.st_dev, dst.st_ino}).second) {
                         (void) posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
                         evicted += (uint64_t) dst.st_size;
                         ++n_ranges;
@@ -15005,7 +15008,66 @@ int main(int argc, char** argv) {
                     ::close(dfd);
                 }
             };
+            auto same_file = [](const std::string& a, const std::string& b) -> bool {
+                if (a.empty() || b.empty()) return false;
+                if (a == b) return true;
+                std::error_code ec;
+                const bool eq = std::filesystem::equivalent(a, b, ec);
+                return !ec && eq;
+            };
+            auto is_shared_streamed = [&](const std::string& p) -> bool {
+                if (same_file(p, o.ple_gguf)) return true;
+                if (!all_in_vram) {
+                    if (same_file(p, o.native_preset)) return true;
+                    for (const std::string& sh : o.native_shards) {
+                        if (same_file(p, sh)) return true;
+                    }
+                    if (same_file(p, o.native_head_gguf)) return true;
+                    for (const std::string& hs : o.native_head_shards) {
+                        if (same_file(p, hs)) return true;
+                    }
+                    if (srcp != nullptr) {
+                        for (const auto& [role, path] : srcp->model_inputs()) {
+                            (void) role;
+                            if (same_file(p, path)) return true;
+                        }
+                    }
+                } else {
+                    for (const std::string& ndp : o.native_dense_gguf) {
+                        if (same_file(p, ndp)) return true;
+                    }
+                }
+                return false;
+            };
             if (!o.pack.empty()) evict_whole_file(o.pack + "/dense.bin");
+            if (!o.embd_gguf.empty() && !is_shared_streamed(o.embd_gguf)) evict_whole_file(o.embd_gguf);
+            if (!o.mtp.empty()) {
+                if (!is_shared_streamed(o.mtp)) evict_whole_file(o.mtp);
+                evict_whole_file(o.mtp + "/dense.bin");
+                evict_whole_file(o.mtp + "/experts.bin");
+                evict_whole_file(o.mtp + "/draft_vocab.bin");
+                std::ifstream mf(o.mtp + "/experts.txt");
+                std::string mline, last_sf;
+                while (std::getline(mf, mline)) {
+                    if (mline.empty() || mline[0] == '#') continue;
+                    std::istringstream mis(mline);
+                    std::string k;
+                    if (mis >> k && k == "strata_file") {
+                        std::string sf;
+                        std::getline(mis >> std::ws, sf);
+                        while (!sf.empty() && (sf.back() == '\r' || sf.back() == ' ' || sf.back() == '\t')) sf.pop_back();
+                        last_sf = sf;
+                    }
+                }
+                if (!last_sf.empty()) {
+                    struct stat sft{};
+                    const std::string resolved = (::stat(last_sf.c_str(), &sft) == 0 && S_ISREG(sft.st_mode))
+                                                     ? last_sf : (o.mtp + "/" + last_sf);
+                    if (!is_shared_streamed(resolved)) evict_whole_file(resolved);
+                }
+            }
+            if (!o.mtp_draft_vocab.empty() && !is_shared_streamed(o.mtp_draft_vocab)) evict_whole_file(o.mtp_draft_vocab);
+            if (use_df2 && !o.draft_model.empty() && !is_shared_streamed(o.draft_model)) evict_whole_file(o.draft_model);
             if (all_in_vram) {
                 for (const std::string& ndp : o.native_dense_gguf) {
                     if (ndp.empty()) continue;
