@@ -2234,6 +2234,85 @@ static bool test_dsa_indexer_tc_parity() {
     return pass;
 }
 
+// nc_dsa_indexer_topk picks the single-block or the multi-block selection by T and context length. Run every input through
+// both (no scratch = always single-block) on either side of the switch (8192 keys per row) and check each row against the
+// exact top-K of its own scores. Repeated keys give tied scores: which of the keys tied at the K-th score are kept is
+// unspecified, so there the keys above it must match and the tied ones only in number.
+static bool test_dsa_topk_verify_rows() {
+    const int H = 4, D = 128, K = 2048, T_MAX = 6, KV_MAX = 65536;
+    std::mt19937 rng(8192);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T_MAX * H * D), hw((size_t)T_MAX * H), base((size_t)KV_MAX * D), hk(base.size());
+    for (auto& x : hq) x = f32_to_bf16(nd(rng));
+    for (auto& x : hw) x = f32_to_bf16(std::abs(nd(rng)) + 0.1f);
+    for (auto& x : base) x = f32_to_bf16(nd(rng));
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* dsc = nullptr;
+    int32_t* dtop = nullptr;
+    uint32_t* dscr = nullptr;
+    const size_t sc_bytes = (size_t)T_MAX * KV_MAX * sizeof(float), scr_bytes = ((size_t)2052 + KV_MAX) * sizeof(uint32_t);
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&dsc, sc_bytes); cudaMalloc(&dtop, (size_t)T_MAX * K * 4); cudaMalloc(&dscr, scr_bytes);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+
+    int cases = 0, tied_rows = 0, bad_rows = 0;
+    for (int n_uniq : {KV_MAX, 1000, 1}) {   // distinct keys; ~8-65 copies of each key; every score equal
+        for (int j = 0; j < KV_MAX; ++j)
+            std::memcpy(&hk[(size_t)j * D], &base[(size_t)(j % n_uniq) * D], D * sizeof(uint16_t));
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        for (int T : {1, 2, 4, 6}) {
+            for (int kv : {K + T, 8192 * T, 8192 * T + 1, 8192 * T + 5000, KV_MAX}) {
+                std::vector<float> sc((size_t)T * kv);
+                std::vector<int32_t> top[2];
+                for (int m = 0; m < 2; ++m) {
+                    // Poison: scores past a row's causal end are huge, and the histogram scratch is not zero on entry.
+                    cudaMemset(dsc, 0x7F, sc_bytes); cudaMemset(dscr, 0xFF, scr_bytes); cudaMemset(dtop, 0xFF, (size_t)T * K * 4);
+                    nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop, kv - T, T, H, D, K, nullptr, m ? dscr : nullptr);
+                    cudaDeviceSynchronize();
+                    top[m].resize((size_t)T * K);
+                    cudaMemcpy(top[m].data(), dtop, top[m].size() * 4, cudaMemcpyDeviceToHost);
+                }
+                cudaMemcpy(sc.data(), dsc, sc.size() * 4, cudaMemcpyDeviceToHost);
+                ++cases;
+                for (int t = 0; t < T; ++t) {
+                    const int kv_len = kv - T + t + 1;
+                    const float* row = sc.data() + (size_t)t * kv;
+                    std::vector<float> sorted(row, row + kv_len);
+                    std::nth_element(sorted.begin(), sorted.begin() + (K - 1), sorted.end(), std::greater<float>());
+                    const float kth = sorted[K - 1];
+                    const size_t n_above = (size_t)std::count_if(row, row + kv_len, [&](float v) { return v > kth; });
+                    const bool tied = (size_t)std::count(row, row + kv_len, kth) > (size_t)K - n_above;
+                    tied_rows += tied;
+                    std::set<int32_t> all[2], above[2];
+                    bool good = true;
+                    for (int m = 0; m < 2; ++m) {
+                        for (int i = 0; i < K; ++i) {
+                            const int32_t j = top[m][(size_t)t * K + i];
+                            if (j < 0 || j >= kv_len || row[j] < kth) { good = false; continue; }
+                            all[m].insert(j);
+                            if (row[j] > kth) above[m].insert(j);
+                        }
+                        good &= all[m].size() == (size_t)K && above[m].size() == n_above;
+                    }
+                    good &= above[0] == above[1] && (tied || all[0] == all[1]);
+                    if (!good) {
+                        ++bad_rows;
+                        std::printf("[FAIL] DSA top-k: T=%d kv=%d row=%d distinct keys=%d\n", T, kv, t, n_uniq);
+                    }
+                }
+            }
+        }
+    }
+    const bool cuda_ok = cudaGetLastError() == cudaSuccess;
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
+    const bool pass = bad_rows == 0 && tied_rows > 0 && cuda_ok;
+    std::printf("[%s] DSA top-k for verify steps, single-block vs multi-block (T=1,2,4,6): %d cases, %d rows tied at the K-th "
+                "score, bad rows=%d\n", pass ? "PASS/CHECK" : "FAIL", cases, tied_rows, bad_rows);
+    return pass;
+}
+
 static bool test_dense_bf16_prefill_cache() {
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
@@ -4443,6 +4522,7 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_gguf_handle_lifetime();
     ok &= test_dsa_indexer_tc_parity();
+    ok &= test_dsa_topk_verify_rows();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_dsa_kv_q5_0();

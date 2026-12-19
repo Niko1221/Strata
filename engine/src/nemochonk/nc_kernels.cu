@@ -3180,17 +3180,24 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 
-    if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+    // Decode (T == 1) and MTP / lookup verify steps (T <= 6): select one row at a time with the multi-block kernels. The
+    // single-block path scans each row on one SM but runs the T rows side by side, so its cost follows the context length
+    // and barely moves with T, while this one pays its launches once per row: it wins above ~8K keys per row.
+    if (T <= 6 && max_kv > 8192 * T && pos_start + 1 > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;
-        cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
-        int nb = (max_kv + 4095) / 4096;
-        if (nb > 82) nb = 82;
-        k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
-        k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
-        k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+        for (int t = 0; t < T; ++t) {
+            const int kv_len = pos_start + t + 1;   // causal: row t scores keys [0, pos_start + t] only
+            const float* row = score_scratch + (int64_t)t * max_kv;
+            int32_t* out = topk_out + (int64_t)t * topk;
+            const int nb = std::min(82, (kv_len + 4095) / 4096);
+            cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
+            k_dsa_hist11<<<nb, 256, 0, stream>>>(row, kv_len, g_hist);
+            k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
+            k_dsa_emit11<<<nb, 256, 0, stream>>>(row, kv_len, topk, g_meta, out, g_cand);
+            k_dsa_finish11<<<1, 256, 0, stream>>>(row, topk, g_meta, out, g_cand);
+        }
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
