@@ -843,8 +843,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
     cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
-    d_amax_id = dalloc<int32_t>(8);
-    d_amax_val = dalloc<float>(8);
+    d_amax_id = dalloc<int32_t>(64);
+    d_amax_val = dalloc<float>(64);
     d_e8p = dalloc<uint8_t>(2048);
     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
 
