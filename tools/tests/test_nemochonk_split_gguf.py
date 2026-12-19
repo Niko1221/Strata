@@ -3,10 +3,12 @@
     python -m pytest tools/tests/test_nemochonk_split_gguf.py
 
 Three tiny synthetic `nemochonk` shards carry tensors of every role (dense attention / norm / router /
-shared expert, routed expert stacks, a token map, an MTP head and DFlash2 drafter tensors); the tests
-check the role table, the inspect counts and sizes, that a full split reproduces every tensor byte for
-byte, the --roles selection, that --delete-consumed removes a shard only once every role in it was
-written, and that a .gguf.tmp resumes when one shard is gone.
+shared expert, routed expert stacks, a token map, an MTP head and DFlash2 drafter tensors), and two
+more cases carry the real shapes: a `blk.40.*` MTP shard (block_count 41 with one NextN layer, as the
+real NemoChonk MTP GGUF) and a `dflash` drafter shard (selector / conv tensors beside ordinary names).
+The tests check the role table, the inspect counts and sizes, that a full split reproduces every
+tensor byte for byte, the --roles selection, that --delete-consumed removes a shard only once every
+role in it was written, and that a .gguf.tmp resumes when one shard is gone.
 """
 from __future__ import annotations
 
@@ -48,6 +50,31 @@ SHARD3 = [
     ("fc.weight", F32, [4], 16),
 ]
 ALL = SHARD1 + SHARD2 + SHARD3
+# the real NemoChonk-Nano-95B-A7B-Preview-MTP.gguf shape: blk.40.* of a 40-block trunk, declaring
+# block_count 41 and one NextN layer (read from its header by a Range request)
+MTP_TRUNK = [
+    ("blk.0.attn_q.weight", F32, [4], 16),
+    ("blk.39.attn_q.weight", F32, [4], 16),
+]
+MTP_SHARD = [
+    ("blk.40.attn_q.weight", F32, [4], 16),
+    ("blk.40.ffn_down_exps.weight", F32, [4], 16),
+    ("blk.40.ffn_gate_inp.weight", F32, [4], 16),
+]
+# the real `dflash` drafter shape (foobarbif/Qwen4-35B-A3B-DFlash2-GGUF): selector and conv tensors
+# beside ordinary names, every one dflash2 by the shard's architecture
+DFLASH_SHARD = [
+    ("selector_hidden.weight", F32, [4], 16),
+    ("selector_predecessor.weight", F32, [4], 16),
+    ("selector_successor.weight", F32, [4], 16),
+    ("fc.weight", F32, [4], 16),
+    ("enc.output_norm.weight", F32, [4], 16),
+    ("blk.0.attn_conv_base", F32, [4], 16),
+    ("blk.0.attn_conv_proj.weight", F32, [4], 16),
+    ("blk.0.ffn_conv_base", F32, [4], 16),
+    ("blk.0.ffn_conv_proj.weight", F32, [4], 16),
+    ("blk.0.attn_q.weight", F32, [4], 16),
+]
 
 
 def tensor_payload(name: str, nbytes: int) -> bytes:
@@ -172,11 +199,23 @@ class ClassifyTensor(unittest.TestCase):
             "model.fc.weight": "dflash2",
             "dflash2.encoder.weight": "dflash2",
             "draft.head.weight": "dflash2",
+            "selector_hidden.weight": "dflash2",
+            "blk.0.attn_conv_proj.weight": "dflash2",
             # an explicit drafter name wins over an mtp prefix (a packed drafter's heads sit under mtp.N.*)
             "mtp.0.markov_w1.weight": "dflash2",
         }
         for name, role in table.items():
             self.assertEqual(SPLIT.classify_tensor(name), role, name)
+
+    def test_a_block_past_the_trunk_count_is_mtp(self):
+        # NemoChonk-Nano-95B-A7B-Preview-MTP.gguf: blk.40.* of a 40-block trunk (block_count 41, NextN 1)
+        self.assertEqual(SPLIT.classify_tensor("blk.39.attn_q.weight", 40), "dense")
+        self.assertEqual(SPLIT.classify_tensor("blk.40.attn_q.weight", 40), "mtp")
+        self.assertEqual(SPLIT.classify_tensor("blk.40.ffn_down_exps.weight", 40), "mtp")
+        self.assertEqual(SPLIT.classify_tensor("blk.40.ffn_gate_inp.weight", 40), "mtp")
+        self.assertEqual(SPLIT.classify_tensor("blk.41.attn_q.weight", 40), "mtp")
+        self.assertEqual(SPLIT.classify_tensor("blk.40.attn_q.weight"), "dense")  # no block count: name rules only
+        self.assertEqual(SPLIT.classify_tensor("blk.40.markov_w1.weight", 40), "dflash2")  # explicit drafter name
 
 
 class Inspect(unittest.TestCase):
@@ -250,6 +289,33 @@ class Split(unittest.TestCase):
             self.assertEqual(got, want)
             with self.assertRaises(SystemExit):
                 SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "bogus"])
+
+    def test_the_mtp_file_is_split_by_its_nextn_block_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            s1 = src / "NemoChonk-00001-of-00002.gguf"
+            s2 = src / "NemoChonk-MTP-00002-of-00002.gguf"
+            write_fixture(s1, MTP_TRUNK, kv={"nemochonk.block_count": 40})
+            write_fixture(s2, MTP_SHARD, kv={"nemochonk.block_count": 41, "nemochonk.nextn_predict_layers": 1})
+            info = SPLIT.inspect_shards([s1, s2])
+            self.assertEqual(info["counts"], {"dense": 2, "experts": 0, "shared": 0, "mtp": 3, "dflash2": 0})
+            self.assertEqual(SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "mtp"]), 0)
+            self.assertEqual(sorted(p.name for p in out.glob("nemochonk-*.gguf")), ["nemochonk-mtp.gguf"])
+            self.assertEqual(read_tensors(out / "nemochonk-mtp.gguf"), expected(MTP_SHARD))
+
+    def test_a_dflash_shard_is_all_dflash2(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            s = src / "dflash2-00001-of-00001.gguf"
+            write_fixture(s, DFLASH_SHARD, kv={"general.architecture": "dflash", "dflash.block_count": 1})
+            info = SPLIT.inspect_shards([s])
+            self.assertEqual(info["counts"]["dflash2"], len(DFLASH_SHARD))
+            self.assertEqual(sum(info["counts"].values()), len(DFLASH_SHARD))
+            self.assertEqual(
+                SPLIT.main(["--input-dir", str(src), "--out-dir", str(out), "--roles", "dense,dflash2"]), 0
+            )
+            self.assertEqual(sorted(p.name for p in out.glob("nemochonk-*.gguf")), ["nemochonk-dflash2.gguf"])
+            self.assertEqual(read_tensors(out / "nemochonk-dflash2.gguf"), expected(DFLASH_SHARD))
 
     def test_delete_consumed_removes_only_fully_written_shards(self):
         with tempfile.TemporaryDirectory() as td:

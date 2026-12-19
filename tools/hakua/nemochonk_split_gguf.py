@@ -7,9 +7,13 @@ Zero-copy inspection and streaming GGUF splitter for `nemochonk` files
   - experts: the routed expert stacks (ffn_*_exps), so they can live on NVMe or another drive
              while the dense file stays with the engine
   - shared:  everything else (metadata tensors such as token maps)
-  - mtp:     the next-token-prediction / NextN heads (mtp.*, nextn, eh_proj, enorm, hnorm, shared_head)
-  - dflash2: the draft / flash drafter (dflash, dspark, draft, markov_*, conf_proj, fc.weight,
-             enc.output_norm)
+  - mtp:     the next-token-prediction / NextN heads, by name (mtp.*, nextn, eh_proj, enorm, hnorm,
+             shared_head) and by block index: a blk.N tensor at N >= the TRUNK block count
+             (nemochonk.block_count - nemochonk.nextn_predict_layers) - the real NemoChonk MTP GGUF
+             is blk.40.* of a 40-block trunk and declares block_count 41 with one NextN layer
+  - dflash2: the draft / flash drafter (dflash, dspark, draft, markov_*, conf_proj, selector_,
+             _conv_, fc.weight, enc.output_norm), and every tensor of a shard whose architecture is
+             `dflash` or `dflash2`
 
 The tensor names are the engine's NemoChonk layout table (engine/include/strata/core/family_layout.hpp:
 layer_tensors / global_tensors), i.e. the published IQ1_S's tensor directory that src/nemochonk reads.
@@ -56,14 +60,20 @@ _EXPERTS_RE = re.compile(r"_exps(?:\.|$)")
 # The MTP (next-token-prediction / NextN) heads: the DSV41 splitter's _MTP_RE (dsv41_split_gguf.py):
 # mtp.N.*, blk.N.mtp.*, and the NextN block's eh_proj / enorm / hnorm / shared_head tensors.
 _MTP_RE = re.compile(r"(?:^mtp\.|\.mtp\.|nextn|eh_proj|enorm|hnorm|shared_head)", re.I)
+_BLK_RE = re.compile(r"^blk\.(\d+)\.")
 
-# The DFlash2 draft / flash drafter: explicit names (dflash, dspark, draft, markov_*, conf_proj) and
-# the generic head tensors the DS41214 DSpark drafter used (fc.weight, enc.output_norm).  Checked
-# before _MTP_RE, because a packed drafter's head tensors can sit under an mtp.N.* prefix
-# (tools/dsv41/pack_gguf.py renames fc -> mtp.0.main_proj and markov_w1 -> mtp.N.markov_head.embed).
+# The DFlash2 draft / flash drafter: explicit names (dflash, dspark, draft, markov_*, conf_proj,
+# selector_*, *_conv_*, and the generic head tensors the DS41214 DSpark drafter used: fc.weight,
+# enc.output_norm).  Checked before _MTP_RE, because a packed drafter's head tensors can sit under an
+# mtp.N.* prefix (tools/dsv41/pack_gguf.py renames fc -> mtp.0.main_proj and markov_w1 ->
+# mtp.N.markov_head.embed).  A whole shard of architecture `dflash` / `dflash2` is dflash2 too
+# (_DFLASH2_ARCHS, applied in inspect_shards).
 _DFLASH2_RE = re.compile(
-    r"(?:dflash|dspark|draft|markov_|conf_proj|(?:^|\.)fc\.weight$|(?:^|\.)enc\.output_norm)", re.I
+    r"(?:dflash|dspark|draft|markov_|conf_proj|selector_|_conv_"
+    r"|(?:^|\.)fc\.weight$|(?:^|\.)enc\.output_norm)",
+    re.I,
 )
+_DFLASH2_ARCHS = ("dflash", "dflash2")
 
 # The dense part, everything the engine touches for every token: attention projections, the
 # sparse-attention indexer, the GDN mixer, the hyper-connections, the router (ffn_gate_inp and its
@@ -83,10 +93,21 @@ _EXTRA_TYPES = {
 }
 
 
-def classify_tensor(name: str) -> str:
-    """Classify a GGUF tensor name into one of ROLES."""
+def classify_tensor(name: str, block_count: int | None = None) -> str:
+    """Classify a GGUF tensor name into one of ROLES.
+
+    `block_count` is the TRUNK block count (nemochonk.block_count - nemochonk.nextn_predict_layers
+    when the file declares NextN layers): a blk.N tensor at N >= block_count is the MTP block.  The
+    real NemoChonk MTP GGUF holds blk.40.* of a 40-block trunk under ordinary names
+    (blk.40.attn_q.weight, blk.40.ffn_down_exps.weight, ...), so the index rule runs before the
+    experts / dense name rules.
+    """
     if _DFLASH2_RE.search(name):
         return "dflash2"
+    if block_count is not None and block_count > 0:
+        m = _BLK_RE.match(name)
+        if m and int(m.group(1)) >= block_count:
+            return "mtp"
     if _MTP_RE.search(name):
         return "mtp"
     if _EXPERTS_RE.search(name):
@@ -112,16 +133,34 @@ def tensor_nbytes(typ: int, dims: list[int] | tuple[int, ...]) -> int:
     return elems // blk_vals * blk_bytes
 
 
+def _trunk_blocks(kv: dict[str, Any], fallback: int | None) -> int | None:
+    """The trunk block count of one shard: block_count minus the NextN layers it declares."""
+    block_count = kv.get("nemochonk.block_count", fallback)
+    if not isinstance(block_count, int):
+        return None
+    nextn = kv.get("nemochonk.nextn_predict_layers", 0)
+    return block_count - (nextn if isinstance(nextn, int) else 0)
+
+
 def inspect_shards(shard_paths: list[Path]) -> dict[str, Any]:
     """Read GGUF headers across all shards and classify tensors into the roles."""
     from dsv41.pack_gguf import Gguf  # type: ignore[import-not-found]
 
+    parsed = [Gguf(p) for p in shard_paths]
+    # a shard may carry its own block_count (the MTP file declares 41 with one NextN layer); else the
+    # first shard that has one stands for the model
+    model_blocks = next(
+        (int(g.kv["nemochonk.block_count"]) for g in parsed if isinstance(g.kv.get("nemochonk.block_count"), int)),
+        None,
+    )
     buckets: dict[str, list[dict[str, Any]]] = {role: [] for role in ROLES}
     bucket_bytes = {role: 0 for role in ROLES}
-    for g in (Gguf(p) for p in shard_paths):
+    for g in parsed:
+        drafter = g.kv.get("general.architecture") in _DFLASH2_ARCHS
+        blocks = _trunk_blocks(g.kv, model_blocks)
         for name, typ, dims, rel_off in g.tensors:
             nbytes = tensor_nbytes(typ, dims)
-            role = classify_tensor(name)
+            role = "dflash2" if drafter else classify_tensor(name, blocks)
             buckets[role].append(
                 {
                     "name": name,
