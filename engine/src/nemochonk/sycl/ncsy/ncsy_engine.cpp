@@ -26,7 +26,7 @@ static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
                     const float D = rd_half(bp);
                     std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
                     for (int g = 0; g < 4; ++g) {
-                        const float eff = D * (static_cast<float>(bp[2 + g]) * (1.0f / 255.0f));
+                        const float eff = D * (div255(bp[2 + g]));
                         sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
                     }
                 }
@@ -156,6 +156,26 @@ void Engine::load(const Opts& op) {
     xall_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 768 + 64 * 768);
     y1_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 4096 + 64 * 4096);
     no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
+    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path
+    {
+        std::vector<uint8_t> tb(4608, 0);
+        const uint8_t* e8h = tens.at("sq.e8p_tables").host;
+        for (int i = 0; i < 2048; ++i) { tb[i] = e8h[i]; tb[2048 + i] = e8h[i] ? static_cast<uint8_t>(256 - e8h[i]) : 0; }
+        auto val2 = [](int n) { static const int v[8] = {0, 1, 2, 3, 4, 6, 8, 12}; const int m = v[n & 7]; return (n & 8) ? -m : m; };
+        for (int bt = 0; bt < 256; ++bt) {
+            const uint16_t u = static_cast<uint16_t>((val2(bt & 15) & 255) | ((val2(bt >> 4) & 255) << 8));
+            tb[4096 + 2 * bt] = static_cast<uint8_t>(u & 255);
+            tb[4096 + 2 * bt + 1] = static_cast<uint8_t>(u >> 8);
+        }
+        i8tab_d = dalloc<uint8_t>(4608);
+        q.memcpy(i8tab_d, tb.data(), 4608).wait();
+        xq_all = dalloc<int8_t>((static_cast<size_t>(CH) * 10 + 64) * 768);
+        sx_all = dalloc<float>((static_cast<size_t>(CH) * 10 + 64) * 12);
+        y1q = dalloc<int8_t>((static_cast<size_t>(CH) * 10 + 64) * 4096);
+        y1s = dalloc<float>((static_cast<size_t>(CH) * 10 + 64) * 64);
+    }
+    xq8 = dalloc<int8_t>(static_cast<size_t>(CH + 64) * 12288);
+    sx8 = dalloc<float>(static_cast<size_t>(CH + 64) * (12288 / 64));
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     pool = new Pool(std::max(2u, std::min(12u, std::thread::hardware_concurrency() / 2)));

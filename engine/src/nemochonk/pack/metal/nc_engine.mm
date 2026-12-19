@@ -100,6 +100,14 @@ struct Engine {
     uint32_t gemm_min_m = 16; uint32_t force_bm = 0;
     bool skip_e = false, skip_g = false, skip_a = false, skip_m = false, skip_h = false; int skm = 0;
     uint32_t er = getenv("NC_ER") ? uint32_t(atoi(getenv("NC_ER"))) : 1u;  // rows per simdgroup of the generic expert GEMV (1, 2, 4)
+    uint32_t fr1 = getenv("NC_FR1") ? uint32_t(atoi(getenv("NC_FR1"))) : 2u, fr2 = getenv("NC_FR2") ? uint32_t(atoi(getenv("NC_FR2"))) : 2u;  // routed rows per simdgroup in the fused MoE kernel (1 or 2)
+    bool xs_fuse = getenv("NC_NOXS3") == nullptr, xs_ready = false;  // shortcut read of the next MoE block computed inside the previous write_read
+    bool mv3_on = getenv("NC_MV3") != nullptr;  // opt-in (no gain measured): shared expert w1 inside the gate/down GEMV dispatch (fused path)
+    uint32_t rb_mpp = getenv("NC_RB") ? uint32_t(atoi(getenv("NC_RB"))) : 64u;
+    bool gs8 = getenv("NC_NOGS8") == nullptr;  // 8-lane-per-row gdp scan
+    int fuse_wr = getenv("NC_FWR") ? atoi(getenv("NC_FWR")) : 0;  // prefill: wide write + next wide read + rotation in one kernel (the decode path's nc_write_read)
+    bool half_act = getenv("NC_NOHALFACT") == nullptr;  // prefill: stage-1 activations stored in half for the tensor-op stage 2
+    id<MTLBuffer> AQH = nil, AHQH = nil;
     bool s1gen = getenv("NC_S1OLD") == nullptr;  // stage 1 through the generic expert GEMV + act kernel (faster than the 1024-thread fused s1)
     bool fused_moe = getenv("NC_NOFUSED") == nullptr;  // T == 1: routed stage + shared matrix in one dispatch
     uint32_t fix_exp = getenv("NC_FIXEXP") ? uint32_t(atoi(getenv("NC_FIXEXP"))) : 0u;  // debug: route to experts 0..9 (memory-locality probe; wrong output)
@@ -204,6 +212,7 @@ struct Engine {
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
         HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
+        AQH = nb((T * 10 + 8) * 4096 * 2); AHQH = nb((T * 10 + 8) * 4096 * 2);
         ZN = nb(T * 768 * 4); XSH = nb(T * 3072 * 4); ZNH = nb(T * 768 * 4); UPD2 = nb(T * 3072 * 4);
         HD = nb(T * 12288 * 4); HDH = nb(T * 12288 * 4); SH = nb(T * 4096 * 4); SHH = nb(T * 4096 * 4);
         MCNT = nb(512 * 4); MCUR = nb(512 * 4); MOFF = nb(513 * 4); MMETA = nb(16);
@@ -491,21 +500,42 @@ struct Engine {
         }
         id<MTLBuffer> a = Sa, b = Sb;
         int nblk = 0;
-        for (int lid : lids) {
+        bool x_ready = false;  // X / XH already hold the next block-input read (produced by the preceding write_read)
+        auto first_read = [&](size_t i) -> std::pair<std::string, std::string> {
+            const std::string pf = "layers." + std::to_string(lids[i]) + ".";
+            if (has(pf + "attention_norm.weight")) return {pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight"};
+            return {pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight"};
+        };
+        for (size_t i = 0; i < lids.size(); ++i) {
+            const int lid = lids[i];
             const std::string pf = "layers." + std::to_string(lid) + ".";
             id<MTLBuffer> cur = a;
+            const bool has_ffn = has(pf + "ffn_norm.weight");
             if (has(pf + "attention_norm.weight")) {
-                wide_read_rms(a, 0, pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight", X, 0, T);
-                fwht(X, XH, 3072, T, false);
+                if (!x_ready) {
+                    wide_read_rms(a, 0, pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight", X, 0, T);
+                    fwht(X, XH, 3072, T, false);
+                }
+                x_ready = false;
                 if (has(pf + "attention.w_gdp_in.weight")) { if (!skip_g) encode_gdp(lid, T); }
                 else { if (!skip_a) encode_dsa(lid, T, pos0); }
-                wide_write(a, b, pf + "attention_connection.writer.write_logit",
-                           pf + "attention_connection.writer.discount.retention_logit", T);
+                if (has_ffn && (fuse_wr & 1)) {
+                    // attention write + the ffn read of the new stream (+ its rotation) in one pass
+                    write_read(a, b, pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit",
+                               pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", T);
+                    x_ready = true;
+                } else {
+                    wide_write(a, b, pf + "attention_connection.writer.write_logit",
+                               pf + "attention_connection.writer.discount.retention_logit", T);
+                }
                 cur = b;
             }
-            if (has(pf + "ffn_norm.weight")) {
-                wide_read_rms(cur, 0, pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", X, 0, T);
-                fwht(X, XH, 3072, T, false);
+            if (has_ffn) {
+                if (!x_ready) {
+                    wide_read_rms(cur, 0, pf + "ffn_connection.reader.read_logit", pf + "ffn_norm.weight", X, 0, T);
+                    fwht(X, XH, 3072, T, false);
+                }
+                x_ready = false;
                 if (has(pf + "ffn.ffn.w1.weight")) {
                     gemv_t(T_(pf + "ffn.ffn.w1.weight"), X, XH, 3072, HD, 12288, T, false);
                     fwht(HD, HDH, 12288, T, true);
@@ -513,7 +543,15 @@ struct Engine {
                 } else {
                     encode_moe(lid, T, a);
                 }
-                wide_write(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", T);
+                if ((fuse_wr & 2) && i + 1 < lids.size()) {
+                    // ffn write + the next block's first read in one pass
+                    auto nx = first_read(i + 1);
+                    write_read(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", nx.first,
+                               nx.second, T);
+                    x_ready = true;
+                } else {
+                    wide_write(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", T);
+                }
             } else if (cur == b) {
                 std::swap(a, b);
             }
@@ -559,7 +597,7 @@ struct Engine {
         [E setBuffer:CONVALL offset:size_t(gdp_idx[lid]) * 16896 * 3 * 4 atIndex:2];
         [E setBuffer:CO offset:0 atIndex:3];
         set_u32(T, 4);
-        [E dispatchThreads:MTLSizeMake(16896, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreads:MTLSizeMake(16896, (T + 127) / 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         PSO_SET("nc_gdp_prep");
         [E setBuffer:CO offset:0 atIndex:0];
         [E setBuffer:PROJ offset:0 atIndex:1];
@@ -570,7 +608,7 @@ struct Engine {
         [E setBuffer:BETA offset:0 atIndex:6];
         [E setBuffer:DECAY offset:0 atIndex:7];
         [E dispatchThreadgroups:MTLSizeMake(T, 24, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        PSO_SET("nc_gdp_scan");
+        PSO_SET(gs8 ? "nc_gdp_scan8" : "nc_gdp_scan");
         [E setBuffer:QN offset:0 atIndex:0];
         [E setBuffer:KN offset:0 atIndex:1];
         [E setBuffer:CO offset:0 atIndex:2];
@@ -579,7 +617,8 @@ struct Engine {
         [E setBuffer:RECALL offset:size_t(gdp_idx[lid]) * 196608 * 4 atIndex:5];
         [E setBuffer:OG offset:0 atIndex:6];
         set_u32(T, 7);
-        [E dispatchThreadgroups:MTLSizeMake(8, 24, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (gs8) [E dispatchThreadgroups:MTLSizeMake(4, 24, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        else [E dispatchThreadgroups:MTLSizeMake(8, 24, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         PSO_SET("nc_gdp_post");
         [E setBuffer:OG offset:0 atIndex:0];
         [E setBuffer:PROJ offset:0 atIndex:1];
@@ -700,8 +739,8 @@ struct Engine {
         const uint32_t avg_tok = T * 10 / 512;
         uint32_t ts = use_mpp ? 32u : (tile128 ? 64u : 32u);
         if (force_ts) ts = force_ts;
-        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y) {
-            PSO_SET(use_mpp ? (ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
+        auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y, bool half_in = false) {
+            PSO_SET(use_mpp ? (half_in ? "nc_expert_gemm_mpp_32h" : ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : ts == 16 ? "nc_expert_gemm_mpp_16" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
             [E setBuffer:sec4 offset:0 atIndex:0];
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:MTILES offset:0 atIndex:2];
@@ -715,7 +754,8 @@ struct Engine {
             [E setBuffer:sec1 offset:e8p_off atIndex:9];
             const uint32_t rows = (stage == 1) ? 4096 : 768;
             const uint32_t maxtiles = std::min<uint32_t>(512, T * 10) + (T * 10 + ts - 1) / ts;
-            [E dispatchThreadgroups:MTLSizeMake((rows + 63) / 64, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const uint32_t rbh = use_mpp ? rb_mpp : 64u;  // row block of the tensor-op expert GEMM (must match the metallib NC_RB)
+            [E dispatchThreadgroups:MTLSizeMake((rows + rbh - 1) / rbh, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbh * 2, 1, 1)];
         };
         if (grouped) {
             const uint32_t n = T * 10;
@@ -746,12 +786,13 @@ struct Engine {
         } else {
             expert_stage(1, ZIN, ZINH, HQ);
         }
-        PSO_SET("nc_expert_act");
+        const bool act_half = grouped && use_mpp && ts == 32 && half_act;  // half activations into the tensor-op stage 2 (it converts to half anyway)
+        PSO_SET(act_half ? "nc_expert_act_h" : "nc_expert_act");
         [E setBuffer:HQ offset:0 atIndex:0];
-        [E setBuffer:AQ offset:0 atIndex:1];
-        [E setBuffer:AHQ offset:0 atIndex:2];
+        [E setBuffer:(act_half ? AQH : AQ) offset:0 atIndex:1];
+        [E setBuffer:(act_half ? AHQH : AHQ) offset:0 atIndex:2];
         [E dispatchThreads:MTLSizeMake(size_t(T) * 10 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        if (grouped) { if (!skip_e) grouped_stage(2, AQ, AHQ, YQ); }
+        if (grouped) { if (!skip_e) { if (act_half) grouped_stage(2, AQH, AHQH, YQ, true); else grouped_stage(2, AQ, AHQ, YQ); } }
         else expert_stage(2, AQ, AHQ, YQ);
         PSO_SET("nc_moe_combine");
         [E setBuffer:YQ offset:0 atIndex:0];
@@ -812,7 +853,7 @@ struct Engine {
 
     id<MTLBuffer> UPD2 = nil;
     void write_read(id<MTLBuffer> pre, id<MTLBuffer> outst, const std::string& wl, const std::string& rt, const std::string& rl2,
-                    const std::string& nw2, uint32_t T, bool two = false) {
+                    const std::string& nw2, uint32_t T, bool two = false, const std::string* rl3 = nullptr, const std::string* nw3 = nullptr) {
         PSO_SET("nc_write_read");
         [E setBuffer:pre offset:0 atIndex:0];
         [E setBuffer:UPD offset:0 atIndex:1];
@@ -827,6 +868,10 @@ struct Engine {
         [E setBytes:&eps length:4 atIndex:9];
         [E setBuffer:(two ? UPD2 : UPD) offset:0 atIndex:10];
         set_u32(two ? 1 : 0, 11);
+        [E setBuffer:(rl3 ? sec1 : X) offset:(rl3 ? T_(*rl3).off : 0) atIndex:12];
+        [E setBuffer:(rl3 ? sec1 : X) offset:(rl3 ? T_(*nw3).off : 0) atIndex:13];
+        [E setBuffer:(rl3 ? XS : X) offset:0 atIndex:14];
+        set_u32(rl3 ? 1 : 0, 15);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -994,25 +1039,36 @@ struct Engine {
     void fast_moe(int lid, uint32_t T, id<MTLBuffer> pre) {
         const std::string pf = "layers." + std::to_string(lid) + ".";
         const int slot = moe_slot[lid];
-        read2(pre, pf + "shortcut_moe_reader.read_logit", pf + "shortcut_moe_pre_norm.weight", T, false, XS, nil);
+        if (xs_ready) xs_ready = false;  // XS already holds the shortcut read of this block's input (written by the previous write_read)
+        else read2(pre, pf + "shortcut_moe_reader.read_logit", pf + "shortcut_moe_pre_norm.weight", T, false, XS, nil);
         const Tensor &gate = T_(pf + "gate.weight"), &down = T_(pf + "routed_expert_down_proj.weight");
-        if (!(skm & 1)) multi_gemv({{&gate, 0, 0, 512}, {&down, 0, T * 512, 768}}, XS, 0, 3072, XS, 3072, MOEF, 0, T);
+        const Tensor &sw1 = T_(pf + "shared_experts.w1.weight"), &sw2 = T_(pf + "shared_experts.w2.weight");
+        // T <= 2 (fused path): the shared expert's first matrix rides in the gate/down GEMV dispatch (its pre-activation lands in HQ item
+        // 10*T .. , the router logits and the latent input after it, items >= 11*T)
+        const bool mv3 = (T <= 2 && fused_moe && !skm && mv3_on);
+        id<MTLBuffer> LG = mv3 ? HQ : MOEF;  // router logits [T,512] then down-projection output [T,768]
+        const size_t lgoff = mv3 ? size_t(T) * 11 * 4096 * 4 : 0;
+        if (mv3) {
+            multi_gemv({{&gate, 0, T * 4096, 512}, {&down, 0, T * 4096 + T * 512, 768}, {&sw1, 1, 0, 4096}}, XS, 0, 3072, (sw1.fwht ? XH : X), 3072, HQ,
+                       size_t(T) * 10 * 4096 * 4, T);
+        } else if (!(skm & 1)) {
+            multi_gemv({{&gate, 0, 0, 512}, {&down, 0, T * 512, 768}}, XS, 0, 3072, XS, 3072, MOEF, 0, T);
+        }
         PSO_SET("nc_route2");
-        [E setBuffer:MOEF offset:0 atIndex:0];
+        [E setBuffer:LG offset:lgoff atIndex:0];
         [E setBuffer:sec1 offset:T_(pf + "router_biases").off atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:WGT offset:0 atIndex:3];
         float rs = 3.16f;
         [E setBytes:&rs length:4 atIndex:4];
-        [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:5];
+        [E setBuffer:LG offset:lgoff + size_t(T) * 512 * 4 atIndex:5];
         [E setBuffer:ZINH offset:0 atIndex:6];
         set_u32(fix_exp, 7);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
-        const Tensor &sw1 = T_(pf + "shared_experts.w1.weight"), &sw2 = T_(pf + "shared_experts.w2.weight");
         if (T <= 2 && fused_moe && !skm) {
             // plain decode: routed stage + the shared expert's matching matrix in ONE dispatch per stage (the shared matrix streams at
             // bandwidth while the routed kernels wait on latency); item 10 of HQ / AQ / AHQ holds the shared expert's hidden vector
-            struct FusedPH { uint32_t stage, moe_slot, nrouted, pad, sh_rows, sh_K, sh_code, pad2; };
+            struct FusedPH { uint32_t stage, moe_slot, nrouted, T, sh_rows, sh_K, sh_code, R; };
             const size_t shoff = size_t(T) * 10 * 4096 * 4;
             for (uint32_t st = 1; st <= 2; ++st) {
                 const Tensor& sw = (st == 1) ? sw1 : sw2;
@@ -1020,18 +1076,20 @@ struct Engine {
                 [E setBuffer:sec4 offset:0 atIndex:0];
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:IDX offset:0 atIndex:2];
-                [E setBuffer:(st == 1 ? MOEF : AQ) offset:(st == 1 ? size_t(T) * 512 * 4 : 0) atIndex:3];
+                [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:3];
                 [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
                 [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
-                const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u / 4u : 768u / 4u);
-                FusedPH fp{st, uint32_t(slot), nrouted, T, sw.rows, sw.cols, sw.code, 0};
+                const uint32_t fr = (st == 1) ? fr1 : fr2;
+                const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / (4u * fr);
+                const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
+                FusedPH fp{st, uint32_t(slot), nrouted, T, shr, sw.cols, sw.code, fr};
                 [E setBytes:&fp length:sizeof(fp) atIndex:6];
                 [E setBuffer:E8F offset:0 atIndex:7];
                 [E setBuffer:sec1 offset:sw.off atIndex:8];
                 if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:9];
                 else [E setBuffer:AHQ offset:shoff atIndex:9];
                 [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
-                [E dispatchThreadgroups:MTLSizeMake(nrouted + (sw.rows + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 if (st == 1) {
                     PSO_SET("nc_expert_act");
                     [E setBuffer:HQ offset:0 atIndex:0];
@@ -1121,6 +1179,7 @@ struct Engine {
         }
         id<MTLBuffer> a = Sa, b = Sb;
         const size_t nb_ = lids.size();
+        xs_ready = false;
         auto first_read = [&](size_t i) -> std::pair<std::string, std::string> {
             const std::string pf = "layers." + std::to_string(lids[i]) + ".";
             if (has(pf + "attention_norm.weight")) return {pf + "attention_connection.reader.read_logit", pf + "attention_norm.weight"};
@@ -1157,8 +1216,21 @@ struct Engine {
                     if (!skip_m) fast_moe(lid, T, a);
                 }
                 auto nx = next_after(i);
+                // the next block's shortcut read (MoE blocks) is produced by this write: saves one dispatch per MoE layer
+                std::string srl, snw;
+                bool pre_xs = false;
+                if (xs_fuse && i + 1 < nb_) {
+                    const std::string pn = "layers." + std::to_string(lids[i + 1]) + ".";
+                    if (has(pn + "shortcut_moe_reader.read_logit") && has(pn + "shortcut_moe_pre_norm.weight") && !has(pn + "ffn.ffn.w1.weight") &&
+                        has(pn + "ffn_norm.weight")) {
+                        srl = pn + "shortcut_moe_reader.read_logit";
+                        snw = pn + "shortcut_moe_pre_norm.weight";
+                        pre_xs = true;
+                    }
+                }
                 write_read(cur, a, pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", nx.first,
-                           nx.second, T, !has(pf + "ffn.ffn.w1.weight"));
+                           nx.second, T, !has(pf + "ffn.ffn.w1.weight"), pre_xs ? &srl : nullptr, pre_xs ? &snw : nullptr);
+                xs_ready = pre_xs;
             } else if (cur == b) {
                 std::swap(a, b);
             }
@@ -1987,7 +2059,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 std::vector<int> E{first};
                 ((int*)[eng.IDS contents])[0] = first;
                 id<MTLCommandBuffer> prev = nil;
-                int prev_slot = 0, g = 0;
+                int prev_slot = 0, g = 0; double gpu_s = 0.0; const double tw0 = now_s();
                 for (;;) {
                     id<MTLCommandBuffer> cb = nil;
                     int slot = 0;
@@ -1995,6 +2067,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     bool fin = false;
                     if (prev) {
                         [prev waitUntilCompleted];
+                        gpu_s += [prev GPUEndTime] - [prev GPUStartTime];
                         if ([prev error]) { fprintf(stderr, "command buffer error (serve pipeline)\n"); exit(5); }
                         const int t = ((const int*)[eng.OUTTOK contents])[prev_slot];
                         E.push_back(t);
@@ -2008,6 +2081,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                     }
                     if (!cb) break;
                 }
+                if (getenv("NC_SERVE_STATS")) fprintf(stderr, "[serve plain] %d steps wall %.2f ms/step gpu %.2f ms/step\n", g, (now_s() - tw0) * 1e3 / std::max(g, 1), gpu_s * 1e3 / std::max(g - 1, 1));
                 for (int i = 0; i < g; ++i) cached.push_back(E[i]);  // the inputs of the steps that ran
                 eng.tok_slot = 0;
             };

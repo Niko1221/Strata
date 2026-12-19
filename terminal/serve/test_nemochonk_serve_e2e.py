@@ -267,6 +267,31 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertNotIn("<tool_call>", streamed)
             self.assertNotIn("[TOOL_CALLS]", streamed)
 
+    def test_an_explicit_min_p_of_zero_reaches_the_engine(self):
+        """PR #10138 fork #87 (b): the card's min_p 0.005 is the default only for a request that names none; a request's own min_p=0 (no truncation) is sent as min_p=0.0."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["Hi" + EOS] * 3) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0.7, "min_p": 0})
+            self.assertIn("min_p=0.0", h.gens()[0][0])
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0.7, "min_p": 0.0})
+            self.assertIn("min_p=0.0", h.gens()[1][0])
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0.7})
+            self.assertIn("min_p=0.005", h.gens()[2][0])
+
+    def test_string_arguments_that_look_like_other_types_stay_strings_through_the_server(self):
+        """PR #10138 fork #87 (a): "123" / "null" / "true" under a ["string","null"] schema stay strings, streamed and not; real numbers / null / booleans keep their types."""
+        call = '[TOOL_CALLS]set_value[ARGS]{"a": "123", "b": "null", "c": "true", "d": 123, "e": null, "f": true}'
+        tools = [{"type": "function", "function": {"name": "set_value", "description": "x", "parameters": {"type": "object", "properties": {
+            "a": {"type": ["string", "null"]}, "b": {"type": ["string", "null"]}, "c": {"type": ["string", "null"]}, "d": {"type": ["integer", "null"]},
+            "e": {"type": ["string", "null"]}, "f": {"type": "boolean"}}}}}]
+        want = {"a": "123", "b": "null", "c": "true", "d": 123, "e": None, "f": True}
+        body = {"messages": [{"role": "user", "content": "set it"}], "tools": tools}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [call + EOS] * 2) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", body)
+            self.assertEqual(json.loads(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), want)
+            events = post_sse(f"{h.base}/v1/chat/completions", body)
+            deltas = [tc for e in events if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
+            self.assertEqual(json.loads("".join(tc["function"].get("arguments") or "" for tc in deltas)), want)
+
     def test_response_format_goes_into_the_settings_block_not_the_prompt(self):
         schema = {"type": "object", "properties": {"zeta": {"type": "string"}, "alpha": {"type": "integer"}}, "required": ["zeta", "alpha"], "additionalProperties": False}
         rf = {"type": "json_schema", "json_schema": {"name": "out", "strict": True, "schema": schema}}

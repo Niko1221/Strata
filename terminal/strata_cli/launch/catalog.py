@@ -736,6 +736,11 @@ class Catalog:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
         if family == "hy4-flash" and model.lower() == "q4_k_m":
             return family, "Q4_K_M"
+        if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
+            from strata_control import nemochonk_family
+            own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
+            if own:
+                return family, own
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))

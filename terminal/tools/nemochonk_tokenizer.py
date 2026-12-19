@@ -95,11 +95,7 @@ def load_hf(path):
     return ST.Tokenizer(tokens, merges, types, PRE, {"bos": BOS_ID, "eos": EOS_ID, "pad": PAD_ID})
 
 
-def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BOS_ID, eos: int | None = EOS_ID, pad: int | None = PAD_ID) -> dict:
-    """Write the tokenizer directory from the Hugging Face tokenizer JSON (text or dict) and the chat template; returns the tokenizer.json config written."""
-    tok = _parse(tokenizer_json)
-    _check_pre(tok)
-    out = Path(out_dir)
+def _refuse_hf_overwrite(out: Path) -> None:
     existing = out / "tokenizer.json"
     if existing.is_file():                          # never turn the pack's own Hugging Face tokenizer.json into the Strata config
         try:
@@ -108,11 +104,14 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BO
         except ValueError as e:
             if isinstance(e, NotNemochonkTokenizer):
                 raise
-    tokens, merges, types = _tables(tok)
-    size = len(tokens)
+
+
+def _write_dir(out: Path, tokens: list, merges: list, types: list, chat_template: str, source: str, bos, eos, pad) -> dict:
+    """The directory serve reads: vocab.json, merges.txt (one `a b` per line, NO blank line: the reader skips a blank one, but a writer never leaves one), token_type.json, tokenizer.json (the
+    Strata config), chat_template.jinja."""
+    merges = [m for m in merges if m]
     special = {k: int(v) for k, v in (("bos", bos), ("eos", eos), ("pad", pad)) if v is not None}
-    cfg = {"model": "gpt2", "pre": PRE, "vocab_size": size, "n_merges": len(merges), "special_ids": special, "add_bos_token": False,
-           "source": "NemoChonk-Nano-95B-A7B tokenizer/tokenizer.json + chat_template.jinja"}
+    cfg = {"model": "gpt2", "pre": PRE, "vocab_size": len(tokens), "n_merges": len(merges), "special_ids": special, "add_bos_token": False, "source": source}
     out.mkdir(parents=True, exist_ok=True)
     (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
@@ -120,6 +119,86 @@ def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BO
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / "chat_template.jinja").write_text(chat_template, encoding="utf-8", newline="\n")
     return cfg
+
+
+def convert(tokenizer_json, chat_template: str, out_dir, *, bos: int | None = BOS_ID, eos: int | None = EOS_ID, pad: int | None = PAD_ID) -> dict:
+    """Write the tokenizer directory from the Hugging Face tokenizer JSON (text or dict) and the chat template; returns the tokenizer.json config written."""
+    tok = _parse(tokenizer_json)
+    _check_pre(tok)
+    out = Path(out_dir)
+    _refuse_hf_overwrite(out)
+    tokens, merges, types = _tables(tok)
+    return _write_dir(out, tokens, merges, types, chat_template, "NemoChonk-Nano-95B-A7B tokenizer/tokenizer.json + chat_template.jinja", bos, eos, pad)
+
+
+def tekken_tables(tekken) -> tuple[list, list, list]:
+    """(tokens, merges, token types) of Mistral's own `tekken.json` (a path, text or dict), in the form strata_tokenizer.Tokenizer takes.  Our own derivation, no library:
+
+    * ids: the first `default_num_special_tokens` (1000) ids are the control tokens (their names from `special_tokens`, `<SPECIAL_n>` for a slot with none), a vocabulary token of rank r is id
+      1000 + r; its text is its bytes through the GPT-2 byte-to-unicode map (what the byte-level BPE of strata_tokenizer reads);
+    * merges (tiktoken's ranks -> BPE merges): for every token of two bytes or more, the two pieces its bytes fall into when only the tokens of LOWER rank are merged (lowest rank first); the
+      merge list is in the rank order of the tokens they make, which is the order BPE applies them.  Checked against the pack's own tokenizer.json and against mistral_common's encodings:
+      serve/test_nemochonk_tekken.py."""
+    from strata_tokenizer import BYTE_TO_UNICODE, NEMOCHONK_PATTERN
+    d = tekken
+    if isinstance(d, (str, Path)):
+        text = Path(d).read_text(encoding="utf-8") if (isinstance(d, Path) or not str(d).lstrip().startswith("{")) else str(d)
+        d = json.loads(text)
+    cfg = d.get("config") or {}
+    if cfg.get("pattern") != NEMOCHONK_PATTERN:
+        raise NotNemochonkTokenizer("the tekken.json's split pattern is not the Tekken v15 rule this Strata knows")
+    n_special = int(cfg.get("default_num_special_tokens", 1000))
+    import base64
+    vocab = sorted(d["vocab"], key=lambda v: v["rank"])
+    if [v["rank"] for v in vocab] != list(range(len(vocab))):
+        raise NotNemochonkTokenizer("the vocabulary ranks are not 0..n-1 in a row")
+    raw = [base64.b64decode(v["token_bytes"]) for v in vocab]
+    rank_of = {b: r for r, b in enumerate(raw)}
+    if len(rank_of) != len(raw):
+        raise NotNemochonkTokenizer("the vocabulary has two tokens with the same bytes")
+    if not all(bytes([b]) in rank_of for b in range(256)):
+        raise NotNemochonkTokenizer("the vocabulary lacks a single-byte token")
+    names = {int(sp["rank"]): str(sp["token_str"]) for sp in d.get("special_tokens") or []}
+    tokens = [names.get(i) or ("<unk>" if i == 0 else f"<SPECIAL_{i}>") for i in range(n_special)]
+    types = [1 if _PLACEHOLDER.fullmatch(t) else 3 for t in tokens]
+    mapped = ["".join(BYTE_TO_UNICODE[x] for x in b) for b in raw]
+    tokens += mapped
+    types += [1] * len(raw)
+    merges = []
+    for r, b in enumerate(raw):
+        if len(b) < 2:
+            continue
+        # the two parts BPE has when it reaches this token: its bytes merged by the tokens of LOWER rank only (lowest rank first, leftmost on a tie) end in exactly two pieces
+        parts = [bytes([x]) for x in b]
+        while len(parts) > 2:
+            best, best_rank = -1, r
+            for i in range(len(parts) - 1):
+                k = rank_of.get(parts[i] + parts[i + 1])
+                if k is not None and k < best_rank:
+                    best, best_rank = i, k
+            if best < 0:
+                break
+            parts[best:best + 2] = [parts[best] + parts[best + 1]]
+        if len(parts) != 2 or parts[0] not in rank_of or parts[1] not in rank_of:
+            raise NotNemochonkTokenizer(f"token {r} cannot be made by merging two vocabulary tokens of a lower rank")
+        merges.append(f"{mapped[rank_of[parts[0]]]} {mapped[rank_of[parts[1]]]}")
+    return tokens, merges, types
+
+
+def convert_tekken(tekken, out_dir, chat_template: str | None = None, *, bos: int | None = BOS_ID, eos: int | None = EOS_ID, pad: int | None = PAD_ID) -> dict:
+    """The directory serve reads, from Mistral's native `tekken.json` alone (the original model folder: params.json + tekken.json, no tokenizer.json).  `chat_template`: the text of the model's
+    template; None = the pack's own, bundled with Strata (data/nemochonk-chat_template.jinja)."""
+    tokens, merges, types = tekken_tables(tekken)
+    if chat_template is None:
+        chat_template = bundled_template()
+    out = Path(out_dir)
+    _refuse_hf_overwrite(out)
+    return _write_dir(out, tokens, merges, types, chat_template, "NemoChonk-Nano-95B-A7B tekken.json (merges derived from its ranks) + the pack's chat_template.jinja", bos, eos, pad)
+
+
+def bundled_template() -> str:
+    """The pack's chat template as Strata ships it (sha256 e4e23e1b..., the one nemochonk_dialect.pinned_template knows)."""
+    return (Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja").read_text(encoding="utf-8")
 
 
 def convert_files(hf_json_path, template_path, out_dir, *, bos: int | None = BOS_ID, eos: int | None = EOS_ID, pad: int | None = PAD_ID) -> dict:
@@ -193,7 +272,7 @@ def load_dir(directory):
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
-    merges = (d / "merges.txt").read_text(encoding="utf-8").split("\n")
+    merges = [m for m in (d / "merges.txt").read_text(encoding="utf-8").split("\n") if m]       # (a blank line is no merge)
     types = json.loads((d / "token_type.json").read_text())
     cfg = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
     return ST.Tokenizer(tokens, merges, types, cfg.get("pre") or PRE, cfg.get("special_ids") or None, normalizer=cfg.get("normalizer"))
