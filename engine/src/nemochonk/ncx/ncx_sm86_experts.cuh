@@ -177,6 +177,21 @@ __device__ __forceinline__ void w1_group(const ExpDesc& d, int r0, int lane, con
     }
 }
 
+// sp-micro: MXFP4 first matrix, weight words / UE8M0 scales of one 4-row group (the loads of w1_group's MX branch, split out so the next
+// group's words can be requested before the current group is multiplied, and the first group's before the activation prologue)
+__device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, uint32_t (&wv)[4][3], uint32_t (&ev)[4][3]) {
+    constexpr int ROWS = 4096, COLS = 768;
+    const uint8_t* wb = d.base;
+    const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            wv[j][it] = *reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+            ev[j][it] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+        }
+}
+
 template <bool X16>
 __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float clamp_scale,
@@ -192,6 +207,11 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
     const ExpDesc d = tab[ids[p]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c1 == DC_S3) init_s3_lut(lut);
+    const int chunk = blockIdx.x;
+    // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
+    const bool mx = d.c1 == DC_MX;
+    uint32_t wvn[4][3], evn[4][3];
+    if (mx) w1_mx_load(d, chunk * 128 + warp * 16, lane, wvn, evn);
     if (warp < COLS / 128) {
         float v[4];
         const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
@@ -206,7 +226,6 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         if (lane == 0) xsc[warp] = sc;
     }
     __syncthreads();
-    const int chunk = blockIdx.x;
     int2 xh[3], xlo[3];
     float xl[3];
     #pragma unroll
@@ -216,17 +235,42 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         else xlo[it] = make_int2(0, 0);
         xl[it] = xsc[it * 2 + (lane >> 4)];
     }
-    _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
-    for (int g = 0; g < 4; ++g) {
-        const int r0 = chunk * 128 + warp * 16 + g * 4;
-        float acc[4];
-        if (d.c1 == DC_MX) w1_group<DC_MX, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
-        else if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
-        else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+    if (mx) {
+        // software pipeline: the words of group g+1 are in flight while group g is multiplied (same arithmetic, same order)
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float v = warp_sum(acc[j]);
-            if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+        for (int g = 0; g < 4; ++g) {
+            uint32_t wv[4][3], ev[4][3];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                #pragma unroll
+                for (int it = 0; it < 3; ++it) { wv[j][it] = wvn[j][it]; ev[j][it] = evn[j][it]; }
+            if (g < 3) w1_mx_load(d, chunk * 128 + warp * 16 + (g + 1) * 4, lane, wvn, evn);
+            float acc[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float a = 0.f;
+                #pragma unroll
+                for (int it = 0; it < 3; ++it) a = fmaf(mx_val<X16>(wv[j][it], xh[it], xlo[it], ev[j][it]), xl[it], a);
+                acc[j] = a;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v = warp_sum(acc[j]);
+                if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+            }
+        }
+    } else {
+        _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
+        for (int g = 0; g < 4; ++g) {
+            const int r0 = chunk * 128 + warp * 16 + g * 4;
+            float acc[4];
+            if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+            else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v = warp_sum(acc[j]);
+                if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+            }
         }
     }
     __syncthreads();
