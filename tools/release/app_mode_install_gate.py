@@ -67,7 +67,7 @@ INSTALL_TESTS = ("tools/test_setup_qwen4.py", "tools/test_setup_qwen4_mac.py", "
 #: a ToolError the plan may raise for what a machine cannot do (never for a setting): matched against the message
 LEGIT_PLAN_REFUSALS = {
     "mac-64gb": (r"does not fit this Mac",),
-    "intel-arc-16gb": (r"Intel Arc", r"Arc card"),
+    "intel-arc-16gb": (r"Intel Arc", r"Arc card", r"Coming in a later version"),     # NemoChonk (0.2.35): the model table does not offer it on an Arc card where no engine row ships (Linux); the plan says so in these words
 }
 #: families an Intel Arc plan must succeed for (the Arc engines of this release: strata_control/intel_app.py); a plan for each of them has to exist on the Arc profile
 INTEL_ARC_FAMILIES = ("ling-3.2-air", "inkling-2-mini")

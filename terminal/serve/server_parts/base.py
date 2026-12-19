@@ -134,6 +134,19 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # token of </think>): the engine stops there with its session at exactly the tokens it sent, so the next pass (+ the wrap-up)
 # continues from the live session.  Without it the engine ran a window or two past the cut, and the next pass read the
 # whole reasoning again from the checkpoint before it.  The server's own key in `sampling`, never a client's.
+#: `service_tier` (Mistral / Anthropic: auto | standard_only, the default; OpenAI also sends default, flex, priority, scale).  This server has ONE tier and no paid priority lane, so every
+#: request is served as `standard` and says so in `usage.service_tier`; a value is checked (a 400 for a word nobody uses) and otherwise changes nothing.  (`auto` would ask for priority when
+#: there is capacity: there is no admission queue here that orders by it, the queue is first come first served.)
+SERVICE_TIERS = ("auto", "standard_only", "default", "flex", "priority", "scale")
+SERVICE_TIER_REPORTED = "standard"
+
+
+def check_service_tier(req) -> None:
+    v = req.get("service_tier") if isinstance(req, dict) else None
+    if v is not None and v not in SERVICE_TIERS:
+        raise ValueError("service_tier must be one of: " + ", ".join(SERVICE_TIERS))
+
+
 HOLD_KEY = "_strata_hold"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 

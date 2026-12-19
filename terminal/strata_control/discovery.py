@@ -369,8 +369,8 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
         v = _flag_value(args, flag)
         if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
             fp.weights.append(Path(v))
-    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop", "ling32", "qwen4exp_q4_lite"):
-        for flag in ("--native", "--model", "--engram"):
+    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop", "ling32", "qwen4exp_q4_lite", "nemochonk"):
+        for flag in ("--native", "--model", "--engram", "--dmtp5"):
             v = _flag_value(args, flag)
             if v and v.lower().endswith(".strata") and Path(v) not in fp.weights:
                 fp.weights.append(Path(v))

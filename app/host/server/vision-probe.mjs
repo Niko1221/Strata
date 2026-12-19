@@ -19,6 +19,29 @@ export function modelReadsPictures(row) {
   return null;
 }
 
+const positiveInt = v => typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : null;
+
+/**
+ * The context window (tokens) one entry of a server's model list states: `context_length` (OpenRouter, others), `max_context_length` (LM Studio),
+ * `max_model_len` (vLLM), `context_window`. Null: the row does not say. llama-server's `meta.n_ctx_train` is what the model was trained for, not what
+ * the server was started with (`-c`), so it is not used here (#10226).
+ */
+export function contextOfRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  for (const v of [row.context_length, row.max_context_length, row.context_window, row.max_model_len]) { const n = positiveInt(v); if (n) return n; }
+  return null;
+}
+
+/** llama-server's `/props`: `default_generation_settings.n_ctx` is the context one request gets (`-c` divided by `-np`); older builds put `n_ctx` at the top. */
+export function contextOfProps(props) {
+  return positiveInt(props?.default_generation_settings?.n_ctx) ?? positiveInt(props?.n_ctx);
+}
+
+/** The context window to use for a saved model: the number the person set or discovery saved, else what the server stated (asked), else null (unknown). */
+export function effectiveContext(model, asked) {
+  return positiveInt(model?.contextMax) ?? positiveInt(asked) ?? null;
+}
+
 /**
  * Does a model list row say the model can think (reasoning)? OpenRouter lists `supported_parameters` per model: `reasoning` or
  * `include_reasoning` in it means the model takes a reasoning effort. True / false / null (the row does not say).
@@ -52,11 +75,13 @@ export function createVisionProbe({ fetcher = fetch, now = Date.now } = {}) {
     known: (conn, modelId) => { const e = cache.get(keyOf(conn, modelId)); return e ? e.value : undefined; },
     /** Whether the model takes a reasoning effort, as its server's list said (true / false), null when it did not say, undefined when never asked. */
     knownThinks: (conn, modelId) => { const e = cache.get(keyOf(conn, modelId)); return e ? e.thinks : undefined; },
+    /** The context window (tokens) the server itself stated for a model (its list, or a llama-server's /props), null when it did not say, undefined when never asked. */
+    knownContext: (conn, modelId) => { const e = cache.get(keyOf(conn, modelId)); return e ? e.context : undefined; },
     /** Ask now (at most once per TTL per model). Answers true / false / null (the server did not say). */
     async check(conn, modelId) {
       const k = keyOf(conn, modelId); const hit = cache.get(k);
       if (hit && now() - hit.at < TTL_MS) return hit.value;
-      let value = null, thinks = null;
+      let value = null, thinks = null, context = null;
       const base = String(conn.baseUrl).replace(/\/+$/, '');
       const headers = conn.apiKey ? { authorization: `Bearer ${conn.apiKey}` } : {};
       const get = async path => { const res = await fetcher(base + path, { headers, signal: AbortSignal.timeout(4000) }); return res.ok ? res.json() : null; };
@@ -65,14 +90,20 @@ export function createVisionProbe({ fetcher = fetch, now = Date.now } = {}) {
         const row = list.find(m => m?.id === modelId) ?? (list.length === 1 ? list[0] : null);
         value = modelReadsPictures(row);
         thinks = modelSupportsReasoning(row);
-        if (value === null) {            // the list did not say: a llama-server tells in /props (next to /v1, not under it)
+        context = contextOfRow(row);
+        // the list did not say: a llama-server tells in /props (next to /v1, not under it). The context is asked there only of a server the person
+        // added themselves (never a provider's cloud API) that serves one model: /props describes the one model a llama-server holds, and a
+        // server that lists several (a router) would give another model's window.
+        const askContext = context === null && conn.kind === 'custom' && list.length <= 1;
+        if (value === null || askContext) {
           try {
             const props = await (async () => { const res = await fetcher(base.replace(/\/v1$/, '') + '/props', { headers, signal: AbortSignal.timeout(4000) }); return res.ok ? res.json() : null; })();
-            value = props?.modalities?.vision === true ? true : props?.modalities?.vision === false ? false : null;
+            if (value === null) value = props?.modalities?.vision === true ? true : props?.modalities?.vision === false ? false : null;
+            if (askContext) context = contextOfProps(props);
           } catch { /* no /props: not a llama-server */ }
         }
       } catch { value = null; }
-      cache.set(k, { at: now(), value, thinks });
+      cache.set(k, { at: now(), value, thinks, context });
       return value;
     },
   };

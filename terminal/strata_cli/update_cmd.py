@@ -230,6 +230,10 @@ def _print_check(report: dict) -> None:
             "current": f"{installed} is up to date", "none-for-this-pc": eng.get("note") or "the feed has no engine for this PC", "wrong-make": eng.get("note") or "nothing was changed",
             "not-in-feed": "the feed lists no engines", "not-used": eng.get("note") or "not needed on this PC"}.get(eng["status"], eng.get("note") or eng["status"])
     print(f"  Engine   {text}")
+    for bad in eng.get("damaged") or []:                 # #10186: a copy whose files are not what the signed manifest says; the update is the repair
+        print(f"           damaged: {bad.get('version')} ({bad.get('folder')}): {bad.get('problem')}")
+    if eng.get("damaged"):
+        print("           `strata update` downloads a clean copy from the signed feed (every hash checked) and replaces the damaged one. Models and settings are not touched.")
     shapes = report.get("shape_engines") or []
     for row in shapes:                                   # the engine of a model of its own (Inkling-2-Mini's), installed beside the Strata engine
         have, new = row.get("installed"), row.get("offered")
