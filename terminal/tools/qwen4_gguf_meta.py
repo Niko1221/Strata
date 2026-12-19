@@ -49,14 +49,18 @@ def tokenizer_arrays(hf_dir: str):
 
 
 def ple_keys(ple_gguf: str, gguf):
-    r = gguf.GGUFReader(ple_gguf)
+    reader = gguf.GGUFReader(ple_gguf)
+    fields = reader.fields
+    prefix = "qwen4exp.ple."
+    keys = ("head_offsets", "head_vocab_sizes", "layer_multipliers")
+    missing = [prefix + key for key in keys if prefix + key not in fields]
+    if missing:
+        name = os.path.basename(ple_gguf)
+        raise SystemExit(f"{name} is missing required PLE metadata: {', '.join(missing)}. "
+                         "Use the PLE companion for this model and tensor layout.")
     out = {}
-    for k in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
-        try:
-            f = r.fields["qwen4exp.ple." + k]
-        except KeyError:
-            raise SystemExit("%s is not Strata's n-gram (PLE) table: its header has no qwen4exp.ple.%s entry. Use the official Qwen4-35B-A3B-PLE-Q4.gguf" % (os.path.basename(ple_gguf), k)) from None
-        out[k] = [int(x) for x in f.contents()]
+    for key in keys:
+        out[key] = [int(value) for value in fields[prefix + key].contents()]
     return out
 
 
