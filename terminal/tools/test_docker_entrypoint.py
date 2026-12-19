@@ -7,7 +7,6 @@ Runs the real script in a temporary tree with a stub for the `strata` command (P
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 import shutil
@@ -88,7 +87,7 @@ class Entrypoint(unittest.TestCase):
         log = self.wait_for("--show-key")
         line = self.launch_line(log)
         for want in ("--access lan", "--port 8123", "--model IQ3_XXS", "--model-path " + str(self.tmp / "models"), "--context 64k", "--parallel 2",
-                     "--vision on", "--gpu 0,1", "--tune quick", "--env-set prefill=65536 STRATA_PIN_BY_NEED=1",
+                     "--vision on", "--gpu 0,1", "--tune quick", "--set prefill=65536", "--set STRATA_PIN_BY_NEED=1",
                      "--save-preset office", "--api-key-env STRATA_LAUNCH_KEY"):
             self.assertIn(want, line)
         self.assertNotIn("a-long-enough-key", line)                      # the key is passed by environment, never on a command line
@@ -341,103 +340,6 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("launch --plan --model q2_0", self.log.read_text())
         self.assertNotIn("--no-tui", self.log.read_text())
-
-
-SHIM_STUB = r"""#!/bin/sh
-# the real `strata launch` argument handling and preset store (tools/entrypoint_launch_shim.py); the engine questions are answered here
-echo "$*" >> "$STUB_LOG"
-case "$1 $2" in
-  "components engine") echo '{"usable": true, "backend": ""}'; exit 0 ;;
-esac
-case "$*" in
-  *"launch --status"*) echo '{"running": [{"name": "docker", "state": "ready"}]}'; exit 0 ;;
-  *"--show-key"*) echo "KEY-0123456789"; exit 0 ;;
-esac
-exec "$SHIM_PY" "$SHIM" "$@"
-"""
-
-
-@unittest.skipUnless(sys.platform.startswith("linux") and SH is not None, "the container entry point runs in a Linux image (POSIX sh with GNU tools)")
-class EntrypointWithTheRealLauncher(unittest.TestCase):
-    """#10202, release review: STRATA_SET is the preset's environment layer (`--env-set`), replaced whole at every start. Run end to end: the real script, the real argument
-    handling and preset store. A name taken out of STRATA_SET is gone; nothing in the preset's own table (flags, the screens, --set, an 0.2.34 volume's stale value) is touched
-    by it; a stale value an older image saved is taken out by name with `strata launch --unset`."""
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        (self.tmp / "opt" / "terminal" / "bin").mkdir(parents=True)
-        stub = self.tmp / "opt" / "terminal" / "bin" / "strata"
-        stub.write_text(SHIM_STUB, encoding="utf-8")
-        stub.chmod(0o755)
-        self.log = self.tmp / "calls.log"
-        text = (ROOT.parent / "tools" / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
-        text = (text.replace("/opt/strata", str(self.tmp / "opt")).replace("/data", str(self.tmp / "data"))
-                .replace("/run/strata-phase", str(self.tmp / "phase")).replace("mkdir -p ", "mkdir -p " + str(self.tmp / "run") + " ", 1))
-        self.script = self.tmp / "entry.sh"
-        self.script.write_text(text, encoding="utf-8")
-        (self.tmp / "cpuinfo").write_text("flags : fpu avx2 sse4_2\n")
-        self.shim = str(ROOT / "tools" / "entrypoint_launch_shim.py")
-        self.env_base = {k: v for k, v in os.environ.items() if k not in ("MODEL", "API_KEY", "CONTEXT", "VISION", "TUNE", "PORT", "GPU", "GPUS", "LOOP", "FAMILY", "STRATA_SET")}
-        self.env_base.update(STUB_LOG=str(self.log), STRATA_CPUINFO=str(self.tmp / "cpuinfo"), SHIM_PY=sys.executable, SHIM=self.shim, PYTHONPATH=str(ROOT),
-                             STRATA_LAUNCH_PRESET_DIR=str(self.tmp / "presets"), STRATA_PROFILE_DIR=str(self.tmp / "profiles"), STRATA_PRESET_DIR=str(self.tmp / "tpresets"),
-                             HOME=str(self.tmp / "home"), XDG_CONFIG_HOME=str(self.tmp / "xdg"), XDG_STATE_HOME=str(self.tmp / "state"))
-        (self.tmp / "home").mkdir()
-
-    def strata(self, *args) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, self.shim, *args], env=self.env_base, capture_output=True, text=True, timeout=120)
-
-    def preset(self) -> dict:
-        return json.loads((self.tmp / "presets" / "docker.json").read_text(encoding="utf-8"))
-
-    def make_preset(self, *, old_volume: bool) -> dict:
-        """A preset holding what flags saved (--pool-cores, Inkling's --draft off) and a stale --drafting. An 0.2.34 volume has it in the table (that image wrote STRATA_SET there
-        with --set) and has no environment layer; a new volume has the same table and a layer."""
-        r = self.strata("launch", "--no-tui", "--model", "q2_0", "--pool-cores", "2,4", "--draft", "off", "--set", "drafting=DFlash2", "--save-preset", "docker")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        saved = self.preset()
-        saved.pop("env_extra", None)
-        (self.tmp / "presets" / "docker.json").write_text(json.dumps(saved), encoding="utf-8")
-        return saved["extra"]
-
-    def docker_start(self, **env) -> str:
-        env = {**self.env_base, **env, "PRESET": "docker"}
-        self.log.unlink(missing_ok=True)                              # this start's calls only
-        p = subprocess.Popen([SH, str(self.script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        end = time.time() + 60
-        while time.time() < end and not (self.log.exists() and "--show-key" in self.log.read_text()):
-            time.sleep(0.2)
-        p.send_signal(signal.SIGTERM)
-        out, err = p.communicate(timeout=60)
-        self.assertEqual(p.returncode, 0, out + err)
-        return next(x for x in self.log.read_text().splitlines() if x.startswith("launch --no-tui"))
-
-    def test_a_name_taken_out_of_strata_set_is_gone_and_the_table_is_never_touched(self):
-        table = self.make_preset(old_volume=False)
-        line = self.docker_start(STRATA_SET="prefill=8192 drafting=DFlash2")
-        self.assertIn("--env-set prefill=8192 drafting=DFlash2", line)
-        self.assertEqual(self.preset()["env_extra"], {"--prefill": "8192", "--drafting": "DFlash2"})
-        self.docker_start(STRATA_SET="prefill=8192")                        # the wrong name is fixed out of STRATA_SET
-        self.assertEqual(self.preset()["env_extra"], {"--prefill": "8192"})
-        self.docker_start()                                                  # no STRATA_SET at all
-        saved = self.preset()
-        self.assertEqual(saved["env_extra"], {})
-        self.assertEqual(saved["extra"], table, "flags, screens and --set values are exactly as they were")
-
-    def test_an_old_volume_keeps_every_value_and_the_stale_one_is_removed_by_name(self):
-        table = self.make_preset(old_volume=True)
-        self.assertEqual(table, {"--pool-cores": "2,4", "--draft": "off", "--drafting": "DFlash2"})
-        self.docker_start(STRATA_SET="prefill=8192")
-        saved = self.preset()
-        self.assertEqual(saved["extra"], table, "the first 0.2.35 start guesses nothing: the table, stale value included, is kept")
-        self.assertEqual(saved["env_extra"], {"--prefill": "8192"})
-        r = self.strata("launch", "--preset", "docker", "--unset", "drafting", "--save-preset", "docker")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("Removed from the preset 'docker': --drafting=DFlash2", r.stdout)
-        self.docker_start(STRATA_SET="prefill=8192")
-        saved = self.preset()
-        self.assertEqual(saved["extra"], {"--pool-cores": "2,4", "--draft": "off"})
-        self.assertEqual(saved["env_extra"], {"--prefill": "8192"})
 
 
 if __name__ == "__main__":

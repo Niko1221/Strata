@@ -25,7 +25,7 @@
 #   API_KEY / API_KEY_FILE   the key clients must send. The server listens on every address inside the container, and Strata does
 #                 not serve beyond loopback without a key, so one is always on: yours, or one made on the first start and kept in /data.
 #   PRESET        preset name in /data (default "docker"). Settings above are saved into it; with no settings given a saved preset is reused.
-#   STRATA_SET    advanced engine settings, space separated KEY=VALUE: the preset's environment layer, replaced whole at every start (`strata launch --env-set`)
+#   STRATA_SET    advanced engine settings, space separated KEY=VALUE (like `strata launch --set`)
 set -u
 
 APP=/opt/strata
@@ -246,10 +246,7 @@ if [ -n "$roles" ]; then
   case "$gpus" in ""|all|ALL) ;; *) die "Set GPU_ROLES or GPU / GPUS, not both." 2 ;; esac
   set -- "$@" --gpu-roles "$roles"; have=1
 fi
-# STRATA_SET is the whole list of advanced settings an environment owns: it replaces the preset's environment layer at every start (an empty one clears it), so a name taken out of it
-# is gone next start, and what flags, the screens or `launch --set` saved in the preset itself is never touched (#10202). A stale value an older image saved there: strata launch --unset
-set -- "$@" --env-set "${STRATA_SET:-}"
-[ -n "${STRATA_SET:-}" ] && have=1
+[ -n "${STRATA_SET:-}" ] && { for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
 [ -n "${DRAFTING:-}" ] && { set -- "$@" --drafting "$DRAFTING"; have=1; }
 # LOOP=on|off: Loop (2 steps), Qwen4-35B-A3B only, off unless asked. It goes through `launch --loop`, the same path the app and the Terminal use, so off really clears an earlier on in the saved
 # preset (the key, the flags in both spellings and the person's copy of them). Another family: said once and left out (the launcher would say it too).
@@ -284,7 +281,6 @@ fi
 if [ -n "$preset_exists" ]; then
   set -- "$@" --preset "$PRESET"
   [ -n "$have" ] && set -- "$@" --save-preset "$PRESET"
-  [ -z "$have" ] && set -- "$@" --save-preset "$PRESET"          # the (possibly empty) environment layer is written back too
 elif [ -n "$have" ]; then
   set -- "$@" --save-preset "$PRESET"
 else

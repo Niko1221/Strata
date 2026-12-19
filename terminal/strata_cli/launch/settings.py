@@ -201,7 +201,6 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
-    env_extra: dict[str, str] = field(default_factory=dict)    # the environment layer (the Docker image's STRATA_SET): REPLACED whole at every start that passes --env-set, merged over `extra` when the server is built; nothing else writes it
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -213,11 +212,6 @@ class LaunchSettings:
         """Tuning was done for this preset: it saved faster settings (tuned_preset), or it measured that the standard settings are already the
         fastest (only tuned_at is set). Either way the next start must not tune again."""
         return bool(self.tuned_preset or self.tuned_at)
-
-    @property
-    def effective_extra(self) -> dict[str, str]:
-        """The advanced settings the server is built from: the table, with the environment layer over it (a name in both takes the environment's value)."""
-        return {**self.extra, **self.env_extra}
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
@@ -233,10 +227,6 @@ class LaunchSettings:
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
             clean.pop("extra", None)
-        if isinstance(clean.get("env_extra"), dict):
-            clean["env_extra"] = {str(k): str(v) for k, v in clean["env_extra"].items()}
-        else:
-            clean.pop("env_extra", None)
         if clean.get("family") == "hy4next":
             clean["family"] = "hy4-flash"
             overrides = clean.get("extra", {})
@@ -745,11 +735,6 @@ def split_setting(text: str) -> tuple[str, str]:
     if not _FLAG_NAME.match(flag):
         raise ValueError(f"'{text}' is not a setting name. Write it like prefill=65536 or STRATA_PIN_BY_NEED=1.")
     return "--" + flag, value.strip()
-
-
-def unset_names(text: str) -> list[str]:
-    """`drafting,pool-cores STRATA_PIN_BY_NEED` -> ["--drafting", "--pool-cores", "STRATA_PIN_BY_NEED"]: the names the way the table keeps them."""
-    return [split_setting(word)[0] for word in text.replace(",", " ").split()]
 
 
 def settings_from_pairs(pairs: list[str]) -> dict[str, str]:

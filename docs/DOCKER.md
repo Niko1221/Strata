@@ -156,7 +156,7 @@ screens; leave out what you do not care about.
 | `TUNE_ALLOW_SMALL` | `1` passes `--tune-allow-small` to `launch` (allow tuning on a small card) | `0` |
 | `PORT` | the port inside the container | `8080` |
 | `PRESET` | the preset name in `/data` | `docker` |
-| `STRATA_SET` | advanced engine settings, space separated (`"prefill=65536 STRATA_PIN_BY_NEED=1"`). It is the preset's environment layer: replaced whole at every start, so a name you take out of it is gone at the next start, and it wins over the preset's own settings while it names them. Nothing else in the preset is touched. A stale value an older image saved (for example `drafting=DFlash2` from 0.2.34): `docker exec <container> strata launch --preset docker --unset drafting`, once | none |
+| `STRATA_SET` | advanced engine settings, space separated, like `strata launch --set` (`"prefill=65536 STRATA_PIN_BY_NEED=1"`) | none |
 
 The route tail skip (skipping rarely used parts of the model) is off in the container, as everywhere. `STRATA_SET="STRATA_ROUTE_TAIL_SKIP=7"` turns it on;
 the numbers for both choices are in [DETAILS.md](DETAILS.md#route-tail-skip-strata_route_tail_skip-off-by-default-since-0217).

@@ -224,12 +224,6 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "Off unless you ask (STRATA_DETERMINISTIC=1)")
     g.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="an advanced engine setting or STRATA_* variable, e.g. prefill=65536 (repeat); unknown names get a warning, not a refusal")
-    g.add_argument("--env-set", metavar="\"NAME=VALUE ...\"",
-                   help="the advanced settings an environment owns (the Docker image passes STRATA_SET here): saved with the preset as a layer of its own that this option REPLACES whole at every start "
-                        "and that wins over the preset's other settings, so a name left out is gone at the next start and nothing else is touched. An empty text clears the layer")
-    g.add_argument("--unset", metavar="NAME[,NAME]",
-                   help="take these names out of a saved preset's advanced settings and print what was removed (needs --preset; nothing is started), "
-                        "e.g. strata launch --preset docker --unset drafting. A stale setting an older Docker image saved is removed this way")
     g.add_argument("--pool-cores", metavar="LIST",
                    help="experimental: pin the CPU workers to exactly these logical processors, e.g. 2,4,6,8 or 2-14:2 (the numbers Task Manager or "
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
@@ -461,8 +455,6 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
-    if getattr(a, "env_set", None) is not None:
-        s.env_extra = S.settings_from_pairs(a.env_set.split())        # #10202: replaced whole: a name left out of STRATA_SET is gone, and `extra` is never touched
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
@@ -1048,22 +1040,6 @@ def run_launch(a: argparse.Namespace) -> int:
         if a.delete_preset:
             store.delete(a.delete_preset)
             _say(f"Deleted the preset '{a.delete_preset}'. Models and tuning results were not touched.")
-            return 0
-        if getattr(a, "unset", None):
-            # #10202: a stale setting an older Docker image saved into the preset's table stays there (nothing guesses where a name came from): this takes named ones out.
-            if not a.preset:
-                return fail("--unset needs the preset to change: --preset NAME.", 2)
-            saved = store.load(a.preset)
-            names = S.unset_names(a.unset)
-            removed = {n: saved.extra.pop(n) for n in names if n in saved.extra}
-            if removed:
-                store.save(saved, saved.name or a.preset)
-            if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "preset": a.preset, "removed": removed, "not_found": [n for n in names if n not in removed]}))
-            elif removed:
-                _say(f"Removed from the preset '{a.preset}': " + ", ".join(f"{k}={v}" for k, v in removed.items()) + ". Nothing was started.")
-            else:
-                _say(f"The preset '{a.preset}' has no advanced setting called " + ", ".join(names) + ". Nothing was changed.")
             return 0
         if a.stop:
             return _stop_all("launch-" + S.slug(a.preset) if a.preset else None)
