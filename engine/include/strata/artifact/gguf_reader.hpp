@@ -338,7 +338,12 @@ struct MetaValue {
     uint64_t count = 0;
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
-    double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
+    double num() const {
+        if (type == MetaType::F32 || type == MetaType::F64) return f;
+        if (type == MetaType::I8 || type == MetaType::I16 || type == MetaType::I32 || type == MetaType::I64)
+            return (double)(int64_t)u;
+        return (double)u;
+    }
 };
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {

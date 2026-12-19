@@ -64,6 +64,28 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
     return path;
 }
+
+// A GGUF v3 file with signed and unsigned numeric scalar metadata and no tensors.
+std::filesystem::path write_numeric_meta_gguf() {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);   // "GGUF"
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 0);             // n_tensors
+    put<uint64_t>(b, 5);             // n_kv
+    const auto meta = [&b](const char* key, uint32_t type, auto value) {
+        put_str(b, key);
+        put<uint32_t>(b, type);
+        put(b, value);
+    };
+    meta("test.i8", 1, (int8_t) -5);
+    meta("test.i16", 3, (int16_t) -300);
+    meta("test.i32", 5, (int32_t) -7);
+    meta("test.i64", 11, (int64_t) -9000000000ll);
+    meta("test.u32", 4, (uint32_t) 7);
+    const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_numeric_test.gguf";
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+    return path;
+}
 }  // namespace
 
 int main() {
@@ -147,6 +169,29 @@ int main() {
         check(err.find("unexpected end of file in header") != std::string::npos,
               "a name length near 2^64: refused as a truncated header");
         if (err.find("unexpected end of file in header") == std::string::npos) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        const auto path = write_numeric_meta_gguf();
+        std::string err;
+        double i8 = 0, i16 = 0, i32 = 0, i64 = 0, u32 = 0;
+        try {
+            strata::GgufFile g(path.string());
+            const auto num = [&g](const char* key) {
+                const strata::MetaValue* v = g.get(key);
+                return v ? v->num() : 1e100;
+            };
+            i8 = num("test.i8");
+            i16 = num("test.i16");
+            i32 = num("test.i32");
+            i64 = num("test.i64");
+            u32 = num("test.u32");
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.empty() && i8 == -5.0 && i16 == -300.0 && i32 == -7.0 && i64 == -9000000000.0,
+              "signed integer metadata: num() is the signed value");
+        check(err.empty() && u32 == 7.0, "unsigned integer metadata: unchanged");
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
