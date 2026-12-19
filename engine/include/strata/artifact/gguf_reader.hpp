@@ -1034,6 +1034,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         {"hyper_connection.count", &core::ModelGeometry::hc},
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
+        {"nextn_predict_layers", &core::ModelGeometry::n_mtp_layers},
     };
     for (const Pin& pin : pins)
         if (g.*pin.field != c.*pin.field)
