@@ -313,7 +313,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     elif backend == "hip":
         cmake_archs = hip_archs or HIP_ARCHS
         manifest_archs = manifest_hip_archs(cmake_archs)
-        cfg += ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}"]
+        cfg += ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]   # the engine CMake reads CMAKE_HIP_ARCHITECTURES (default gfx1100 only); the manifest names these same archs
         toolkit = "rocm"
     elif backend == "sycl" and dialect == "ncsy":
         cmake_archs = sycl_targets or NCSY_TARGETS
