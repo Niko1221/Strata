@@ -743,6 +743,18 @@ void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16
     else gemv_write_dispatch<false>(q, sc, x, N, K, fwht, cs, wr, st);
 }
 // Ampere class: 1..8 rows with dp4a (ncx_sm86_trunk.cuh); the same arithmetic for every row count (K = 1536 / 3072 / 4096 / 6144)
+// sp-trunk: plane scratch of the dp4a trunk GEMV, one slot for `main_st` and one for `second_st` (the mixer branch); called once at load
+void dm_init_slots(cudaStream_t second_st) {
+    if (sm86q::dm_slots_ready()) return;
+    for (int i = 0; i < 2; ++i) {
+        sm86q::DmSlot& s = sm86q::g_dm_slot[i];
+        cudaMalloc(&s.xh, (size_t)8 * 6144);
+        cudaMalloc(&s.xl, (size_t)8 * 6144);
+        cudaMalloc(&s.xsc, (size_t)8 * 48 * sizeof(float));
+    }
+    sm86q::g_dm_stream1 = second_st;
+    if (const char* v = std::getenv("NCX_DM_SMEM")) sm86q::g_dm_global = std::atoi(v) == 0;
+}
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {
