@@ -111,6 +111,7 @@ struct Opts {
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
     double reserve_gib = 2.0;     // VRAM kept free for activations, KV and the driver
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
+    double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
 };
 
@@ -188,6 +189,8 @@ public:
     std::vector<int> lids, moe_lids;
     std::unordered_map<std::string, Tensor> tens;
     std::vector<ExpertEntry> ents;  // [28*512]
+    std::vector<float> prior;       // residency prior per expert (STRP prior, Section 2)
+    std::string manifest_text;      // Section 0 JSON (manifest path only)
     const uint8_t* sec4 = nullptr;
     uint8_t* e8p = nullptr;
     int D = 3072, V = 262144;

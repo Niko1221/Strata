@@ -4,6 +4,8 @@
 // prompts.txt: one prompt per line: "<name> <id> <id> ..."
 #include "ncsy_engine.hpp"
 #include "ncsy_xmx.hpp"
+#include "ncsy_serve.hpp"
+#include "../../ncx/ncx_pack.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -163,7 +165,79 @@ static int bench_xmx(int code, int N, int K, int M) {
     return 0;
 }
 
+#ifndef NCSY_VERSION
+#define NCSY_VERSION "0.1.85"
+#endif
+
+// --info FILE [--kv]: what the pack is (section sizes, experts); --kv adds the manifest JSON (Section 0)
+static int cmd_info(const std::string& model, bool kv) {
+    ncx::Pack p;
+    std::string err;
+    if (model.empty() || !p.open(model, err)) { std::fprintf(stderr, "info: %s\n", err.empty() ? "no pack given (--info FILE)" : err.c_str()); return 1; }
+    std::printf("file:        %s\nformat:      NemoChonk .strata v3.1 (profile %u)\nsize:        %.2f GiB\n", model.c_str(), static_cast<unsigned>(p.profile), p.size / 1073741824.0);
+    for (int s = 0; s < 6; ++s) std::printf("section %d:   %.3f GiB\n", s, p.sec_len[s] / 1073741824.0);
+    std::printf("tensors:     %zu\nmoe layers:  %zu\nexperts:     %d per layer (%zu slabs)\n", p.tensors.size(), p.moe_ids.size(), p.n_experts, p.experts.size());
+    if (kv) std::printf("%s\n", p.manifest_text.c_str());
+    return 0;
+}
+
+// strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
+static int strata_entry(int argc, char** argv) {
+    bool serve = false, info = false, kv = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--serve") serve = true;
+        else if (a == "--info") info = true;
+        else if (a == "--kv") kv = true;
+    }
+    std::string model;
+    Opts o;
+    o.chunk = 2048;
+    ServeOpts so;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
+        if (a == "--model") model = nx();
+        else if (a == "--info") { if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) model = nx(); }
+        else if (a == "--serve" || a == "--kv") {}
+        else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--chunk" || a == "--tmax") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
+        else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
+        else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
+        else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
+        else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
+        else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--prof") o.prof = true;
+        else {
+            // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
+            std::string val;
+            if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) val = argv[++i];
+            std::fprintf(stderr, "[ncsy] ignoring %s %s (not used by the SYCL engine)\n", a.c_str(), val.c_str());
+        }
+    }
+    if (info && !serve) return cmd_info(model, kv);
+    if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
+    if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
+    if (o.chunk < 64 || o.chunk > 8192) o.chunk = 2048;
+    o.pack = model;
+    try {
+        Engine E;
+        std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
+        E.load(o);
+        return run_serve(E, so);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ncsy error: %s\n", e.what());
+        return 1;
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+        std::printf("strata-nemochonk %s (ncsy runtime, NemoChonk .strata v3.1, SYCL)\n", NCSY_VERSION);
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-xmx") return bench_xmx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));

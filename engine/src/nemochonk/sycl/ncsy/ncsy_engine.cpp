@@ -5,6 +5,8 @@
 #include <cmath>
 #include <numeric>
 
+#include "../../ncx/ncx_pack.hpp"
+
 namespace ncsy {
 
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
@@ -18,8 +20,30 @@ void Engine::load(const Opts& op) {
         std::memcpy(&sec[i][0], mf.p + 0x20 + 64 * i, 8);
         std::memcpy(&sec[i][1], mf.p + 0x20 + 64 * i + 8, 8);
     }
-    // index
-    {
+    // index: from the pack's own manifest (Section 0), or from a flat text index (dev: make_idx.py) when --idx is given
+    if (o.idx.empty()) {
+        ncx::Pack pk;
+        std::string err;
+        if (!pk.open(o.pack, err)) throw std::runtime_error("pack: " + err);
+        lids = pk.layer_ids;
+        moe_lids = pk.moe_ids;
+        for (auto& pt : pk.tensors) {
+            Tensor t;
+            t.name = pt.name;
+            t.code = code_of(pt.fmt);
+            t.rows = pt.shape.size() >= 2 ? static_cast<int>(pt.shape[0]) : 1;
+            t.cols = pt.shape.empty() ? 0 : static_cast<int>(pt.shape.back());
+            t.off = pt.off - sec[1][0];
+            t.bytes = pt.bytes;
+            t.fwht = pt.fwht;
+            t.host = mf.p + sec[1][0] + t.off;
+            tens[t.name] = t;
+        }
+        prior.resize(pk.experts.size());
+        for (size_t i = 0; i < pk.experts.size(); ++i) prior[i] = pk.experts[i].p_hit;
+        manifest_text = pk.manifest_text;
+        pk.close();
+    } else {
         std::ifstream f(o.idx);
         if (!f) throw std::runtime_error("cannot open idx " + o.idx);
         std::string line;
@@ -44,6 +68,10 @@ void Engine::load(const Opts& op) {
     if (sec[3][1] >= 14336 * 32) {
         ents.resize(14336);
         std::memcpy(ents.data(), mf.p + sec[3][0], 14336 * 32);
+    }
+    if (prior.size() != ents.size()) {  // dev idx path (or no manifest prior): the Section 2 strp_prior_f32 at the start of the section
+        prior.assign(ents.size(), 0.f);
+        if (sec[2][1] >= ents.size() * 4) std::memcpy(prior.data(), mf.p + sec[2][0], ents.size() * 4);
     }
     // upload the trunk (everything except what the host reads itself) into one device arena
     const double t0 = now_s();
@@ -98,12 +126,12 @@ void Engine::load(const Opts& op) {
     double fg = free_gib();
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
+    if (o.vram_gib > 0) budget = std::min(budget, o.vram_gib - tracked_bytes / 1073741824.0);
     std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB); expert pool budget %.2f GiB\n", fg, tracked_bytes / 1073741824.0, budget);
     if (!ents.empty() && budget > 0.1) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
         // residency prior: Section 2 strp_prior_f32 [28][512] at the start of the section (Section 3 aux0/aux1 are the w1/w2 byte lengths)
-        const float* prior = reinterpret_cast<const float*>(mf.p + sec[2][0]);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
         const size_t chunk_sz = 1u << 30;
         uint8_t* cur_chunk = nullptr;
@@ -147,7 +175,6 @@ void Engine::load(const Opts& op) {
         if (ram_budget > 0.1) {
             std::vector<int> order;
             for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) order.push_back(static_cast<int>(i));
-            const float* prior = reinterpret_cast<const float*>(mf.p + sec[2][0]);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
             const size_t bud = static_cast<size_t>(ram_budget * 1073741824.0);
             const size_t chunk_sz = 256u << 20;
