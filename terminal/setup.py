@@ -9867,6 +9867,18 @@ def desktop_reserve_note() -> list[str]:
             "  (remembered for this model; the expert cache gets ~2.3 GB less, a few % of speed)"]
 
 
+def say_qwen4_desktop_reserve_tip(a, cfg: dict, backend: str) -> None:
+    """#9825: recommend more display headroom for the selected Qwen4 engine."""
+    if backend != "hip" or not linux_desktop() or getattr(a, "vram_reserve_mib", None) is not None:
+        return
+    chosen = cfg.get(user_args.USER_KEY) or []
+    if any(arg.split("=", 1)[0] in ("--vram-reserve", "--vram-reserve-mib") for arg in chosen):
+        return
+    say()
+    say(f"  If this AMD card also drives your desktop and apps crash once the model is loaded, keep "
+        f"more VRAM free: set vram-reserve-mib={DESKTOP_RESERVE_MIB} in Advanced settings (MiB).")
+
+
 def mtp_corrupt(mtp: Path, env=None) -> bool:
     """#327: True when the MTP tensors an install fetched are not the pinned checkpoint's (tools/mtp_fetch.py verify,
     which hashes only files that changed since they last checked out).  A mirror that ignored range requests left the
@@ -13275,6 +13287,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if qwen4_family.loop_ready(model, backend) else " (Coming soon.)") + " Change it with --loop on|off")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say_qwen4_desktop_reserve_tip(a, cfg, backend)
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -14237,6 +14250,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
     say(f"  Next time:        just run ./setup.sh (or {script.name}) - it starts right away")
+    say_qwen4_desktop_reserve_tip(a, cfg, backend)
     if a.no_start:
         return 0
     return start(cfg_path, port)
