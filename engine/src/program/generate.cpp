@@ -17349,6 +17349,9 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
+                // The caller logs a blocked borrow and retries after taking the donor. Only the final
+                // attempt can be a refusal (#6081), here or at put() if the captured size differs.
+                if (conversations.retrying_park()) return true;
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
@@ -17487,7 +17490,8 @@ int main(int argc, char** argv) {
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
+                             stored ? "parked" : conversations.retrying_park() ? "retrying" : "skipped",
+                             src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
                 if (segpool != nullptr) {
@@ -25298,7 +25302,7 @@ int main(int argc, char** argv) {
                 if (!swapped_parked) err.clear();
             }
             if (borrow && !keep_branch && park_worth) {
-                conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
+                conversations.guard(parked.serial, /*retry_on_block=*/true);
                 const bool parked_ok = park_current(0);
                 const bool blocked = conversations.guard_blocked();
                 conversations.unguard();
