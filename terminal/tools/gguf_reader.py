@@ -141,10 +141,18 @@ class GGUFFile:
         for _ in range(self._count(fh, n_tensors, 24, "tensors")):           # name length, n_dims, type, offset
             name = self._str(fh)
             (n_dims,) = self._unpack(fh, "<I")
-            shape = list(self._unpack(fh, f"<{self._count(fh, n_dims, 8, 'dimensions')}Q"))
+            count = self._count(fh, n_dims, 8, 'dimensions')
+            if count < 1 or count > 4:
+                raise ValueError(f"tensor {name!r} has {count} dimensions (1 to 4 allowed)")
+            shape = list(self._unpack(fh, f"<{count}Q"))
+            if not all(shape):
+                raise ValueError(f"tensor {name!r} has a zero-length dimension")
             type_id, offset = self._unpack(fh, "<IQ")
-            self.tensors.append(TensorInfo(name, shape, type_id,
-                                           GGML_TYPES.get(type_id, f"type{type_id}"), offset))
+            type_name = GGML_TYPES.get(type_id, f"type{type_id}")
+            geom = BLOCK_GEOMETRY.get(type_name)
+            if geom is not None and shape[0] % geom[0]:
+                raise ValueError(f"tensor {name!r} rows have {shape[0]} values, not a whole number of {type_name} blocks")
+            self.tensors.append(TensorInfo(name, shape, type_id, type_name, offset))
         align = self.metadata.get("general.alignment")
         if align is not None:
             if type(align) is not int or align <= 0 or align % 8:
