@@ -403,6 +403,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(ST.pre_tokenizer_kind("qwen35"), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind("qwen2"), "qwen2")
+        self.assertEqual(ST.pre_tokenizer_kind("tekken-num3"), "tekken-num3")
         self.assertEqual(ST.pre_tokenizer_kind(None), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
@@ -477,6 +478,36 @@ class PreTokenizerType(unittest.TestCase):
             self.assertEqual(cfg["pre"], "qwen4")
             self.assertTrue(cfg["ignore_merges"])
             self.assertEqual(cfg["pre_pattern"], ST.QWEN35_PATTERN)
+
+    def test_tekken_num3_right_aligned_digits_and_ignore_merges(self):
+        import tempfile
+        from gguf_writer import GGUFWriter
+        toks = ["a", "b", "c", "ab", "abc", "1", "2", "3", "4", "5", "12", "345"]
+        tk = ST.Tokenizer(toks, ["a b"], None, "tekken-num3")
+        self.assertTrue(tk.ignore_merges)
+        # Right-aligned 3-digit grouping (differs from qwen35 single-digit and o200k left-aligned 3-digit grouping)
+        self.assertEqual(tk._split("12345"), ["12", "345"])
+        self.assertEqual(tk._split("262144"), ["262", "144"])
+        self.assertEqual(tk._split("1234567"), ["1", "234", "567"])
+        # No English contraction arms (unlike qwen35 / o200k)
+        self.assertEqual(tk._split("don't"), ["don", "'t"])
+        # Direct whole-piece lookup via ignore_merges=True
+        self.assertEqual(tk.encode("abc"), [4])
+        w = GGUFWriter()
+        w.add("tokenizer.ggml.model", "gpt2")
+        w.add("tokenizer.ggml.pre", "tekken-num3")
+        w.add("tokenizer.ggml.tokens", toks, "array:string")
+        w.add("tokenizer.ggml.merges", ["a b"], "array:string")
+        with tempfile.TemporaryDirectory() as d:
+            gp = w.write(Path(d) / "nemochonk.gguf")
+            ok = ST.Tokenizer.from_gguf(gp)
+            self.assertEqual(ok.pre, "tekken-num3")
+            self.assertTrue(ok.ignore_merges)
+            self.assertEqual(ok.encode("12345"), [10, 11])
+            cfg = ST.extract(gp, Path(d) / "pack")
+            self.assertEqual(cfg["pre"], "tekken-num3")
+            self.assertTrue(cfg["ignore_merges"])
+            self.assertEqual(cfg["pre_pattern"], ST.TEKKEN_NUM3_PATTERN)
 
     def test_accepted_types_split_as_before(self):
         rnd = random.Random(7)

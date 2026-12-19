@@ -41,9 +41,17 @@ WIDE_PUBLIC = {
     "tq_rows_avx512", "q50_512_down_rows", "iq512_fused_gu_rows", "iq512_reference_gu_rows", "iq512x_rows",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
     "i8_cpu_avx512_quantize", "i8_cpu_avx512_expert", "i8_cpu_avx512_expert_wide",   # STRATA_RDNA23's int8 CPU expert (prefill.cpp: behind i8_cpu_avx512_supported, native_expert.cpp)
     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
+    "nc_q4k_row_multi_tok_avx512_impl", "nc_q6k_row_multi_tok_avx512_impl", "nc_q5k_row_multi_tok_avx512_impl",
+    "nc_q3k_row_multi_tok_avx512_impl", "nc_q8_0_row_multi_tok_avx512_impl",   # nemochonk K-quant AVX-512 VNNI rows (nc_cpu_mxfp4.cpp: behind nc_cpu_has_avx512())
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
-                "q4_moe_cpu_rdna23_avx512.cpp")
+                "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp")
+# Tier-scoped namespace prefixes whose non-weak entry points are compiled in a dedicated wide-ISA TU and reached
+# strictly behind a runtime CPU feature check (e.g. sk_dispatch.cpp / nc_sk_dispatch.cpp).
+WIDE_NS_MARKERS = (
+    "strata::quant::sk::avx512::",
+    "@avx512@sk@quant@strata@@",
+)
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
@@ -75,7 +83,7 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
     if obj is not None and not any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS):
         return "wide-ISA code outside the wide-ISA translation units (object %s)" % obj
-    if anon or base in WIDE_PUBLIC:
+    if anon or base in WIDE_PUBLIC or any(m in name for m in WIDE_NS_MARKERS):
         return None
     return "wide-ISA code in an unlisted public function"
 

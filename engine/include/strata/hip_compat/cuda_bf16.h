@@ -1,0 +1,27 @@
+#pragma once
+// Included only by HIP builds. Maps the CUDA bfloat16 type names onto HIP's.
+// hip_bf16.h declares its own __shfl_*_sync overloads, which the shims in intrinsics.hpp would rename: hide them while
+// it is parsed.
+#pragma push_macro("__shfl_xor_sync")
+#pragma push_macro("__shfl_down_sync")
+#pragma push_macro("__shfl_up_sync")
+#pragma push_macro("__shfl_sync")
+#undef __shfl_xor_sync
+#undef __shfl_down_sync
+#undef __shfl_up_sync
+#undef __shfl_sync
+#include <hip/hip_bf16.h>
+#pragma pop_macro("__shfl_sync")
+#pragma pop_macro("__shfl_up_sync")
+#pragma pop_macro("__shfl_down_sync")
+#pragma pop_macro("__shfl_xor_sync")
+typedef __hip_bfloat16 __nv_bfloat16;
+typedef __hip_bfloat162 __nv_bfloat162;
+
+// HIP overloads __ldg for the scalar types it knows, but the NemoChonk kernels also load bf16 through
+// it (the .strata FWHT path). A plain load is the portable equivalent: this wave has no separate
+// read-only cache to exploit.
+#ifdef __HIPCC__
+__device__ inline __hip_bfloat16  __ldg(const __hip_bfloat16* p)  { return *p; }
+__device__ inline __hip_bfloat162 __ldg(const __hip_bfloat162* p) { return *p; }
+#endif

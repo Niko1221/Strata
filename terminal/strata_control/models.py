@@ -1098,7 +1098,7 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", "nemochonk", *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
@@ -1110,7 +1110,7 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch not in ("qwen4exp", "hy_v4_flash"):
+        elif arch not in ("qwen4exp", "hy_v4_flash", "nemochonk"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
@@ -1144,6 +1144,14 @@ def plan_import(raw_path: str) -> dict:
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    if metadata is not None and metadata["architecture"] == "nemochonk":
+        candidate = {
+            "family": "nemochonk",
+            "model": "Q4_K_M",
+            "basis": "nemochonk_gguf",
+            "launch_only": True,
+            "expected_expert_types": sorted(observed_experts),
+        }
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

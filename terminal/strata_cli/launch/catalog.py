@@ -32,7 +32,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES", "NEMOCHONK_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -731,7 +731,9 @@ class Catalog:
             return family, "Q4_K_M"
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
-        names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
+        extra_sizes = [m for d in all_families.values() if isinstance(d, dict)
+                       for m in (d.get("models") or {})]
+        names = list(dict.fromkeys([*models, *self.strata.own_size_names(), *extra_sizes]))
         match = next((n for n in names if n.lower() == model.lower()), None)
         if match is None:
             near = S.closest(model, names)
@@ -741,11 +743,20 @@ class Catalog:
             near = S.closest(family, list(all_families))
             raise ValueError(f"There is no model family called '{family}'." + (f" Did you mean '{near}'?" if near else "")
                              + " Families: " + ", ".join(all_families) + ".")
-        offered = [f for f in all_families if match in self.strata.sizes_of(models, f)]
+        def _sizes_for(f: str) -> list[str]:
+            sizes = list(self.strata.sizes_of(models, f))
+            fam_models = (all_families.get(f) or {}).get("models") if isinstance(all_families.get(f), dict) else None
+            if isinstance(fam_models, dict):
+                for m in fam_models:
+                    if m not in sizes:
+                        sizes.append(m)
+            return sizes
+
+        offered = [f for f in all_families if match in _sizes_for(f)]
         if family is not None:
             if family not in offered:
                 raise ValueError(f"{all_families[family]['title']} has no size {match}. It offers: "
-                                 + ", ".join(self.strata.sizes_of(models, family)) + ".")
+                                 + ", ".join(_sizes_for(family)) + ".")
             return family, match
         if not offered:
             raise ValueError(f"{match} is not offered by any model family here.")
@@ -777,7 +788,7 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4") or all_families.get(family, {}).get("nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)

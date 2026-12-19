@@ -151,7 +151,8 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE})
+NEMOCHONK_SHAPE = "nemochonk"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -161,6 +162,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-inkling"
     elif shape == LING32_SHAPE:
         base = "strata-ling32"
+    elif shape == NEMOCHONK_SHAPE:
+        base = "strata-nemochonk"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -291,6 +294,9 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     elif shape == LING32_SHAPE:
         # Ling-3.2-Air's engine has no Qwen geometry either: `strata-ling32 --version` names it ("strata-ling32 <version>")
         if not first.startswith("strata-ling32"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == NEMOCHONK_SHAPE:
+        if not first.startswith("strata-nemochonk"):
             return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)

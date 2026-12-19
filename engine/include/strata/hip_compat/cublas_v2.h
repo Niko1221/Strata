@@ -10,9 +10,11 @@
 #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
 #define CUBLAS_DEFAULT_MATH 0
 #define CUBLAS_GEMM_DEFAULT rocblas_gemm_algo_standard
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP rocblas_gemm_algo_standard
 #define CUBLAS_OP_N rocblas_operation_none
 #define CUBLAS_OP_T rocblas_operation_transpose
 #define CUBLAS_STATUS_SUCCESS rocblas_status_success
+#define CUBLAS_STATUS_ALLOC_FAILED rocblas_status_memory_error
 #define CUDA_R_16BF rocblas_datatype_bf16_r
 #define CUDA_R_16F rocblas_datatype_f16_r
 #define CUDA_R_32F rocblas_datatype_f32_r
@@ -43,9 +45,11 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT  // no separate tensor-op algo on AMD
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+#define CUBLAS_STATUS_ALLOC_FAILED HIPBLAS_STATUS_ALLOC_FAILED
 #define CUDA_R_16BF HIP_R_16BF
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_32F HIP_R_32F

@@ -18,7 +18,7 @@ from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
 MAX_HEADER_BYTES = 64 * 1024 * 1024
 MAX_METADATA_KEYS = 4096
 MAX_STRING_BYTES = 1024 * 1024
-MAX_ARRAY_ITEMS = 500_000
+MAX_ARRAY_ITEMS = 750_000  # Tekken v15 BPE merges (~532K entries)
 MAX_TENSORS = 100_000
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}

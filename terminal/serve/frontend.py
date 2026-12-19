@@ -232,6 +232,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "nemochonk":                                # Mistral 5 NemoChonk: Tekken v15 reasoning_effort levels
+        from serve import nemochonk_dialect
+        EFFORT.update(nemochonk_dialect.EFFORT)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -424,6 +428,34 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, list):
         return any(_has_tag(x, tags) for x in v)
     return False
+
+
+def _has_tag_with_keys(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+    if isinstance(v, str):
+        return any(tag in v for tag in tags)
+    if isinstance(v, dict):
+        return any((isinstance(k, str) and any(tag in k for tag in tags)) or _has_tag_with_keys(x, tags)
+                   for k, x in v.items())
+    if isinstance(v, list):
+        return any(_has_tag_with_keys(x, tags) for x in v)
+    return False
+
+
+def _mark_deep_with_keys(v, tags: dict[str, str] = LITERAL_TAGS):
+    if isinstance(v, str):
+        return _mark(v, tags)
+    if isinstance(v, dict):
+        return {(_mark(k, tags) if isinstance(k, str) else k): _mark_deep_with_keys(x, tags) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_mark_deep_with_keys(x, tags) for x in v]
+    return v
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """Mark literal control tags in both dict keys and string values of a JSON structure (e.g. a JSON Schema)."""
+    if not _has_tag_with_keys(value, tags):
+        return value, False
+    return _mark_deep_with_keys(value, tags), True
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
@@ -3174,6 +3206,63 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class NemochonkOutputParser(OutputParser):
+    """Parser for Mistral 5 NemoChonk (`[THINK]...[/THINK]` and `[TOOL_CALLS]NAME[ARGS]{...}`).
+
+    Starts the base parser in content mode (`thinking=False`) because NemoChonk opens and closes
+    thinking explicitly with `[THINK]`/`[/THINK]`. `NemochonkDialect.feed_channels()` separates
+    reasoning from content/tool-call chunks so literal `<think>`/`</think>` in prose or tool JSON
+    arguments are never stripped or split across chunk boundaries.
+    """
+
+    def __init__(self, thinking: bool = False, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self.wrap_up = nemochonk_dialect.REASONING_WRAP_UP
+        self.close_think = nemochonk_dialect.REASONING_CLOSE
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf and not self._dialect.in_call
+
+    def _apply_parsed_calls(self, evts: list[Event]) -> list[Event]:
+        for ev in evts:
+            if ev.kind == "tool_call" and ev.call is not None and self._dialect.parsed_calls:
+                raw_args = self._dialect.parsed_calls.pop(0)
+                if isinstance(raw_args, dict):
+                    ev.call.arguments = raw_args
+        return evts
+
+    def _dispatch(self, chunks: list[tuple[str, str]], *, flush_base: bool = False) -> list[Event]:
+        out: list[Event] = []
+        fed_content = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                if chunk:
+                    out.append(Event("reasoning", chunk))
+            elif chunk:
+                out.extend(self._apply_parsed_calls(super().feed(chunk)))
+                fed_content = True
+        if flush_base and not fed_content:
+            out.extend(self._apply_parsed_calls(super().feed("")))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        chunks = self._dialect.feed_channels(delta)
+        return self._dispatch(chunks, flush_base=(delta == "" or self._final))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True), flush_base=True)
+        return out + self._apply_parsed_calls(super().finish(reason))
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3227,11 +3316,18 @@ def parser_for_template(source: str | None):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
     here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
-    kind = toolformat.tool_format(source or "")
+    src = source or ""
+    kind = toolformat.tool_format(src)
     if kind == "hy4":
         return Hy4OutputParser
     if kind == "ling32":
         return Ling32OutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind not in ("dsml", "xml", "json") and (
+        "[TOOL_CALLS]" in src
+        or "[MODEL_SETTINGS]" in src
+        or ("[THINK]" in src and "[INST]" in src)
+    ):
+        return NemochonkOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

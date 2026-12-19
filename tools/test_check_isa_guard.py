@@ -61,6 +61,17 @@ class Policy(unittest.TestCase):
     def test_msvc_vectorizer_guard_is_accepted(self):
         self.assertIsNone(G.judge("?bench@@YAHXZ", "iq_avx2_parity.cpp.obj", "", True, False, False))
 
+    def test_sk_avx512_namespace_is_scoped_to_avx512_tier(self):
+        elf = "strata::quant::sk::avx512::dot_sk_q8_1_row(unsigned char const*, strata::quant::sk::SkCode, strata::quant::sk::BlockQ8_1_G64 const*, unsigned long)"
+        msvc = "?dot_sk_q8_1_row@avx512@sk@quant@strata@@YAMPEBEW4SkCode@234@PEBUBlockQ8_1_G64@234@_K@Z"
+        self.assertIsNone(G.judge(elf, "sk_codecs_avx512.cpp.o", "", False, False, True))
+        self.assertIsNone(G.judge(elf, None, "", False, False, True))
+        self.assertIsNone(G.judge(msvc, "nemochonk_core:sk_codecs_avx512.cpp.obj", "", False, False, False))
+        self.assertIsNotNone(G.judge(elf, "sk_codecs_avx2.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge(elf, "sk_codecs_avx512.cpp.o", "", False, True, True))
+        avx2_elf = "strata::quant::sk::avx2::dot_sk_q8_1_row(unsigned char const*, strata::quant::sk::SkCode, strata::quant::sk::BlockQ8_1_G64 const*, unsigned long)"
+        self.assertIsNotNone(G.judge(avx2_elf, None, "", False, False, True))
+
 
 if __name__ == "__main__":
     unittest.main()

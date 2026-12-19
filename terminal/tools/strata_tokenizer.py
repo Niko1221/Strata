@@ -100,7 +100,18 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
+# Tekken v15 (Mistral 5 NemoChonk, `tokenizer.ggml.pre = "tekken-num3"`): 3-digit right-aligned numbers, no English contraction arms, ignore_merges=True.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4", "tekken-num3")
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -164,6 +175,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
+    if p == "tekken-num3":
+        return "tekken-num3"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -219,6 +232,14 @@ class Tokenizer:
             p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
             p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
             self.ranks[(p0, p1)] = i
+        # Native Mistral tekken.json carries tiktoken vocab ranks without an explicit merges.txt:
+        # when pre == "tekken-num3" and merges is empty, merge adjacent pairs by lowest normal-token id
+        # (matching engine/src/nemochonk/nc_tekken.hpp bpe_encode_piece).
+        self._tekken_rank_ids: dict[str, int] | None = (
+            {t: i for i, t in enumerate(tokens) if not token_types or token_types[i] == 1}
+            if (pre == "tekken-num3" and not self.ranks)
+            else None
+        )
         if pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
@@ -230,6 +251,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken-num3":
+            self._re = regex.compile(TEKKEN_NUM3_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
@@ -349,14 +373,22 @@ class Tokenizer:
         # for `self` partway through the scan (`'int' object has no attribute 'ranks'`).  Nothing in this class
         # can do that (no cache, decorator, slots or callback; a thread hammering test cannot make it happen),
         # so the scan below works on a local and no longer re-reads `self` once per symbol pair.
+        tekken_ids = self._tekken_rank_ids
         ranks_get = self.ranks.get
         parts = list(word)
         while len(parts) > 1:
             best, best_rank = None, None
-            for i in range(len(parts) - 1):
-                r = ranks_get((parts[i], parts[i + 1]))
-                if r is not None and (best_rank is None or r < best_rank):
-                    best, best_rank = i, r
+            if tekken_ids is not None:
+                tid_get = tekken_ids.get
+                for i in range(len(parts) - 1):
+                    r = tid_get(parts[i] + parts[i + 1])
+                    if r is not None and (best_rank is None or r < best_rank):
+                        best, best_rank = i, r
+            else:
+                for i in range(len(parts) - 1):
+                    r = ranks_get((parts[i], parts[i + 1]))
+                    if r is not None and (best_rank is None or r < best_rank):
+                        best, best_rank = i, r
             if best is None:
                 break
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
@@ -375,10 +407,11 @@ class Tokenizer:
         n = len(parts)
         nxt = list(range(1, n)) + [-1]
         prv = list(range(-1, n - 1))
+        tekken_ids = self._tekken_rank_ids
         ranks = self.ranks
         heap = []
         for i in range(n - 1):
-            r = ranks.get((parts[i], parts[i + 1]))
+            r = tekken_ids.get(parts[i] + parts[i + 1]) if tekken_ids is not None else ranks.get((parts[i], parts[i + 1]))
             if r is not None:
                 heap.append((r, i, parts[i], parts[i + 1]))
         heapq.heapify(heap)
@@ -393,12 +426,12 @@ class Tokenizer:
             nxt[i] = k
             if k >= 0:
                 prv[k] = i
-                r2 = ranks.get((parts[i], parts[k]))
+                r2 = tekken_ids.get(parts[i] + parts[k]) if tekken_ids is not None else ranks.get((parts[i], parts[k]))
                 if r2 is not None:
                     heapq.heappush(heap, (r2, i, parts[i], parts[k]))
             p = prv[i]
             if p >= 0:
-                r2 = ranks.get((parts[p], parts[i]))
+                r2 = tekken_ids.get(parts[p] + parts[i]) if tekken_ids is not None else ranks.get((parts[p], parts[i]))
                 if r2 is not None:
                     heapq.heappush(heap, (r2, p, parts[p], parts[i]))
         return [s for s in parts if s is not None]
@@ -631,7 +664,9 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    is_o200k = kind == "o200k"
+    is_tekken_num3 = kind == "tekken-num3"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -642,8 +677,12 @@ def extract(gguf_path, out_dir) -> dict:
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": TEKKEN_NUM3_PATTERN if is_tekken_num3 else O200K_PATTERN if is_o200k else QWEN35_PATTERN,
+        "pre_pattern_source": (
+            "Mistral 5 NemoChonk tekken.json v15 (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3)" if is_tekken_num3
+            else "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
+            else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
+        ),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -665,7 +704,9 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
     out.mkdir(parents=True, exist_ok=True)
     src = pathlib.Path(model_dir)
     tk = Tokenizer.from_hf(src / "tokenizer.json", pre, special_ids or {})
-    is_o200k = pre_tokenizer_kind(pre) == "o200k"
+    kind = pre_tokenizer_kind(pre)
+    is_o200k = kind == "o200k"
+    is_tekken_num3 = kind == "tekken-num3"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -674,7 +715,7 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
         "special_ids": tk.special_ids,
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
+        "pre_pattern": TEKKEN_NUM3_PATTERN if is_tekken_num3 else O200K_PATTERN if is_o200k else QWEN35_PATTERN,
         "pre_pattern_source": "%s/tokenizer.json pre_tokenizer" % src.name,
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
