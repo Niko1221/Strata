@@ -658,7 +658,7 @@ class Strata:
             for f, d in (getattr(s, "LING32_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "ling32": True}
         nemo = getattr(s, "NEMOCHONK_FAMILIES", None) or {}
-        if nemo:                                       # NemoChonk-Nano-95B-A7B: available when a local strata-nemochonk build is here (or it is released), else listed with its reason
+        if nemo:                                       # NemoChonk-Nano-95B-A7B: available when an engine carrying it is here (or it is released), else listed with its reason
             from strata_control import nemochonk_family
             nemo_ok, nemo_line = nemochonk_family.availability(Path(self.src) / "engine")
             for f, d in nemo.items():
@@ -666,6 +666,10 @@ class Strata:
                           "vision": False, "own_path": True, "nemochonk": True,
                           **({"available": True, "availability_note": nemo_line} if nemo_ok else
                              {"available": False, "unavailable_reason": d.get("unavailable_reason") or nemochonk_family.UNAVAILABLE_REASON})}
+        for f, d in (getattr(s, "MUSE_GLIMMER_FAMILIES", None) or {}).items():   # Muse-Glimmer 1.5 30B: listed with its reason until a serving path is distributed
+            out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
+                      "vision": False, "own_path": True, "muse_glimmer": True,
+                      "available": False, "unavailable_reason": d.get("unavailable_reason")}
         if self.qwen4_visible():                        # Qwen Qwen4-35B-A3B (setup.py QWEN4_FAMILIES): the engine of the shape q4_lite (strata-q4-lite); unreleased until data/qwen4-sources.json says so
             for f, d in (getattr(s, "QWEN4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": bool(d.get("vision", True)), "own_path": True, "qwen4": True}
@@ -732,7 +736,7 @@ class Strata:
         """The size names of the families that have an engine path of their own (Qwen3.6, DeepSeek-V4.1-Flash, Hy4-Flash, Inkling-2-Mini): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "MUSE_GLIMMER_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 names.extend(n for n in fam.get("models", {}) if n not in names)
         return names

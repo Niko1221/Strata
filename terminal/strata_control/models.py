@@ -41,7 +41,7 @@ STRATA_MAGIC = b"STRATA\x00\x01"
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
 SUPPORTED_ARCHITECTURES = INKLING_ARCHS | frozenset({
     "hy_v4_flash",
-    "qwen4exp", "qwen35", "qwen2", "qwen", "deepseek2", "deepseek", "dsv41", "deepseek41", "qwen35moe"
+    "qwen4exp", "qwen35", "qwen2", "qwen", "deepseek2", "deepseek", "dsv41", "deepseek41", "qwen35moe", "muse-glimmer"
 })
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
                                    "swift/IQ2_XS", "swift/IQ3_XXS", "swift/IQ3_S", "coder/IQ1_M",
@@ -1046,12 +1046,13 @@ def _dsv41_files(folder: Path) -> dict[str, int]:
 
 
 NEMOCHONK_ARCH = "nemochonk"
+MUSE_GLIMMER_ARCH = "muse-glimmer"
 
 
 def nemochonk_files(path: Path) -> list[Path]:
     """The NemoChonk GGUF files at `path` (one file, or a folder with them), recognised by the first file's header
     (general.architecture nemochonk, gguf_preflight.inspect_metadata): [] for another model or a file that cannot be read.
-    The local strata-nemochonk engine is what runs them (setup.py NEMOCHONK_FAMILIES)."""
+    The Strata engine runs them (its main dispatches NemoChonk; setup.py NEMOCHONK_FAMILIES)."""
     p = Path(path).expanduser()
     files = sorted(p.glob("*.gguf")) if p.is_dir() else ([p] if p.is_file() and p.suffix.lower() == ".gguf" else [])
     files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark"))]
@@ -1059,6 +1060,24 @@ def nemochonk_files(path: Path) -> list[Path]:
         return []
     try:
         if inspect_metadata(files[0]).get("architecture") != NEMOCHONK_ARCH:
+            return []
+    except Exception:                                   # noqa: BLE001 - a file that cannot be judged is not matched
+        return []
+    return files
+
+
+def muse_glimmer_files(path: Path) -> list[Path]:
+    """The Muse-Glimmer 1.5 30B GGUF files at `path` (one file, or a folder with them), recognised by the first
+    file's header (general.architecture muse-glimmer, gguf_preflight.inspect_metadata): [] for another model or a
+    file that cannot be read.  The Strata engine has a reference module for it (engine/src/muse_glimmer; setup.py
+    MUSE_GLIMMER_FAMILIES), but no serving path is distributed yet."""
+    p = Path(path).expanduser()
+    files = sorted(p.glob("*.gguf")) if p.is_dir() else ([p] if p.is_file() and p.suffix.lower() == ".gguf" else [])
+    files = [f for f in files if not f.name.lower().startswith(("mmproj", "dspark"))]
+    if not files:
+        return []
+    try:
+        if inspect_metadata(files[0]).get("architecture") != MUSE_GLIMMER_ARCH:
             return []
     except Exception:                                   # noqa: BLE001 - a file that cannot be judged is not matched
         return []
@@ -1166,7 +1185,7 @@ def plan_import(raw_path: str) -> dict:
     official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
     if official_deepseek is not None:
         return official_deepseek
-    nemo = nemochonk_files(path)                            # NemoChonk-Nano-95B-A7B: the local strata-nemochonk engine runs it
+    nemo = nemochonk_files(path)                            # NemoChonk-Nano-95B-A7B: the Strata engine runs it
     if nemo:
         return {"source": str(path), "model_dir": str(nemo[0].parent), "scope": "local_gguf_candidate",
                 "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in nemo],
@@ -1175,7 +1194,20 @@ def plan_import(raw_path: str) -> dict:
                                         "expected_tensor_count": None,
                                         "setup_args_hint": ["--family", "nemochonk", "--model", "local", "--gguf-dir", str(nemo[0].parent)]},
                 "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
-                "messages": ["This is NemoChonk-Nano-95B-A7B: it runs on a local strata-nemochonk engine build."],
+                "messages": ["This is NemoChonk-Nano-95B-A7B: it runs in the Strata engine (strata.exe)."],
+                "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
+                "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
+                "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
+    muse = muse_glimmer_files(path)                          # Muse-Glimmer 1.5 30B: recognised, no serving path yet
+    if muse:
+        return {"source": str(path), "model_dir": str(muse[0].parent), "scope": "local_gguf_candidate",
+                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size, "gguf_version": None} for f in muse],
+                "file_count": len(muse), "total_bytes": sum(f.stat().st_size for f in muse), "metadata": None,
+                "candidate_selection": {"family": "muse-glimmer", "model": "local", "basis": "gguf_architecture", "expected_expert_types": [],
+                                        "expected_tensor_count": None,
+                                        "setup_args_hint": ["--family", "muse-glimmer", "--model", "local", "--gguf-dir", str(muse[0].parent)]},
+                "plain_issues": [], "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [],
+                "messages": ["This is Muse-Glimmer 1.5 30B: its file is recognised by the Strata engine, but this Strata version cannot serve it yet."],
                 "already_set_up": None, "reads_pictures": False, "folder_holds": [], "missing_shards": [],
                 "file_set_status": "plausible", "issues": [], "adoption_status": "requires_engine_checks", "execution_compatibility": "unverified",
                 "would_write": False, "notes": ["The sizes are read from your files; no model is adopted or copied by this preview"]}
