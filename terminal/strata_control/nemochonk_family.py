@@ -139,11 +139,14 @@ METAL_NO_DRAFTING_WORDS = "drafting is not on the Mac yet"
 SHIPPED_BACKENDS = {
     "windows-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},     # rc0235: hip -> True
     "linux-x86_64": {"cuda": True, "hip": False, "sycl": False, "metal": False},       # rc0235: hip -> True
-    "linux-aarch64": {"cuda": False, "hip": False, "sycl": False, "metal": False},     # DGX Spark: rc0235: cuda -> True
-    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": False},       # rc0235: metal -> True
+    "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},      # DGX Spark (0.2.35: the GB10 row, golden-checked on the release build)
+    "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
 BACKENDS_ENV = "STRATA_NEMOCHONK_BACKENDS"
-NOT_SHIPPED_WORDS = "NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet: it runs on an NVIDIA card on Windows or Linux."
+#: The Metal kernel library is Metal 4 (AIR v28): it loads on macOS 26 and later; 27 is the oldest release that was tested (27.3, 27.4).  An older Mac is not offered NemoChonk.
+METAL_MIN_MACOS = 27
+NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
+                     "It runs on an NVIDIA card (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -168,7 +171,20 @@ def backend_shipped(backend: str | None, platform: str | None = None, machine: s
     b = str(backend or "cuda").strip().lower()
     if word:
         return b in [x.strip() for x in word.split(",")]
-    return bool(SHIPPED_BACKENDS.get(platform_key(platform, machine), {}).get(b, False))
+    if not bool(SHIPPED_BACKENDS.get(platform_key(platform, machine), {}).get(b, False)):
+        return False
+    if b == "metal" and platform is None:
+        return macos_major() >= METAL_MIN_MACOS               # this computer: an older macOS cannot load the Metal 4 kernels
+    return True
+
+
+def macos_major() -> int:
+    """The major version of the macOS this process runs on (0 when it is not a Mac or the version is unreadable)."""
+    import platform as _platform
+    try:
+        return int(str(_platform.mac_ver()[0] or "0").split(".")[0] or 0)
+    except ValueError:
+        return 0
 
 
 NO_FEED_ROW_WORDS = "NemoChonk-Nano-95B-A7B has no engine for this computer in the update feed yet."

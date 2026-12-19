@@ -21,10 +21,10 @@ from strata_control import nemochonk_family as F
 
 
 class Switch(unittest.TestCase):
-    def test_the_first_value_is_cuda_on_windows_and_linux_x86_only(self):
+    def test_the_ship_set_is_cuda_on_windows_and_linux_the_spark_and_the_mac(self):
         self.assertEqual(set(F.SHIPPED_BACKENDS), {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64"})
         shipped = {(row, b) for row, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}
-        self.assertEqual(shipped, {("windows-x86_64", "cuda"), ("linux-x86_64", "cuda")})
+        self.assertEqual(shipped, {("windows-x86_64", "cuda"), ("linux-x86_64", "cuda"), ("linux-aarch64", "cuda"), ("macos-arm64", "metal")})
         for bs in F.SHIPPED_BACKENDS.values():
             self.assertEqual(set(bs), set(F.BACKENDS))
 
@@ -38,17 +38,29 @@ class Switch(unittest.TestCase):
         env = {}
         self.assertTrue(F.backend_shipped("cuda", "win32", "AMD64", env))
         self.assertTrue(F.backend_shipped("cuda", "linux", "x86_64", env))
-        for plat, mach, backend in (("win32", "AMD64", "hip"), ("win32", "AMD64", "sycl"), ("linux", "x86_64", "hip"), ("linux", "x86_64", "sycl"), ("linux", "aarch64", "cuda"),
-                                    ("darwin", "arm64", "metal")):
+        self.assertTrue(F.backend_shipped("cuda", "linux", "aarch64", env))
+        self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", env))
+        for plat, mach, backend in (("win32", "AMD64", "hip"), ("win32", "AMD64", "sycl"), ("linux", "x86_64", "hip"), ("linux", "x86_64", "sycl"), ("linux", "aarch64", "hip"),
+                                    ("darwin", "arm64", "cuda")):
             self.assertFalse(F.backend_shipped(backend, plat, mach, env), (plat, backend))
         self.assertEqual(F.shipped_backends("win32", "AMD64", env), ("cuda",))
-        self.assertEqual(F.shipped_backends("darwin", "arm64", env), ())
+        self.assertEqual(F.shipped_backends("darwin", "arm64", env), ("metal",))
 
     def test_flipping_one_value_turns_a_backend_on(self):
-        with mock.patch.dict(F.SHIPPED_BACKENDS["macos-arm64"], {"metal": True}):
-            self.assertTrue(F.backend_shipped("metal", "darwin", "arm64", {}))
-            self.assertEqual(F.shipped_backends("darwin", "arm64", {}), ("metal",))
-        self.assertFalse(F.backend_shipped("metal", "darwin", "arm64", {}))
+        with mock.patch.dict(F.SHIPPED_BACKENDS["windows-x86_64"], {"hip": True}):
+            self.assertTrue(F.backend_shipped("hip", "win32", "AMD64", {}))
+            self.assertEqual(F.shipped_backends("win32", "AMD64", {}), ("cuda", "hip"))
+        self.assertFalse(F.backend_shipped("hip", "win32", "AMD64", {}))
+
+    def test_an_older_macos_is_not_offered_the_metal_row(self):
+        with mock.patch.object(F, "platform_key", return_value="macos-arm64"):
+            with mock.patch.object(F, "macos_major", return_value=15):
+                self.assertFalse(F.backend_shipped("metal", None, None, {}))
+            with mock.patch.object(F, "macos_major", return_value=26):
+                self.assertFalse(F.backend_shipped("metal", None, None, {}))
+            with mock.patch.object(F, "macos_major", return_value=27):
+                self.assertTrue(F.backend_shipped("metal", None, None, {}))
+        self.assertEqual(F.METAL_MIN_MACOS, 27)
 
     def test_the_developer_override(self):
         self.assertTrue(F.backend_shipped("hip", "linux", "x86_64", {F.BACKENDS_ENV: "all"}))
@@ -125,7 +137,7 @@ class IntelArc(unittest.TestCase):
 
     def test_the_ship_set_rows_exist_with_their_current_values(self):
         self.assertEqual(set(F.SHIPPED_BACKENDS), {"windows-x86_64", "linux-x86_64", "linux-aarch64", "macos-arm64"})
-        self.assertEqual({(r, b) for r, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}, {("windows-x86_64", "cuda"), ("linux-x86_64", "cuda")})
+        self.assertEqual({(r, b) for r, bs in F.SHIPPED_BACKENDS.items() for b, on in bs.items() if on}, {("windows-x86_64", "cuda"), ("linux-x86_64", "cuda"), ("linux-aarch64", "cuda"), ("macos-arm64", "metal")})
         self.assertFalse(hasattr(__import__("strata_control.intel_app", fromlist=["x"]), "NEMOCHONK_SYCL_WINDOWS_SHIPPED"))      # the Intel route switch is gone
 
     def test_the_intel_route_is_closed_everywhere(self):
