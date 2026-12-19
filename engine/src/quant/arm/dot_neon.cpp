@@ -103,7 +103,8 @@ inline float32x2_t dn_sums2f(int32x4_t a, int32x4_t b) {
 }  // namespace
 
 // one pair of blocks (even block at index ib, odd block at ib + 1): the four half scales are loaded as lanes of one vector and converted together,
-// d = (dw0 * da0, dw1 * da1), then each block's four int32 lane sums are fused into its accumulator
+// d = (dw0 * da0, dw1 * da1), then each block's four int32 lane sums are accumulated with vmla, as ggml's vmlaq_n_f32: GCC builds vmla as a separate
+// multiply and add, Clang contracts it to an FMA, so the same intrinsic family keeps the oracle's rounding on both
 #define DN_Q80_PAIR(IB)                                                                                  \
     {                                                                                                    \
         const uint8_t* w0 = w + 34 * (IB);                                                               \
@@ -118,8 +119,8 @@ inline float32x2_t dn_sums2f(int32x4_t a, int32x4_t b) {
         const float32x2_t d = vmul_f32(vget_low_f32(f), vget_high_f32(f));                               \
         const int32x4_t p0 = dn_dot32((const int8_t*) (w0 + 2), (const int8_t*) (a0 + 2));               \
         const int32x4_t p1 = dn_dot32((const int8_t*) (w1 + 2), (const int8_t*) (a1 + 2));               \
-        acc0 = vfmaq_lane_f32(acc0, vcvtq_f32_s32(p0), d, 0);                                            \
-        acc1 = vfmaq_lane_f32(acc1, vcvtq_f32_s32(p1), d, 1);                                            \
+        acc0 = vmlaq_lane_f32(acc0, vcvtq_f32_s32(p0), d, 0);                                            \
+        acc1 = vmlaq_lane_f32(acc1, vcvtq_f32_s32(p1), d, 1);                                            \
     }
 
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
