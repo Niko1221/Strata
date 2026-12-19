@@ -241,6 +241,7 @@ target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-
 add_executable(ncx_vision_test ncx/ncx_vision_test.cpp)
 target_link_libraries(ncx_vision_test PRIVATE ncx_vision)
 if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME ncx_cpu_vision_threads COMMAND ncx_vision_test --threads-test)
   add_test(NAME ncx_image_cap COMMAND ncx_vision_test --cap-test)
 endif()
 if(UNIX AND NOT APPLE)
