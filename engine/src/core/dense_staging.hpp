@@ -12,7 +12,7 @@ namespace strata::core {
 // Own a staging window until its last synchronous host-to-device copy.
 class DenseStaging {
 public:
-    DenseStaging() = default;
+    explicit DenseStaging(const char* label = "dense staging") : label_(label) {}
     DenseStaging(const DenseStaging&) = delete;
     DenseStaging& operator=(const DenseStaging&) = delete;
     ~DenseStaging() {
@@ -22,7 +22,7 @@ public:
             if (const auto status = cudaHostUnregister(data_); status == cudaSuccess) {
                 VirtualFree(data_, 0, MEM_RELEASE);
             } else {
-                std::fprintf(stderr, "dense staging: hipHostUnregister failed: %s\n", cudaGetErrorString(status));
+                std::fprintf(stderr, "%s: hipHostUnregister failed: %s\n", label_, cudaGetErrorString(status));
             }
             return;
         }
@@ -39,6 +39,7 @@ public:
         }
         err = "cudaHostAlloc for the staging buffers failed";
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
+        err += " (" + std::to_string(bytes) + " bytes): " + cudaGetErrorString(status);
         if (status != cudaErrorMemoryAllocation) return false;
         (void) cudaGetLastError();
         void* pages = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -56,7 +57,7 @@ public:
         data_ = pages;
         registered_ = true;
         err.clear();
-        std::fprintf(stderr, "dense staging: using registered Windows pages (%zu MiB) after hipHostMalloc OOM\n", bytes >> 20);
+        std::fprintf(stderr, "%s: using registered Windows pages (%zu bytes) after hipHostMalloc OOM\n", label_, bytes);
         return true;
 #else
         return false;
@@ -66,6 +67,7 @@ public:
     void* data() const { return data_; }
 
 private:
+    const char* label_;
     void* data_ = nullptr;
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
     bool registered_ = false;

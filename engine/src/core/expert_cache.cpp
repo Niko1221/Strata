@@ -1,6 +1,9 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+#include "dense_staging.hpp"
+#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -314,6 +317,10 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     return true;
 }
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+ExpertCache::ExpertCache() = default;
+#endif
+
 ExpertCache::~ExpertCache() { close(); }
 
 namespace ec_test {   // strata/core/expert_cache_refuse.hpp: tests only, null in the engine
@@ -583,6 +590,15 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #if defined(STRATA_USE_HIP)
 bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
     if (bytes <= blocking_staging_bytes_) return true;
+#if defined(_WIN32)
+    auto owner = std::make_unique<DenseStaging>("ExpertCache: HIP blocking staging");
+    if (!owner->allocate(bytes, err)) {
+        err = "ExpertCache: HIP blocking staging allocation: " + err;
+        return false;
+    }
+    blocking_staging_ = static_cast<uint8_t*>(owner->data());
+    blocking_staging_owner_ = std::move(owner);
+#else
     void* next = nullptr;
     const cudaError_t status = cudaHostAlloc(&next, bytes, cudaHostAllocDefault);
     if (status != cudaSuccess) {
@@ -591,6 +607,7 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
     }
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = static_cast<uint8_t*>(next);
+#endif
     blocking_staging_bytes_ = bytes;
     return true;
 }
@@ -738,7 +755,11 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 
 void ExpertCache::close() {
 #if defined(STRATA_USE_HIP)
+#if defined(_WIN32)
+    blocking_staging_owner_.reset();
+#else
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
+#endif
     blocking_staging_ = nullptr;
     blocking_staging_bytes_ = 0;
 #endif
