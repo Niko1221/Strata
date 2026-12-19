@@ -3442,6 +3442,84 @@ static bool test_mtp_spec_sampling_chain() {
     return ok;
 }
 
+static bool test_gpu_filtered_spec_sampling() {
+    const int V = 262144;
+    float* d_logits = nullptr;
+    float* d_max_val = nullptr;
+    int32_t* d_cand_cnt = nullptr;
+    float* d_cand_val = nullptr;
+    int32_t* d_cand_id = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max_val, 64 * sizeof(float));
+    cudaMalloc(&d_cand_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cand_val, 1024 * sizeof(float));
+    cudaMalloc(&d_cand_id, (1024 + 64) * sizeof(int32_t));
+
+    auto check_case = [&](const char* label, const std::vector<float>& h_logits,
+                          const NcSamplingParams& sp, double tol) -> bool {
+        cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+        int32_t cnt = 0;
+        cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        NcSamplingDist d_ref, d_gpu;
+        nc_sampling_dist(h_logits.data(), V, sp, d_ref);
+        if (cnt > 0 && cnt <= 1024) {
+            std::vector<float> vals((size_t)cnt);
+            std::vector<int32_t> ids((size_t)cnt);
+            cudaMemcpy(vals.data(), d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(ids.data(), d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            std::vector<std::pair<float, int>> cands;
+            cands.reserve((size_t)cnt);
+            for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+            nc_sampling_dist_from_cands(cands, sp, d_gpu);
+        } else {
+            nc_sampling_dist(h_logits.data(), V, sp, d_gpu);
+        }
+        // Compare probability mass per token id
+        std::unordered_map<int, double> pref, pgpu;
+        for (size_t i = 0; i < d_ref.ids.size(); ++i) pref[d_ref.ids[i]] = d_ref.w[i] / d_ref.total;
+        for (size_t i = 0; i < d_gpu.ids.size(); ++i) pgpu[d_gpu.ids[i]] = d_gpu.w[i] / d_gpu.total;
+        double max_diff = 0.0;
+        for (const auto& kv : pref) max_diff = std::max(max_diff, std::fabs(kv.second - pgpu[kv.first]));
+        for (const auto& kv : pgpu) max_diff = std::max(max_diff, std::fabs(kv.second - pref[kv.first]));
+        bool ok = (max_diff <= tol);
+        if (!ok) std::printf("[FAIL] GPU filtered spec sampling (%s): cnt=%d max_diff=%.3e tol=%.3e\n", label, cnt, max_diff, tol);
+        return ok;
+    };
+
+    bool ok = true;
+    // Case 1: NemoChonk default (min_p=0.005, top_p=1.0, top_k=0)
+    {
+        std::vector<float> lg(V, -12.0f);
+        for (int i = 0; i < 40; ++i) lg[1000 + i * 7] = 10.0f - 0.15f * i;
+        ok &= check_case("min_p=0.005", lg, NcSamplingParams{1.0f, 1.0f, 0.005f, 0}, 1e-12);
+    }
+    // Case 2: standard-v1 (min_p=0, top_k=20, top_p=0.95) wide (>20 above 1e-6)
+    {
+        std::vector<float> lg(V, -20.0f);
+        for (int i = 0; i < 60; ++i) lg[500 + i * 13] = 8.0f - 0.10f * i;
+        ok &= check_case("stdv1_wide", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
+    }
+    // Case 3: standard-v1 (min_p=0, top_k=20, top_p=0.95) peaked (cnt < 20)
+    {
+        std::vector<float> lg(V, -30.0f);
+        lg[42] = 15.0f; lg[99] = 12.0f; lg[777] = 8.0f;
+        ok &= check_case("stdv1_peaked", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-5);
+    }
+    // Case 4: overflow (>1024 candidates) -> CPU partial_sort fallback
+    {
+        std::vector<float> lg(V, 0.0f);
+        for (int i = 0; i < 2000; ++i) lg[i] = 5.0f - 0.001f * i;
+        ok &= check_case("overflow_topk20", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
+    }
+
+    cudaFree(d_logits); cudaFree(d_max_val);
+    cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
+    std::printf("[%s] GPU-filtered MTP speculative sampling parity (4 cases, V=%d): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", V, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_tekken_consecutive_turns() {
     using Msg = TekkenTokenizer::ChatMessage;
     using TC  = TekkenTokenizer::ToolCall;
@@ -5179,6 +5257,7 @@ int main() {
 #endif
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
+    ok &= test_gpu_filtered_spec_sampling();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
