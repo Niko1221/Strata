@@ -36,10 +36,10 @@ public:
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
     /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
     static void set_layer_range(int lb, int le);
-    /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
-    /// filters, each matrix rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
-    /// hyper-connection rows `load` copies too) - reading the GGUF headers and `table`
-    /// only, so it allocates nothing and needs no device (#1238).  `table` must hold every tensor the shards carry.
+    /// Layer split: price the matrices of layers [lb, le) from the GGUF headers and the canonical table.
+    /// Include hyper-connection rows and separate packed Q8 copies. Round each allocation separately or
+    /// the arena as a whole. Outside the arena, budget the extra copy when packing and in-place are both
+    /// requested because the target card may differ. The table must cover every tensor in the shards.
     static bool weight_bytes_for(const std::vector<std::string>& shards, WeightTable& table, bool include_ple_key,
                                  int64_t lb, int64_t le, uint64_t& out, std::string& err);
     /// #326: a native pack whose `blk.1.ple_key.weight` row is unquantized (iq_pack --compat-bf16 of a GGUF key
@@ -65,7 +65,7 @@ public:
     static const uint16_t* hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls);
     static void hc_bf16_release(void* stream, int slot, int cls);
     uint64_t weight_bytes() const { return bytes_; }
-    /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
+    /// Device allocations for loaded matrices and their packed copies, rounded per allocation.
     uint64_t allocated_bytes() const { return allocated_; }
     size_t tensor_count() const { return tensor_count_; }
 

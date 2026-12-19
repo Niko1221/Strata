@@ -208,13 +208,18 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
-// The arena needs a second slice only when decode keeps a separate packed copy.
-bool arena_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out) {
-    return tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
-           strata::kernels::native_q8_0_packed_enabled() &&
-           !(strata::kernels::native_q8_0_inplace_enabled() &&
-             strata::kernels::native_q8_0_inplace_eligible(n_in, n_out)) &&
-           strata::kernels::native_q8_0_packed_eligible(n_in, n_out);
+bool q8_projection(const strata::TensorInfo& tensor) {
+    return tensor.type == 8 && tensor.name != "blk.1.ple_key.weight";  // the PLE has its own kernel
+}
+bool plan_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out, bool arena_on) {
+    if (!q8_projection(tensor) || !strata::kernels::native_q8_0_packed_enabled()) return false;
+    if (strata::kernels::native_q8_0_inplace_enabled()) {
+        // Separate allocations may be priced for another card. Both eligibility checks can
+        // query this device's shared memory, so budget the copy conservatively in that case.
+        if (!arena_on) return true;
+        if (strata::kernels::native_q8_0_inplace_eligible(n_in, n_out)) return false;
+    }
+    return strata::kernels::native_q8_0_packed_eligible(n_in, n_out);
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
@@ -308,7 +313,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                 total += price_matrix(bytes);
-                if (arena_on && arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1))
+                if (plan_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1, arena_on))
                     total += price_matrix(bytes);
             }
         }
@@ -418,7 +423,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                        tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1) {
                                 const uint64_t mb = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                                 if (!arena.plan_add(mb)) { err = "native dense arena overflow"; return false; }
-                                if (arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1)) {
+                                if (plan_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1, arena_on)) {
                                     if (!arena.plan_add(mb)) { err = "native dense arena overflow"; return false; }
                                 }
                             }
@@ -586,7 +591,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
-                const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
+                const bool do_inplace = q8_projection(tensor) &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
                 void* data_ptr = nullptr;
@@ -619,7 +624,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // copy stays: the prompt path's GEMMs read it).
                 void* packed_ptr = nullptr;
                 DevicePtr packed;
-                if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                if (!do_inplace && q8_projection(tensor) &&
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -632,6 +637,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
                         return false;
                     }
+                    if (!arena_on) allocated += alloc_bytes(bytes);
                 }
                 if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);

@@ -168,13 +168,19 @@ int main() {
     check(s0.weights == s0.loaded && s1.weights == s1.loaded, "weight_bytes() counts the hc rows too");
 
     // Each 2048 x 2048 Q8_0 matrix takes 4.25 MiB. Only the projection gets a second copy.
-    set_flag("STRATA_NATIVE_DENSE_ARENA", "1");
     std::ofstream(pack / "index.txt", std::ios::binary)
         << "# align 256 pool 256 tensors 2\n"
         << "blk.1.attn_qkv.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n"
         << "blk.1.ple_key.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n";
     fixture::write(shard, arch_keys(), {{"blk.1.attn_qkv.weight", {2048, 2048}, 8, 1},
                                         {"blk.1.ple_key.weight", {2048, 2048}, 8, 2}});
+    const Stage separate = run(pack, shard, 1, 2);
+    check(separate.ok, "packed stage loads " + separate.err);
+    check(separate.priced == (18ull << 20), "price rounds the projection, packed copy and PLE key separately");
+    check(separate.loaded == (18ull << 20), "allocated_bytes counts all three allocations");
+    check(separate.weights == 2 * (2048 / 32 * 34 * 2048), "weight_bytes excludes the packed copy");
+
+    set_flag("STRATA_NATIVE_DENSE_ARENA", "1");
     const Stage packed = run(pack, shard, 1, 2);
     check(packed.ok, "packed arena stage loads " + packed.err);
     check(packed.loaded == (14ull << 20), "two projection copies and one PLE key round together to 14 MiB");
