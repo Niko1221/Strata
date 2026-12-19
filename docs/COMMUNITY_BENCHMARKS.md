@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-19: NVIDIA RTX 5080 16 GB (sm_120), Ryzen 7 9700X, 60 GB RAM, Linux](bench-results/2026-12-19-community-rtx-5080-qwen4-0176-vs-0179/README.md):
+  six arms around the q4_lite engine `0.1.76 → 0.1.79` update (control `0.1.85`) on a custom-label `Qwen4-35B-A3B` `UD-Q4_K_M` GGUF with MTP and the #8698 opt-in combo (#10320). The update buys nothing measurable (fresh-vs-fresh prefill equal at 16K/32K, -1.5% at 4K; MTP acceptance 79-82% in every arm) and the chat-decode "regression" against the 11-day-old baseline was server age: a fresh server decodes ~20-25% lower and climbs with sustained load. Rollback kept; bench warmed servers or report their age.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
