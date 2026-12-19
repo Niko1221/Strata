@@ -729,6 +729,7 @@ Tables in `terminal/tools/hip`:
 | File | Card, calibrated with | Notes |
 | --- | --- | --- |
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
+| `gfx1100-hipblaslt-100202-qwen4.txt` | RX 7900 XTX, ROCm 7.2.1 | 70 rows with the shapes of Qwen4-35B-A3B. Nothing selects it by itself; point `STRATA_HIPBLASLT_TUNING` at it |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
 | `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
