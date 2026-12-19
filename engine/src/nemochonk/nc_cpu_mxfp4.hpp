@@ -159,6 +159,12 @@ private:
     CpuMxfp4Pool* async_partner_ = nullptr;
     const float* async_partner_out_ = nullptr;
     std::vector<int> pin_cpus_;
+    // NC_PROF_THREADS: per-thread entry / exit time of each phase, relative to the phase start (decode jobs).
+    bool prof_thr_ = false;
+    std::chrono::steady_clock::time_point phase_t0_{};
+    std::vector<double> thr_in_us_, thr_out_us_;
+    double thr_acc_[2][5] = {};   // per phase: mean in, max in, mean out, min out, max out
+    long thr_jobs_ = 0;
     void pin_self(int tid);
     std::atomic<int> async_sleeping_{0};
     std::mutex async_mu_;
