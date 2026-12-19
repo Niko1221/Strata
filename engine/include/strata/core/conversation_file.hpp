@@ -372,6 +372,15 @@ struct SessionSaveLive {
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
 // the 16 MiB write buffer and 1 MiB for the small vectors.
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live);
+// The need's components (spec 2026-12-18 §3b's measurement): the four groups session_save_peak_bytes
+// sums — buffers (the pipelined write pair + the small vectors), checkpoints (the deepest checkpoint's
+// two copies), state (the live running state with its token and image lists), directory (the K/V source
+// directory).  The total IS session_save_peak_bytes; the save's success path logs the groups, so the
+// scaling (16k vs 100k+) is measured, not assumed.
+struct SessionSavePeak {
+    uint64_t buffers = 0, checkpoints = 0, state = 0, directory = 0, total = 0;
+};
+SessionSavePeak session_save_peak_components(const ConversationCheckpoint* deepest, const SessionSaveLive& live);
 // The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes; only when it
 // agrees is the deepest checkpoint copied into `out`.  On a refusal nothing was allocated, `out` is empty, `chain`
 // and the live state are untouched and no file was opened.  Not a reservation.
