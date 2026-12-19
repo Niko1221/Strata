@@ -442,6 +442,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_FETCH_DMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2662,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a2faae3d82",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "a2faae3d82",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "core/verify",
+   "note": "Allow DMA copy engine (copy_ stream) to write admitted experts directly into VRAM cache slots on pcie_mode=0 (CUDA, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_FETCH_MARGIN",
    "backends": [
     "cuda-hip"
@@ -92588,6 +92621,39 @@
    "status": "rollback",
    "owner": "prefill",
    "note": "[auto] on unless set to 0 (src/prefill/prefill.cpp:2011); rollback wording at code; name first appears in v0.1.45",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ZERO_COPY_COMBINE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 666,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a2faae3d82",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "a2faae3d82",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Read CPU missed expert rows directly from pinned m_ymiss_ inside combine_k10_vec4_hits (CUDA, default 0).",
    "retire_after": "",
    "retired_in": ""
   }
