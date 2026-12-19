@@ -902,7 +902,7 @@ struct FusedP {
     uint stage;      // 1: routed w1 [4096 x 768], 2: routed w2 [768 x 4096]
     uint moe_slot;
     uint nrouted;    // number of routed threadgroups
-    uint pad;
+    uint T;          // tokens (1 or 2)
     uint sh_rows;
     uint sh_K;
     uint sh_code;
@@ -921,11 +921,14 @@ kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const Ex
         if (row >= p.sh_rows) return;
         device const uchar* rp = shw + ulong(row) * nc_row_bytes(p.sh_code, p.sh_K);
         device const uchar* sp = shw + ulong(p.sh_rows) * nc_row_bytes(p.sh_code, p.sh_K) + ulong(row) * (p.sh_K >> 5);
-        float acc[1] = {0.0f};
-        float x8[8];
-        nc_row_dot(p.sh_code, shw, row, p.sh_rows, p.sh_K, e8p, lane, x8, 1, shx, p.sh_K, 0u, acc, 1);
-        const float s = simd_sum(acc[0]);
-        if (lane == 0u) shy[row] = s;
+        float acc[2] = {0.0f, 0.0f};
+        if (p.T == 1u) nc_row_dot_n<1>(p.sh_code, shw, row, p.sh_rows, p.sh_K, e8p, lane, 1, shx, p.sh_K, 0u, acc);
+        else nc_row_dot_n<2>(p.sh_code, shw, row, p.sh_rows, p.sh_K, e8p, lane, 2, shx, p.sh_K, 0u, acc);
+        const float s0 = simd_sum(acc[0]), s1 = simd_sum(acc[1]);
+        if (lane == 0u) {
+            shy[row] = s0;
+            if (p.T == 2u) shy[p.sh_rows + row] = s1;
+        }
         return;
     }
     const uint rows = (p.stage == 1u) ? 4096u : 768u;

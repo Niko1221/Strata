@@ -203,7 +203,7 @@ struct Engine {
         SEL = nb(T * 2048 * 4); SCORES = nb(size_t(T) * maxctx * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
-        HQ = nb((T * 10 + 1) * 4096 * 4); AQ = nb((T * 10 + 1) * 4096 * 4); AHQ = nb((T * 10 + 1) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
+        HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
         ZN = nb(T * 768 * 4); XSH = nb(T * 3072 * 4); ZNH = nb(T * 768 * 4); UPD2 = nb(T * 3072 * 4);
         HD = nb(T * 12288 * 4); HDH = nb(T * 12288 * 4); SH = nb(T * 4096 * 4); SHH = nb(T * 4096 * 4);
         MCNT = nb(512 * 4); MCUR = nb(512 * 4); MOFF = nb(513 * 4); MMETA = nb(16);
@@ -970,7 +970,7 @@ struct Engine {
             multi_gemv({{&wqb, 1, 0, 512}, {&wp, 0, T * 512, 4}}, X, 0, 3072, QIN, 3072, QIW, 0, T);
             dsa_select(lid, T, pos0, QIW, 0, QIW, size_t(T) * 512 * 4);
         }
-        const uint32_t nsplit = 8;
+        const uint32_t nsplit = (T == 1) ? 32u : (T <= 2) ? 16u : 8u;  // key ranges per head: a simdgroup walks its keys serially, so more splits = more parallel work
         PSO_SET("nc_dsa_attn_part");
         [E setBuffer:QKV offset:0 atIndex:0];
         [E setBuffer:kc[lid] offset:0 atIndex:1];
@@ -1009,11 +1009,11 @@ struct Engine {
         set_u32(fix_exp, 7);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         const Tensor &sw1 = T_(pf + "shared_experts.w1.weight"), &sw2 = T_(pf + "shared_experts.w2.weight");
-        if (T == 1 && fused_moe && !skm) {
+        if (T <= 2 && fused_moe && !skm) {
             // plain decode: routed stage + the shared expert's matching matrix in ONE dispatch per stage (the shared matrix streams at
             // bandwidth while the routed kernels wait on latency); item 10 of HQ / AQ / AHQ holds the shared expert's hidden vector
             struct FusedPH { uint32_t stage, moe_slot, nrouted, pad, sh_rows, sh_K, sh_code, pad2; };
-            const size_t shoff = size_t(10) * 4096 * 4;
+            const size_t shoff = size_t(T) * 10 * 4096 * 4;
             for (uint32_t st = 1; st <= 2; ++st) {
                 const Tensor& sw = (st == 1) ? sw1 : sw2;
                 PSO_SET("nc_moe_fused");
@@ -1023,8 +1023,8 @@ struct Engine {
                 [E setBuffer:(st == 1 ? MOEF : AQ) offset:(st == 1 ? size_t(T) * 512 * 4 : 0) atIndex:3];
                 [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
                 [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
-                const uint32_t nrouted = (st == 1) ? 10u * (4096u / 4u) : 10u * (768u / 4u);
-                FusedPH fp{st, uint32_t(slot), nrouted, 0, sw.rows, sw.cols, sw.code, 0};
+                const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u / 4u : 768u / 4u);
+                FusedPH fp{st, uint32_t(slot), nrouted, T, sw.rows, sw.cols, sw.code, 0};
                 [E setBytes:&fp length:sizeof(fp) atIndex:6];
                 [E setBuffer:E8F offset:0 atIndex:7];
                 [E setBuffer:sec1 offset:sw.off atIndex:8];
@@ -1037,7 +1037,7 @@ struct Engine {
                     [E setBuffer:HQ offset:0 atIndex:0];
                     [E setBuffer:AQ offset:0 atIndex:1];
                     [E setBuffer:AHQ offset:0 atIndex:2];
-                    [E dispatchThreads:MTLSizeMake(size_t(11) * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [E dispatchThreads:MTLSizeMake(size_t(T) * 11 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             }
         } else {
