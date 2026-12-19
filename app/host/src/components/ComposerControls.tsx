@@ -36,7 +36,7 @@ const nemoEfforts = ['Off', 'Low', 'High', 'Max'];
 const qwen4Efforts = QWEN4_EFFORT_MENU;
 /** The most tokens a reply may spend thinking (the server's reasoning_budget_tokens); 0 = no limit. */
 const THINKING_BUDGETS: [number, string][] = [[0, 'No limit'], [2048, '2K'], [8192, '8K'], [32768, '32K']];
-const textTypes = /\.(txt|md|markdown|csv|tsx?|jsx?|py|json|css|rs|go|sh|html?|ya?ml|toml|xml|log)$/i;
+const textTypes = /\.(txt|md|markdown|csv|tsx?|jsx?|py|rpy|json|css|rs|go|sh|html?|ya?ml|toml|xml|log)$/i;
 const photoTypes = /\.(png|jpe?g|webp|gif|svg|bmp)$/i;
 const isPhoto = (file: File) => file.type.startsWith('image/') || photoTypes.test(file.name);
 const photoErrors = new Set([
