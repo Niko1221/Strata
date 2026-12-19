@@ -499,36 +499,7 @@ public:
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
-        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
-        if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
-        }
-        {
-            // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
-            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
-            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
-        }
-        // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
-        // the ones the cache makes with no pool
-        trim_pool(held + incoming);
-        if (bytes() > budget_ - held - incoming) reuse_ = {};
-        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
-            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!drop_oldest()) return false;
-        }
-        trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
-        return true;
+        return make_room_impl(incoming, held, 0);
     }
 
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
@@ -607,24 +578,15 @@ public:
 #else
                            std::vector<size_t>* dropped_tokens = nullptr) {
 #endif
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            if (!(guarded_ != 0 && serials_[i] == guarded_) &&
+                is_superseded(e, ids, images, checkpoints, cvec
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
-#else
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+                              , loop_key
 #endif
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                              )) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -705,15 +667,65 @@ public:
 
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
+        static_assert(std::is_nothrow_move_assignable_v<SavedConversation>);
+
+        const auto drop_replaced = [&] {
 #ifdef STRATA_WITH_LOOP
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
 #else
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
-        if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+        };
+        size_t kept = 0, kept_bytes = 0;
+        bool has_guarded = false;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& existing = entries_[i];
+            const bool guarded = guarded_ != 0 && serials_[i] == guarded_;
+            if (!guarded && (!existing.pinned() ||
+                is_superseded(existing, image.live.ids, image.live.imgs, image.checkpoints, image.cvec
+#ifdef STRATA_WITH_LOOP
+                              , image.loop_key
+#endif
+                              ))) continue;
+            ++kept;
+            kept_bytes += existing.bytes();
+            has_guarded = has_guarded || guarded;
+        }
+        // Preserve the existing deterministic refusal: no queue allocation when it
+        // cannot fit beside the pinned/guarded entries, even after dropping replacements.
+        if (kept >= slots_ || kept_bytes > budget_ - held - n) {
+            drop_replaced();
+            if (has_guarded) guard_blocked_ = true;
+            return false;
+        }
+
+        // Reserve both deque cells before dropping a superseded or oldest snapshot.
+        // Only the empty tail is staged. The large incoming image stays with its caller.
+        serials_.push_back(next_serial_);
+        try {
+            entries_.emplace_back();
+        } catch (...) {
+            serials_.pop_back();
+            throw;
+        }
+        bool room;
+        try {
+            drop_replaced();
+            // The working pool and spill enqueue used here must not allocate during eviction.
+            room = make_room_impl(n, held, 1);
+        } catch (...) {
+            entries_.pop_back();
+            serials_.pop_back();
+            throw;
+        }
+        if (!room) {
+            entries_.pop_back();
+            serials_.pop_back();
+            return false;
+        }
+        entries_.back() = std::move(image);
+        ++next_serial_;
         bytes_ += n;
         return true;
     }
@@ -749,6 +761,62 @@ public:
     }
 
 private:
+    bool is_superseded(const SavedConversation& entry, const std::vector<int32_t>& ids,
+                       const std::vector<ConversationImageKey>& images,
+                       const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
+#ifdef STRATA_WITH_LOOP
+                       , uint64_t loop_key
+#endif
+                       ) const {
+        if (entry.cvec != cvec) return false;
+#ifdef STRATA_WITH_LOOP
+        if (entry.loop_key != loop_key) return false;
+#endif
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : entry.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        if (deepest && !deepest->ids.empty()) {
+            if (deepest->ids == ids && deepest->imgs == images) return true;
+            for (const auto& c : checkpoints)
+                if (c.ids == deepest->ids && c.imgs == deepest->imgs) return true;
+        }
+        return live_extended_by(entry, ids, images);
+    }
+
+    bool make_room_impl(size_t incoming, size_t held, size_t reserved_tail) {
+        const auto count = [&] { return entries_.size() - reserved_tail; };
+        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        if (guarded_ != 0 && index_of(guarded_) < count()) {
+            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
+            // shared prefix)?  If not, evict nothing
+            size_t kept = 0, kept_bytes = 0;
+            for (size_t i = 0; i < count(); ++i)
+                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
+        }
+        {
+            // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
+            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
+            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
+            size_t kept = 0, kept_bytes = 0;
+            for (size_t i = 0; i < count(); ++i)
+                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
+        }
+        // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
+        // the ones the cache makes with no pool
+        trim_pool(held + incoming);
+        if (bytes() > budget_ - held - incoming) reuse_ = {};
+        while (count() != 0 && (count() >= slots_ || bytes_ > budget_ - held - incoming)) {
+            // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
+            // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
+            if (!drop_oldest(reserved_tail)) return false;
+        }
+        trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
+        return true;
+    }
+
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
     // need more than the loop in make_room leaves them)
     void trim_pool(size_t incoming_and_held) {
@@ -757,9 +825,9 @@ private:
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
     // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
+    bool drop_oldest(size_t reserved_tail = 0) {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
-        for (size_t i = 0; i < entries_.size(); ++i) {
+        for (size_t i = 0; i < entries_.size() - reserved_tail; ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i].bytes();
             SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
