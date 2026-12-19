@@ -1357,7 +1357,7 @@ def refuse_other_models_launch(previous: dict | None, cfg: dict, path: Path) -> 
         raise LaunchError(
             f"The saved launch at {path} belongs to {was}, not {want}.",
             f"The two models resolve to the same name from the model and the context. "
-            f"Run again with --name \"{want[:40]}\" (any name will do) to keep the two apart.")
+            f"Run again with --save-preset \"{want[:40]}\" (any name will do) to keep the two apart.")      # `strata launch` names a launch with --save-preset (cmd.py: s.name); it has no --name
 
 
 def launch_dir(*, create: bool = True) -> Path:
