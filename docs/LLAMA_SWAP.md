@@ -19,7 +19,7 @@ models:
       sh -c 'cd /path/to/Strata && exec terminal/.venv/bin/python terminal/serve/server.py
       --engine strata --config strata-<model>.json --port ${PORT}'
     env: ["STRATA_ALLOWED_HOSTS=my-server"]     # the host name your clients use, see below
-    checkEndpoint: /health
+    checkEndpoint: /health?ready=1
     ttl: 1800
 ```
 
@@ -30,7 +30,9 @@ models:
 
 - `exec` makes the Python server the process llama-swap stops. On SIGTERM the server stops its engine and the
   GPU memory is freed.
-- `checkEndpoint: /health` works because Strata's `/health` answers only once the model is loaded.
+- `checkEndpoint: /health?ready=1` uses Strata's opt-in readiness probe: it returns **503** (`"status": "unavailable"`)
+  until the model is ready, then **200** (`"status": "ok"`). The probe never loads the model. Omit `--lazy` and leave
+  `lazy_load` off in the run config so the model loads at startup, while llama-swap is holding its first request.
 - Strata needs the card's memory to itself. If other models share the GPU, put them in a llama-swap group or let
   swapping unload them.
 

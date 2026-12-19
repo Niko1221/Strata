@@ -424,15 +424,19 @@ By default the model stays loaded until you close Strata. Three server options, 
 curl -X POST -H "Content-Type: application/json" localhost:8080/unload
 ```
 
-`/health` says `"loaded"`, `/v1/models` lists the model as `unloaded` while it is, `/props` sets `is_sleeping` and the
-Monitor shows the state. Unloading ends the engine process and the image encoder, so their VRAM and RAM return at once. The
-model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed elsewhere.
+`/health` stays **200** (`"status": "ok"`) and says `"loaded"`, `/v1/models` lists the model as `unloaded` while it is,
+`/props` sets `is_sleeping` and the Monitor shows the state. For a readiness probe that fails while unloaded or starting,
+call `GET /health?ready=1` (or `/api/health?ready=1`): it sends **503** (`"status": "unavailable"`, `"loaded": false`) while
+not loaded or starting and **200** (`"status": "ok"`) when loaded. Unloading ends the engine process and the image encoder, so their VRAM and RAM
+return at once. The model files stay in the OS file cache, so loading again takes seconds while that RAM is not needed
+elsewhere.
 
 **Lazy start.** `terminal/serve/server.py --engine strata --config strata-<model>.json --lazy` (or `"lazy_load": true`) starts the HTTP
-API without the engine or the vision encoder. The first generation request or `POST /load` loads them, including
-`before_load` and `min_free_vram_mib`. `POST /v1/load` and `/v1/unload` are JSON control aliases (they need the API key,
-`application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
-aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
+API without the engine or the vision encoder. A generation request or `POST /load` can start the engine from a lazy or
+unloaded state, or restart it after it exits. This runs the `before_load` and `min_free_vram_mib` checks and starts the
+vision encoder when configured. The health probes only report state. `POST /v1/load` and `/v1/unload` are JSON control aliases (they
+need the API key, `application/json` and no foreign browser Origin, and return **409** while a request is active or queued).
+`/api/health` aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments

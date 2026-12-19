@@ -8396,11 +8396,16 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                ready = parse_qs(urlsplit(self.path).query).get("ready", [None])[0] == "1"
+                loaded = svc.loaded() and not (ready and getattr(svc.engine, "starting", False))
+                unready = ready and not loaded
+                self._json(503 if unready else 200,
+                           {"status": "unavailable" if unready else "ok",
+                            "max_context": svc.reported_ctx(), "model": svc.model,
+                            "family": svc.family,
+                            "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                            "image_generation": svc.images is not None,
+                            "loaded": loaded, "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
