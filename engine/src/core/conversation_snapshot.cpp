@@ -674,6 +674,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (!ok) return false;
         }
         if (lf.pooled > 0) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (to.kv_elastic >= 0 && upto > 0) {
+                const int64_t need = std::min<int64_t>(to.max_cells, upto + 512);
+                if (!qsa_state_elastic_ensure(to, g, need, {}, true)) {
+                    error = "STRATA_SHARED_IDX_VMM: out of VRAM mapping idx_pooled";
+                    return false;
+                }
+            }
+#endif
             if (!from.idx_pooled || !to.idx_pooled) { error = "shared_kv_copy: missing idx_pooled"; return false; }
             const cudaError_t ce = conversation_detail::copy_nonblocking(to.idx_pooled, from.idx_pooled, lf.pooled, queued);
             if (ce != cudaSuccess) { error = std::string("shared_kv_copy idx_pooled: ") + cudaGetErrorString(ce); return false; }
@@ -731,9 +740,20 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
                         });
                     }, error)) return false;
         }
-        if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
+        if (src[4]->size() > 0) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (st.kv_elastic >= 0 && upto > 0) {
+                const int64_t need = std::min<int64_t>(st.max_cells, upto + 512);
+                if (!qsa_state_elastic_ensure(st, g, need, {}, true)) {
+                    error = "STRATA_SHARED_IDX_VMM: out of VRAM mapping idx_pooled";
+                    return false;
+                }
+            }
+#endif
+            if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                })) return false;
+        }
         return true;
     }
     std::array<size_t,5> sizes{}, off{};
@@ -798,9 +818,20 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
                         });
                     }, error)) return false;
         }
-        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
+        if (sizes[4] > 0) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (st.kv_elastic >= 0 && upto > 0) {
+                const int64_t need = std::min<int64_t>(st.max_cells, upto + 512);
+                if (!qsa_state_elastic_ensure(st, g, need, {}, true)) {
+                    error = "STRATA_SHARED_IDX_VMM: out of VRAM mapping idx_pooled";
+                    return false;
+                }
+            }
+#endif
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+                })) return false;
+        }
         return true;
     }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too

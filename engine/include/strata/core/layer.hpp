@@ -319,13 +319,18 @@ uint64_t qsa_kv_elastic_full_bytes();
 /// batch slot creation; keeps tiny scale tables non-VMM and allows 0 physical chunks when idle.
 void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_slot_kv_elastic();
+/// Decoupled VMM idx_pooled under STRATA_SHARED_KV_POOL=1 (opt-in STRATA_SHARED_IDX_VMM=1, default OFF):
+/// reserves idx_pooled virtual address space at init for CUDA-Graph VA invariance while mapping 0 physical
+/// chunks when idle, without setting slot_kv_elastic (preserving concurrent prompt reads).
+void qsa_set_shared_idx_vmm(bool enabled);
+bool qsa_shared_idx_vmm();
 /// Mapped cell capacity of one elastic QsaState (0 when idle/unmapped, st.max_cells when non-elastic).
 int64_t qsa_state_elastic_cells(const QsaState& st);
 /// Unmapped physical 2 MiB VMM chunks needed for one elastic QsaState to cover `cells` cells.
 int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells);
 /// Ensure one elastic QsaState has physical chunks mapped (and zeroed) for at least `cells` cells.
 /// Optional `take` hands in pre-allocated/borrowed VmmChunks before falling back to new VRAM.
-bool qsa_state_elastic_ensure(QsaState& st, const ModelGeometry& g, int64_t cells,
+bool qsa_state_elastic_ensure(const QsaState& st, const ModelGeometry& g, int64_t cells,
                               const std::function<VmmChunk()>& take = {}, bool sync = true);
 /// Unmap and release chunks past `cells` cells (cells == 0 unmaps all chunks). Returns chunks freed.
 /// Optional `give` receives unmapped chunks (e.g., to return to expert cache); otherwise chunks are freed.

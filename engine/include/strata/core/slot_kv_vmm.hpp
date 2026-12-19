@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 namespace strata::core {
 
@@ -33,6 +34,11 @@ inline bool slot_kv_elastic_parse(const char* env, int64_t& init_cells) {
     if (end == env || v <= 0) return false;
     init_cells = v >= 256 ? (int64_t) v : 0;
     return true;
+}
+
+/// Parse STRATA_SHARED_IDX_VMM (opt-in, default OFF: decouples idx_pooled VMM from external_kv_pool under STRATA_SHARED_KV_POOL).
+inline bool slot_kv_shared_idx_vmm_parse(const char* env) {
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 /// Only back `idx_pooled` with VMM when its full size exceeds one VMM granule (2 MiB on CUDA, i.e. max_ctx > 16K
@@ -63,6 +69,48 @@ inline int64_t slot_kv_idx_chunks_for_cells(int64_t cells, int64_t idx_block, in
     const int64_t rows = std::min<int64_t>(pooled_rows, cells / idx_block + 2 + guard_blocks);
     const uint64_t bytes = (uint64_t) rows * (uint64_t) idx_dim * sizeof(float);
     return (int64_t) ((bytes + granule - 1) / granule);
+}
+
+/// Whole cells covered by `mapped_chunks` of a VMM-backed `idx_pooled` array (0 when idle; clamped to `base_cells` when full).
+inline int64_t slot_kv_idx_mapped_cells(int64_t mapped_chunks, int64_t base_cells, int64_t idx_block, int64_t idx_dim,
+                                        int64_t pooled_rows, uint64_t granule, int64_t guard_blocks = 64) {
+    if (mapped_chunks <= 0 || base_cells <= 0 || idx_block <= 0 || idx_dim <= 0 || pooled_rows <= 0 || granule == 0) return 0;
+    const int64_t rows = (int64_t) (((uint64_t) mapped_chunks * granule) / ((uint64_t) idx_dim * sizeof(float)));
+    if (rows >= pooled_rows) return base_cells;
+    const int64_t usable = std::max<int64_t>(0, rows - (2 + guard_blocks));
+    return std::min<int64_t>(base_cells, usable * idx_block);
+}
+
+/// Mapped byte extent of a VMM-backed `idx_pooled` array safe to zero with cudaMemsetAsync (0 when idle).
+inline size_t slot_kv_idx_zero_bytes(int64_t mapped_chunks, int64_t pooled_rows, int64_t idx_dim, uint64_t granule) {
+    if (mapped_chunks <= 0 || pooled_rows <= 0 || idx_dim <= 0 || granule == 0) return 0;
+    const uint64_t full_b = (uint64_t) pooled_rows * (uint64_t) idx_dim * sizeof(float);
+    const uint64_t mapped_b = (uint64_t) mapped_chunks * granule;
+    return (size_t) std::min<uint64_t>(full_b, mapped_b);
+}
+
+/// Whether an active batch slot at `slot_pos` executing `step_rows` (1 + extra draft rows) stays within
+/// its currently mapped `idx_pooled` VMM cells without growing the mapping (used while `in_prompt_read`
+/// is true, when synchronous VMM grow is unsafe).
+inline bool slot_kv_idx_step_fits(int64_t mapped_cells, int64_t slot_pos, int64_t step_rows, int64_t max_context) {
+    if (mapped_cells <= 0 || slot_pos < 0 || step_rows <= 0) return false;
+    if (slot_pos > std::numeric_limits<int64_t>::max() - step_rows) return false;
+    const int64_t sum = slot_pos + step_rows;
+    const int64_t need = (max_context > 0 && sum > max_context) ? max_context : sum;
+    return mapped_cells >= need;
+}
+
+/// Unified shrink guard for STRATA_SHARED_IDX_VMM across release, BDONE, and non-finite (#879) paths:
+/// never unmaps during a prompt read, while bucket_graph has active slots, when fixed_graph needs idle
+/// pad rows, or after a slot has already been prepared as a pad row (`pad_ready`).
+inline bool slot_kv_shared_idx_can_shrink(bool shared_idx_vmm, bool in_prompt_read,
+                                          bool bucket_graph, bool batch_active,
+                                          bool batch_mtp, bool batch_df2, bool fixed_graph,
+                                          bool pad_ready) {
+    return shared_idx_vmm && !in_prompt_read &&
+           !(bucket_graph && batch_active) &&
+           (batch_mtp || batch_df2 || !fixed_graph) &&
+           !pad_ready;
 }
 
 /// Target cell count when growing a slot: round up to `step_cells` (4096 = one 2 MiB INT8 K/V chunk on q4_lite).
