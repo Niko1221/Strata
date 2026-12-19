@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -236,6 +237,70 @@ class Qwen4MtpRtTest(unittest.TestCase):
             for e in range(NE):
                 chunk = exp_bin[e * blob_sz:(e + 1) * blob_sz]
                 self.assertEqual(chunk, g_raw[e].tobytes() + u_raw[e].tobytes() + d_raw[e].tobytes())
+
+    def test_native_mixed_q4k_q6k_experts_exact_bytes_and_metadata(self):
+        # K-quants require 256-element rows; use a valid Qwen4 geometry for this fixture.
+        global N, FF, NE, HC, LR, NH, NKV, HD, HC_DIM
+        saved = (N, FF, NE, HC, LR, NH, NKV, HD, HC_DIM)
+        try:
+            N, FF, NE, HC, LR, NH, NKV, HD = 256, 256, 2, 4, 32, 4, 2, 32
+            HC_DIM = HC * N
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "mtp-q4k-q6k.gguf"
+                out = Path(td) / "rt-native-mixed"
+                write_synthetic_qwen4_mtp(src)
+
+                original_reader = MTP_RT.gguf.GGUFReader
+                original = original_reader(str(src))
+                q4k = gguf.GGMLQuantizationType.Q4_K
+                q6k = gguf.GGMLQuantizationType.Q6_K
+                q4_blk, q4_size = gguf.GGML_QUANT_SIZES[q4k]
+                q6_blk, q6_size = gguf.GGML_QUANT_SIZES[q6k]
+                gu_row = (N // q4_blk) * q4_size
+                d_row = (FF // q6_blk) * q6_size
+
+                rng = np.random.default_rng(20261209)
+                mixed = []
+                for tensor in original.tensors:
+                    if tensor.name.endswith("ffn_gate_exps.weight") or tensor.name.endswith("ffn_up_exps.weight"):
+                        raw = rng.integers(0, 256, size=(NE, FF, gu_row), dtype=np.uint8)
+                        mixed.append(type("TensorView", (), {"name": tensor.name, "tensor_type": int(q4k), "data": raw})())
+                    elif tensor.name.endswith("ffn_down_exps.weight"):
+                        raw = rng.integers(0, 256, size=(NE, N, d_row), dtype=np.uint8)
+                        mixed.append(type("TensorView", (), {"name": tensor.name, "tensor_type": int(q6k), "data": raw})())
+                    else:
+                        mixed.append(tensor)
+
+                class MixedReader:
+                    fields = original.fields
+                    tensors = mixed
+                    data = original.data
+
+                with mock.patch.object(MTP_RT.gguf, "GGUFReader", return_value=MixedReader()):
+                    info = MTP_RT.build_mtp_rt(src, out, experts_fmt="native")
+
+                self.assertEqual(info["gu_type"], int(q4k))
+                self.assertEqual(info["d_type"], int(q6k))
+                per_expert = 2 * FF * gu_row + N * d_row
+                self.assertEqual(info["blob_bytes"], per_expert)
+                self.assertEqual((out / "experts.bin").stat().st_size, NE * per_expert)
+
+                metadata = (out / "experts.txt").read_text(encoding="utf-8")
+                self.assertIn(f"gu_type {int(q4k)}\n", metadata)
+                self.assertIn(f"d_type {int(q6k)}\n", metadata)
+                self.assertIn(f"blob_bytes {per_expert}\n", metadata)
+
+                gate = next(t.data for t in mixed if t.name.endswith("ffn_gate_exps.weight"))
+                up = next(t.data for t in mixed if t.name.endswith("ffn_up_exps.weight"))
+                down = next(t.data for t in mixed if t.name.endswith("ffn_down_exps.weight"))
+                packed = (out / "experts.bin").read_bytes()
+                for expert in range(NE):
+                    start = expert * per_expert
+                    actual = packed[start:start + per_expert]
+                    expected = gate[expert].tobytes() + up[expert].tobytes() + down[expert].tobytes()
+                    self.assertEqual(actual, expected, f"expert {expert}: native Q4_K/Q6_K bytes changed")
+        finally:
+            N, FF, NE, HC, LR, NH, NKV, HD, HC_DIM = saved
 
     def test_iq4_nl_expert_pack_and_metadata(self):
         with tempfile.TemporaryDirectory() as td:
