@@ -24,6 +24,8 @@ and their limits. Report what you actually measured and label estimates separate
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
   `main` (`209be8e`), `Qwen4-35B-A3B` Ultra third-party `.strata` with Loop adapter on, `--kv int8`, `262,144`-token context (`tools/strata_bench.py`, reported in #8382 by `@SiNaPsEr0x`).
+- [2026-12-08: NVIDIA RTX 5090 32 GB (sm_120), Intel Core Ultra 9 285K, 64 GB RAM, Ubuntu 26.04](bench-results/2026-12-08-standard-rtx-5090-64c7bae0/README.md):
+  `strata bench run` standard results on `Qwen4-35B-A3B` IQ4 (trunk40, engine 0.1.77, MTP draft + spec 3, vision sidecar on; reported by `@RobertDingenouts`).
 - [2026-12-06: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 9950X3D, 96 GB RAM, Windows 11](bench-results/2026-12-06-standard-rtx-3090-qwen4-ultra/README.md):
   `strata bench run` standard results on `Qwen4-35B-A3B` Ultra (reported in #8403 by `@m-w-marker`).
 - [2026-12-06: LattePanda Sigma 2 — Intel Core Ultra X7 358H / Arc B390 iGPU, 61 GB shared LPDDR5, Linux](bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md):
