@@ -25,6 +25,7 @@
 #include <unistd.h>
 #endif
 #include <cerrno>
+#include "nc_dflash2.cuh"
 
 namespace strata::nemochonk {
 
@@ -560,6 +561,9 @@ struct GpuCtx {
     int            cpu_ring_cur = 0;
 
     float*         d_readout_logit = nullptr;
+    __nv_bfloat16* d_df2_taps_tmp = nullptr;    // --gpus 2 remote DFlash2 tap staging [max_ingest_chunk, 5*H]
+    float*         d_df2_readout_tmp = nullptr; // --gpus 2 copy of gl.d_readout_logit [R]
+    cudaEvent_t    ev_df2_tap = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
     __nv_bfloat16* d_final_h = nullptr;
@@ -814,7 +818,32 @@ struct NcEngine::Impl {
     std::vector<GdpState> gdp_states;
     std::vector<DsaCache> dsa_caches;
     MtpWeights mtp;
-
+    NcDFlash2 dflash2;
+    // DFlash2 adaptive depth: measured wall-clock cost (ms, EMA) of one verify pass of n tokens, and of one draft pass.
+    double df2_vcost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double df2_draft_ms = 0.0;
+    int df2_cooldown = 0;
+    double df2_vcost_at(int n) const {
+        const double c1 = df2_vcost[1] > 0 ? df2_vcost[1] : 25.0;
+        if (df2_vcost[n] > 0) return df2_vcost[n];
+        int m = 0;
+        for (int i = 7; i >= 2; --i) if (df2_vcost[i] > 0) { m = i; break; }
+        if (m > 0) return c1 + (df2_vcost[m] - c1) / (double)(m - 1) * (double)(n - 1);
+        return c1 * (1.0 + 0.5 * (double)(n - 1));   // prior until measured
+    }
+    // k in [0..kmax] maximizing expected tokens/ms; probs[i] = P(draft i accepted | previous accepted)
+    int df2_pick_k(const float* probs, int kmax) const {
+        int best_k = 0;
+        double best = 1.0 / df2_vcost_at(1);
+        double reach = 1.0, ev = 0.0;
+        for (int k = 1; k <= kmax; ++k) {
+            reach *= (double)probs[k - 1];
+            ev += reach;
+            const double tps = (1.0 + ev) / (df2_draft_ms + df2_vcost_at(k + 1));
+            if (tps > best) { best = tps; best_k = k; }
+        }
+        return best_k;
+    }
     std::unique_ptr<uint8_t[]> tok_emb_raw;
     NcQuantType tok_emb_qtype = NcQuantType::BF16;
     size_t tok_emb_row_bytes = 0;
@@ -5540,7 +5569,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                if ((opts.load_mtp && cfg_.has_mtp) || opts.lookup_min_match > 0) {
+                if ((opts.load_mtp && cfg_.has_mtp) || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) {
                     if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
                     if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
                     if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
@@ -5577,7 +5606,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_k_dim() * 3, err))) return false;
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
-                if ((opts.load_mtp && cfg_.has_mtp) || opts.lookup_min_match > 0) {
+                if ((opts.load_mtp && cfg_.has_mtp) || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) {
                     if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_q_dim() * 3, err))) return false;
                     if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_k_dim() * 3, err))) return false;
                     if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg_.gdp_v_dim() * 3, err))) return false;
@@ -5729,6 +5758,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
+        if (!opts.dflash2_dir.empty()) {
+            if (!impl_->dflash2.load(opts.dflash2_dir, impl_->gpus.back().dev_id, err)) return false;
+        }
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
         if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->has_mtp_strata || impl_->st.find("mtp_linear.weight"))) {
             auto& m = impl_->mtp;
@@ -6376,6 +6408,7 @@ void NcEngine::reset_state() {
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
+    if (impl_->dflash2.loaded) impl_->dflash2.reset();
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
@@ -6884,6 +6917,47 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
                 }
 
+                if (impl_->dflash2.loaded) {
+                    const int n_cap = std::min(chunk, impl_->dflash2.max_ingest_chunk);
+                    const int tok_start = chunk - n_cap;
+                    for (int ti = 0; ti < 5; ++ti) {
+                        if (b == impl_->dflash2.target_layers[ti]) {
+                            __nv_bfloat16* dst_taps = impl_->dflash2.d_taps_chunk;
+                            const float* ro_ptr = g.d_readout_logit;
+                            if (g.dev_id != impl_->dflash2.dev_id) {
+                                if (!g.d_df2_taps_tmp) {
+                                    g.d_df2_taps_tmp = g.dev_alloc<__nv_bfloat16>((size_t)impl_->dflash2.max_ingest_chunk * 5 * H, err);
+                                    if (!g.d_df2_taps_tmp) return false;
+                                }
+                                if (!g.d_df2_readout_tmp) {
+                                    g.d_df2_readout_tmp = g.dev_alloc<float>((size_t)R, err);
+                                    if (!g.d_df2_readout_tmp) return false;
+                                    auto& gl_ref = impl_->gpus[(size_t)(n_gpus - 1)];
+                                    NC_CUDA_CHECK(cudaMemcpy(g.d_df2_readout_tmp, gl_ref.d_readout_logit,
+                                                             (size_t)R * sizeof(float), cudaMemcpyDefault));
+                                }
+                                if (!g.ev_df2_tap) {
+                                    NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_df2_tap, cudaEventDisableTiming));
+                                }
+                                dst_taps = g.d_df2_taps_tmp;
+                                ro_ptr = g.d_df2_readout_tmp;
+                            }
+                            k_df2_capture_taps<<<dim3((H + 255) / 256, n_cap), 256, 0, g.stream>>>(
+                                g.d_streams, ro_ptr, dst_taps,
+                                tok_start, n_cap, ti, H, R, cfg_.is_gguf);
+                            if (g.dev_id != impl_->dflash2.dev_id) {
+                                const size_t pitch = (size_t)5 * H * sizeof(__nv_bfloat16);
+                                NC_CUDA_CHECK(cudaMemcpy2DAsync(
+                                    impl_->dflash2.d_taps_chunk + (size_t)ti * H, pitch,
+                                    g.d_df2_taps_tmp + (size_t)ti * H, pitch,
+                                    (size_t)H * sizeof(__nv_bfloat16), (size_t)n_cap,
+                                    cudaMemcpyDefault, g.stream));
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_df2_tap, g.stream));
+                            }
+                            break;
+                        }
+                    }
+                }
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {
                     char fn[256];
                     std::snprintf(fn, sizeof(fn), "%s/block_%02d_streams.bin", opts_.dump_taps_dir.c_str(), b);
@@ -6893,9 +6967,21 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
 
         const bool had_prev = (cur_pos_ > 0);
+        const int df2_pos0 = cur_pos_;
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        if (impl_->dflash2.loaded && gl.dev_id == impl_->dflash2.dev_id) {
+            for (int gi = 0; gi < n_gpus - 1; ++gi) {
+                auto& rg = impl_->gpus[(size_t)gi];
+                if (rg.dev_id != impl_->dflash2.dev_id && rg.ev_df2_tap) {
+                    NC_CUDA_CHECK(cudaStreamWaitEvent(gl.stream, rg.ev_df2_tap, 0));
+                }
+            }
+            const int n_cap = std::min(chunk, impl_->dflash2.max_ingest_chunk);
+            const int tok_start = chunk - n_cap;
+            impl_->dflash2.ingest(n_cap, df2_pos0 + tok_start, gl.stream);
+        }
         const bool can_head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded));
         uint8_t* head_q8 = nullptr;
         if (can_head_q8 && gl.output_w.qtype == NcQuantType::S8_K &&
@@ -7017,7 +7103,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
-    if (!hist_ok || ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup)) {
+    if (!hist_ok || (((!impl_->mtp.loaded && !impl_->dflash2.loaded) || req_depth <= 0) && !have_lookup)) {
         int nxt = 0;
         if (sp) {
             std::vector<float> lg;
@@ -7054,7 +7140,92 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
 
     if (!used_lookup) {
-        if (!hist_ok || !impl_->mtp.loaded || req_depth <= 0) {
+        if (impl_->dflash2.loaded && req_depth > 0) {
+            // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
+            const auto df2_t0 = std::chrono::steady_clock::now();
+            const int T = impl_->dflash2.block_size;
+            int blk_ids[16];
+            blk_ids[0] = last_token;
+            for (int i = 1; i < T; ++i) blk_ids[i] = impl_->dflash2.mask_token_id;
+            std::vector<uint16_t> fallback_emb;
+            uint16_t* emb_ptr = impl_->h_emb_stage;
+            if (opts_.max_chunk < T) {
+                fallback_emb.resize((size_t)T * H);
+                emb_ptr = fallback_emb.data();
+            }
+            impl_->stage_token_embeddings(blk_ids, T, H, cfg_.vocab_size, emb_ptr);
+            NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_x, emb_ptr, (size_t)T * H * 2,
+                                          cudaMemcpyHostToDevice, gl.stream));
+            impl_->dflash2.draft_hidden(saved_pos, gl.stream);
+
+            // Score slots 1..req_depth through target lm_head (exact full vocab or 32k shortlist)
+            static const bool use_draft32k_df2 = []() {
+                const char* e = std::getenv("STRATA_NC_DF2_DRAFT32K");
+                return e && std::atoi(e) != 0;
+            }();
+            draft_ids.resize((size_t)req_depth);
+            static const bool df2_adapt = []() {
+                const char* e = std::getenv("STRATA_NC_DF2_ADAPT");
+                return !e || std::atoi(e) != 0;
+            }();
+            float df2_probs[16];
+            for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
+            bool use_prob = false;
+            if (use_draft32k_df2 && gl.draft32k_n > 0) {
+                for (int i = 0; i < req_depth; ++i) {
+                    nc_mxfp4_shortlist_argmax_gpu(impl_->dflash2.d_h_out + (size_t)(i + 1) * H,
+                                                  gl.d_draft32k_w, gl.d_draft32k_s,
+                                                  gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
+                                                  gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                }
+            } else {
+                nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
+                              req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                if (impl_->dflash2.has_selector) {
+                    impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
+                                             impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
+                    k_df2_top32_tail<<<req_depth, 1024, 0, gl.stream>>>(
+                        gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
+                        impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
+                    k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
+                        last_token, req_depth, cfg_.vocab_size, impl_->dflash2.selector_rank,
+                        impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
+                        impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
+                        gl.d_argmax_id, impl_->dflash2.d_prob);
+                    use_prob = df2_adapt;
+                } else {
+                    for (int i = 0; i < req_depth; ++i) {
+                        nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
+                                      gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                    }
+                    if (df2_adapt) {
+                        k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
+                        use_prob = true;
+                    }
+                }
+            }
+            NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
+                                          cudaMemcpyDeviceToHost, gl.stream));
+            if (use_prob) {
+                NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
+                                              cudaMemcpyDeviceToHost, gl.stream));
+            }
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            {
+                const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count();
+                impl_->df2_draft_ms = impl_->df2_draft_ms > 0 ? 0.8 * impl_->df2_draft_ms + 0.2 * dms : dms;
+            }
+            if (use_prob) {
+                int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
+                if (k_eff == 0) {
+                    // predicted loss: plain step, re-probe the drafter every 16 steps
+                    if (++impl_->df2_cooldown >= 16) { impl_->df2_cooldown = 0; k_eff = 1; }
+                } else {
+                    impl_->df2_cooldown = 0;
+                }
+                draft_ids.resize((size_t)k_eff);
+            }
+        } else if (!hist_ok || !impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
                 std::vector<float> lg;
@@ -7065,37 +7236,38 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
             out_tokens.push_back(nxt);
             return true;
-        }
-        // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
-        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
-        if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
-        draft_ids.reserve((size_t)req_depth);
-        int cur_tok = last_token;
-        __nv_bfloat16* cur_h = gl.d_saved_last_h;
+        } else {
+            // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
+            const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
+            if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
+            draft_ids.reserve((size_t)req_depth);
+            int cur_tok = last_token;
+            __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
-        static const bool use_draft32k = []() {
-            const char* e = std::getenv("STRATA_NC_DRAFT32K");
-            return !e || std::atoi(e) != 0;
-        }();
-        for (int d = 0; d < req_depth; ++d) {
-            if (m.pos >= opts_.max_ctx) break;
-            impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
-                                opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0, d);
-            cur_h = gl.d_final_h;
-            if (use_draft32k && gl.draft32k_n > 0) {
-                nc_mxfp4_shortlist_argmax_gpu(gl.d_final_h, gl.d_draft32k_w, gl.d_draft32k_s,
-                                              gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
-                                              gl.d_argmax_id, gl.d_argmax_val, gl.stream);
-            } else {
-                nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-                nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            static const bool use_draft32k = []() {
+                const char* e = std::getenv("STRATA_NC_DRAFT32K");
+                return !e || std::atoi(e) != 0;
+            }();
+            for (int d = 0; d < req_depth; ++d) {
+                if (m.pos >= opts_.max_ctx) break;
+                impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                                    opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0, d);
+                cur_h = gl.d_final_h;
+                if (use_draft32k && gl.draft32k_n > 0) {
+                    nc_mxfp4_shortlist_argmax_gpu(gl.d_final_h, gl.d_draft32k_w, gl.d_draft32k_s,
+                                                  gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
+                                                  gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                } else {
+                    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                    nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                }
+                int pred = 0;
+                cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                if (!impl_->check_peer_wait(err)) return false;
+                draft_ids.push_back(pred);
+                cur_tok = pred;
             }
-            int pred = 0;
-            cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            if (!impl_->check_peer_wait(err)) return false;
-            draft_ids.push_back(pred);
-            cur_tok = pred;
         }
     }
 
@@ -7112,6 +7284,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const int Vlen = (int)verify_in.size();
 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
+    const auto df2_v0 = std::chrono::steady_clock::now();
     impl_->defer_final_sync = true;   // the lm_head + argmax below go on the same stream and end in one sync
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
     impl_->defer_final_sync = false;
@@ -7136,6 +7309,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (impl_->dflash2.loaded && Vlen <= 7) {
+            const double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_v0).count();
+            double& c = impl_->df2_vcost[Vlen];
+            c = c > 0 ? 0.8 * c + 0.2 * vms : vms;
+        }
         if (!impl_->check_peer_wait(err)) return false;
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
@@ -7237,6 +7415,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
         cur_pos_ = saved_pos + accepted + 1;
         active_tokens_.resize((size_t)cur_pos_);
+        if (impl_->dflash2.loaded) impl_->dflash2.kv_len = cur_pos_;
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         if (impl_->mtp.loaded) {
             if (used_lookup) {
@@ -7255,7 +7434,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 m.pos = saved_mtp_pos + accepted + 1;
             }
         }
-        cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+        if (gl.d_saved_last_h) cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
     } else if (impl_->mtp.loaded) {
         // All drafts accepted + bonus token! Keep MTP KV cache 100% contiguous.
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));

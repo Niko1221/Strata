@@ -41,6 +41,7 @@ struct NcEngineOpts {
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
+    std::string dflash2_dir;            // --dflash2 DIR: DFlash2 block-diffusion drafter directory (config.json + model.safetensors)
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay each GDP block's
                                         // decode / verify segment (T <= 6) as one CUDA graph instead of ~20 launches
