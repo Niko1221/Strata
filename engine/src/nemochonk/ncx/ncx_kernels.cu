@@ -3,7 +3,7 @@
 #include "ncx_kernels.hpp"
 
 #include "ncx_codec.cuh"
-#include "nc_pdl.cuh"
+#include "../nc_pdl.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -615,9 +615,9 @@ void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M
 
 // Fused single-token GEMV: the block first turns x (bf16) into float in smem - optionally through the clamped relu^2 and the
 // 128-point Hadamard transform - then every warp does its rows of the int8 matrix. Saves the xprep / relu^2 launches.
-template <int KT, bool ACT, typename OutT>
+template <int KT, bool ACT, typename OutT, bool WR = false>
 __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
-                           float clamp_scale, OutT* __restrict__ y) {
+                           float clamp_scale, OutT* __restrict__ y, WrArgs wr) {
     constexpr int K = KT, NC = K / 512;
     __shared__ __align__(16) float xs[K];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -671,7 +671,41 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
     }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) y[row] = cvt_out<OutT>(acc);
+    if (lane == 0) {
+        if constexpr (WR) {
+            // sp-trunk: the residual write of the wide streams (nc_wide_write, T = 1) fused into the epilogue: same per-element arithmetic as k_wide_write_v4
+            float u = __bfloat162float(__float2bfloat16_rn(acc));
+            if (wr.extra) u += __bfloat162float(wr.extra[row]);
+            const float sg0 = 1.0f / (1.0f + expf(-wr.wp[0])), sg1 = 1.0f / (1.0f + expf(-wr.wp[1])), sg2 = 1.0f / (1.0f + expf(-wr.wp[2]));
+            const float w0 = 2.0f * sg0, w1 = 2.0f * sg1, w2 = 2.0f * sg2;
+            const float r0 = 1.0f - wr.mf + wr.mf * (1.0f / (1.0f + expf(-wr.rp[0])));
+            const float r1 = 1.0f - wr.mf + wr.mf * (1.0f / (1.0f + expf(-wr.rp[1])));
+            const float r2 = 1.0f - wr.mf + wr.mf * (1.0f / (1.0f + expf(-wr.rp[2])));
+            wr.streams[row] = fmaf(wr.streams[row], r0, w0 * u);
+            wr.streams[N + row] = fmaf(wr.streams[N + row], r1, w1 * u);
+            wr.streams[2 * N + row] = fmaf(wr.streams[2 * N + row], r2, w2 * u);
+        } else {
+            y[row] = cvt_out<OutT>(acc);
+        }
+    }
+}
+// sp-trunk: L2 warm-up. A kernel on a side stream reads the weights of the NEXT layer while the current layer's latency-bound chain runs, so that
+// the trunk GEMVs find their rows in L2 instead of paying the cold DRAM start (a cold 57 MB read costs 60 us, 20 us of it fixed ramp).
+__global__ void __launch_bounds__(256) k_l2_prefetch(const uint4* __restrict__ p, size_t n16, unsigned* __restrict__ sink) {
+    uint32_t acc = 0;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n16; i += 4 * stride) {
+        const uint4 a = p[i], b = p[i + stride], c = p[i + 2 * stride], d = p[i + 3 * stride];
+        acc ^= a.x ^ a.y ^ a.z ^ a.w ^ b.x ^ b.y ^ b.z ^ b.w ^ c.x ^ c.y ^ c.z ^ c.w ^ d.x ^ d.y ^ d.z ^ d.w;
+    }
+    for (; i < n16; i += stride) { const uint4 a = p[i]; acc ^= a.x ^ a.y ^ a.z ^ a.w; }
+    if (acc == 0x9e3779b9u) sink[0] = acc;
+}
+void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st) {
+    const size_t n16 = bytes / 16;
+    if (n16 == 0) return;
+    k_l2_prefetch<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint4*>(p), n16, sink);
 }
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
@@ -680,10 +714,10 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
     const dim3 grid((N + 7) / 8);
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
-        case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
+        case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
+        case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
+        case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         default: std::fprintf(stderr, "fused gemv: unsupported K=%d\n", K); std::abort();
     }
 }
@@ -694,6 +728,23 @@ void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16*
 }
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st) {
     gemv_fused_dispatch<false, float>(q, sc, x, N, K, fwht, 0.f, y, st);
+}
+// sp-trunk: fused GEMV + residual write (x -> W x -> bf16 -> update of the wide streams); K = 1536 / 3072 / 4096 / 6144
+template <bool ACT>
+static void gemv_write_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, const WrArgs& wr, cudaStream_t st) {
+    const dim3 grid((N + 7) / 8);
+    __nv_bfloat16* yn = nullptr;
+    switch (K) {
+        case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, __nv_bfloat16, true>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, yn, wr); break;
+        case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, __nv_bfloat16, true>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, yn, wr); break;
+        case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, __nv_bfloat16, true>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, yn, wr); break;
+        case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, __nv_bfloat16, true>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, yn, wr); break;
+        default: std::fprintf(stderr, "fused gemv+write: unsupported K=%d\n", K); std::abort();
+    }
+}
+void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, const WrArgs& wr, cudaStream_t st) {
+    if (act) gemv_write_dispatch<true>(q, sc, x, N, K, fwht, cs, wr, st);
+    else gemv_write_dispatch<false>(q, sc, x, N, K, fwht, cs, wr, st);
 }
 // Ampere class: 1..8 rows with dp4a (ncx_sm86_trunk.cuh); the same arithmetic for every row count (K = 1536 / 3072 / 4096 / 6144)
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144); }
