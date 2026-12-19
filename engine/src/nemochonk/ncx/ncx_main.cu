@@ -181,6 +181,7 @@ struct Engine {
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
     bf16* d_wscratch = nullptr;     // dequant scratch for M > 8
     size_t wscratch_elems = 0;
+    float* d_lm_tmp = nullptr;      // HIP: [Tmax, 32768] logits tile of the sliced head GEMM
     bf16* d_lm_scratch = nullptr;   // lm_head dequant scratch (only when more than 8 logit rows are asked)
     ncx::ExpDesc* d_tab = nullptr;  // [512] per-group table in POOL mode
     int* d_pairs = nullptr;         // pair list scratch
@@ -337,6 +338,7 @@ struct Engine {
                 *acct += n * sizeof(bf16);
                 ekv_bpt.push_back((size_t)per_token_elems * sizeof(bf16));
                 ekv.push_back(b);
+                if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] buffer %zu base %p reserved %zu\n", ekv.size() - 1, (void*)b.base(), b.reserved_bytes());
                 return reinterpret_cast<bf16*>(b.base());
             }
             std::fprintf(stderr, "[ncx] elastic KV reserve failed, falling back to plain allocations\n");
@@ -344,7 +346,9 @@ struct Engine {
         }
 #endif
         (void)per_token_elems;
-        return dalloc<bf16>(n, acct);
+        bf16* pk = dalloc<bf16>(n, acct);
+        if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n * sizeof(bf16)));  // debug: poison / zero the plain KV like the elastic path does
+        return pk;
     }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
@@ -393,6 +397,17 @@ struct Engine {
             std::exit(3);
         }
         return t;
+    }
+
+    // CPU-expert pair indices -> device through a pinned ring slot (a pageable cudaMemcpyAsync is synchronous on HIP)
+    void copy_cpidx(const std::vector<int>& v) {
+        const int ri = ring_i;
+        ring_i = (ring_i + 1) % NRING;
+        if (!ring_ev[ri]) CK(cudaEventCreateWithFlags(&ring_ev[ri], cudaEventDisableTiming));
+        else CK(cudaEventSynchronize(ring_ev[ri]));
+        std::memcpy(h_pairs_ring[ri], v.data(), v.size() * 4);
+        CK(cudaMemcpyAsync(d_cpidx, h_pairs_ring[ri], v.size() * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaEventRecord(ring_ev[ri], st));
     }
 
     void ensure_stage(size_t n) {
@@ -496,9 +511,21 @@ struct Engine {
             ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
             ncx::launch_gemv_q8_f32(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
         } else {
+#if defined(STRATA_USE_HIP)
+            // the whole dequantised head is 1.5 GiB: on a 20 GiB card that is a pool of experts. Do it in 32768-row slices (192 MiB scratch + a [M, 32768] float tile).
+            constexpr int NCH = 32768;
+            if (!d_lm_scratch) { CK(cudaMalloc(&d_lm_scratch, (size_t)NCH * w.K * 2)); CK(cudaMalloc(&d_lm_tmp, (size_t)Tmax * NCH * 4)); }
+            for (int n0 = 0; n0 < w.N; n0 += NCH) {
+                const int nn = std::min(NCH, w.N - n0);
+                ncx::launch_dequant_q8(w.q + (size_t)n0 * w.K, w.sc + (size_t)n0 * (w.K / 64), nn, w.K, w.fwht, d_lm_scratch, st);
+                nc_bf16_linear_f32(cb, x, d_lm_scratch, d_lm_tmp, M, nn, w.K, st);
+                CK(cudaMemcpy2DAsync(y + n0, (size_t)w.N * 4, d_lm_tmp, (size_t)nn * 4, (size_t)nn * 4, (size_t)M, cudaMemcpyDeviceToDevice, st));
+            }
+#else
             if (!d_lm_scratch) CK(cudaMalloc(&d_lm_scratch, (size_t)w.N * w.K * 2));
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_lm_scratch, st);
             nc_bf16_linear_f32(cb, x, d_lm_scratch, y, M, w.N, w.K, st);
+#endif
         }
     }
 
@@ -1058,6 +1085,11 @@ void Engine::setup_experts() {
             h_lat.assign((size_t)Tmax * LAT, 0);
             h_zf.assign((size_t)Tmax * LAT, 0.f);
             h_ycpu.assign((size_t)Tmax * TOPK * LAT, 0.f);
+#if defined(STRATA_USE_HIP)
+            // pageable cudaMemcpyAsync is synchronous on HIP: the host would drain the stream at every CPU-expert copy. Pin the vectors (they are never resized).
+            (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
+            (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+#endif
             d_ycpu = dalloc<float>((size_t)Tmax * TOPK * LAT);
             d_cpidx = dalloc<int>((size_t)Tmax * TOPK);
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
@@ -1197,7 +1229,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (!pp.cjobs.empty()) {
             cpool->wait();
             CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_cpidx, pp.cpair.data(), pp.cpair.size() * 4, cudaMemcpyHostToDevice, st));
+            copy_cpidx(pp.cpair);
             ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
         }
         ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
@@ -1391,7 +1423,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (!cjobs.empty()) {
         cpool->wait();
         CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+        copy_cpidx(cpair);
         ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
     }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
@@ -1623,6 +1655,17 @@ void Engine::forward(const int* ids, int T) {
             std::snprintf(fn, sizeof fn, "%s/block_%02d.bin", taps_dir.c_str(), bi);
             FILE* f = std::fopen(fn, "wb");
             if (f) { std::fwrite(h.data(), 4, h.size(), f); std::fclose(f); }
+            if (L[(size_t)i].mixer == 2) {  // KV rows of the DSA layers (debug: elastic vs plain KV)
+                const Dsa& dd = L[(size_t)i].dsa;
+                const struct { const bf16* p; int w; const char* n; } kvs[] = {{dd.kc, ATT_HD, "k"}, {dd.vc, ATT_HD, "v"}, {dd.ikc, IDX_HD, "ik"}};
+                for (const auto& kv : kvs) {
+                    std::vector<uint16_t> hk((size_t)nt * kv.w);
+                    CK(cudaMemcpy(hk.data(), kv.p, hk.size() * 2, cudaMemcpyDeviceToHost));
+                    std::snprintf(fn, sizeof fn, "%s/kv_%02d_%s.bin", taps_dir.c_str(), bi, kv.n);
+                    FILE* g = std::fopen(fn, "wb");
+                    if (g) { std::fwrite(hk.data(), 2, hk.size(), g); std::fclose(g); }
+                }
+            }
         }
         if (tap_cb) tap_cb(bi, T);
         ++bi;
@@ -1760,6 +1803,46 @@ int cmd_s5check(const std::string& model) {
 
 }  // namespace
 
+#if defined(STRATA_USE_HIP)
+__global__ void k_vmm_fill(uint32_t* p, size_t n, uint32_t tag) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) p[i] = tag ^ (uint32_t)(i * 2654435761u);
+}
+static int ncx_vmmtest() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const size_t bytes = 2u << 20;
+    constexpr int NB = 6;
+    ncx::ElasticBuf eb[NB];
+    for (int i = 0; i < NB; ++i) {
+        if (!eb[i].reserve(0, bytes) || !eb[i].ensure(bytes)) { std::printf("buffer %d: reserve/ensure failed\n", i); return 1; }
+        std::printf("buffer %d base %p\n", i, (void*)eb[i].base());
+    }
+    std::printf("mapped; launching fill kernels\n");
+    for (int i = 0; i < NB; ++i) k_vmm_fill<<<256, 256>>>((uint32_t*)eb[i].base(), bytes / 4, 0x1000u * (i + 1));
+    CK(cudaDeviceSynchronize());
+    std::printf("kernels done\n");
+    int bad = 0;
+    for (int i = 0; i < NB; ++i) {
+        std::vector<uint32_t> h(bytes / 4);
+        CK(cudaMemcpy(h.data(), eb[i].base(), bytes, cudaMemcpyDeviceToHost));
+        size_t nbad = 0;
+        for (size_t k = 0; k < h.size(); ++k) if (h[k] != ((0x1000u * (i + 1)) ^ (uint32_t)(k * 2654435761u))) ++nbad;
+        std::printf("buffer %d: %zu of %zu words wrong after kernel fill + D2H copy\n", i, nbad, h.size());
+        bad += nbad != 0;
+    }
+    uint32_t* pa = nullptr;
+    CK(cudaMalloc(&pa, bytes));
+    k_vmm_fill<<<256, 256>>>(pa, bytes / 4, 0x77u);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint32_t> h(bytes / 4);
+    CK(cudaMemcpy(h.data(), pa, bytes, cudaMemcpyDeviceToHost));
+    size_t nbad = 0;
+    for (size_t k = 0; k < h.size(); ++k) if (h[k] != (0x77u ^ (uint32_t)(k * 2654435761u))) ++nbad;
+    std::printf("plain cudaMalloc: %zu wrong\n", nbad);
+    std::printf(bad ? "VMMTEST FAIL\n" : "VMMTEST OK\n");
+    return bad;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
@@ -1790,6 +1873,9 @@ int main(int argc, char** argv) {
         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
     }
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
+#if defined(STRATA_USE_HIP)
+    if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
+#endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
     bool info_kv = false;
     bool vision_gpu = false;

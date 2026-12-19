@@ -186,16 +186,16 @@ inline ArchConfig arch_table(ArchClass c) {
         // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
         case ArchClass::RDNA4:
-            k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: R9700 gfx1201"; break;
         case ArchClass::RDNA3:
-            k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: RX 7900 XT gfx1100"; break;
         case ArchClass::RDNA35:
-            k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: Strix Halo gfx1151, UMA"; break;
         case ArchClass::RDNA2:
-            k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: gfx103x"; break;
         case ArchClass::HOPPER: k.source ="COPY of BW-big (PRO 6000), not measured (no Hopper lane)"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;

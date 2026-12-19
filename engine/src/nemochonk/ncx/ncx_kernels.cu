@@ -714,7 +714,7 @@ int gemv_bench_main() {
     for (const Shape& s : shapes) {
         if (!gemv_fused_supported(s.K)) continue;
         const size_t wb = (size_t)s.N * s.K;
-        const int nb = (int)std::max<size_t>(1, (size_t)(768u << 20) / wb);
+        const int nb = (int)std::max<size_t>(1, (size_t)(std::getenv("NCX_GB_MB") ? std::atoi(std::getenv("NCX_GB_MB")) : 768) * (1u << 20) / wb);
         std::vector<int8_t*> q((size_t)nb);
         std::vector<float*> sc((size_t)nb);
         for (int i = 0; i < nb; ++i) {
