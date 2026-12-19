@@ -87,6 +87,24 @@ test('re-preparing a custom model keeps the selected file and run id when labels
  }finally{await f.cleanup();}
 });
 
+test('#10210: a custom build whose run config names its folder only as own_gguf_dir is re-prepared from that folder, never as the official model',async()=>{
+ const f=nativeFixture();try{
+  const folder=join(f.directory,'D-AI_Models');mkdirSync(folder,{recursive:true});writeFileSync(join(folder,'Qwen4-35B-A3B-Uncensored-00001-of-00002.gguf'),'fixture');
+  const id='qwen4-35b-a3b-custom-uncensored';
+  const config=addCustomQwen(f,id,undefined,{label:'Qwen4 Uncensored',baseModel:'UD-IQ4_XS',own_gguf_dir:folder});
+  const saved=JSON.parse(readFileSync(config,'utf8'));delete saved.custom_source;writeFileSync(config,JSON.stringify(saved));
+  await f.control.refresh(true);
+  const args={family:'qwen4-35b-a3b',model:'UD-IQ4_XS',customModelId:id,context:131072,contextChosen:true};
+  await f.control.plan(args);
+  const request=f.rpcCalls.find(c=>c.name==='strata_install').arguments;
+  assert.equal(request.gguf_dir,folder,'the person\'s folder reaches Control, so no official shard is planned');
+  assert.equal(request.custom_label,'Qwen4 Uncensored');
+  const job=await finishJob(f.control,f.control.operation('install',args).id);
+  assert.equal(job.state,'done',job.error);
+  assert.ok(f.rpcCalls.filter(c=>c.name==='strata_install'&&c.arguments?.confirm===true).every(c=>c.arguments.gguf_dir===folder),'the confirmed install is from the same folder');
+ }finally{await f.cleanup();}
+});
+
 test('re-preparing a missing custom model leaves the active instance running',async()=>{
  const f=nativeFixture();try{
   const selected='qwen4-35b-a3b-custom-qwen4-custom-compact';
