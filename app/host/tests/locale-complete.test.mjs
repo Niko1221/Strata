@@ -11,14 +11,16 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales');
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'zh-TW', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+// Traditional Chinese (#6371) covers the app's catalogs; the engine's web page has no zh-TW catalog yet.
+const langsOf = fam => (fam === 'web' ? LANGS.filter(lang => lang !== 'zh-TW') : LANGS);
 const load = file => JSON.parse(readFileSync(file, 'utf8'));
 
 /** family -> { lang -> parsed catalog }: app:main (en.json ...), app:<fam> (<fam>-en.json ...), web (serve/web/locales). */
 export function catalogs(appDir = APP, webDir = WEB) {
   const out = new Map();
   for (const f of readdirSync(appDir)) {
-    const m = /^(?:(.+)-)?([a-z]{2})\.json$/.exec(f);
+    const m = /^(?:(.+?)-)?([a-z]{2}(?:-TW)?)\.json$/.exec(f);
     if (!m) continue;
     const fam = `app:${m[1] ?? 'main'}`;
     if (!out.has(fam)) out.set(fam, {});
@@ -71,7 +73,7 @@ test('every catalog family has every language with exactly the keys of its Engli
   for (const [fam, cats] of fams) {
     assert.ok(cats.en, `${fam} has an English catalog`);
     const en = Object.keys(cats.en);
-    for (const lang of LANGS) {
+    for (const lang of langsOf(fam)) {
       if (!cats[lang]) { wrong.push(`${fam} ${lang}: no catalog`); continue; }
       const have = new Set(Object.keys(cats[lang]));
       for (const k of en) if (!have.has(k)) wrong.push(`${fam} ${lang}: missing ${k}`);
@@ -110,7 +112,7 @@ test('the web page has every plural form a language uses for whole numbers, each
     if (typeof enEntry === 'string') continue;
     const slotsOf = t => [...String(t).matchAll(/\{[A-Za-z0-9_]+\}/g)].map(m => m[0]).sort().join(' ');
     const want = slotsOf(enEntry.other);
-    for (const lang of LANGS) {
+    for (const lang of langsOf('web')) {
       const entry = web[lang]?.[k];
       if (!entry || typeof entry !== 'object') { wrong.push(`${lang} ${k}: not a plural`); continue; }
       for (const [cat, numbers] of integerCategories(lang)) {

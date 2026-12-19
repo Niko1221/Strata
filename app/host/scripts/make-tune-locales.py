@@ -3,6 +3,8 @@ catalogs so that other work on the interface text does not collide with them. i1
 import json
 from pathlib import Path
 
+import zh_tw_sync  # scripts/zh_tw_sync.py: zh-TW follows zh
+
 KEYS = [
     "Tune this model",
     "Finding the fastest settings for your PC…",
@@ -220,6 +222,8 @@ for lang, values in T.items():
     for k, v in zip(KEYS, values):
         import re
         assert sorted(re.findall(r"\{\d+\}", k)) == sorted(re.findall(r"\{\d+\}", v)), (lang, k, v)
+    if lang == "zh":
+        zh_tw_sync.follow("tune", dict(zip(ids, values)))  # before tune-zh.json changes: keeps reviewed zh-TW texts
     (out / f"tune-{lang}.json").write_text(json.dumps(dict(zip(ids, values)), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 (out / "tune-en.json").write_text(json.dumps(dict(zip(ids, KEYS)), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print("wrote", len(KEYS), "strings x", len(T) + 1, "languages")

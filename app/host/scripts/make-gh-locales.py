@@ -7,6 +7,8 @@ import json
 import re
 from pathlib import Path
 
+import zh_tw_sync  # scripts/zh_tw_sync.py: zh-TW follows zh
+
 EN = [
     "Energy since start",
     "Cost since start",
@@ -356,6 +358,8 @@ def write(lang, values):
     if lang == "fr":
         values = [french(v) for v in values]
     data = {f"gh{i + 1:02d}": text for i, text in enumerate(values)}
+    if lang == "zh":
+        zh_tw_sync.follow("gh", data)  # before gh-zh.json changes: keeps reviewed zh-TW texts
     (here / f"gh-{lang}.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 

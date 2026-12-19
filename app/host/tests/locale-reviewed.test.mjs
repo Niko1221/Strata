@@ -10,13 +10,15 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales');
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'zh-TW', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+// Traditional Chinese (#6371) covers the app's catalogs; the engine's web page has no zh-TW catalog yet.
+const langsOf = fam => (fam === 'web' ? LANGS.filter(lang => lang !== 'zh-TW') : LANGS);
 
 // family name -> { lang -> file } for the app catalogs (main = en.json, family = <fam>-en.json), plus the web page's catalogs
 function families() {
   const out = new Map();
   for (const f of readdirSync(APP)) {
-    const m = /^(?:(.+)-)?([a-z]{2})\.json$/.exec(f);
+    const m = /^(?:(.+?)-)?([a-z]{2}(?:-TW)?)\.json$/.exec(f);
     if (!m) continue;
     const fam = `app:${m[1] ?? 'main'}`;
     if (!out.has(fam)) out.set(fam, {});
@@ -83,7 +85,7 @@ test('the keys of the 0.2.16 translation pass are translated in every language',
     const en = load(files.en);
     for (const k of keys) {
       if (typeof en[k] !== 'string') continue; // a key of the other lane's branch, until the branches meet
-      for (const lang of LANGS) {
+      for (const lang of langsOf(fam)) {
         const v = load(files[lang])[k];
         assert.equal(typeof v, 'string', `${fam} ${lang} ${k} exists`);
         seen++;
