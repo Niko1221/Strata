@@ -12878,6 +12878,11 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
         warn(note)
         return {**res, "failed": True, "reason": "pictures", "note": note}
     mine = user_args.capture(cfg)                                                    # the person's own options, taken from the old args before they change
+    if be == "hip" and "--ple-io" not in mine:
+        # Standalone HIP profiles could store the requested I/O mode in the saved arguments.
+        ple_io = next((group for group in reversed(user_args.groups(args)) if group[0] == "--ple-io"), [])
+        if len(ple_io) == 2 and ple_io[1] in ("direct", "mmap"):
+            mine.extend(ple_io)
     user_args.stamp(out, mine)                                                       # args_written follows the new args: the move is setup's own change, not a hand edit
     try:
         qwen4_move.write_config(cfg_path, out)

@@ -235,6 +235,27 @@ class WhoMoves(Fixture):
 
 
 class TheMove(Fixture):
+    def test_move_keeps_the_saved_hip_ple_io_mode(self):
+        for saved, chosen, expected in (
+            ("mmap", None, "mmap"), ("direct", None, "direct"),
+            ("mmap", "direct", "direct"), ("direct", "mmap", "mmap"),
+            (None, None, "direct"), ("unknown", None, "direct"),
+        ):
+            with self.subTest(saved=saved, chosen=chosen):
+                cfg = self.config(backend="hip")
+                if saved is not None:
+                    cfg["args"].extend(("--ple-io", saved))
+                    cfg["args_written"] = list(cfg["args"])
+                if chosen is not None:
+                    cfg["user_args"] = ["--ple-io", chosen]
+                self.write(cfg)
+                with declares(*TIER_ENGINE), self.fake_prepare():
+                    self.assertTrue(self.move()["moved"])
+                from serve.server import engine_args
+                argv = engine_args(self.read(), announce=False)
+                self.assertEqual(argv.count("--ple-io"), 1)
+                self.assertEqual(argv[argv.index("--ple-io") + 1], expected)
+
     def test_the_move_converts_from_the_disk_forbids_every_download_and_writes_the_main_config_with_a_bak(self):
         before = self.cfg_path.read_bytes()
         with declares(*TIER_ENGINE), self.fake_prepare():
