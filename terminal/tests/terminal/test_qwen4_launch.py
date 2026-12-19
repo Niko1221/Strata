@@ -250,6 +250,19 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
 
 
+class CustomGgufChoices(unittest.TestCase):
+    base = {**BASE, "backend": "hip", "model_name": "qwen4-35b-a3b-custom-local", "custom": True,
+            "base_model": "UD-Q4_K_XL", "args": ["--native", "/models/trunk40.gguf", "--max-context", "32768",
+                                                      "--kv", "int8", "--vision", "/models/mmproj.gguf"]}
+
+    def test_preview_uses_gguf_context_and_kv_for_custom_filename(self):
+        cfg = R.apply_choices(self.base, S.LaunchSettings(family=FAM, context=1048576))
+        args = cfg["args"]
+        self.assertNotIn("--max-ctx", args)
+        self.assertEqual(value(args, "--max-context"), "1048576")
+        self.assertEqual(value(args, "--kv"), "int8")
+
+
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
 
