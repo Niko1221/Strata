@@ -127,6 +127,10 @@ struct InkMetalRunner {
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
+    // STRATA_INK_M_INVARIANT=1 (opt-in, the Metal side of #6960's switch): a verify window of M = 2..8 rows (DFlash 2 checks kBlock = 8) returns bit-identical logits to
+    // one-token steps, so drafting cannot change greedy tokens.  Two things differ otherwise: on every GPU the BF16 mv / mm8 kernels
+    // sum a row in another order than mv1, and Apple10 switches the trunk to MPP from M = 4..5 and S6 to mm8 from M = 2.
+    bool verify_m1_match = false;
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -151,8 +155,8 @@ struct InkMetalRunner {
     mtl::Pipeline p_top128_part, p_top128_red;
 
     // Pipelines
-    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
-    mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+    mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_mv_m1order;
+    mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv_m1order, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
     mtl::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
@@ -309,9 +313,11 @@ struct InkMetalRunner {
         // Create pipelines
         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
+        p_lin_bf16_mv_m1order = cx->pipeline(lib_codecs, "ink_linear_bf16_mv_m1order");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
+        p_lin_q8_mv_m1order = cx->pipeline(lib_codecs, "ink_linear_q8row_mv_m1order");
         p_lin_q8_mv    = cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
@@ -1056,9 +1062,13 @@ struct InkMetalRunner {
             }
         }
 
+        if (!(m5.active && !m5.exact)) {   // not the M5 Max FAST mode, which is lossy by design (its EXACT mode has exact_verify_m1_match)
+            const char* e = std::getenv("STRATA_INK_M_INVARIANT");
+            verify_m1_match = (e && e[0] == '1');
+        }
         fprintf(stderr,
-                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
-                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
+                "[ink_metal] runner ready: slots=%d ctx=%d batch=%d dflash2=%d verify_m1=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
+                max_slots, max_ctx, max_batch, (int)use_dflash2, (int)verify_m1_match, (int)use_dspark,
                 vis.loaded ? "loaded" : (pending_vision_path.empty() ? "off" : "lazy"),
                 (int)use_mpp, (int)use_mpp_trunk_f16, (int)use_mpp_trunk_i8, (int)kv_is_fp8,
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
@@ -1153,6 +1163,11 @@ struct InkMetalRunner {
                 d.p = &p_lin_bf16_mv1;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
+            } else if (verify_m1_match && M >= 2 && M <= 8) {
+                // A verify window: every row summed in mv1's order, so its logits equal a one-token step's (the unembed included)
+                d.p = &p_lin_bf16_mv_m1order;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
                 // On huge vocab unembed (N=200k), simdgroup_half8x8 mm8 beats register mv at M=2..8 (cuts DSpark k=2..4 by -0.7 ms!)
                 d.p = &p_lin_bf16_mm8;
@@ -1172,6 +1187,10 @@ struct InkMetalRunner {
         } else if (ti.fmt == FMT_Q8ROW) {
             if (M == 1 && (K & 15) == 0) {
                 d.p = &p_lin_q8_mv1;
+                d.grid[0] = (uint32_t)((N + 31) / 32);
+                d.tg[0] = 256;
+            } else if (verify_m1_match && M >= 2 && M <= 8 && (K & 15) == 0) {
+                d.p = &p_lin_q8_mv_m1order;
                 d.grid[0] = (uint32_t)((N + 31) / 32);
                 d.tg[0] = 256;
             } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
@@ -1207,7 +1226,7 @@ struct InkMetalRunner {
                 d.tg[0] = 128;
             }
         } else if (ti.fmt >= FMT_S2 && ti.fmt <= FMT_S8) {
-            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10) {
+            if (ti.fmt == FMT_S6 && M >= 2 && M <= 8 && is_apple10 && !verify_m1_match) {
                 d.p = &p_lin_sk6_mm8;
                 d.grid[0] = (uint32_t)((N + 63) / 64);
                 d.tg[0] = 256;
@@ -1689,7 +1708,7 @@ struct InkMetalRunner {
             // Measured exact Apple10 crossover: BF16 mv beats MPP at M<=3, MPP wins at M>=4 (-6.7 ms at M=8!);
             // Q8_ROW 1B mv beats MPP at M<=4 (-4.4 ms at M=1!), MPP wins at M>=5 (-5.8 ms at M=8!).
             const bool trunk_is_q8 = (mod->man.get(p + ".attn.wq_du.weight").fmt == FMT_Q8ROW);
-            const int mpp_trunk_min_m = (m5.active && m5.exact_verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
+            const int mpp_trunk_min_m = ((m5.active && m5.exact_verify_m1_match) || verify_m1_match) ? 9 : (is_apple10 ? (trunk_is_q8 ? 5 : 4) : 16);
             const int i8_mm_min_m = []() {
                 const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
                 return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;
@@ -1999,43 +2018,63 @@ struct InkMetalRunner {
                         }
                     } else {
                         InkAttnArgs aa{};
-                        aa.M = M;
                         aa.is_swa = is_swa ? 1 : 0;
                         aa.swa_win = c.swa_win;
                         aa.rel_extent = c.rel_extent;
                         aa.kv_stride = visit_kv_stride[visit];
                         aa.kv_fp8 = kv_is_fp8 ? 1 : 0;
                         aa.scale = 1.0f / std::sqrt((float)c.head_dim);
-                        int max_p = 0;
-                        for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
                         const int splitk_min_p = is_apple10 ? 64 : 256;
-                        if (M <= 32 && max_p >= splitk_min_p) {
-                            mtl::Dispatch d1;
-                            d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
-                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
-                            d1.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(d1));
-                            mtl::Dispatch d2;
-                            d2.p = &p_relpos_gqa_splitk_red;
-                            d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
-                            d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
-                            ds.push_back(std::move(d2));
-                        } else {
-                            mtl::Dispatch da;
-                            da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
-                            da.grid[0] = (uint32_t)M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
-                            da.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
-                                       mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
-                                       mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
-                                       mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
-                                       mtl::Arg::B(b_attn_out), mtl::Arg::V(aa)};
-                            ds.push_back(std::move(da));
+                        const bool per_row = verify_m1_match && M >= 2 && M <= 8;
+                        int max_p = 0;
+                        if (!per_row) {
+                            for (int m = 0; m < M; ++m) max_p = std::max(max_p, step.pos[m]);
+                        }
+                        // In an invariant window keep each row on its single-token kernel. Only split
+                        // the attention grid: ShortConv and the KV stores above still run once per batch.
+                        for (int first = 0; first < M;) {
+                            const bool splitk = per_row ? step.pos[first] >= splitk_min_p : (M <= 32 && max_p >= splitk_min_p);
+                            int end = M;
+                            if (per_row) {
+                                end = first + 1;
+                                while (end < M && (step.pos[end] >= splitk_min_p) == splitk) ++end;
+                            }
+                            aa.M = end - first;
+                            const size_t head = (size_t)first * c.n_head;
+                            const size_t q_off = head * c.head_dim * sizeof(float);
+                            const size_t r_off = head * c.d_rel * sizeof(float);
+                            const size_t sink_off = head * sizeof(float);
+                            const size_t idx_off = (size_t)first * sizeof(int32_t);
+                            if (splitk) {
+                                const size_t part_o_off = q_off * 8, part_ml_off = sink_off * 8 * 2;
+                                mtl::Dispatch d1;
+                                d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+                                d1.grid[0] = (uint32_t)aa.M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
+                                d1.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(d1));
+                                mtl::Dispatch d2;
+                                d2.p = &p_relpos_gqa_splitk_red;
+                                d2.grid[0] = (uint32_t)aa.M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                                d2.args = {mtl::Arg::B(b_attn_part_o, part_o_off), mtl::Arg::B(b_attn_part_ml, part_ml_off),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off), mtl::Arg::B(b_attn_out, q_off)};
+                                ds.push_back(std::move(d2));
+                            } else {
+                                mtl::Dispatch da;
+                                da.p = kv_is_fp8 ? &p_relpos_gqa_fp8 : &p_relpos_gqa;
+                                da.grid[0] = (uint32_t)aa.M; da.grid[1] = (uint32_t)c.n_head; da.tg[0] = 128;
+                                da.args = {mtl::Arg::B(b_q, q_off), mtl::Arg::B(b_r, r_off),
+                                           mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                           mtl::Arg::B(b_sinks, sink_off), mtl::Arg::B(b_gate_attn, q_off),
+                                           mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+                                           mtl::Arg::B(b_slot_ids, idx_off), mtl::Arg::B(b_pos, idx_off),
+                                           mtl::Arg::B(b_attn_out, q_off), mtl::Arg::V(aa)};
+                                ds.push_back(std::move(da));
+                            }
+                            first = end;
                         }
                     }
                 }
@@ -2623,6 +2662,10 @@ struct InkMetalRunner {
         // 7. Unembed + softcap(30.0) + argmax (fused unembed+argmax when logits_out == nullptr & n_lg == 1!)
         int n_lg = 0;
         if (step.compute_logits) {
+            const bool id_only = argmax_out && !logits_out && !cand_out;
+            // Distinct raw logits can tie after the FP32 softcap. For an invariant pick,
+            // reduce the same stored scores a caller requesting full logits would see.
+            const bool invariant_pick = verify_m1_match && id_only;
             const auto& uti = mod->man.get("model.llm.unembed.weight");
             if (step.logits_last_only_idx >= 0) {
                 n_lg = 1;
@@ -2658,7 +2701,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2677,7 +2720,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     push_trunk_linear(ds, "model.llm.unembed.weight", h_arg, mtl::Arg::B(b_logits), 1, c.vocab_unpadded);
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;
@@ -2762,7 +2805,7 @@ struct InkMetalRunner {
                         d.args = {mtl::Arg::B(b_logits), mtl::Arg::B(b_argmax), mtl::Arg::V(c.vocab_unpadded)};
                         ds.push_back(std::move(d));
                     }
-                } else if (!logits_out && !cand_out && argmax_out && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg == 1 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
                     const int nparts = (V + rpt - 1) / rpt;
@@ -2779,7 +2822,7 @@ struct InkMetalRunner {
                     dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
                                mtl::Arg::B(b_argmax), mtl::Arg::V(nparts)};
                     ds.push_back(std::move(dr));
-                } else if (!logits_out && !cand_out && argmax_out && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
+                } else if (id_only && !invariant_pick && n_lg <= 4 && (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6)) {
                     const int V = c.vocab_unpadded;
                     const int nparts = (V + 15) / 16;
                     mtl::Dispatch du;
@@ -2797,7 +2840,7 @@ struct InkMetalRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     // For M=5..8 S6_K unembed, use mm8 (1.56 ms vs 2.60 ms mv!); for M=9..16 S6_K, split into two mm8 calls (3.1 ms vs 5.25 ms!)
-                    if (uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
+                    if (!verify_m1_match && uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
                         for (int m0 = 0; m0 < n_lg; m0 += 8) {
                             const int mm = std::min(8, n_lg - m0);
                             mtl::Dispatch du;
@@ -2814,7 +2857,7 @@ struct InkMetalRunner {
                         push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(h_src), mtl::Arg::B(b_logits),
                                           n_lg, c.vocab_unpadded);
                     }
-                    if (logits_out || cand_out) {
+                    if (logits_out || cand_out || invariant_pick) {
                         int tot = n_lg * c.vocab_unpadded;
                         mtl::Dispatch d;
                         d.p = &p_softcap; d.grid[0] = (uint32_t)((tot + 255) / 256); d.tg[0] = 256;
