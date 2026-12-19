@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from strata_control import components, engine_component as ec, feed as feedmod, shape_engine, updater
@@ -135,10 +136,12 @@ class Plan(unittest.TestCase):
     def test_metal_is_the_clang_script_and_packages_the_kernel_sources(self):
         p = self.plan("metal", "macos-arm64")
         self.assertEqual(p["configure"][0], "bash")
-        self.assertTrue(p["configure"][1].replace("\\", "/").endswith("engine/src/nemochonk/metal/build_mac.sh"))
+        self.assertTrue(p["configure"][1].replace("\\", "/").endswith("engine/src/nemochonk/pack/metal/build_mac.sh"))
+        self.assertTrue((REPO / "engine" / "src" / "nemochonk" / "pack" / "metal" / "build_mac.sh").is_file())
         self.assertEqual(p["manifest_archs"], ["apple-gpu"])
         self.assertEqual(p["build"], [])
         self.assertIn("*.metal", p["package"])
+        self.assertIn("*.metallib", p["package"])                                   # the engine loads nc_kernels.metallib from beside itself
 
     def test_a_combination_the_project_does_not_commit_to_is_refused(self):
         for backend, platform in (("metal", "windows-x86_64"), ("metal", "linux-x86_64"), ("hip", "macos-arm64"), ("cuda", "macos-arm64")):
@@ -272,7 +275,19 @@ class BuildId(unittest.TestCase):
     def test_the_commit_is_read_from_git_of_the_source_tree(self):
         sha = build.source_commit(REPO)
         self.assertRegex(sha, r"^[0-9a-f]{12}(-dirty)?$")
-        self.assertEqual(build.source_commit(Path(tempfile.gettempdir()) / "no-such-repo"), "0" * 12)
+        with unittest.mock.patch.dict(os.environ, {"STRATA_COMMIT": ""}):
+            self.assertEqual(build.source_commit(Path(tempfile.gettempdir()) / "no-such-repo"), "0" * 12)
+
+    def test_a_source_archive_takes_the_commit_from_strata_commit_or_build_id(self):
+        with tempfile.TemporaryDirectory() as d:                                    # a git archive: no .git
+            nogit = {"GIT_DIR": str(Path(d) / ".git")}                              # even when the temp folder sits inside some git checkout
+            with unittest.mock.patch.dict(os.environ, {"STRATA_COMMIT": "d270f65ac0aea625d53338427fdb431a3340a444", **nogit}):
+                self.assertEqual(build.source_commit(Path(d)), "d270f65ac0ae")
+            with unittest.mock.patch.dict(os.environ, {"STRATA_COMMIT": "", **nogit}):
+                Path(d, "BUILD_ID").write_text("0a8f1624b7db\n", encoding="utf-8")
+                self.assertEqual(build.source_commit(Path(d)), "0a8f1624b7db")
+                Path(d, "BUILD_ID").write_text("not-a-commit\n", encoding="utf-8")
+                self.assertEqual(build.source_commit(Path(d)), "0" * 12)
 
     def test_verify_and_build_share_the_words(self):
         self.assertEqual(verify.BUILD_ID_RE.pattern, build.BUILD_ID_RE.pattern)
