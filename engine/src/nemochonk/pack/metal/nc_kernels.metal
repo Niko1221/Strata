@@ -15,6 +15,12 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
+#ifndef NC_UC
+#define NC_UC 1
+#endif
+#ifndef NC_UCR
+#define NC_UCR 1
+#endif
 #ifndef NC_UNR
 #define NC_UNR 1
 #endif
@@ -252,6 +258,9 @@ inline void nc_row_dot_t(device const uchar* W, uint row, uint rows, uint K, dev
     device const uchar* rp = W + ulong(row) * nc_row_bytes(code, K);
     device const uchar* sp = W + ulong(rows) * nc_row_bytes(code, K) + ulong(row) * (K >> 5);
     const uint nsb = K >> 8;
+#if NC_UCR > 1
+#pragma clang loop unroll_count(NC_UCR)
+#endif
     for (uint sb = 0; sb < nsb; ++sb) {
         float w[8];
         const float sc = nc_dec8t<code>(rp, sp, sb, lane, e8p, w);
@@ -850,6 +859,9 @@ template <uint code>
 inline float nc_dot1_t(device const uchar* rp, device const uchar* sp, uint nsb, device const float* xs, uint lane,
                        device const uchar* e8p) {
     float acc = 0.0f;
+#if NC_UC > 1
+#pragma clang loop unroll_count(NC_UC)
+#endif
     for (uint sb = 0; sb < nsb; ++sb) {
         float w[8];
         const float sc = nc_dec8t<code>(rp, sp, sb, lane, e8p, w);
@@ -858,6 +870,31 @@ inline float nc_dot1_t(device const uchar* rp, device const uchar* sp, uint nsb,
         acc += sc * (w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w);
     }
     return acc;
+}
+// two adjacent rows against the same x (x loaded once per superblock)
+template <uint code>
+inline float2 nc_dot2_t(device const uchar* rp, device const uchar* sp, ulong rb, uint sbytes, uint nsb, device const float* xs, uint lane,
+                        device const uchar* e8p) {
+    float2 acc = float2(0.0f);
+#if NC_UC > 1
+#pragma clang loop unroll_count(NC_UC)
+#endif
+    for (uint sb = 0; sb < nsb; ++sb) {
+        float w0[8], w1[8];
+        const float s0 = nc_dec8t<code>(rp, sp, sb, lane, e8p, w0);
+        const float s1 = nc_dec8t<code>(rp + rb, sp + sbytes, sb, lane, e8p, w1);
+        device const float4* xp = (device const float4*)(xs + sb * 256u + lane * 8u);
+        const float4 a = xp[0], b = xp[1];
+        acc.x += s0 * (w0[0] * a.x + w0[1] * a.y + w0[2] * a.z + w0[3] * a.w + w0[4] * b.x + w0[5] * b.y + w0[6] * b.z + w0[7] * b.w);
+        acc.y += s1 * (w1[0] * a.x + w1[1] * a.y + w1[2] * a.z + w1[3] * a.w + w1[4] * b.x + w1[5] * b.y + w1[6] * b.z + w1[7] * b.w);
+    }
+    return acc;
+}
+inline float2 nc_dot2(uint code, device const uchar* rp, device const uchar* sp, ulong rb, uint sbytes, uint nsb, device const float* xs,
+                      uint lane, device const uchar* e8p) {
+    float2 r = float2(0.0f);
+    NC_FOR_CODE(code, r = nc_dot2_t<NCC>(rp, sp, rb, sbytes, nsb, xs, lane, e8p);)
+    return r;
 }
 inline float nc_dot1(uint code, device const uchar* rp, device const uchar* sp, uint nsb, device const float* xs, uint lane,
                      device const uchar* e8p) {
@@ -906,9 +943,8 @@ struct FusedP {
     uint sh_rows;
     uint sh_K;
     uint sh_code;
-    uint pad2;
+    uint R;          // routed rows per simdgroup (1 or 2)
 };
-#define NC_FUSED_R 1
 kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
                          device const int* idx [[buffer(2)]], device const float* x_raw [[buffer(3)]],
                          device const float* x_rot [[buffer(4)]], device float* y [[buffer(5)]],
@@ -933,9 +969,10 @@ kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const Ex
     }
     const uint rows = (p.stage == 1u) ? 4096u : 768u;
     const uint K = (p.stage == 1u) ? 768u : 4096u;
-    const uint per_q = rows / 4u;
+    const uint R = (p.R == 4u) ? 4u : (p.R == 2u) ? 2u : 1u;
+    const uint per_q = rows / (4u * R);
     const uint q = tgid / per_q;
-    const uint row0 = (tgid - q * per_q) * 4u + sg;
+    const uint row0 = ((tgid - q * per_q) * 4u + sg) * R;
     const ExpertEntry e = dir[p.moe_slot * 512u + uint(idx[q])];
     const bool rot = (p.stage == 1u) ? ((e.flags & 1u) != 0u && e.w1_code != 9) : ((e.flags & 2u) != 0u && e.w2_code != 9);
     const uint code = (p.stage == 1u) ? uint(e.w1_code) : uint(e.w2_code);
@@ -945,6 +982,22 @@ kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const Ex
     const ulong rb = nc_row_bytes(code, K);
     device const uchar* rp = W + ulong(row0) * rb;
     device const uchar* sp = W + ulong(rows) * rb + ulong(row0) * (K >> 5);
+    if (R == 4u) {
+        const float2 v = nc_dot2(code, rp, sp, rb, K >> 5, K >> 8, xs, lane, e8p);
+        const float2 u = nc_dot2(code, rp + 2 * rb, sp + 2 * (K >> 5), rb, K >> 5, K >> 8, xs, lane, e8p);
+        const float s0 = simd_sum(v.x), s1 = simd_sum(v.y), s2 = simd_sum(u.x), s3 = simd_sum(u.y);
+        if (lane == 0u) {
+            y[ulong(q) * rows + row0] = s0; y[ulong(q) * rows + row0 + 1u] = s1;
+            y[ulong(q) * rows + row0 + 2u] = s2; y[ulong(q) * rows + row0 + 3u] = s3;
+        }
+        return;
+    }
+    if (R == 2u) {
+        const float2 v = nc_dot2(code, rp, sp, rb, K >> 5, K >> 8, xs, lane, e8p);
+        const float s0 = simd_sum(v.x), s1 = simd_sum(v.y);
+        if (lane == 0u) { y[ulong(q) * rows + row0] = s0; y[ulong(q) * rows + row0 + 1u] = s1; }
+        return;
+    }
     const float s = simd_sum(nc_dot1(code, rp, sp, K >> 8, xs, lane, e8p));
     if (lane == 0u) y[ulong(q) * rows + row0] = s;
 }
@@ -1257,38 +1310,52 @@ kernel void nc_write_read(device const float* pre [[buffer(0)]], device const fl
                           device const float* nw2 [[buffer(6)]], device float* X [[buffer(7)]],
                           device float* XH [[buffer(8)]], constant float& eps [[buffer(9)]],
                           device const float* upd2 [[buffer(10)]], constant uint& has2 [[buffer(11)]],
+                          device const float* rl3 [[buffer(12)]], device const float* nw3 [[buffer(13)]],
+                          device float* XS3 [[buffer(14)]], constant uint& has3 [[buffer(15)]],
                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sm[8];
-    float w[3], g[3], a[3];
+    threadgroup float sm3[8];
+    float w[3], g[3], a[3], a3[3] = {0.0f, 0.0f, 0.0f};
     for (int s = 0; s < 3; ++s) {
         w[s] = 2.0f * nc_sigmoid(wl[s]);
         g[s] = 1.0f - 0.1f * nc_sigmoid(-rt[s]);
         a[s] = nc_sigmoid(rl2[s]);
+        if (has3) a3[s] = nc_sigmoid(rl3[s]);
     }
-    float4 v[3];
-    float ss = 0.0f;
+    float4 v[3], v3[3];
+    float ss = 0.0f, ss3 = 0.0f;
     for (uint k = 0; k < 3; ++k) {
         const uint e = (sg + 8u * k) * 128u + lane * 4u;
         float4 u = *(device const float4*)(upd + ulong(t) * 3072 + e);
         if (has2) u += *(device const float4*)(upd2 + ulong(t) * 3072 + e);
-        float4 acc = float4(0.0f);
+        float4 acc = float4(0.0f), acc3 = float4(0.0f);
         for (int s = 0; s < 3; ++s) {
             const ulong o = ulong(t) * 9216 + s * 3072 + e;
             const float4 n = g[s] * *(device const float4*)(pre + o) + w[s] * u;
             *(device float4*)(outst + o) = n;
             acc += a[s] * n;
+            acc3 += a3[s] * n;
         }
         v[k] = acc;
+        v3[k] = acc3;
         ss += dot(acc, acc);
+        ss3 += dot(acc3, acc3);
     }
     ss = nc_tg_sum(ss, sm, tid, 256);
     const float r = 1.0f / sqrt(ss * (1.0f / 3072.0f) + eps);
+    float r3 = 0.0f;
+    if (has3) {
+        ss3 = nc_tg_sum(ss3, sm3, tid, 256);
+        r3 = 1.0f / sqrt(ss3 * (1.0f / 3072.0f) + eps);
+    }
     for (uint k = 0; k < 3; ++k) {
         const uint e = (sg + 8u * k) * 128u + lane * 4u;
         const float4 y = v[k] * r * *(device const float4*)(nw2 + e);
         *(device float4*)(X + ulong(t) * 3072 + e) = y;
         *(device float4*)(XH + ulong(t) * 3072 + e) = nc_fwht128_sg(y, lane);
+        // the next MoE block's shortcut read of this state (read2 of the block input) computed here
+        if (has3) *(device float4*)(XS3 + ulong(t) * 3072 + e) = v3[k] * r3 * *(device const float4*)(nw3 + e);
     }
 }
 
