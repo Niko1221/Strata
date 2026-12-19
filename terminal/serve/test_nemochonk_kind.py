@@ -277,7 +277,12 @@ class DraftingDefaultNote(unittest.TestCase):
         got, _ = self.args({"args": list(self.PACK_ARGS), **dm, "backend": "hip"}, self.R9700, 31.9)
         self.assertEqual(got[got.index("--vram-gib") + 1], "30.65")
         plain, _ = self.args({"args": list(self.PACK_ARGS)}, self.RTX5090, 31.4)
-        self.assertNotIn("--vram-gib", plain)                                              # no drafter: ALL the card, as in 0.2.35
+        self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card, as in 0.2.35
+        pics = {"nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
+        plainpic, _ = self.args({"args": list(self.PACK_ARGS), **pics}, self.RTX5090, 31.4)
+        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room (5090 plain OOM)
+        cpupic, _ = self.args({"args": list(self.PACK_ARGS), **pics, "nemochonk_vision_device": "cpu"}, self.RTX5090, 31.4)
+        self.assertNotIn("--vram-gib", cpupic)
         mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
         self.assertEqual(mine[mine.index("--vram-gib") + 1], "20")                         # a number the person wrote stays
 

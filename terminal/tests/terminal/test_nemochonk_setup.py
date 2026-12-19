@@ -198,6 +198,35 @@ class Install(unittest.TestCase):
                 self.assertNotIn("--mtp", cfg["args"])
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, (nv["name"], mtp))
 
+    def test_off_after_on_turns_drafting_off(self):
+        # live-qa-winmac 12-19: the Draft layer Off after On (install op `mtp: off`) kept nemochonk_dmtp5 through carry_over, so the engine still started with the shard
+        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            written = home_dir / "strata-nemochonk-compact.json"
+            for mtp, want in ((None, True), ("off", False), (None, False), ("on", True), ("off", False)):
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, big, 64.0, home_dir), 0, mtp)
+                cfg = json.loads(written.read_text(encoding="utf-8"))
+                if mtp is None and cfg.get("mtp") is False:
+                    want = False                                                   # the Off saved before stays until `--mtp on` (the app's switch reads it)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg and cfg.get("mtp") is not False, want, mtp)
+                if mtp == "off":
+                    self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+                    self.assertNotIn("--dmtp5", cfg["args"])
+                    self.assertIs(cfg.get("mtp"), False)
+                if mtp == "on":
+                    self.assertNotIn("mtp", cfg)                                   # `--mtp on` clears the Off
+                    self.assertIn(F.DMTP5_CONFIG_KEY, cfg)
+
     def test_the_default_downloads_the_shard_on_a_big_card(self):
         nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:

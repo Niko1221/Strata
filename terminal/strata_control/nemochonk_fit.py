@@ -394,7 +394,7 @@ def tier_flag(word) -> str:
 def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slots: int = 1, vision: bool = True, dmtp5=None, kv: str = F.DEFAULT_KV,
          tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None,
          backend: str = "cuda", profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_gib: float | None = None,
-         card: dict | None = None) -> dict:
+         card: dict | None = None, vision_hold: bool = False) -> dict:
     """`card`: the lead card's dict (name, arch: its engine class decides the drafting default, nemochonk_family.draft_arch).  The placement of one start under the Computer use rule (nemochonk_family.RAM_RESERVE_*): `profile` "performance" (the default: all video memory to experts, the system keeps 2 GiB of RAM) or
     "work" (a fifth of the RAM stays free, no video memory held back); `ram_reserve_gib` the person's own RAM reserve (wins over both); `ram_available_gib` the free RAM now (default: the RAM less what an
     idle PC uses); `vram_reserve_gib` the person's "GPU memory for other apps" (the only video memory held back).  The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
@@ -430,7 +430,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
     vdev = vision_device(vision_device_choice, card_gib, unified)       # the CARD decides (24 GiB or more), not what the person keeps back of it
-    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else 0.0
+    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
@@ -481,6 +481,13 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card)
+    if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
+            and resident_pct >= 100.0 * F.DRAFT_MIN_RESIDENT):
+        # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
+        # pool had filled it and the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19): its 1.9 GiB are kept out of the budget too (serve's --vram-gib)
+        return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
+                    vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
+                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vision_hold=True)
     need_more = 0.0
     fits = True
     floor = kv_gib(MIN_CONTEXT, kv, use_dmtp5)
@@ -571,7 +578,9 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     # the Computer use rule at the engine: ALL video memory unless the person typed "GPU memory for other apps" (then `--vram-gib` = the card less that number, one per card); the experts the card cannot
     # hold are pinned in the free RAM less the profile's reserve (`--ram-gib`: ncx's own default, the free RAM less 20 GiB, is the conservative rule this replaces)
     f = PACK_ENGINE_FLAGS
-    hold = p.get("vram_hold_gib", 0.0) if use_dmtp5 else 0.0                # a drafting start keeps DMTP-5's room (and the GPU picture reader's) out of the engine's budget
+    hold = float(p.get("vram_hold_gib") or 0.0)                            # DMTP-5's room and the GPU picture reader's are kept out of the engine's budget (plan: vram_hold_gib)
+    if p["dmtp5"] and not use_dmtp5:
+        hold = max(0.0, hold - F.DRAFT_HOLD_DMTP5_GIB)                     # planned but the shard is not there: no drafter, only the picture room
     cap = vram_budget_gib or (F.vram_cap_gib(cards[0], vram_reserve_mib, hold) if cards else None)
     cap1 = F.vram_cap_gib(cards[1], vram_reserve_mib) if len(cards) > 1 and peer is not None else None
     ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)

@@ -236,6 +236,24 @@ def _flag_value(args: list[str], flag: str) -> str | None:
     return next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == flag), None)
 
 
+def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False) -> float:
+    """The GPU picture reader's room for a start WITHOUT the drafter (nemochonk_fit.plan vision_hold): when the plan keeps 40 % of the experts in VRAM the engine turns its speculative decoding on
+    and allocates its state history after READY, and with the pool filling the card the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19).  0 when the card cannot be read."""
+    try:
+        from strata_control import nemochonk_fit
+        gib = _card_gib(_gpu_indices(cfg)[0], amd)
+        if not gib:
+            return 0.0
+        total, avail = _ram_now()
+        ctx = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
+        build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
+        p = nemochonk_fit.plan(build, [gib], total or 64.0, ctx=ctx, vision=True, vision_device_choice="gpu", dmtp5="off", ram_available_gib=avail or None,
+                               backend=str(cfg.get("backend") or "cuda").lower())
+        return float(p.get("vram_hold_gib") or 0.0)
+    except Exception:  # noqa: BLE001 - a figure that cannot be worked out: the engine's own budget, as before
+        return 0.0
+
+
 def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
     """The lead card of this start as {vendor, name} (strata_control.tune_machine.gpus: nvidia-smi, or the amdgpu files on Linux), for its engine class (nemochonk_family.draft_arch); None when it
     cannot be read (an AMD card on Windows, no driver tool): then the run config's drafting key is taken as it is."""
@@ -326,7 +344,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and str(cfg.get("nemochonk_vision_device") or "gpu").lower() != "cpu"
-    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else 0.0      # DMTP-5's room (and the GPU picture reader's) beside the engine's own plan (live-qa-lin 12-19: 3090 OOM)
+    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else (_plain_vision_hold(cfg, args, model, amd) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
     if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
         lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib, hold)

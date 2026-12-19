@@ -1148,13 +1148,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         is_pack = bool(model_n) and str(model_n).lower().endswith(".strata")
         if is_pack and str(cfg.get("backend") or "").lower() != "metal":     # one of our packs: the ncx flags (nemochonk_fit.PACK_ENGINE_FLAGS): --dmtp5 FILE only on `--mtp on`, --vision FILE --vision-mode cpu|gpu
             _pf = _NFIT.PACK_ENGINE_FLAGS
-            by_default = bool(dmtp5_default) and s.mtp not in ("on", "off") and base.get("mtp") is not False      # 0.2.35.1: on by default on this card (nemochonk_family.default_dmtp5); the app's Off wins
+            # (drafting by default is decided by setup at install, which writes the key; a start never brings a shard in by itself: after an Off the shard stays on the disk, Runner says the default once, dmtp5_default_note)
             if s.mtp == "on" and not dmtp5_allowed:      # a card whose engine does not draft with DMTP-5: not loaded (Runner says so, nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS)
                 while _pf["dmtp5"] in cargs_n:
                     at = cargs_n.index(_pf["dmtp5"])
                     del cargs_n[at:at + 2]
                 cfg.pop(_NF.DMTP5_CONFIG_KEY, None)
-            elif (s.mtp == "on" or (by_default and not cfg.get(_NF.DMTP5_CONFIG_KEY))) and _pf["dmtp5"] not in cargs_n:
+            elif s.mtp == "on" and _pf["dmtp5"] not in cargs_n:
                 shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
                 if shard is not None:                    # the shard beside the pack (a 0.2.35 install has none: the start goes plain and says so, Runner.dmtp5_default_note)
                     cargs_n += [_pf["dmtp5"], str(shard)]
@@ -1169,7 +1169,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             mtp_file_at = next((i for i, a in enumerate(cargs_n[:-1]) if a in (_fl["mtp_file"], _fl["mtp_gguf"])), None)
         if str(cfg.get("backend") or "").lower() == "metal":             # the Mac: drafting ON by default (DEFAULT_DMTP5_METAL) when the shard is beside the pack; serve writes --spec-pack from the key
-            if is_pack and s.mtp != "off" and not cfg.get(_NF.DMTP5_CONFIG_KEY):
+            if is_pack and s.mtp != "off" and base.get("mtp") is not False and not cfg.get(_NF.DMTP5_CONFIG_KEY):     # (the app's Draft layer Off wins)
                 shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
                 if shard is not None:
                     cfg[_NF.DMTP5_CONFIG_KEY] = str(shard)

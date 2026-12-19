@@ -281,7 +281,8 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
         self.assertEqual(R.dmtp5_default_note(self.OLD, cfg, s, True), F.DRAFT_NOT_DOWNLOADED_WORDS)
         self.assertIn("--mtp on", F.DRAFT_NOT_DOWNLOADED_WORDS)
 
-    def test_a_shard_beside_the_pack_drafts(self):
+    def test_a_shard_beside_the_pack_is_not_brought_in_by_a_start(self):
+        # after an Off (or a 0.2.35 install) the shard may sit beside the pack: only setup (install, --mtp on) puts the drafter in, a start never does by itself (live-qa-winmac: Off after On)
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / F.MODEL_FILES["Ultra"]
             pack.write_bytes(b"x")
@@ -289,9 +290,11 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
                 sparse_sized(f, F.FILES[F.DMTP5_FILE][0])
             base = {**self.OLD, "args": ["--model", str(pack), "--ctx", "131072"]}
             cfg, s = self.derive_old(base)
-            self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(Path(td) / F.DMTP5_FILE))
-            self.assertEqual(value(cfg["args"], "--dmtp5"), str(Path(td) / F.DMTP5_FILE))
-            self.assertEqual(R.dmtp5_default_note(base, cfg, s, True), "")
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+            self.assertNotIn("--dmtp5", cfg["args"])
+            self.assertEqual(R.dmtp5_default_note(base, cfg, s, True), F.DRAFT_NOT_DOWNLOADED_WORDS)
+            on, s_on = self.derive_old(base, mtp="on")
+            self.assertEqual(value(on["args"], "--dmtp5"), str(Path(td) / F.DMTP5_FILE))        # asked for: the shard beside the pack is used
             off, s_off = self.derive_old(base, mtp="off")
             self.assertNotIn("--dmtp5", off["args"])
             self.assertNotIn(F.DMTP5_CONFIG_KEY, off)

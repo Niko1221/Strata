@@ -8351,6 +8351,29 @@ def ling32_off_cleaner(a):
     return clean
 
 
+def nemochonk_off_cleaner(a, drafting_on: bool):
+    """Same for NemoChonk: a run that does not put the DMTP5 drafter in (Draft layer Off, `--mtp off`, a card that does not draft, the shard left out) drops the drafter key and any drafter
+    flag carry_over brought back from the earlier config (live-qa-winmac 12-19: Off after On kept `nemochonk_dmtp5`, so the engine still started with the shard); `--mtp on` clears the app's Off."""
+    def clean(cfg: dict) -> None:
+        if not drafting_on:
+            cfg.pop(nemochonk_family.DMTP5_CONFIG_KEY, None)
+            args = cfg.get("args")
+            if isinstance(args, list):
+                out, i = [], 0
+                while i < len(args):
+                    if str(args[i]) in ("--dmtp5", "--spec-pack"):
+                        i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+                        continue
+                    out.append(args[i])
+                    i += 1
+                cfg["args"] = out
+            if str(getattr(a, "mtp", None) or "").lower() == "off":
+                cfg["mtp"] = False                       # the person's Off is kept (the app's switch reads it; a later start says nothing about a default)
+        elif str(getattr(a, "mtp", None) or "").lower() == "on" and cfg.get("mtp") is False:
+            cfg.pop("mtp", None)
+    return clean
+
+
 def carry_profile_args(old: dict, cfg: dict) -> list[str]:
     """#775: a learned expert profile the user wired in by hand (--expert-profile <their file>, --expert-profile-save
     <file>) survives a setup run: setup writes the shipped profile, which a measured one of their own beats (2.5-3.1x at
@@ -16171,7 +16194,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=nemochonk_off_cleaner(a, dmtp5_path is not None))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()

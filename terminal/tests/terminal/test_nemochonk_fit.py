@@ -301,8 +301,19 @@ class DraftingDefault(unittest.TestCase):
         m = out["memory_args"]
         self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 3.15, 2), places=2)
         plain = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata")
-        self.assertNotIn("--vram-gib", plain["memory_args"])                 # no drafter: ALL the card, as 0.2.35
-        self.assertEqual(plain["vram_hold_gib"], 0.0)
+        m = plain["memory_args"]                                            # no drafter, pictures on the card, 40 % of the experts resident: the picture room is kept too (5090 plain OOM)
+        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 1.9, 2), places=2)
+        self.assertAlmostEqual(plain["vram_hold_gib"], 1.9, places=2)
+        cpu = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata", vision_device_choice="cpu")
+        self.assertNotIn("--vram-gib", cpu["memory_args"])                  # pictures on the processor: ALL the card, as 0.2.35
+        p5080 = N.launch_plan("Compact", [RTX5080], 128.0, vision_path="/m/V.strata")
+        self.assertEqual(p5080["vision_device"], "cpu")
+        self.assertNotIn("--vram-gib", p5080["memory_args"])                # a 16 GB card reads pictures on the processor: nothing held back
+        low = N.plan("Ultra", [23.6], 32, card=RTX3090, vision_device_choice="gpu")
+        if low["resident_pct"] < 40.0:
+            self.assertEqual(low["vram_hold_gib"], 0.0)                     # under 40 % resident: no picture room held
+        nopic = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision=False)
+        self.assertNotIn("--vram-gib", nopic["memory_args"])
         novis = N.launch_plan("Compact", [RTX5090], 128.0, vision=False, dmtp5_path="/m/D.strata")
         self.assertAlmostEqual(novis["vram_hold_gib"], 1.25, places=2)
         self.assertEqual(F.files_of("Compact", dmtp5=out["dmtp5_planned"]), [F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE])
@@ -312,7 +323,7 @@ class DraftingDefault(unittest.TestCase):
         off = N.plan("Compact", [31.4], 128, card=RTX5090, dmtp5="off")
         on = N.plan("Compact", [31.4], 128, card=RTX5090)
         self.assertTrue(on["dmtp5"])
-        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"] + 3.0)     # 1.25 + 1.9 held back, plus DMTP-5's own 1.25 and its KV layer
+        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"] + 2.0)     # 1.25 held back (the picture room is held either way), plus DMTP-5's own 1.25 and its KV layer
         self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)
 
     def test_vram_cap_with_a_hold(self):
@@ -382,7 +393,7 @@ class VisionDevice(unittest.TestCase):
         # on the card the 1.62 GiB comes out of the experts' room, on the processor out of the RAM
         no_pic = N.plan("Ultra", [32], 64, vision=False)
         self.assertGreater(no_pic["experts_vram_gib"], gpu["experts_vram_gib"])
-        self.assertAlmostEqual(no_pic["experts_vram_gib"] - gpu["experts_vram_gib"], 1.62, delta=0.05)
+        self.assertAlmostEqual(no_pic["experts_vram_gib"] - gpu["experts_vram_gib"], 1.62 + gpu["vram_hold_gib"], delta=0.05)     # (+ the picture room a 40 %-resident plain start keeps, vision_hold)
         self.assertGreater(N.plan("Ultra", [16], 64)["ram_use_gib"], N.plan("Ultra", [16], 64, vision=False)["ram_use_gib"])       # the reader's weights take RAM the experts could have used
         self.assertIsNone(N.plan("Ultra", [16], 64, vision=False)["vision_device"])
         self.assertEqual(N.plan("Ultra", [16], 64, vision=False)["vision_words"], "pictures are off")

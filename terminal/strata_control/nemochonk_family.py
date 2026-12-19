@@ -268,8 +268,8 @@ DRAFT_MIN_RESIDENT = 0.40                        # ncx_main.cu: serve drafts whe
 DRAFT_HOLD_DMTP5_GIB = 1.25
 DRAFT_HOLD_VISION_GIB = 1.9
 #: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
-DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - the DMTP5 drafter file (1.00 GiB) is not downloaded yet; "
-                              "`strata launch --mtp on` or installing the model again downloads it once, and drafting is on from then on.")
+DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
+                              "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
 #: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
 DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (the engine drafts on an RTX 5090, an RTX PRO 6000 Blackwell and an AMD Radeon RX 9000 / "
                                 "R9700 card), so the 1 GiB drafter file is not loaded.")
