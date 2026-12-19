@@ -328,8 +328,10 @@ HEAD` in a source checkout, or the `COMMIT` file a release archive carries (writ
 An install with neither has no commit, and the run is `nonconforming`. `engine_version` is the engine's own version
 from `/props` (`build_info`), or `/v1/status` when `/props` has none. `build_kind` is `source` when the
 folder has a `.git`, otherwise `release`. The runner cannot read build options from a server; pass `--build-options`
-for a source build. The drivers and the CUDA version come from `nvidia-smi` (or `rocm-smi`, or the Windows display
-driver key), read on the machine that runs the engine. ROCm 7 and newer ship `amd-smi` and no `rocm-smi`: the card's
+for a source build. The driver version comes from `nvidia-smi` (or `rocm-smi`, or the Windows display
+driver key), read on the machine that runs the engine. The `cuda` runtime entry comes from the engine's readable
+`engine-component.json` build manifest. The `cuda-driver-supports` entry records the maximum version reported by
+`nvidia-smi`. ROCm 7 and newer ship `amd-smi` and no `rocm-smi`: the card's
 name is that tool's `static --asic` market name, its memory is the amdgpu sysfs file of the PCI address `amd-smi list`
 reports, and the `rocm` runtime entry is the version file inside the ROCm install (`amd-smi -h` prints the same
 version). Where the kernel builds amdgpu in there is no driver version to read, and `gpu-driver` stays null with a

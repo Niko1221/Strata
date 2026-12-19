@@ -476,12 +476,10 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
     commit = git_commit()
     runtime = []
     if engine_build:
-        # the library the engine runs on; nvidia-smi's "CUDA Version" is only the newest one the driver supports
         runtime.append(engine_build)
-        if machine.get("cuda") and engine_build["name"] == "cuda":
-            runtime.append({"name": "cuda-driver-supports", "version": machine["cuda"]})
-    elif machine.get("cuda"):
-        runtime.append({"name": "cuda", "version": machine["cuda"]})
+    if machine.get("cuda") and (not engine_build or engine_build.get("name") == "cuda"):
+        # nvidia-smi's CUDA version is the maximum version the installed driver supports
+        runtime.append({"name": "cuda-driver-supports", "version": machine["cuda"]})
     if machine.get("rocm") and not any(r.get("name") == "rocm" for r in runtime):
         runtime.append({"name": "rocm", "version": machine["rocm"]})
     if sys.platform == "darwin":
