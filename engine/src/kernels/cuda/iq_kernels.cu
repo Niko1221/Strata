@@ -9085,6 +9085,10 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
 #include "moe_wmma_kq_exact_hip.cuh"
 #endif
 
+#if !defined(__HIPCC__)
+#include "kq_expert_sm60.cuh"
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -9288,8 +9292,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #endif
+    bool kq_gu_done = false;
+#if !defined(__HIPCC__)
+    // Pascal GP100 (sm_60): full-rate XMAD KQ/IQ expert kernels, opt-in STRATA_KQ_EXPERT_SM60. After the SH9 block
+    // above so cc>=75 keeps its NT=512 path; on a P100 sh9_dev_cc_ok() is false and this takes the IQ types (16/17/18/
+    // 21/22) the generic dp4a emulation would otherwise run. launch_gu<true> is gate+up+SwiGLU+q8_1 in one launch.
+    if (!nib_layout(L) && kqexp60::use_gu(L) && g_exp_phase != 2) {
+        if (g_exp_phase == 3) {
+            kqexp60::launch_gu<false>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq, gate, up);
+            check("native_expert_grouped/gu kq sm60 raw");
+            return;
+        }
+        kqexp60::launch_gu<true>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+        check("native_expert_grouped/gu kq sm60");
+        kq_gu_done = true;
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = w64_tc_gu_done || (!kq_gu_done && !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -9506,11 +9526,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
-    bool gs_done = false;
+    bool gs_done = kq_gu_done;
 #if STRATA_EXP_LAYOUTS
-    const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
+    const bool gs_layout = !kq_gu_done && !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
 #else
-    const bool gs_layout = true;
+    const bool gs_layout = !kq_gu_done;
 #endif
     if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
@@ -9604,6 +9624,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if !defined(__HIPCC__)
+    if (kqexp60::use_down(L)) {
+        kqexp60::launch_down(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+        check("native_expert_grouped/down kq sm60");
+        return;
+    }
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
