@@ -4,7 +4,6 @@
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
-#include "gemm_r9700.inc"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -17,6 +16,10 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+// After <cuda_runtime.h>: gemm_r9700.inc uses the CUDA names (cudaGetDevice, cudaSuccess, cudaStream_t and
+// the <<<>>> launch). In a HIP build those come from platform/hip_compat/strata_hip.h, which
+// <cuda_runtime.h> pulls in - so included before it, the file does not compile in ANY HIP build.
+#include "gemm_r9700.inc"
 #if !defined(__HIPCC__)
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -2205,7 +2208,9 @@ bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, 
 bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+#if defined(STRATA_HIPBLASLT_AVAILABLE)   // try_hipblaslt_bf16_out is compiled only with hipBLASLt (see the guard above)
     if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                      CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,
