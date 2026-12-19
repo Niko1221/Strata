@@ -72,6 +72,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/mapped_pages.hpp"
+#endif
 #if defined(__linux__)
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
@@ -8077,10 +8080,10 @@ uint64_t Q4sExpertSource::release(int64_t layer, int64_t expert) {
             return (uint64_t) (b - a);
         }
     }
-#else
-    (void) p; (void) bytes;
-#endif
     return 0;
+#else
+    return file_release_opt_in() ? release_readonly_mapped_pages(p, (size_t) bytes) : 0;
+#endif
 }
 
 #endif

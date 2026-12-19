@@ -56,6 +56,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/mapped_pages.hpp"
+#endif
 #if defined(__linux__)
 #include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
@@ -3388,6 +3391,13 @@ void Q4sExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n)
 
 void Q4sExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     prefetch(layer, experts, n);
+}
+
+uint64_t Q4sExpertSource::release(int64_t layer, int64_t expert) {
+    if (!file_release_opt_in() || base_ == nullptr) return 0;
+    const size_t idx = idx_of(layer, expert);
+    if (idx == SIZE_MAX || idx >= body_off_.size()) return 0;
+    return release_readonly_mapped_pages(base_ + sec4_off_ + body_off_[idx], body_bytes_[idx]);
 }
 
 bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
