@@ -299,6 +299,11 @@ static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scal
 
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
                          const float* x, int K) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (nc_cpu_has_avx512()) {
+        return nc_mxfp4_dot_f32_avx512_impl(packed_row, scale_row, x, K);
+    }
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
@@ -312,10 +317,19 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
 }
 
 static inline void mxfp4_gemv_4rows(
+    bool use_avx512,
     bool use_avx2,
     const uint8_t* packed_base, size_t packed_stride,
     const uint8_t* scale_base,  size_t scale_stride,
     const float* x, int K, float out4[4]) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (use_avx512) {
+        nc_mxfp4_gemv_4rows_avx512_impl(packed_base, packed_stride, scale_base, scale_stride, x, K, out4);
+        return;
+    }
+#else
+    (void)use_avx512;
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
         nc_mxfp4_gemv_4rows_avx2_impl(packed_base, packed_stride, scale_base, scale_stride, x, K, out4);
@@ -331,9 +345,18 @@ static inline void mxfp4_gemv_4rows(
 }
 
 static inline void mxfp4_row_multi_tok(
+    bool use_avx512,
     bool use_avx2,
     const uint8_t* packed_row, const uint8_t* scale_row,
     const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (use_avx512) {
+        nc_mxfp4_row_multi_tok_avx512_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
+        return;
+    }
+#else
+    (void)use_avx512;
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
         nc_mxfp4_row_multi_tok_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
@@ -1059,6 +1082,7 @@ int nc_auto_cpu_threads() {
 }
 
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
+    use_avx512_ = nc_cpu_has_avx512();
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
@@ -1075,6 +1099,7 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
 }
 
 CpuMxfp4Pool::CpuMxfp4Pool(const std::vector<int>& cpus) : pin_cpus_(cpus) {
+    use_avx512_ = nc_cpu_has_avx512();
     use_avx2_ = nc_cpu_has_avx2();
     num_threads_ = std::max(1, (int)cpus.size());
     prof_thr_ = std::getenv("NC_PROF_THREADS") != nullptr;
@@ -1329,6 +1354,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
+                            use_avx512_,
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
@@ -1350,6 +1376,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     float om[8];
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
+                            use_avx512_,
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
@@ -1384,6 +1411,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (; r + 3 < r1; r += 4) {
                             float o4[4];
                             mxfp4_gemv_4rows(
+                                use_avx512_,
                                 use_avx2_,
                                 grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
                                 s1            + static_cast<size_t>(r) * w1_sstride, w1_sstride,
@@ -1405,6 +1433,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         float om[8];
                         for (int r = r0; r < r1; ++r) {
                             mxfp4_row_multi_tok(
+                                use_avx512_,
                                 use_avx2_,
                                 grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
                                 s1            + static_cast<size_t>(r) * w1_sstride,
@@ -1568,6 +1597,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
+                            use_avx512_,
                             use_avx2_,
                             grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
@@ -1588,6 +1618,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     float om[8];
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
+                            use_avx512_,
                             use_avx2_,
                             grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
@@ -1623,6 +1654,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         for (; r + 3 < r1; r += 4) {
                             float o4[4];
                             mxfp4_gemv_4rows(
+                                use_avx512_,
                                 use_avx2_,
                                 grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
                                 s2            + static_cast<size_t>(r) * w2_sstride, w2_sstride,
@@ -1643,6 +1675,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                         float om[8];
                         for (int r = r0; r < r1; ++r) {
                             mxfp4_row_multi_tok(
+                                use_avx512_,
                                 use_avx2_,
                                 grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
                                 s2            + static_cast<size_t>(r) * w2_sstride,

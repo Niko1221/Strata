@@ -141,6 +141,7 @@ private:
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
+    bool use_avx512_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
@@ -255,6 +256,13 @@ void nc_q3k_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* co
                                       int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx512_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                        int cnt, int K, float* out_m) noexcept;
+float nc_mxfp4_dot_f32_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                   const float* x, int K) noexcept;
+void nc_mxfp4_gemv_4rows_avx512_impl(const uint8_t* packed_base, size_t packed_stride,
+                                     const uint8_t* scale_base,  size_t scale_stride,
+                                     const float* x, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_avx512_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                        const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
