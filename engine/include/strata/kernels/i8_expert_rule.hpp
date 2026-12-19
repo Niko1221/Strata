@@ -5,6 +5,10 @@
 // gfx1032 (RDNA2: no matrix cores, the byte dot product `v_dot4_i32_i8` only) the covered formats take them by default.  Measured on the RX 6700 XT
 // (gfx1031, one MoE layer of Flash-Next's shape, tokens 2,048 / 8,192 / 20,000): 1.10 - 1.35 times MMQ for the IQ2_S / IQ2_XXS packs with a Q2_0 down and
 // for the IQ3_S / IQ3_XXS packs with an IQ4_NL down (par/RESULTS-OWN-I8.md).  gfx1034 / 1035 / 1036 were not compiled or timed: they stay on MMQ.
+// The RDNA1 Navi 12/14 parts gfx1011 (Radeon Pro 5600M) and gfx1012 take them by default too, now that hip_compat's __dp4a gives
+// them the native signed dot4 (`v_dot4_i32_i8` via __builtin_amdgcn_sdot4) instead of the SDWA sequence / portable loop; gfx1010
+// has no dot4 instruction and stays on MMQ (its SDWA path is the community-tuning one).  Measured on a 5600M with PolyStrata's
+// int8 prompt kernel (Qwen4-35B-A3B UD-IQ2_XS, 2K prompt): 541-568 tok/s prompt against 157 on the FP16 halves.
 //
 // Both kinds of call keep the size floor: a launch of experts averaging fewer than kI8MinGroupEntries entries stays on today's path (no timing below
 // 2,048 tokens exists on this class; the P100 / V100 numbers say the grouped / MMQ kernels win at 300 tokens).  Pure functions: no GPU and no
@@ -26,6 +30,12 @@ inline bool gfx_arch_is_gfx103x_i8(const char* gcn) {
     return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");
 }
 
+/// The RDNA1 Navi 12/14 parts (gfx1011 Radeon Pro 5600M, gfx1012 RX 5500 series) that take the int8 kernels by default: hip_compat's
+/// __dp4a is the native signed dot4 there (intrinsics.hpp).  gfx1010 has no dot4 instruction and is not in this class.
+inline bool gfx_arch_is_rdna1_i8(const char* gcn) {
+    return gfx_arch_is(gcn, "gfx1011") || gfx_arch_is(gcn, "gfx1012");
+}
+
 /// STRATA_EXPERT_I8 read as a state: 1 = on (any non-empty text that does not start with '0'), 0 = off (starts with '0'), -1 = not set (null or empty).
 inline int i8_switch_parse(const char* text) {
     return text == nullptr || text[0] == '\0' ? -1 : (text[0] == '0' ? 0 : 1);
@@ -36,8 +46,10 @@ inline int i8_switch_parse(const char* text) {
 /// i8_switch_parse's answer; a value the user set (0 or 1) is kept, an unset switch reads as 1 in such a build.  "Default on" is not "forced": see i8_order_allows.
 inline int i8_switch_effective(int state, bool mmq_free) { return state == -1 && mmq_free ? 1 : state; }
 
-/// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 class, or any card in a build without MMQ.
-inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn)); }
+/// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 or RDNA1 Navi 12/14 class, or any card in a build without MMQ.
+inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) {
+    return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn) || gfx_arch_is_rdna1_i8(gcn));
+}
 
 /// The order of the prompt-expert paths for one layer of one chunk: the fused kernels (a long chunk on a layer they cover) and the staged group entry (a short chunk, the fused kernels'
 /// entry) come first, the int8 kernels take what is left, the FP16 path what even they do not cover.  This holds for a value the user set too (STRATA_EXPERT_I8=1 asks for the int8 kernels
