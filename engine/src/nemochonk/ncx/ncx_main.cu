@@ -1887,7 +1887,9 @@ void Engine::forward(const int* ids, int T) {
             const int pfb = pf_blocks;
             // pf_mode bits: 1 = this layer's shared expert (needed after the mixer + routed chains, ~100 us from now, while the DRAM is idle),
             // 2 = the next GDP layer's input matrix + scales, 4 = the first 96 MiB of the LM head from the last layer, 16 = every range of the next layer
-            if ((pfm & 1) && l.ffn == 2) {
+            // sp-mega: with the shared expert running right behind the mixer (NCX_SH_EARLY) the layer-start warm-up of its weights (bit 1) hurts: the DRAM is busy with the w_in GEMV and the routed experts (PRO 6000: all steps on 201.5 tok/s with mode 3, 233.5 with mode 2)
+            const bool sh_will_early = sh_early_on && ov && !fuse_decode_ok(T);
+            if ((pfm & 1) && l.ffn == 2 && !sh_will_early) {
                 ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
                 ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
             }
