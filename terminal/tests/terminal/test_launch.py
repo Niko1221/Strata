@@ -88,6 +88,12 @@ class SettingsRules(unittest.TestCase):
             self.assertIn(part, text)
         self.assertIn('--preset "Fast"', S.flags_text(s, preset="Fast"))
 
+    def test_flags_text_keeps_a_context_that_is_not_whole_k(self):
+        # `--context 40000` is shown as 40K, but the copyable line must not say `--context 40k`: that reads back as 40960
+        text = S.flags_text(S.LaunchSettings(family="qwen", model="Q2_0", context=40000))
+        self.assertIn("--context 40000", text)
+        self.assertEqual(S.parse_context(text.split("--context ")[1].split()[0]), 40000)
+
     def test_slug(self):
         self.assertEqual(S.slug("IQ3_XXS 128K - Full speed"), "iq3_xxs-128k-full-speed")
         self.assertTrue(S.slug("123 go")[0].isalpha())

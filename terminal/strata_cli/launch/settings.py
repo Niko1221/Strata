@@ -840,7 +840,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         if s.resident_experts:
             parts.append("--resident-experts")
         if s.context:
-            parts.append(f"--context {context_label(s.context).lower()}")
+            # a size that is not whole K is written in tokens: its label (40000 -> "40K") would read back as 40960
+            parts.append(f"--context {context_label(s.context).lower() if s.context % 1024 == 0 else s.context}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
         if s.vision:
