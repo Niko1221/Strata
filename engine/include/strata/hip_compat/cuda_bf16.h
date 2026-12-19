@@ -17,3 +17,11 @@
 #pragma pop_macro("__shfl_xor_sync")
 typedef __hip_bfloat16 __nv_bfloat16;
 typedef __hip_bfloat162 __nv_bfloat162;
+
+// HIP overloads __ldg for the scalar types it knows, but the NemoChonk kernels also load bf16 through
+// it (the .strata FWHT path). A plain load is the portable equivalent: this wave has no separate
+// read-only cache to exploit.
+#ifdef __HIPCC__
+__device__ inline __hip_bfloat16  __ldg(const __hip_bfloat16* p)  { return *p; }
+__device__ inline __hip_bfloat162 __ldg(const __hip_bfloat162* p) { return *p; }
+#endif
