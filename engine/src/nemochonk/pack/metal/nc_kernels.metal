@@ -24,6 +24,15 @@ using namespace metal;
 #ifndef NC_UNR
 #define NC_UNR 1
 #endif
+#ifndef NC_RB
+#define NC_RB 64   // output rows per threadgroup of the tensor-op expert GEMM (64 or 128)
+#endif
+#ifndef NC_NTH
+#define NC_NTH (NC_RB * 2)
+#endif
+#ifndef NC_BKM
+#define NC_BKM 64  // K step of the tensor-op expert GEMM
+#endif
 constant uint NC_S3 = 3, NC_S4 = 4, NC_S6 = 6, NC_E8P = 7, NC_S8 = 8, NC_MX = 9, NC_BF16 = 100;
 
 inline uint nc_sbb(uint code) {
@@ -1907,48 +1916,57 @@ template <int BM>
 inline void nc_gemm_core_mpp(uint code, device const uchar* W, uint rows, uint K, uint row0, device const uchar* e8p,
                              device const float* A, uint lda, threadgroup const uint* qlist, uint nq, uint a_div,
                              threadgroup half* smem, device float* Y, uint ldy, uint acc, uint tid, uint sg, uint lane) {
-    constexpr int BK = 64;
+    constexpr int BK = NC_BKM;
     constexpr int AST = BK + 8;
     threadgroup half* As = smem;
     threadgroup half* Bs = smem + BM * AST;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(BM, 64, BK, false, true, false,
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(BM, NC_RB, BK, false, true, false,
                                                                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NC_NTH / 32>> op;
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tA(As, dextents<int32_t, 2>(BK, BM), array<int32_t, 2>{1, AST});
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(Bs, dextents<int32_t, 2>(BK, 64), array<int32_t, 2>{1, AST});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tB(Bs, dextents<int32_t, 2>(BK, NC_RB), array<int32_t, 2>{1, AST});
     auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
 #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i)
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     const ulong rb = nc_row_bytes(code, K);
-    for (uint kb = 0; kb < K; kb += BK) {
-        for (uint i = 0; i < uint(BK / 16); ++i) {  // B: 64 rows x BK weights in chunks of 8
-            const uint ci = tid + i * 128u;
+    // the codec switch sits outside the K loop (NC_FOR_CODE) and the group scale is a multiply (no per-chunk division): the weight decode
+    // into the half tile was the ALU-bound part of this kernel
+    NC_FOR_CODE(code, for (uint kb = 0; kb < K; kb += BK) {
+        for (uint i = 0; i < uint((NC_RB * BK / 8) / NC_NTH); ++i) {  // B: NC_RB rows x BK weights in chunks of 8
+            const uint ci = tid + i * uint(NC_NTH);
             const uint r = ci / uint(BK / 8), cc = ci % uint(BK / 8);
             float w[8];
+            float eff = 0.0f;
             const uint row = row0 + r;
             if (row < rows) {
                 device const uchar* rp = W + ulong(row) * rb;
                 device const uchar* sp = W + ulong(rows) * rb + ulong(row) * (K >> 5);
-                nc_dec8(code, rp, sp, kb >> 8, ((kb & 255u) >> 3) + cc, e8p, w);
+#if defined(NC_PX1)
+                eff = 1.0f; for (int j = 0; j < 8; ++j) w[j] = float(row + j);  // probe: no weight decode
+#else
+                eff = nc_dec8t<NCC>(rp, sp, kb >> 8, ((kb & 255u) >> 3) + cc, e8p, w);
+#endif
             } else {
                 for (int j = 0; j < 8; ++j) w[j] = 0.0f;
             }
-            threadgroup half* d = Bs + r * AST + cc * 8u;
-            for (int j = 0; j < 8; ++j) d[j] = half(w[j]);
+            threadgroup half4* d4 = (threadgroup half4*)(Bs + r * AST + cc * 8u);
+            d4[0] = half4(half(w[0] * eff), half(w[1] * eff), half(w[2] * eff), half(w[3] * eff));
+            d4[1] = half4(half(w[4] * eff), half(w[5] * eff), half(w[6] * eff), half(w[7] * eff));
         }
-        for (uint i = 0; i < uint(BM * BK / 512); ++i) {  // A: BM tokens x BK
-            const uint ai = tid + i * 128u;
+        for (uint i = 0; i < uint((BM * BK / 4) / NC_NTH); ++i) {  // A: BM tokens x BK
+            const uint ai = tid + i * uint(NC_NTH);
             const uint tk = ai / uint(BK / 4), c4 = ai % uint(BK / 4);
             float4 v = float4(0.0f);
             if (tk < nq) v = *(device const float4*)(A + ulong(qlist[tk] / a_div) * lda + kb + c4 * 4u);
-            threadgroup half* d = As + tk * AST + c4 * 4u;
-            d[0] = half(v.x); d[1] = half(v.y); d[2] = half(v.z); d[3] = half(v.w);
+            *(threadgroup half4*)(As + tk * AST + c4 * 4u) = half4(half(v.x), half(v.y), half(v.z), half(v.w));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !defined(NC_PX2)
         op.run(tA, tB, cT);
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    })
     // scatter the accumulator straight from the cooperative tensor (no staging tile)
 #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
@@ -1973,11 +1991,11 @@ kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device co
                                uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     if (tg.y >= meta[0]) return;
-    constexpr int AST = 64 + 8;
-    threadgroup half smem[(BM + 64) * AST];
+    constexpr int AST = NC_BKM + 8;
+    threadgroup half smem[(BM + NC_RB) * AST];
     threadgroup uint ql[BM];
     const MoeTile t = tiles[tg.y];
-    for (uint i = tid; i < uint(BM); i += 128u) ql[i] = (i < t.count) ? order[t.start + i] : 0u;
+    for (uint i = tid; i < uint(BM); i += uint(NC_NTH)) ql[i] = (i < t.count) ? order[t.start + i] : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const ExpertEntry e = dir[p.moe_slot * 512u + t.expert];
     const bool s1 = (p.stage == 1u);
@@ -1986,7 +2004,7 @@ kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device co
     device const uchar* W = sec4 + e.body_offset + (s1 ? 0u : e.w2_offset);
     const uint rows = s1 ? 4096u : 768u;
     const uint K = s1 ? 768u : 4096u;
-    nc_gemm_core_mpp<BM>(code, W, rows, K, tg.x * 64u, e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, smem, y, rows, 0u,
+    nc_gemm_core_mpp<BM>(code, W, rows, K, tg.x * uint(NC_RB), e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, smem, y, rows, 0u,
                          tid, sg, lane);
 }
 template [[host_name("nc_expert_gemm_mpp_32")]] kernel void nc_expert_gemm_mpp<32>(device const uchar*, device const ExpertEntry*,

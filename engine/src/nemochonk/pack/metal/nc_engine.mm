@@ -103,6 +103,7 @@ struct Engine {
     uint32_t fr1 = getenv("NC_FR1") ? uint32_t(atoi(getenv("NC_FR1"))) : 2u, fr2 = getenv("NC_FR2") ? uint32_t(atoi(getenv("NC_FR2"))) : 2u;  // routed rows per simdgroup in the fused MoE kernel (1 or 2)
     bool xs_fuse = getenv("NC_NOXS3") == nullptr, xs_ready = false;  // shortcut read of the next MoE block computed inside the previous write_read
     bool mv3_on = getenv("NC_MV3") != nullptr;  // opt-in (no gain measured): shared expert w1 inside the gate/down GEMV dispatch (fused path)
+    uint32_t rb_mpp = getenv("NC_RB") ? uint32_t(atoi(getenv("NC_RB"))) : 64u;
     bool s1gen = getenv("NC_S1OLD") == nullptr;  // stage 1 through the generic expert GEMV + act kernel (faster than the 1024-thread fused s1)
     bool fused_moe = getenv("NC_NOFUSED") == nullptr;  // T == 1: routed stage + shared matrix in one dispatch
     uint32_t fix_exp = getenv("NC_FIXEXP") ? uint32_t(atoi(getenv("NC_FIXEXP"))) : 0u;  // debug: route to experts 0..9 (memory-locality probe; wrong output)
@@ -718,7 +719,8 @@ struct Engine {
             [E setBuffer:sec1 offset:e8p_off atIndex:9];
             const uint32_t rows = (stage == 1) ? 4096 : 768;
             const uint32_t maxtiles = std::min<uint32_t>(512, T * 10) + (T * 10 + ts - 1) / ts;
-            [E dispatchThreadgroups:MTLSizeMake((rows + 63) / 64, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const uint32_t rbh = use_mpp ? rb_mpp : 64u;  // row block of the tensor-op expert GEMM (must match the metallib NC_RB)
+            [E dispatchThreadgroups:MTLSizeMake((rows + rbh - 1) / rbh, maxtiles, 1) threadsPerThreadgroup:MTLSizeMake(rbh * 2, 1, 1)];
         };
         if (grouped) {
             const uint32_t n = T * 10;
