@@ -61,6 +61,33 @@ static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
+// (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX  // std::min / std::max are used all over this file
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static double ncx_host_avail_bytes() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return 0.0;
+    return (double)ms.ullAvailPhys;
+}
+#else
+static double ncx_host_avail_bytes() {
+    std::ifstream mi("/proc/meminfo");
+    std::string k, unit;
+    double v;
+    while (mi >> k >> v >> unit)
+        if (k == "MemAvailable:") return v * 1024.0;
+    return 0.0;
+}
+#endif
+
 // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
 // MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
 // POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
@@ -73,15 +100,14 @@ static void ncx_mem_info(size_t* fb, size_t* tb) {
         integrated = v;
     }
     if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return;
-    std::ifstream mi("/proc/meminfo");
-    std::string k, unit;
-    double v;
-    while (mi >> k >> v >> unit)
-        if (k == "MemAvailable:") {
-            const size_t av = (size_t)(v * 1024.0);
-            if (av > *fb) *fb = std::min(av, *tb);
-            break;
-        }
+#if defined(_WIN32)
+    return;  // Windows UMA (Strix): cudaMemGetInfo follows the WDDM budget, left as it was
+#endif
+    const double avb = ncx_host_avail_bytes();
+    if (avb > 0) {
+        const size_t av = (size_t)avb;
+        if (av > *fb) *fb = std::min(av, *tb);
+    }
 }
 
 static inline float bf2f_host(uint16_t b) {
@@ -1052,12 +1078,7 @@ void Engine::setup_experts() {
     {
         double ram_budget_gib = ram_gib;
         if (ram_budget_gib < 0) {
-            double avail_gib = 0;
-            std::ifstream mi("/proc/meminfo");
-            std::string k;
-            double v;
-            std::string unit;
-            while (mi >> k >> v >> unit) if (k == "MemAvailable:") avail_gib = v / 1048576.0;
+            const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
             // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
             const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
             ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
