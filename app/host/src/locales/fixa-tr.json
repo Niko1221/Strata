@@ -1,0 +1,16 @@
+{
+ "fixa01": "Bilgisayarınızın neleri çalıştırabileceği kontrol ediliyor…",
+ "fixa02": "Bu birkaç saniye sürer.",
+ "fixa03": "İndirilecek kalan",
+ "fixa04": "Yanıtları hızlandıran küçük bir yardımcı indiriliyor. Bu bir kez olur.",
+ "fixa05": "Hâlâ kontrol ediliyor. İlk başlangıçta bu bir dakikaya kadar sürebilir.",
+ "contextOptimizerHint": "Kodlama asistanı yer açarken küçük bir yerel modelin eski asistan mesajlarından ve araç sonuçlarından alıntılar seçmesine izin ver. Varsayılan olarak kapalı. Seçim başarısız olursa standart özetleme devreye girer.",
+ "contextOptimizerConfigure": "Yerel modeli yapılandır",
+ "contextOptimizerEnable": "Bağlam Optimize Edici'yi etkinleştir",
+ "contextOptimizerTimeout": "Saniye cinsinden zaman aşımı",
+ "contextOptimizerUnavailable": "Bağlam Optimize Edici ayarları kullanılamıyor.",
+ "contextOptimizerTest": "Modeli test et",
+ "contextOptimizerTestSuccess": "Model testi geçti ({0} ms).",
+ "contextOptimizerTestFailure": "Yerel model kullanılabilir bir seçim döndürmedi. Sunucuyu, model kimliğini ve zaman aşımını kontrol edin.",
+ "contextOptimizerSaved": "Kaydedildi. Bir sonraki asistan isteği, etkin sohbetler bittikten sonra bunu uygular."
+}

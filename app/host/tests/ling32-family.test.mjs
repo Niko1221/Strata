@@ -166,9 +166,9 @@ test('the Ling panel writes its own sentences (no speed figure) for every make o
   for (const code of ['mac_memory', 'intel_no_engine', 'amd_', 'old_nvidia', 'no_card', 'mtp_off_small_card']) assert.ok(python.includes(`"${code}`), code);
 });
 
-test('the strings of the Ling panel are in all ten languages with the same placeholders and no speed figure', () => {
+test('the strings of the Ling panel are in all eleven languages with the same placeholders and no speed figure', () => {
   const dir = join(root, 'src', 'locales');
-  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
+  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'tr'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
   const keys = ['lg14', 'lg15', 'lg16', 'lg22', 'lg23', 'lg24'];      // 0.2.26.1 removed the strings of the Models-page paragraphs (lg01-lg13, lg17-lg21)
   for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);

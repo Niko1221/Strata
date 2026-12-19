@@ -1,0 +1,21 @@
+{
+ "upd01": "Motoru güncellemek için Strata'nın yüklü modeli durdurması gerekiyor: {0}.",
+ "upd02": "Model yanıt vermeye devam ederken önce yeni motor indirilir. Ardından model durur (devam eden yanıtlar önce biter), motor güncellenir ve modeli aynı ayarlarla yeniden başlatabilirsiniz. Modelleriniz ve ayarlarınız korunur.",
+ "upd03": "Durdur ve güncelle",
+ "upd04": "Yeni motor hazırlanıyor. {0} hazır olana kadar çalışmaya devam ediyor.",
+ "upd05": "{0} durduruluyor. Devam eden yanıtlar önce biter.",
+ "upd06": "{0} durduruldu. Motor güncelleniyor…",
+ "upd07": "Motor güncelleniyor",
+ "upd08": "Motor güncellendi",
+ "upd09": "Motor güncellenmedi",
+ "upd10": "Motor güncellendi. {0} aynı ayarlarla yeniden başlatılsın mı?",
+ "upd11": "Güncelleme tamamlanmadı. Eski motorunuz değişmedi ve hâlâ çalışıyor. {0} onun üzerinde yeniden başlatılsın mı?",
+ "upd12": "Şimdi değil",
+ "upd13": "{0} başlatılıyor. Yükleme birkaç dakika sürebilir.",
+ "upd14": "{0} yeniden başlatılıyor",
+ "upd15": "Model yeniden başlamadı",
+ "upd16": "Modeller'den tekrar yükleyebilirsiniz.",
+ "upd17": "Bu uygulamadan başlatılmamış bir model çalışıyor, bu yüzden hiçbir şey değiştirilmedi. Onu durdurun, ardından motoru tekrar güncelleyin.",
+ "upd18": "Strata güncellemeyi indirir, varsa yüklü modeli durdurur, güncellemeyi kurar ve yeniden başlar. Modelleriniz, sohbetleriniz ve ayarlarınız korunur ve model ardından yeniden yüklenir.",
+ "upd19": "Başka bir güncelleme hâlâ çalışıyor. Bitmesini bekleyin."
+}

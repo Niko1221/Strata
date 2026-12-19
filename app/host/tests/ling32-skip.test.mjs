@@ -130,9 +130,9 @@ test('the screens: a row next to the Draft layer, Off / Medium, only on a Ling c
   assert.match(settings, /field\.id === 'ling_skip'/);
 });
 
-test('the strings are in all ten languages and in the panel', () => {
+test('the strings are in all eleven languages and in the panel', () => {
   const dir = join(root, 'src', 'locales');
-  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
+  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'tr'];
   const cat = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
   for (const l of langs) for (const k of ['lg22', 'lg23', 'lg24']) assert.ok(typeof cat[l][k] === 'string' && cat[l][k].length > 3, `${l} ${k}`);
   for (const l of langs.slice(1)) for (const k of ['lg22', 'lg23', 'lg24']) assert.notEqual(cat[l][k], cat.en[k], `${l} ${k} is translated`);

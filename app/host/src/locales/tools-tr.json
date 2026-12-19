@@ -1,0 +1,6 @@
+{
+ "tl01": "En fazla 32 karakterlik basit bir sunucu adı kullanın: harfler, rakamlar, kısa çizgiler veya alt çizgiler.",
+ "tl02": "Adlarına izin verilmediği için bu araç sunucuları dışarıda bırakıldı: {0}. Bir ad en fazla 32 harf, rakam, kısa çizgi veya alt çizgi içerebilir.",
+ "tl03": "Programları veya web adresleri olmadığı için bu araç sunucuları dışarıda bırakıldı: {0}.",
+ "tl04": "Başka bir sunucu neredeyse aynı ada sahip olduğu için bu araç sunucuları dışarıda bırakıldı: {0}."
+}

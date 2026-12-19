@@ -1,0 +1,13 @@
+{
+ "dmg01": "Okunamayan sohbetler",
+ "dmg02": "Strata bu sohbet dosyalarını okuyamadı. Onları buradan silebilirsiniz.",
+ "dmg03": "Strata bu sohbet dosyasını okuyamadı, bu yüzden mesajları gösterilmiyor.",
+ "dmg04": "Sohbet dosyasını sil",
+ "dmg05": "{0}.json dosyasını sil",
+ "dmg06": "Bu sohbet dosyası silinsin mi?",
+ "dmg07": "Dosyayı tut",
+ "dmg08": "Dosyayı sil",
+ "dmg09": "{0} silindi. Diğer sohbetleriniz etkilenmedi.",
+ "dmg10": "Sohbet dosyası silinemedi",
+ "dmg11": "Bu sohbet Strata'nın daha yeni bir sürümüyle kaydedildi. Açmak için Strata'yı güncelleyin."
+}

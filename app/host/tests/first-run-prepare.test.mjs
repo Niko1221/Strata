@@ -8,7 +8,7 @@ import { transform } from 'esbuild';
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const { code } = await transform(src('lib/onboarding-download.ts'), { loader: 'ts', format: 'esm' });
 const { downloadCounter, filesHere, prepareTitle } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr'];
 
 const complete = filesHere({ files_complete: true, partly_downloaded: true, download_left_gb: 0 });
 const partly = filesHere({ files_complete: false, partly_downloaded: true, download_left_gb: 61.2 });
@@ -70,7 +70,7 @@ test('the tuning card\'s second row takes the spare height, so the artwork has n
   assert.ok(css.includes('.onboard-tune-stage:has(.onboard-tuning-status)>.onboard-tour{grid-column:2;grid-row:1/3}'));
 });
 
-test('the new words and the Usage periods are in the catalog in all ten languages', () => {
+test('the new words and the Usage periods are in the catalog in all eleven languages', () => {
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
   for (const text of ['Preparing the model...', 'Checking the model files...', 'Already on this computer', 'Part of the model is already here', 'Strata checks the files first.', '30d', '7d']) {
     const key = Object.keys(cat.en).find(k => cat.en[k] === text);

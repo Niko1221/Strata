@@ -154,7 +154,7 @@ test('the strings of the new screens are in the English catalog with a translati
     assert.ok(Object.values(en).includes(text), text);
   }
   assert.deepEqual(Object.values(en).filter(v => /n-?gram/i.test(v)), []);
-  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const lang of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr']) {
     const tr = JSON.parse(readFileSync(resolve(dir, `files-${lang}.json`), 'utf8'));
     assert.deepEqual(Object.keys(tr), Object.keys(en), lang);
     for (const [id, text] of Object.entries(tr)) {

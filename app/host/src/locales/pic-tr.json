@@ -1,0 +1,19 @@
+{
+ "pic01": "Resim dosyaları indiriliyor (0,9 GB, bir kez)…",
+ "pic02": "Resim dosyaları kontrol ediliyor…",
+ "pic03": "İnternet bağlantısı yok: model resim okuma olmadan yüklendi. Çevrimiçi olduğunuzda tekrar yükleyin.",
+ "pic04": "Resim dosyaları için yeterli boş disk alanı yok, bu yüzden model resim okuma olmadan yüklendi.",
+ "pic05": "Resim dosyaları indirilemedi, bu yüzden model resim okuma olmadan yüklendi. Daha sonra tekrar deneyin.",
+ "pic06": "Resim dosyaları eksik, bu yüzden model resim okuma olmadan yüklendi.",
+ "pic07": "Resim dosyaları indiriliyor",
+ "pic08": "Resim dosyaları hazır.",
+ "pic09": "İnternet bağlantısı yok, bu yüzden resim dosyaları şu anda indirilemiyor.",
+ "pic10": "Resim dosyaları için yeterli boş disk alanı yok (yaklaşık 1 GB).",
+ "pic11": "Resim dosyaları indirilemedi. Tekrar deneyin; kaldığı yerden devam eder.",
+ "pic12": "İndirilen resim dosyaları güvenlik kontrolünü geçemedi, bu yüzden silindi. Tekrar deneyin.",
+ "pic13": "Resim dosyaları indirilemedi. Tekrar deneyin.",
+ "pic14": "Resim dosyaları hazır",
+ "pic15": "Resimleri okumak için modeli tekrar yükleyin.",
+ "pic16": "Resim okuma hazır.",
+ "pic17": "Model bu bilgisayarda resim okuma açıkken başlamadı, bu yüzden resim okuma olmadan başladı. Daha fazla boş bellekle tekrar yükleyene kadar resimler kapalı kalır."
+}
