@@ -41,11 +41,11 @@ Before you install:
 2. A matching hash does not identify the publisher. The installer has no Authenticode signature. If Microsoft Defender SmartScreen warns you, stop and verify the source. Do not bypass the warning.
 3. Finish active requests, quit Strata from the tray and stop bundled servers. Back up settings and chat history outside the install folder before updating manually.
 
-Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.34, not Hakua.
+Download model weights separately. The upstream Windows, Linux and macOS installers are for Strata 0.2.35, not Hakua.
 
 ## Desktop or terminal?
 
-[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.34](docs/INSTALL.md)
+[Hakua · Windows x64](docs/HAKUA_INSTALL.md) · [Upstream · Strata 0.2.35](docs/INSTALL.md)
 
 With Strata Terminal installed, preview the plan before downloading anything. Check the GPU, free disk space and context size. The last command lists client connections; it does not start a server.
 

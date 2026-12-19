@@ -36,7 +36,7 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
-        for modname in ("ling32_family", "inkling_family", "hy4_family"):
+        for modname in ("ling32_family", "inkling_family", "hy4_family", "nemochonk_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []

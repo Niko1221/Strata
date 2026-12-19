@@ -67,11 +67,19 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         from serve import nemochonk_dialect as _nemochonk_dialect
         self._is_nemochonk = _nemochonk_dialect.is_nemochonk_template(self.source)  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): [MODEL_SETTINGS] effort low / high / max
-        self.template = env.from_string(self.source)
+        template_source = self.source
+        self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
+        if self._is_nemochonk:
+            from serve import nemochonk_dialect as _nd
+            patched = _nd.pinned_template(self.source)
+            if patched is not None:
+                template_source, self.native_json_schema = patched, True
+        self.template = env.from_string(template_source)
         from serve import toolformat
         self._is_inkling = toolformat.tool_format(self.source) == "inkling2"
         self.caps = self._detect_caps()
@@ -83,17 +91,30 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
-        if self._is_inkling:
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
+        if self._is_hy4 and kwargs:
+            from serve import hy4_dialect
+            kwargs = hy4_dialect.template_kwargs(kwargs)
+        elif self._is_inkling:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
-        elif self._is_nemochonk:                                 # its effort is one of low / high / max (never a raise), and it renders bos / eos
+        if self._is_nemochonk:                                   # `reasoning_effort` is always passed (low / high / max, or None), with the two control texts the template writes
             from serve import nemochonk_dialect
-            kwargs = nemochonk_dialect.template_kwargs(kwargs)
+            schema = (kwargs or {}).get("json_schema")
+            kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
+            if self.native_json_schema:                          # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
+                messages = nemochonk_dialect.prepare_messages(messages)
+                tools = nemochonk_dialect.canonical_tools(tools)
+                settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
+                if settings is not None:
+                    kwargs["model_settings"] = settings
+            text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -170,6 +191,19 @@ class ChatTemplate:
                     "supports_tool_calls": ling_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_nemochonk:                   # NemoChonk-Nano-95B-A7B: `[TOOL_CALLS]NAME[ARGS]{json}` per call, `[TOOL_RESULTS]..[/TOOL_RESULTS]` per result
+            def nemochonk_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f'[TOOL_CALLS]strata_caps_call_{i}[ARGS]{{"arg": "strata_caps_arg_{i}"}}' in prompt
+                           and f"[TOOL_RESULTS]strata_caps_result_{i}[/TOOL_RESULTS]" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": nemochonk_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": nemochonk_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
@@ -490,6 +524,29 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
             [_mark_deep(x, tags) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
+
+
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
+    values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    def has(v):
+        if isinstance(v, str):
+            return any(tag in v for tag in tags)
+        if isinstance(v, dict):
+            return any(has(k) or has(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+
+    def mark(v):
+        if isinstance(v, str):
+            return _mark(v, tags)
+        if isinstance(v, dict):
+            return {mark(k): mark(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [mark(x) for x in v]
+        return v
+    return (mark(value), True) if has(value) else (value, False)
 
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
@@ -1144,8 +1201,96 @@ def _close_verdict(after: str, final: bool) -> str:
 
 
 
+_LOOSE_OPENER = re.compile(r"<parameter=([^<>\n]*)>[ \t]*(\r?\n)?")
+_LINE_CLOSER = re.compile(r"^</(?:function|tool_call)>", re.M)
+
+
+def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
+    """#10203 (recover): where the value at the start of `text` ends when the model wrote no `</parameter>` for it (Hy4-Flash writes
+    `<parameter=a>` + value, `<parameter=b>` + value, `</tool_call>` and no closer at all).  Only text before the first `</parameter>` of
+    `text` is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
+    the same lines inside a value, but its pair is closed (`</parameter>`) before anything else follows.  The value ends at
+      - the start of a line that is the opener of a declared parameter not set yet (`names`) and ends its line (`<parameter=newString>` + line break;
+        `<parameter=limit>25</parameter>` inside a value is a quoted pair), provided the next thing after that opener is another such opener or the
+        call's end - not a `</parameter>`; or
+      - a `</function>` / `</tool_call>` that starts a line and ends the call: nothing, another call, or the end of the turn after it (_close_verdict).
+    -> ("end", position); ("hold", position) while the text from there may still become an end (streaming: a partial opener, an opener whose
+    follower has not arrived, a closing tag awaiting its own); None for neither.  The earliest candidate decides; at the end of the turn (`final`)
+    an opener with nothing after it counts as the end."""
+    f1 = text.find(PARAM_END)
+    limit = len(text) if f1 < 0 else f1
+    names = set(names or ())
+
+    def closing(start: int):
+        for c in (_LINE_CLOSER.finditer(text, start, limit) if FUNC_END in text or CALL_END in text else ()):
+            verdict = _close_verdict(text[c.start():] if final else text[c.start():c.start() + CLOSE_LOOKAHEAD_CHARS], final)
+            if verdict == "end" and not final and not re.match(r"</function>\s*<function=", text[c.start():c.start() + 64]):
+                verdict = "hold"        # a streamed call is ended by its closing tags only when the turn is over (or its next function follows): a quoted format may go on
+            if verdict != "continue":
+                return ("end" if verdict == "end" else "hold", c.start())
+        return None
+
+    def openers(start: int, allowed: set):
+        """the line-start openers at or after `start` and before `limit` -> (match, name, complete: its line ends)"""
+        for m in (_LOOSE_OPENER.finditer(text, start, limit) if PARAM_START in text else ()):
+            if m.start() and text[m.start() - 1] != "\n":
+                continue
+            name = param_name(m.group(1), allowed)
+            if name in allowed:
+                yield m, name, bool(m.group(2))
+
+    found = None
+    for m, name, complete in openers(0, names):
+        if not complete:
+            if m.end() == len(text) and not final:
+                found = ("hold", m.start())            # its line break has not arrived
+                break
+            continue
+        if any(c for _, _, c in openers(m.end(), names - {name})):
+            found = ("end", m.start())                   # another opener of the no-closer shape follows
+        else:
+            after = closing(m.end())
+            if after is not None:
+                found = (after[0], m.start())            # "end", or "hold" while the closing tag's follower has not arrived
+            elif f1 < 0:
+                found = ("end" if final else "hold", m.start())      # nothing has followed it so far
+            # else a `</parameter>` came first: it closes this opener's pair, a quotation in the value, and so does every opener after it
+        break
+    first = closing(0)
+    if first is not None and (found is None or first[1] < found[1]):
+        return first
+    if found:
+        return found
+    if not final:
+        tail_at = text.rfind("\n") + 1
+        if tail_at < limit and loose_tail(text[tail_at:], names):
+            return ("hold", tail_at)
+    return None
+
+
+def loose_tail(tail: str, names) -> bool:
+    """#10203: `tail`, the last line of a value that is still arriving, may become the opener of a declared parameter or a closing tag of the call."""
+    return tail.startswith("<") and (
+        PARAM_START.startswith(tail) or FUNC_END.startswith(tail) or CALL_END.startswith(tail)
+        or (tail.startswith(PARAM_START) and ">" not in tail and "<" not in tail[1:]
+            and any(n.startswith(tail[len(PARAM_START):].strip()) for n in names or ())))
+
+
 def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
               allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
+    """Where a parameter value in `text` ends (param_end_strict's rule).  #10203 (recover: `names` is a set): a value the model wrote without
+    its `</parameter>` ends where loose_end says, when that is before the strict answer's closer; -2 while the text may still become that."""
+    at = param_end_strict(text, final, name, hold, allow_reopen, names, closer)
+    if names is None or closer is not None or not hold:
+        return at
+    loose = loose_end(text, final, names)
+    if loose is None:
+        return at
+    return loose[1] if loose[0] == "end" else -2
+
+
+def param_end_strict(text: str, final: bool = False, name: str | None = None, hold: bool = True,
+                     allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
     """Where a parameter value in `text` ends: the first PARAM_END followed (after whitespace) by the next
     PARAM_START or FUNC_END, or by the wrapper's CALL_END when the call's `</function>` was left out (#4427) - the
     same text inside a value (a file that documents the call format, #210) is
@@ -1483,9 +1628,10 @@ def forced_call(tool_choice, tools: list[dict] | None, callable_tools: list[dict
 PARAM_START = "<parameter="
 
 
-def function_end(text: str) -> int:
+def function_end(text: str, names=None, final: bool = False) -> int:
     """Where a `<function=NAME>...</function>` at the start of `text` ends (just past `</function>`), walking its
-    parameters with param_end like call_end does; -1: not complete (or not in the call format)."""
+    parameters with param_end like call_end does; -1: not complete (or not in the call format).  #10203 (recover): `names`, the declared
+    parameters of the call's tool, lets a value the model wrote without its `</parameter>` end where loose_end says."""
     s = text.lstrip()
     pos = len(text) - len(s)
     if not s.startswith(FUNC_START):
@@ -1494,6 +1640,7 @@ def function_end(text: str) -> int:
     if gt < 0:
         return -1
     pos = gt + 1
+    seen = set()
     while True:
         rest = text[pos:]
         s = rest.lstrip()
@@ -1502,9 +1649,17 @@ def function_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], name=param_name(text[pos:gt].split("=", 1)[1]), hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            pname = param_name(text[pos:gt].split("=", 1)[1])
+            end = param_end(text[gt + 1:], name=pname, hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            if end < 0 and names is not None:
+                lo = loose_end(text[gt + 1:], final, set(names) - seen - {pname})
+                if lo is not None and lo[0] == "end":
+                    seen.add(pname)
+                    pos = gt + 1 + lo[1]
+                    continue
             if end < 0:
                 return -1
+            seen.add(pname)
             pos = gt + 1 + end + len(PARAM_END)
         elif s.startswith(FUNC_END):
             return pos + len(FUNC_END)
@@ -2187,6 +2342,24 @@ class OutputParser:
         inline code (`_in_code`)."""
         return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
 
+    def _inline_open(self, p: int):
+        """#10174 (recover): the `<tool_call>` at self.buf[p] stands in the middle of a line of the reasoning, and may still be the model's call: it is written
+        right behind its prose or behind a closed tag (`...in the tests:<tool_call>`, `<actokens>19</actokens><tool_call>`: a model that drops the line
+        break before its call), or after whitespace that follows a sentence's end (`.`, `:`, `!`, `?`).  Outside a code fence, inline code and an indented block, and the call's
+        own `<function=` must follow (a tag the prose only names is no call).  The other gates are the call's: a declared tool, closing tags,
+        nothing but whitespace or more calls after it, a natural stop (see `pending` and `finish`).  "A call mentioned in a sentence" (`I could run <tool_call>`: a word, then a
+        space) stays reasoning text.  -> True; False; None while what follows the tag has not arrived."""
+        snap = self._snap()
+        self._track(self.buf[:p])
+        line, in_code = self.line, self._in_code()
+        self._restore(snap)
+        if in_code or not line.strip():
+            return False
+        if line[-1:].isspace() and line.rstrip()[-1:] not in (".", ":", "!", "?"):
+            return False
+        kind = self._follower(self.buf[p + len(CALL_START):].lstrip())
+        return None if kind == "wait" else kind == "call"
+
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -2215,6 +2388,17 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after and before in ('"', "'", "`"):
+            # PR #10195: a call glued to the tag (`...code;` + tag + `<tool_call>` + `<function=`) is the real end of the thinking, not a quote of the tag:
+            # the span before it is closed, and the model went on to its call.  A partial opener is held until the next characters show whether it is one.
+            if after.startswith(CALL_START):
+                kind = self._follower(after[len(CALL_START):].lstrip())
+                if kind == "wait":
+                    return None
+                if kind == "call":
+                    return False
+            elif CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
@@ -2336,7 +2520,7 @@ class OutputParser:
             self._function_end_checked = len(self.buf)
             return -1
         self._restore_scan_body()
-        end = function_end(self.buf)
+        end = function_end(self.buf, self._call_names(), self._final)
         self._function_end_checked = -1 if end >= 0 else len(self.buf)
         return end
 
@@ -2489,8 +2673,11 @@ class OutputParser:
                     self.svstart = self.sp
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                # #10203 (recover): a value the model wrote without its `</parameter>` ends at the next declared opener or at the call's end
+                loose = self.snames is not None and self.scloser is None
                 end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
+                                names=self.snames, closer=self.scloser) \
+                    if any(c in rest for c in closers) or (loose and (PARAM_START in rest or FUNC_END in rest or CALL_END in rest)) else -1
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
                     value = rest[:end]
@@ -2501,8 +2688,19 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
-                    else len(rest) - self._hold(rest, closers)
+                held_at = [k for k in (rest.find(c) for c in closers) if k >= 0]
+                safe = min(held_at) if end == -2 and held_at else len(rest) if end == -2 else len(rest) - self._hold(rest, closers)
+                if loose and not self._final:
+                    # ... and so is text that may still become the end of a value that has no closer: an opener or closing tag awaiting its follower, or a tag
+                    # starting at the beginning of the last line (only a tag at the start of a line can end a value; no `</parameter>` before it)
+                    lh = None
+                    tail = rest[rest.rfind("\n") + 1:]
+                    if PARAM_START in rest or FUNC_END in rest or CALL_END in rest:
+                        lh = loose_end(self.buf[self.svstart:], self._final, self.snames)
+                    elif loose_tail(tail, self.snames) and self.buf.find(PARAM_END, self.svstart) < 0:
+                        lh = ("hold", len(self.buf) - len(tail) - self.svstart)
+                    if lh is not None and lh[0] == "hold":
+                        safe = min(safe, max(0, lh[1] - (self.sp - self.svstart)))
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -2736,9 +2934,14 @@ class OutputParser:
                     self.state, self.rbare = "rcall", True
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
+                    inline = False
+                    if self.recover and not self._ok_at(tool):
+                        inline = self._inline_open(tool)      # #10174: a call written right behind prose, on the same line
+                        if inline is None:
+                            return out                        # held, prose and tag, until its `<function=` has arrived
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._opener_ok():
+                    if inline or self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
@@ -3089,8 +3292,8 @@ class OutputParser:
                     pass
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
-        if self.state == "call" and self.bare and function_end(self.buf) >= 0:
-            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+        if self.state == "call" and self.bare and function_end(self.buf, self._call_names(), True) >= 0:
+            i = function_end(self.buf, self._call_names(), True)          # recover: a bare call is whole at its </function>
             body, rest = self.buf[:i], self.buf[i:].strip()
             self.buf = ""
             out += self._finish_call(body)
@@ -3208,6 +3411,54 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class NemochonkOutputParser(JsonOutputParser):
+    """The parser for NemoChonk-Nano-95B-A7B: the model writes `[THINK]..[/THINK]` for its reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` for each call (serve/nemochonk_dialect.py).  The
+    dialect splits the stream into reasoning and content chunks and writes a whole call as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (the arguments keep
+    their types; parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
+
+    EVERY feed reaches OutputParser.feed, empty ones too: OutputParser.finish() flushes a held call by feeding "" (#4701), and a subclass that skips an empty feed leaves a final call as raw content
+    (the community dialect's bug, PR #10138)."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+        self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
+        self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside a `[THINK]` block (the base parser's own state stays "content": the reasoning is a channel here)."""
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        """A clean point to close the thinking at: nothing held in the base parser and no half tag or half call in the dialect."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("text", "think")
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))                              # always: a held call / tag of the base parser is looked at on every feed
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3269,6 +3520,8 @@ def parser_for_template(source: str | None):
         return Hy4OutputParser
     if fmt == "ling32":
         return Ling32OutputParser
+    if fmt == "nemochonk":
+        return NemochonkOutputParser
     if fmt == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if fmt == "json" else OutputParser

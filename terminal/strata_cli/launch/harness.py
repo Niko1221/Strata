@@ -115,6 +115,8 @@ def _display_name(t: Target) -> str:
         return "Qwen4-35B-A3B (Strata, local)"
     if m.startswith("ling-3.2") or m.startswith("ling32"):
         return "Ling-3.2-Air (Strata, local)"
+    if m.startswith("nemochonk"):
+        return "NemoChonk-Nano-95B-A7B (Strata, local)"
     if m.startswith("qwen3.6") or m.startswith("qwen36"):
         return "Qwen3.6-35B-A3B (Strata, local)"
     if m.startswith("ornith-1.5"):

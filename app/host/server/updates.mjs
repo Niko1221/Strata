@@ -1,8 +1,8 @@
 import { OFFLINE_MESSAGE, looksOffline, plainUpdateError } from './update-messages.mjs';
 
 /** Read-only release checks. Installing/rolling back needs a managed installer. */
-const RELEASES = 'https://api.github.com/repos/zapabob/Strata/releases?per_page=30';
-const RELEASE_PREFIX = 'https://github.com/zapabob/Strata/releases/';
+const RELEASES = 'https://api.github.com/repos/Niko1221/Strata/releases?per_page=30';
+const RELEASE_PREFIX = 'https://github.com/Niko1221/Strata/releases/';
 
 function versionParts(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[\w.-]+)?$/.exec(value ?? '');
@@ -16,7 +16,7 @@ function compare(a, b) {
 export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetch) {
   let strata;
   try {
-    const response = await fetcher(RELEASES, { redirect: 'error', headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
+    const response = await fetcher(RELEASES, { headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(10000) });
     if (!response.ok) throw new Error(response.status === 403 || response.status === 429 ? 'The release service is busy. Try again later.' : 'Could not reach the Strata release feed. Try again.');
     const releases = await response.json();
     if (!Array.isArray(releases)) throw new Error('The release service returned an invalid response.');
@@ -29,11 +29,11 @@ export async function checkUpdates({ appVersion, engineVersion }, fetcher = fetc
     else {
       const newer = compare(versionParts(latest.tag_name), installed) > 0;
       // Release content is untrusted. Only link back to the known repository.
-      const releaseUrl = latest.html_url === `${RELEASE_PREFIX}tag/${latest.tag_name}` ? latest.html_url : undefined;
+      const releaseUrl = typeof latest.html_url === 'string' && latest.html_url.startsWith(RELEASE_PREFIX) ? latest.html_url : undefined;
       strata = { status: newer ? 'available' : 'current', latestVersion: latest.tag_name, releaseUrl, message: newer ? `Strata ${latest.tag_name} is available.` : 'Strata is up to date.' };
     }
   } catch (error) {
-    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.', releaseUrl: `${RELEASE_PREFIX}latest` };
+    strata = { status: 'error', message: looksOffline(error) ? OFFLINE_MESSAGE : error.name === 'TimeoutError' ? 'The release check timed out. Try again.' : error.message ?? 'Could not check for updates.' };
   }
   return {
     checkedAt: new Date().toISOString(),
@@ -60,14 +60,18 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   } catch (error) {
     const plain = plainUpdateError(error, 'Strata');
     const message = /update server|aren't available|No internet/.test(plain.headline) ? plain.message : `Couldn't check for updates. Try again in a moment.`;
-    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false, releaseUrl: `${RELEASE_PREFIX}latest` }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
+    return { checkedAt, strata: { installedVersion: appVersion ?? control.version ?? null, status: 'error', message, details: plain.details, canInstall: false }, engine: { installedVersion: null, status: 'error', message, details: plain.details, canInstall: false } };
   }
   const mib = bytes => `${Math.round((bytes ?? 0) / 1_000_000)} MB`;      // decimal megabytes, like the Terminal and the release page
   const engine = report.engine ?? {};
   const installedEngine = engine.installed?.version ?? null;
   const offered = engine.offered?.version ?? null;
   const engineView = { installedVersion: installedEngine, latestVersion: offered ?? undefined, canInstall: engine.status === 'available' || engine.status === 'install' };
-  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
+  // The same Update engine action also updates every installed model engine. Control gives these versions as strings.
+  const shapes = Array.isArray(report.shape_engines) ? report.shape_engines.filter(row => row?.shape && row.installed) : [];
+  const offers = shapes.filter(row => row.status === 'available' && row.offered)
+    .map(row => `${row.title || row.shape} ${row.installed} → ${row.offered} (${mib(row.download_bytes)})`);
+  if (engine.status === 'available' && engine.installed_locally) Object.assign(engineView, { status: 'available', message: offers.length ? 'A newer engine is already on this computer. Update switches to it.' : 'A newer engine is already on this computer. Update switches to it; nothing is downloaded.' });
   else if (engine.status === 'available') Object.assign(engineView, { status: 'available', message: `A new engine is available (${mib(engine.download_bytes)}).` });
   else if (engine.status === 'install') Object.assign(engineView, { status: 'available', message: `This PC needs an engine to run models. Press Update engine to download it (${mib(engine.download_bytes)}).` });
   // A version that failed its test start here is held back by Control for a day (status failed-before). It is not 'up to date': the row says what happened and
@@ -77,6 +81,22 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else if (engine.status === 'wrong-make') Object.assign(engineView, { status: 'unavailable', message: engine.note ?? 'Nothing was changed: the update was for another make of graphics card.', details: (engine.reasons ?? []).join('\n') || undefined });
   else if (engine.status === 'not-in-feed') Object.assign(engineView, { status: 'current', message: 'No engine update is listed right now.' });
   else Object.assign(engineView, { status: 'unavailable', message: "There isn't an engine for this PC's graphics card yet.", details: (engine.reasons ?? []).join('\n') || undefined });
+  // #10186: an installed engine whose files are not what the signed manifest says (a corrupt or partial download). Control's check names it and the same Update engine
+  // action is the repair: it downloads a clean copy, checks every hash and replaces the damaged one. Said in words, with the button the person already knows.
+  const damaged = (Array.isArray(engine.damaged) ? engine.damaged : []).filter(d => d && typeof d.version === 'string' && (engine.status === 'install' || d.version === offered || d.version === installedEngine));
+  if (damaged.length && ['install', 'available', 'failed-before', 'current'].includes(engine.status) && offered) {
+    const bad = damaged.find(d => d.version === offered) ?? damaged[0];
+    Object.assign(engineView, { status: 'available', canInstall: true, repair: true,
+      message: `The installed engine ${bad.version} is damaged (a file is missing or changed). Press Update engine to download a clean copy from Strata’s signed feed and replace it (${mib(engine.download_bytes || engine.offered?.size)}). Your models and settings are kept.`,
+      details: String(bad.problem ?? '') || undefined });
+  }
+  // Keep the generic refusal and skip intact: this shared action passes --force.
+  if (offers.length && engine.status !== 'skipped' && engine.status !== 'wrong-make') {
+    if (engineView.canInstall) offers.unshift(engineView.message);
+    Object.assign(engineView, { status: 'available', canInstall: true, message: offers.join(' · ') });
+  } else if (engine.status === 'not-used' && shapes.length && shapes.every(row => row.status === 'current')) {
+    Object.assign(engineView, { status: 'current', message: 'The engine is up to date.' });
+  }
   const control_ = report.control ?? {};
   const app = report.app ?? {};
   // The signed feed can publish a release for other platforms while keeping this app on its current version.
@@ -98,7 +118,7 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
     }
   }
   const controlNew = control_.status === 'available' ? control_.offered : null;
-  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!((appNew && appUpdater && !appCannot && !appCheckFailed) || controlNew) };
+  const strata = { installedVersion: appVersion ?? control_.installed ?? control.version ?? null, canInstall: !!((appNew && !appCannot) || controlNew) };
   const appCheckLine = "Strata couldn't check for a new version of the app itself. Try again later.";
   if (appNew || controlNew) Object.assign(strata, { status: 'available', latestVersion: appNew ?? controlNew, message: `A new version of Strata is available.${appNotes ? ` ${appNotes}` : ''}${appNew && appCannot ? ` ${appCannot}` : ''}${appCheckFailed ? ` ${appCheckLine}` : ''}` });
   else if (appCheckFailed) Object.assign(strata, { status: 'error', message: appCheckLine });
@@ -106,8 +126,6 @@ export async function checkComponentUpdates({ control, appUpdater = null, appVer
   else Object.assign(strata, { status: 'current', message: 'Strata is up to date.' });
   if (appCheckFailed) strata.details = appCheckFailed;
   if (installPathWarning) strata.installPathWarning = installPathWarning;
-  // A manual release page is not a version verdict or permission to install an unsigned update.
-  if (appCheckFailed || appCannot || !appUpdater) strata.releaseUrl = `${RELEASE_PREFIX}latest`;
   return { checkedAt, feed: report.feed, strata, engine: engineView, serving: report.serving ?? [] };
 }
 

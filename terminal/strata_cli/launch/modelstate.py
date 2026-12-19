@@ -99,7 +99,7 @@ def resolved_drafting(drafting: str | None, family: str | None, *, model_name: s
 def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     """The Drafting choice to keep when the model changes to `family`: DFlash2/MTP/Off belong to Qwen3.8-Flash-Next (qwen, gyro, unsloth);
     native .strata models (Inkling-2-Mini, Hy4-Flash) keep 'off' or 'auto'; any other model (Coder, Swift, NVFP4) goes back to Auto (None)."""
-    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
+    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
     return choice if (not family or family in _d.SUPPORTED_FAMILIES + _d.NAMED_ONLY_FAMILIES) else None
@@ -142,6 +142,9 @@ def mmproj_name(catalog, family: str | None) -> str:
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family
         return qwen4_family.VISION_FILE
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.VISION_FILE
     try:
         _m, families, _c, _s = catalog.tables()
         name = (families.get(family or "") or {}).get("mmproj")
@@ -178,9 +181,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
@@ -237,11 +240,11 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
-            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
                 own_dir = fp.weights[0].parent if fp.weights else None
                 if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
-                    from strata_control import hy4_family, inkling_family, ling32_family
-                    native = {"hy4-flash": hy4_family, "inkling-2-mini": inkling_family, "ling-3.2-air": ling32_family}[family]
+                    from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family
+                    native = {"hy4-flash": hy4_family, "inkling-2-mini": inkling_family, "ling-3.2-air": ling32_family, "nemochonk": nemochonk_family}[family]
                     st.parts.append(Part("mmproj", "the picture reader", round(native.FILES[native.VISION_FILE][0] / 1e9, 2)))
             else:
                 base = st.folder / "models" if st.folder else data
@@ -253,9 +256,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)

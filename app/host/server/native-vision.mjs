@@ -13,7 +13,7 @@ export function runtimeVision(config,requested){
   if(mode==='cpu'&&config.vision.cpu_exe){const {cpu_exe,...rest}=config.vision;return {...rest,exe:cpu_exe,gpu:false};}
   return {...config.vision,...(mode==='cpu'?{gpu:false}:mode==='gpu'?{gpu:true}:{})};
  }
- if(isNativeStrata(config)){   // Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air and Qwen4-35B-A3B pass `--vision <shard.strata>` in their args; there is no separate vision section
+ if(isNativeStrata(config)){   // Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B and NemoChonk-Nano-95B-A7B pass `--vision <shard.strata>` in their args; there is no separate vision section
   /* Qwen4: pictures asked for where the engine reads none (a .strata tier on NVIDIA / AMD, a GGUF without its reader) are a no-op, never a refusal: Control drops the flag at the start. The other native families need their shard. */
   if(mode&&mode!=='no'&&!nativeStrataVisionShard(config)&&!isQwen4(config))throw new Error('Prepare this model’s vision files before enabling picture reading.');
   return undefined;

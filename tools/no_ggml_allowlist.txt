@@ -92,3 +92,8 @@ tools/vision/own/image_prep.cpp
 
 # derived code with no wording of its own (found by tools/ggml_similarity.py; phaseA-tests/clean/CLEAN-INVENTORY.md)
 derived: engine/include/strata/quant/strata-quant-common.h
+
+# API name maps (NemoChonk HIP build, fork PR #51): `#define cudaX hipX` / `cublasX hipblasX` lines. The CUDA <-> HIP name pairs are fixed by the two public APIs,
+# so many lines are identical to any other CUDA->HIP map, ggml's included; there is no code in them. Owner approved 12-18.
+derived: engine/include/strata/hip_compat/cuda_runtime.h
+derived: engine/include/strata/hip_compat/cublas_v2.h

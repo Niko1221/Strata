@@ -43,5 +43,9 @@
   "et42": "Choisissez un moteur dans la liste.",
   "et43": "Cet ordinateur a déjà un moteur plus récent. La mise à jour bascule dessus ; rien n’est téléchargé.",
   "et44": "{0} fonctionnera avec le moteur {1} dès son prochain démarrage. Vos modèles et réglages restent inchangés. Vous pouvez revenir en arrière à tout moment.",
-  "et45": "Votre modèle est téléchargé, mais le moteur pour cet ordinateur n’est pas encore prêt. Ouvrez Réglages > À propos pour l’installer."
+  "et45": "Votre modèle est téléchargé, mais le moteur pour cet ordinateur n’est pas encore prêt. Ouvrez Réglages > À propos pour l’installer.",
+  "et46": "Le moteur installé est endommagé (un fichier manque ou a été modifié), il n'a donc pas été démarré.",
+  "et47": "Ouvrez Réglages, À propos et appuyez sur Mettre à jour le moteur : Strata télécharge une copie saine depuis son flux signé, la vérifie et remplace la copie endommagée. Vos modèles et réglages sont conservés.",
+  "et48": "Le fichier de la table de mots de ce modèle (per_layer_token_embd.weight) est enregistré dans un format que le moteur ne peut pas lire.",
+  "et49": "Ouvrez les détails pour voir le format et ceux que le moteur accepte, puis utilisez pour cette table un fichier du modèle dans l'un de ces formats (le fichier officiel convient)."
 }
