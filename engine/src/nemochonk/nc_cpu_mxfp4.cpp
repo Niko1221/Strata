@@ -1717,8 +1717,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         const auto pw0 = pnow();
         run_phase(0);
         warm_us += pdur(pw0, pnow()); cold_us += pdur(pt0, pt1);
-        if (++warm_n % 256 == 0) {
-            std::fprintf(stderr, "[nc] cpu pool w1 cold %.1f us | warm %.1f us (n=%ld)\n", cold_us / 256, warm_us / 256, warm_n);
+        if (++warm_n % 128 == 0) {
+            std::fprintf(stderr, "[nc] cpu pool w1 cold %.1f us | warm %.1f us (n=%ld)\n", cold_us / 128, warm_us / 128, warm_n);
             warm_us = cold_us = 0;
         }
     }
