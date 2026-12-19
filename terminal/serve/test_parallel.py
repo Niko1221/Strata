@@ -202,6 +202,10 @@ while True:
             if slot is not None:
                 print(f"BADM {slot} 0", flush=True)
             continue
+        if slot is not None and max_new > 1 and not stop.is_set() and b"ELASTICVRAM" in pb and "elasticvram" not in fired:
+            fired.add("elasticvram")
+            print(f"ERR STRATA_SLOT_KV_ELASTIC: out of VRAM growing slot {slot} to 8192 cells", flush=True)
+            continue
         n = 1 if slot is not None else max_new
         out = 0
         for t in toks[:n]:
@@ -838,6 +842,18 @@ class ParallelService(FakeEngineCase):
         time.sleep(0.5)
         self.assertEqual(self.chat("fine again")["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(self.svc.latencies.snapshot()["e2e"][2], 2)
+
+    def test_elastic_slot_vram_error_returns_503_once_and_reuses_slot(self):
+        """#10279: a failed handoff ends the admission. The server must not wait for BADM or retry it internally."""
+        self.start(2)
+        out = self._two_at_once("ELASTICVRAM hello")
+        self.assertEqual(out["a"][0], "ok", out["a"])
+        self.assertEqual(out["b"][:2], ("http", 503), out["b"])
+        self.assertEqual(out["b"][3].get("Retry-After"), "5", out["b"])
+        self.assertIn("STRATA_SLOT_KV_ELASTIC: out of VRAM", out["b"][2])
+        self.assertEqual(self.get("/metrics")["totals"]["requests"], 1)
+        self.assertEqual(self.engine.slot_busy, [False, False])
+        self.assertEqual(self.chat("ELASTICVRAM hello")["choices"][0]["message"]["content"], "ok, done.")
 
     def test_bgen_refused_for_good_in_a_stream_is_each_apis_error_frame(self):
         """The same refusal once the 200 is sent: the API's own last frame, not a second HTTP response in the body."""
