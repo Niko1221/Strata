@@ -378,7 +378,8 @@ class Install(unittest.TestCase):
                            write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.sh"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            qwen4_fetch=fake_fetch, qwen4_optional=fake_optional, qwen4_tokenizer_raw=lambda *x, **y: toks, qwen4_backend=lambda *x, **y: "metal",
-                           hy4_pc=lambda g, r: (None, float(r), True), explicit_args=lambda a: [], run=fake_tools(ran, fail))
+                           hy4_pc=lambda g, r: (None, float(r), True), explicit_args=lambda a: [],
+                           free_gb=lambda _folder: 500.0, run=fake_tools(ran, fail))
             with mock.patch.multiple(setup, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
             return rc, written, says, fetched, ran, root
