@@ -432,11 +432,12 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // asks the bounded peak (session_read_streaming_peak_bytes) instead of the whole file. `small`
 // receives everything but the K/V (its kv stays empty); the callback restores each layer as it
 // lands and returning false aborts the stream — the image is then incomplete by contract and
-// `small` must not be used. limits.admit is REQUIRED: a bounded path without a bounded gate is not
-// bounded (a missing admit refuses rather than materializes). Format v3 (the append log — what
-// the fleet writes with --session-save-append) is not streamed yet: it refuses with
-// SessionError::invalid and an error naming the format, and the engine falls back to the
-// whole-image path until the v3 walker streams.
+// `small` must not be used. A null callback assembles the whole image instead (the parity-oracle
+// mode). Format v3 (the append log — what the fleet writes with --session-save-append) streams
+// through the same entry: the candidate cascade and the verification walk decide demotion BEFORE
+// any callback fires, the bounded ask is per candidate attempt, and the verified K/V window bytes
+// are re-read per layer for assembly. limits.admit is REQUIRED: a bounded path without a bounded
+// gate is not bounded (a missing admit refuses rather than materializes).
 uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits);
 bool session_file_read_streaming(const std::string& path, const SessionFileIdentity& id,
                                  SavedConversation& small,

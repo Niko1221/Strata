@@ -1072,6 +1072,7 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    std::vector<uint8_t> scratch;   // skip_hashed's reusable chunk buffer
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -1087,6 +1088,23 @@ struct In {
         if (c > left) return fail("payload ends early");
         if (c && !f->skip(c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         left -= c;
+        return true;
+    }
+    // skip WHILE hashing: the streaming v3 walk discards the K/V window bytes (the assembly pass
+    // re-reads them per layer), but the candidate's digest covers them — the same bytes the
+    // whole-image path reads into the image.  Chunked through a reusable scratch: the read stays
+    // bounded and the hash stays continuous across the zones.
+    bool skip_hashed(size_t c) {
+        if (c > left) return fail("payload ends early");
+        const size_t chunk = std::min(c, (size_t) (1 << 20));
+        if (scratch.size() < chunk) scratch.resize(chunk);
+        while (c) {
+            const size_t n = std::min(c, scratch.size());
+            if (!f->read(scratch.data(), n)) { kind = f->kind(); return fail("read error: " + f->error()); }
+            hash.update(scratch.data(), n);
+            left -= n;
+            c -= n;
+        }
         return true;
     }
     // `elem`: the fewest file bytes one element takes; `limit`: the most elements the caller accepts
@@ -1952,6 +1970,21 @@ struct V3Walk {
     bool have_prev_saved = false;  // the previous generation's trailer parsed intact (its saved_tokens usable)
     uint64_t prev_saved = 0;
 
+    // The streaming reader (spec 2026-12-18 §1): the window bytes are hashed here and DISCARDED —
+    // the assembly pass re-reads the verified bytes per layer from the recorded file offsets, one
+    // layer resident at a time.  The map is bounded: past the budget the read refuses (fail closed)
+    // rather than grows without bound — budget_hit says the refusal is the reader's, not the
+    // file's, so the cascade must NOT demote past it.
+    struct Win {
+        uint8_t p;
+        uint64_t from, to, off;  // the part, the byte window [from, to), the file offset of the window's bytes
+    };
+    static constexpr size_t kStreamWinBudget = 131072;  // ~4 MiB of records: thousands of generations x dozens of layers
+    bool stream_kv = false;
+    std::vector<std::vector<Win>> win;  // per layer, in generation order (stream_kv only)
+    size_t win_count = 0;
+    bool budget_hit = false;
+
     // The engine's append rule (spike S1, spec Anchor), recomputed from the previous trailer's
     // saved_tokens and the previous generation's geometry: the committed byte boundary of one
     // part - whole_cells with the draft layer's -1, whole pooled rows when idx_block is known.
@@ -2005,7 +2038,8 @@ struct V3Walk {
         if (in.limits.stages && *in.limits.stages != s.stage_table)
             return in.fail("saved with a different layer split than this runtime's");
         if (!in.count(layers, 144, in.limits.max_kv_layers)) return false;  // one generation-layer is >= 8 i64 + 5 (from,to) u64 pairs
-        if (!framing_only) kv.assign(layers, {});
+        if (!framing_only && !stream_kv) kv.assign(layers, {});
+        if (stream_kv) win.assign(layers, {});
         have_bytes.assign(layers, {});
         last_to.assign(layers, {});
         geom.assign(layers, {});
@@ -2140,6 +2174,19 @@ struct V3Walk {
                 have_bytes[j][p] = to;
                 if (framing_only) {  // the gate walk frames the file; the bytes themselves are never needed
                     if (to > from && !in.skip((size_t) (to - from))) return false;
+                    continue;
+                }
+                if (stream_kv) {  // the streaming walk hashes the window's bytes and discards them; the
+                                  // assembly pass re-reads them per layer from the recorded offsets
+                    if (to > from) {
+                        if (win_count >= kStreamWinBudget) {
+                            budget_hit = true;
+                            return in.fail("the streaming window map exceeds its budget");
+                        }
+                        win[j].push_back(Win{(uint8_t) p, from, to, covered - in.left});
+                        ++win_count;
+                        if (!in.skip_hashed((size_t) (to - from))) return false;
+                    }
                     continue;
                 }
                 if (from < kv[j][p].size()) kv[j][p].resize_for_overwrite((size_t) from);  // shadow the stale copy
@@ -2290,6 +2337,159 @@ bool read_v3(const std::string& path, const SessionFileIdentity& id, SavedConver
         return true;
     }
     error = "session file: " + path + ": no generation verified against its checkpoint digest" +
+            (last.empty() ? std::string() : " (" + last + ")");
+    if (st.error == SessionError::none) st.error = SessionError::invalid;
+    return false;
+}
+
+// The v3 streaming reader (spec 2026-12-18 §1): the same candidate cascade and the same
+// verification walk as read_v3 — but the K/V window bytes are hashed and discarded (phase 1), and
+// the verified bytes are re-read PER LAYER (phase 2), one layer resident at a time. The demotion
+// is decided entirely in phase 1: by the time a callback fires, the candidate's digest, resume
+// state, generation numbering and chain have all verified. The bounded ask
+// (session_read_streaming_peak_bytes) is per candidate attempt; limits.admit is REQUIRED — a
+// bounded path without a bounded gate is not bounded. A null callback assembles the whole image
+// (the parity-oracle mode); a callback that returns false aborts the stream — the image is
+// incomplete by contract and `small` must not be used.
+bool assemble_v3_layer(RawFile& rf, const V3Walk& w, uint64_t j, ConversationKv& k,
+                       std::string& error) {
+    k.format = (int) w.geom[j].format;
+    k.cells = w.geom[j].cells;
+    k.heads = w.geom[j].heads;
+    k.head_dim = w.geom[j].head_dim;
+    k.page_size = w.geom[j].page_size;
+    k.pooled_rows = w.geom[j].pooled_rows;
+    k.idx_dim = w.geom[j].idx_dim;
+    ConversationBuffer* parts[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+    // The final size of every part (the chain's recorded total) — the generation-1 window starts
+    // at 0 and every later window covers [from, to) with to monotone, so the windows' union is
+    // exactly [0, last_to): every byte is written by the replay below.
+    for (size_t p = 0; p < 5; ++p) parts[p]->resize_for_overwrite((size_t) w.last_to[j][p]);
+    for (const V3Walk::Win& win : w.win[j]) {
+        ConversationBuffer& b = *parts[win.p];
+        const uint64_t off = win.off, from = win.from;
+        // visit's third argument is the ABSOLUTE buffer offset: the file offset of a chunk is the
+        // window's file offset plus the chunk's position within the window
+        if (!b.visit(from, win.to - from, [&](uint8_t* ptr, size_t c, size_t at) {
+                return rf.read_at(off + (at - from), ptr, c);
+            })) {
+            error = "session file: assembly read error: " + rf.error();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_v3_streaming(const std::string& path, const SessionFileIdentity& id, SavedConversation& small,
+                       const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer, size_t& bytes,
+                       std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    if (!limits.admit) {
+        st.error = SessionError::memory;
+        error = "session file: " + path + ": streaming requires the RAM preflight (limits.admit)";
+        return false;
+    }
+    std::vector<SessionCheckpoint> cands;
+    if (!session_file_checkpoints(path, id, cands, error)) {
+        st.error = SessionError::invalid;
+        error = "session file: " + path +
+                ": format v3 (the append log): the checkpoint scan refused the file" +
+                (error.empty() ? std::string() : " (" + error + ")");
+        return false;
+    }
+    std::string last;
+    for (const auto& cand : cands) {  // newest first; a failing candidate demotes to the next older one
+        const uint64_t covered = cand.trailer_offset + 128;
+        error.clear();
+        RawFile rf;  // fresh sequential descriptor per attempt (the validator and prior attempts used their own)
+        uint64_t sz = 0;
+        if (!rf.open_session(path, sz)) {
+            st.error = rf.refused() ? SessionError::invalid : rf.kind();
+            error = "session file: " + path + ": " + rf.error();
+            return false;
+        }
+        FileSource f(rf);
+        if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
+        if (limits.progress) f.progress.emplace(limits.progress);
+        f.expected = covered;
+        uint8_t h[kHeader];
+        if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
+        SessionHeaderV3 hv;
+        if (!header_parse_v3(h, id, hv, error)) { st.error = SessionError::invalid; return false; }
+        {   // ONE bounded ask per candidate attempt (the plan: not the whole-file peak)
+            std::string why;
+            if (!limits.admit(session_read_streaming_peak_bytes(limits), why)) {
+                st.error = SessionError::memory;
+                error = "session file: " + path + ": " + why;
+                return false;
+            }
+        }
+        SavedConversation parsed;
+        In in{&f, SessionHasher(0), covered - kHeader, error, limits};
+        V3Walk w{in, parsed, covered, trailer_genesis_chain(id)};
+        w.stream_kv = true;
+        SessionTrailer tr;
+        uint64_t prev_self = 0;
+        bool prev_ok = false, ok = false;
+        for (uint64_t g = 1; g <= cand.trailer.gen; ++g) {
+            const uint64_t left0 = in.left;  // the whole group: preamble (gen 1 only), mutable block, segments
+            if (g == 1 && !w.preamble()) break;
+            if (!w.group_body()) break;
+            if (!w.close_group(g, left0 - in.left, g == cand.trailer.gen, tr, prev_self, prev_ok)) break;
+            w.have_prev_saved = prev_ok;
+            w.prev_saved = tr.saved_tokens;
+            if (g == cand.trailer.gen) ok = true;
+        }
+        if (w.budget_hit) {  // the reader's own bound, not the file's: refuse, do not demote
+            st.error = SessionError::memory;
+            return false;
+        }
+        if (!ok) {
+            last = error.empty() ? "the checkpoint chain is unreadable" : error;
+            if (in.kind != SessionError::invalid) st.error = in.kind;
+            continue;
+        }
+        parsed.live.ids = std::move(w.live.ids);
+        parsed.live.imgs = std::move(w.live.imgs);
+        for (size_t k = 0; k < parsed.live.stage_parts.size() && k < w.parts.size(); ++k) {
+            parsed.live.stage_parts[k].ids = std::move(w.parts[k].ids);
+            parsed.live.stage_parts[k].imgs = std::move(w.parts[k].imgs);
+        }
+        // Phase 2 — assembly: the verified window bytes re-read per layer, one layer resident.
+        // A fresh descriptor, deliberately buffered: the window offsets are not alignment-guaranteed
+        // (the random reads do not benefit from O_DIRECT, as the checkpoint probes' rule goes).
+        RawFile rf2;
+        uint64_t sz2 = 0;
+        if (!rf2.open_session(path, sz2)) {
+            st.error = rf2.refused() ? SessionError::invalid : rf2.kind();
+            error = "session file: " + path + ": " + rf2.error();
+            return false;
+        }
+        rf2.force_buffered();
+        if (kv_layer) {
+            for (uint64_t j = 0; j < w.layers; ++j) {
+                ConversationKv k;
+                if (!assemble_v3_layer(rf2, w, j, k, error)) { st.error = rf2.kind(); return false; }
+                if (!kv_layer(k, j)) {
+                    st.error = SessionError::invalid;
+                    error = "session file: " + path + ": the consumer aborted the stream";
+                    return false;
+                }
+            }
+        } else {
+            parsed.kv.resize(w.layers);  // the parity-oracle mode: every layer into the image
+            for (uint64_t j = 0; j < w.layers; ++j)
+                if (!assemble_v3_layer(rf2, w, j, parsed.kv[(size_t) j], error)) {
+                    st.error = rf2.kind();
+                    return false;
+                }
+        }
+        small = std::move(parsed);
+        bytes = (size_t) covered;  // the trusted chain's coverage (garbage past it is never read)
+        st.error = SessionError::none;
+        return true;
+    }
+    error = "session file: " + path +
+            ": format v3 (the append log): no generation verified against its checkpoint digest" +
             (last.empty() ? std::string() : " (" + last + ")");
     if (st.error == SessionError::none) st.error = SessionError::invalid;
     return false;
@@ -2829,8 +3029,9 @@ uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits) {
 namespace {
 
 // The streaming read's body: read_impl's validation sequence verbatim up to the payload, then the
-// parse with the layer hook. The v3 branch refuses here (the whole-image path serves the append
-// log until the v3 walker streams — the framing map exists; the per-layer assembly follows).
+// parse with the layer hook. A genuine v3 header (the append log) delegates to the v3 streaming
+// reader: the same candidate cascade and verification, the K/V assembled and delivered one layer
+// at a time, the bounded ask per candidate attempt.
 bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& small,
                       const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,
                       size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
@@ -2886,10 +3087,8 @@ bool read_stream_impl(const std::string& path, const SessionFileIdentity& id, Sa
         uint64_t root32 = 0;
         std::memcpy(&root32, h + 32, 8);
         if (root32 == session_hash64(h, 32, 0)) {
-            st.error = SessionError::invalid;
-            error = "session file: " + path +
-                    ": format v3 (the append log) is not streamed yet — the whole-image path serves it";
-            return false;
+            // a genuine v3 header: the v3 streaming reader serves the append log (Task 2b)
+            return read_v3_streaming(path, id, small, kv_layer, bytes, error, limits, st);
         }
         // version 3 in a v2-shaped header: falls through to the "unsupported version" refusal below
     }
