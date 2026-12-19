@@ -14,14 +14,14 @@
  *   - it never implements Stop by killing the Harness (that would cancel every other chat);
  *   - it never holds a secret outside the environment of the agent process it starts.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { saveCheckpoint, workspaceState } from './update-checkpoint.mjs';
 import { GatewayClient } from './gateway-client.mjs';
-import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, removeRecordFile, stopStaleAgent, settleStaleAgent } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { buildProfile, routeFor, MODE_PRESETS, modeOf, effortOf, localOutputBudget, compactionThreshold } from './profile.mjs';
 import { TurnProjector, parseArguments as parseArgs, baselineItems } from './events.mjs';
@@ -2198,7 +2198,7 @@ ${note.text}
     try { await preparation; } catch { /* a stop that was never confirmed ends here too */ }
     updatePaused = false;
     preparation = undefined;
-    try { rmSync(pauseMarker, { force: true }); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
+    try { removeRecordFile(pauseMarker); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
     log('agent · work resumed: the update did not restart Strata');
     return { resumed: true };
   }
