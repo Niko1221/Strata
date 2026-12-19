@@ -240,7 +240,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             std::vector<uint16_t> all;
-            std::vector<size_t> counts;
+            std::vector<int> grid_h, grid_w;
             const size_t ctx_lim = (size_t)e.max_ctx - 1;
             size_t total = 0;
             bool bad = false;
@@ -266,22 +266,35 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     break;
                 }
                 const size_t n = ghs * gws;
-                counts.push_back(n);
+                grid_h.push_back(gh);
+                grid_w.push_back(gw);
                 total += n;
                 all.insert(all.end(), emb.begin(), emb.end());
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
-            if (n10 != total && n10 != counts.size()) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            if (n10 != total && n10 != grid_h.size()) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
             if (n10 != total) {
-                if (ids.size() - n10 > ctx_lim - total) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-                std::vector<int> expanded;
-                expanded.reserve(ids.size() - n10 + total);
+                size_t exp_total = ids.size() - n10;
+                bool over = false;
+                for (size_t i = 0; i < grid_h.size(); ++i) {
+                    const size_t ghs = (size_t)grid_h[i], gws = (size_t)grid_w[i];
+                    if (ghs > (ctx_lim - exp_total) / (gws + 1)) { over = true; break; }
+                    exp_total += ghs * (gws + 1);
+                }
+                if (over) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+                std::vector<int> expanded, img_ids, img_emb_row;
+                expanded.reserve(exp_total);
                 size_t img_i = 0;
                 for (int t : ids) {
-                    if (t == 10) expanded.insert(expanded.end(), counts[img_i++], 10);
-                    else expanded.push_back(t);
+                    if (t == 10) {
+                        ncx_vision_image_tokens(grid_h[img_i], grid_w[img_i], img_ids, img_emb_row);
+                        ++img_i;
+                        expanded.insert(expanded.end(), img_ids.begin(), img_ids.end());
+                    } else {
+                        expanded.push_back(t);
+                    }
                 }
                 ids.swap(expanded);
             }
