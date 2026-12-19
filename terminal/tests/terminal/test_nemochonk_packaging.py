@@ -319,6 +319,45 @@ class EngineTreePerBackend(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.plan("cuda", dialect="ncsy")                                                   # ncsy is the SYCL tree only
 
+    def hip_project(self):
+        (self.nc / "hip").mkdir()
+        (self.nc / "hip" / "CMakeLists.txt").write_text("project(strata_nemochonk_hip LANGUAGES C CXX)\nadd_executable(ncx ncx_main.cu)\n", encoding="utf-8")
+
+    def test_linux_hip_builds_the_hip_project_one_package_per_card_family(self):
+        self.hip_project()
+        for variant, archs in (("rx9070", ["gfx1200", "gfx1201"]), ("rx7900", ["gfx1100", "gfx1101", "gfx1102"]), ("rx6000", ["gfx1030", "gfx1031", "gfx1032"])):
+            p = self.plan("hip", "linux-x86_64", variant=variant)
+            self.assertTrue(self.src_of(p).endswith("engine/src/nemochonk/hip"), self.src_of(p))
+            self.assertEqual((p["dialect"], p["build"][4], p["built"]), ("hip", "ncx", ["strata-nemochonk", "ncx"]))
+            self.assertIn("-DNC_HIP_ARCH=" + ";".join(archs), p["configure"])
+            self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", p["configure"])
+            self.assertFalse([x for x in p["configure"] if "NEMOCHONK_HIP" in x or "NCX_FLEET" in x], p["configure"])      # the root CMake's options
+            self.assertEqual(p["manifest_archs"], archs)
+            self.assertEqual(p["package"][p["package"].index("--variant") + 1], variant)
+            self.assertIn("--tree", p["package"])                                                # the rocBLAS / hipBLASLt kernel folders
+        self.assertEqual(self.plan("hip", "linux-x86_64", variant="rx9070", hip_archs="gfx1201")["manifest_archs"], ["gfx1201"])
+
+    def test_the_hip_project_is_the_linux_hip_tree_only(self):
+        with self.assertRaises(SystemExit):
+            self.plan("hip", "linux-x86_64", dialect="hip")                                      # the tree has no hip project
+        self.hip_project()
+        with self.assertRaises(SystemExit):
+            self.plan("cuda", "linux-x86_64", dialect="hip")
+        for platform, variant in (("windows-x86_64", "rx9070"), ("linux-x86_64", "cuda13")):
+            with self.assertRaises(SystemExit):
+                self.plan("hip", platform, variant=variant)
+        self.assertTrue(self.src_of(self.plan("hip", "windows-x86_64", dialect="pack")).endswith("engine/src/nemochonk"))      # Windows: as before
+        self.assertTrue(self.src_of(self.plan("cuda", "linux-x86_64")).endswith("engine/src/nemochonk"))
+
+    def test_a_rocm_without_the_cards_kernels_is_named(self):
+        lib = self.repo / "rocm" / "lib" / "rocblas" / "library"
+        lib.mkdir(parents=True)
+        for name in ("TensileLibrary_lazy_gfx1200.dat", "Kernels.so-000-gfx1201.hsaco", "TensileManifest.txt"):
+            (lib / name).write_text("x", encoding="utf-8")
+        self.assertEqual(build.archs_without_kernels(self.repo / "rocm", ["gfx1200", "gfx1201"]), [])
+        self.assertEqual(build.archs_without_kernels(self.repo / "rocm", ["gfx1100", "gfx1201"]), ["gfx1100"])
+        self.assertEqual(build.archs_without_kernels(self.repo / "nowhere", ["gfx1201"]), ["gfx1201"])
+
     def test_without_the_ncsy_project_sycl_is_the_old_rule(self):
         (self.nc / "sycl" / "ncsy" / "CMakeLists.txt").unlink()
         with self.assertRaises(SystemExit) as cm:                                               # the PR / ncx root tree has no SYCL build: refused with the reason, as before

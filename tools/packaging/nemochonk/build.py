@@ -9,6 +9,7 @@ cmake line, the manifest's archs, the driver floor, the files) is computed in ON
     python tools/packaging/nemochonk/build.py --backend cuda --variant cuda13                      # Linux x86_64 / Windows x86_64 / DGX Spark (linux-aarch64, by the host)
     python tools/packaging/nemochonk/build.py --backend cuda --variant cuda12                      # the Pascal / Volta package (CUDA 12.x, STRATA_EXPERIMENTAL_SM60=ON)
     python tools/packaging/nemochonk/build.py --backend hip --hip-archs "gfx1100;gfx1151;gfx1201"
+    python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>    # Linux: one package per card family (HIP_VARIANTS), from engine/src/nemochonk/hip
     python tools/packaging/nemochonk/build.py --backend sycl                                       # Intel Arc (oneAPI icx / icpx)
     python tools/packaging/nemochonk/build.py --backend metal                                      # on an Apple Silicon Mac (calls engine/src/nemochonk/metal/build_mac.sh)
 
@@ -67,6 +68,10 @@ CUDA_ARCHS = {"cuda13": "75;86;89;90a;120a", "cuda12": "60;61;70;75", "spark": "
 MIN_DRIVER = {"cuda13": "580.65", "cuda12": "575.51"}
 TOOLKIT_MAJOR = {"cuda13": "13", "cuda12": "12"}
 HIP_ARCHS = "gfx1030;gfx1100;gfx1151;gfx1201"
+#: the Linux HIP packages, one per card family: the variant names and archs of tools/packaging/build_hip_linux.sh
+HIP_VARIANTS = {"rx9070": "gfx1200;gfx1201", "rx7900": "gfx1100;gfx1101;gfx1102", "rx6000": "gfx1030;gfx1031;gfx1032"}
+#: the HIP build of the ncx runtime is its own CMake project (as NCSY_DIR is for SYCL): the root CMake's ncx target does not compile as HIP
+HIP_DIR = "hip"
 SYCL_TARGETS = "spir64,intel_gpu_bmg_g31"
 #: the SYCL engine that is shipped: nc-sycl's own CMake project (engine/src/nemochonk/sycl/ncsy, target ncsy, OUTPUT_NAME strata-nemochonk, --version / --info / --serve), built ahead of time
 #: for Battlemage only (no SPIR-V image: its XMX joint_matrix and sub-group-16 kernels are proved on the Arc Pro B70 alone), so the manifest says bmg-g31, Control's word for an AOT-only build
@@ -138,9 +143,16 @@ def ncsy_source(src: Path) -> Path | None:
     return d if has_option(d, "add_executable(ncsy ") else None
 
 
-def engine_source(backend: str, src: Path, dialect: str | None) -> tuple[Path, str | None]:
+def archs_without_kernels(rocm: Path, archs) -> list[str]:
+    """The archs this ROCm has no rocBLAS kernels for.  TheRock wheels hold one card family: the gfx120X wheels compile an RX 7000 engine, but its package would have no kernels for the card."""
+    names = [p.name for p in (Path(rocm) / "lib" / "rocblas" / "library").glob("*gfx*")]
+    return [a for a in archs if not any(a in n for n in names)]
+
+
+def engine_source(backend: str, src: Path, dialect: str | None, platform: str = "") -> tuple[Path, str | None]:
     """The CMake source folder and dialect of each backend's shipped engine:
       cuda / hip / cpu - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
+      hip on Linux     - engine/src/nemochonk/hip (dialect "hip", target ncx) when the tree has it;
       sycl             - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
                          the forward pass nc-sycl checked);
       metal            - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
@@ -151,6 +163,11 @@ def engine_source(backend: str, src: Path, dialect: str | None) -> tuple[Path, s
             return ncsy, "ncsy"
         if dialect == "ncsy":
             raise SystemExit(f"--dialect ncsy: no nc-sycl engine in {Path(src).joinpath(*NCSY_DIR)} (CMakeLists.txt with add_executable(ncsy ...))")
+    if backend == "hip" and dialect in (None, "hip"):
+        if platform.startswith("linux") and has_option(Path(src) / HIP_DIR, "add_executable(ncx "):
+            return Path(src) / HIP_DIR, "hip"
+        if dialect == "hip":
+            raise SystemExit(f"--dialect hip: Linux only, and it needs {Path(src) / HIP_DIR} (CMakeLists.txt with add_executable(ncx ...))")
     return src, dialect
 
 
@@ -271,10 +288,13 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     src = repo / "engine" / "src" / "nemochonk"
     exe = PROGRAM + (".exe" if platform.startswith("windows") else "")
     spark = platform == "linux-aarch64"
-    if backend != "cuda":
+    if backend == "hip" and variant and not (variant in HIP_VARIANTS and platform.startswith("linux")):
+        raise SystemExit("--variant for --backend hip is " + " | ".join(HIP_VARIANTS) + ", on Linux only")
+    if backend not in ("cuda", "hip"):
         variant = ""
-    elif not variant:
+    elif backend == "cuda" and not variant:
         variant = "cuda13"
+    variant = variant or ""
     if backend == "cuda" and variant not in MIN_DRIVER:
         raise SystemExit("--variant must be cuda13 or cuda12")
     if spark and (backend != "cuda" or variant != "cuda13"):
@@ -282,12 +302,14 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     tag = "-".join(x for x in (platform.split("-")[0], backend, variant) if x)
     build = Path(build_dir) if build_dir else repo / f"build-nemochonk-{tag}"
     outdir = Path(out) if out else repo / f"out-nemochonk-{tag}"
-    src, dialect = engine_source(backend, src, dialect)
+    src, dialect = engine_source(backend, src, dialect, platform)
     dialect = dialect or cmake_dialect(src)
-    if dialect not in ("pack", "pr", "ncsy"):
+    if dialect not in ("pack", "pr", "ncsy", "hip"):
         raise SystemExit(f"unknown dialect {dialect!r}")
     if dialect == "ncsy" and backend != "sycl":
         raise SystemExit("--dialect ncsy is the SYCL engine's tree: --backend sycl only")
+    if dialect == "hip" and backend != "hip":
+        raise SystemExit("--dialect hip is the HIP engine's tree: --backend hip only")
     cfg = ["cmake", "-G", "Ninja", "-S", str(src), "-B", str(build), *release_flags(platform, dialect)]
     notes: list[str] = []
     manifest_archs: list[str]
@@ -311,9 +333,9 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     elif backend in ("hip", "sycl", "cpu") and dialect == "pr" and not has_option(src, {"hip": "NEMOCHONK_HIP", "sycl": "NEMOCHONK_SYCL", "cpu": "NEMOCHONK_SIM_GPU"}[backend]):
         raise SystemExit(f"this engine tree's CMakeLists.txt has no {backend} build (the PR engine is CUDA only until an engine lane adds NEMOCHONK_{backend.upper()}): nothing to package")
     elif backend == "hip":
-        cmake_archs = hip_archs or HIP_ARCHS
+        cmake_archs = hip_archs or HIP_VARIANTS.get(variant, HIP_ARCHS)
         manifest_archs = manifest_hip_archs(cmake_archs)
-        cfg += ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]   # the engine CMake reads CMAKE_HIP_ARCHITECTURES (default gfx1100 only); the manifest names these same archs
+        cfg += [f"-DNC_HIP_ARCH={cmake_archs}"] if dialect == "hip" else ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]   # the engine CMake reads CMAKE_HIP_ARCHITECTURES (default gfx1100 only); the manifest names these same archs
         toolkit = "rocm"
     elif backend == "sycl" and dialect == "ncsy":
         cmake_archs = sycl_targets or NCSY_TARGETS
@@ -339,7 +361,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     target = target or cmake_target(src)
     build_cmd = ["cmake", "--build", str(build), "--target", target, "-j", str(jobs or os.cpu_count() or 4)] if backend != "metal" else []
     # the file the build makes: ncsy sets OUTPUT_NAME strata-nemochonk (an older ncsy tree without it makes ncsy[.exe]: execute() looks for both)
-    built = [PROGRAM, target] if dialect == "ncsy" else [target]
+    built = [PROGRAM, target] if dialect in ("ncsy", "hip") else [target]
     commit = commit or source_commit(repo)
     build_id = make_build_id(commit, platform, backend, variant, toolkit_version)
     # the arguments in order: arch words, driver floor, variant, platform, id, shape, entry, includes
@@ -353,7 +375,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     package_cmd += ["--platform", platform, "--build-id", build_id, "--shape", SHAPE, "--entrypoint", exe, "--include", "licenses/*"]
     if backend == "metal":
         package_cmd += ["--include", "*.metal", "--include", "*.metallib"]
-    if backend == "hip" and platform.startswith("windows"):
+    if backend == "hip" and (platform.startswith("windows") or dialect == "hip"):           # the rocBLAS / hipBLASLt kernel folders
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
                   "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect, "commit": commit}
@@ -445,7 +467,20 @@ def execute(plan: Plan, args) -> int:
         rocm = Path(args.rocm or os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or "/opt/rocm")
         for key in ("HIP_PATH", "ROCM_PATH"):
             os.environ[key] = str(rocm)
-        plan["configure"] += [f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}"]
+        prefix = rocm.as_posix()
+        if plan["dialect"] == "hip":          # AMD's clang for the host code too (g++ cannot compile ROCm 7.10's hip_bf16.h); the TheRock wheels need the device library path
+            if not shutil.which("patchelf"):
+                raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
+            missing = archs_without_kernels(rocm, plan["manifest_archs"])
+            if missing:
+                raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")
+            os.environ.setdefault("HIP_PLATFORM", "amd")      # the wheels' hip-config.cmake stops without it
+            clang = rocm / "llvm" / "bin"
+            plan["configure"] += [f"-DCMAKE_C_COMPILER={clang}/clang", f"-DCMAKE_CXX_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}",
+                                  f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm} --rocm-device-lib-path={rocm}/lib/llvm/amdgcn/bitcode"]
+            if (rocm / "lib" / "rocm_sysdeps").is_dir():
+                prefix += f";{prefix}/lib/rocm_sysdeps"
+        plan["configure"] += [f"-DCMAKE_PREFIX_PATH={prefix}"]
     if backend == "sycl" and not plat.startswith("windows"):
         oneapi = Path(args.oneapi or "/opt/intel/oneapi")
         got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
@@ -486,8 +521,12 @@ def execute(plan: Plan, args) -> int:
                 cmd += ["--also", "libcublasLt.so*"]
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--bundle-system", "libz.so.1"]
+            if plan["dialect"] == "hip":      # as build_hip_linux.sh: the dlopened compiler libraries and the rocBLAS / hipBLASLt kernels of these archs
+                cmd += [x for d in ("llvm/lib", "rocm_sysdeps/lib") if (rocm / "lib" / d).is_dir() for x in ("--search", str(rocm / "lib" / d))]
+                cmd += ["--also", "libamd_comgr.so*", "--also", "libhiprtc*.so*", "--data-arch", ",".join(plan["manifest_archs"])]
+                cmd += [x for lib in ("rocblas", "hipblaslt") for x in ("--data", f"{rocm}/lib/{lib}/library={lib}/library")]
             sh(cmd)
-            if backend == "sycl":
+            if backend == "sycl" or plan["dialect"] == "hip":
                 for f in [stage / plan["program"], *stage.glob("*.so"), *stage.glob("*.so.*")]:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
@@ -531,7 +570,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=BACKENDS, required=True)
     ap.add_argument("--platform", default=None, help="default: this machine (a dry run may name another)")
-    ap.add_argument("--variant", default=None, choices=("cuda13", "cuda12"), help="CUDA only (default cuda13)")
+    ap.add_argument("--variant", default=None, choices=("cuda13", "cuda12", *HIP_VARIANTS), help="CUDA: cuda13 (default) or cuda12; HIP on Linux: the card family (rx9070, rx7900, rx6000)")
     ap.add_argument("--version", default="", help="not needed: the shared engine version; if given it must equal it")
     ap.add_argument("--cuda-archs", default="", help='CMake list; default "75;86;89;90a;120a" (cuda13), "60;61;70;75" (cuda12), "121a" (Spark)')
     ap.add_argument("--hip-archs", default="", help=f'default "{HIP_ARCHS}"')
@@ -544,7 +583,7 @@ def main(argv=None) -> int:
     ap.add_argument("--rocm", default="")
     ap.add_argument("--oneapi", default=os.environ.get("ONEAPI_ROOT") or "")
     ap.add_argument("--extra-cmake", default="", help="more configure arguments, space separated")
-    ap.add_argument("--dialect", choices=("pack", "pr", "ncsy"), default=None,
+    ap.add_argument("--dialect", choices=("pack", "pr", "ncsy", "hip"), default=None,
                     help="the engine tree's CMake: default = sycl/ncsy for --backend sycl when the tree has it (engine_source), else read from engine/src/nemochonk/CMakeLists.txt (see cmake_dialect)")
     ap.add_argument("--jobs", type=int, default=None, help="parallel compile jobs (default: the CPU count; a SYCL AOT compile takes GiBs of RAM per job)")
     ap.add_argument("--commit", default=None, help="the 12-hex source commit for the build id (default: git HEAD of the source tree, with -dirty when engine/ or the packaging changed)")
