@@ -867,8 +867,12 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
+    const char* gov_env = std::getenv("STRATA_CPU_GOVERNOR");
+    const bool cpu_gov = gov_env != nullptr && gov_env[0] != '\0' && std::strcmp(gov_env, "0") != 0;
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    else if (cpu_gov)
+        spin_before_sleep_ = std::chrono::microseconds(50);   // opt-in gaming governor: yield quickly between layers
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -1052,11 +1056,18 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     g_numa_plan = std::move(plan);
     g_numa_owner = this;
+    if (cpu_gov) {
+        std::fprintf(stderr, "strata cpu pool: CPU governor enabled (BelowNormal workers, %lld us spin cap)\n",
+                     (long long) spin_before_sleep_.count());
+    }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
+        threads_.emplace_back([this, i, core, cpu_gov] {
             strata::platform::name_this_thread("strata-pool", i);
+#if defined(_WIN32)
+            if (cpu_gov) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
