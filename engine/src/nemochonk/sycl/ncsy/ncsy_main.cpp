@@ -86,6 +86,80 @@ static int report_spills() {
     return 0;
 }
 
+// decode check: the first expert whose w1 is of codec 7 (E8P), 3 (S3_K) and 9 (MXFP4) of a real pack, rows 0..3 of w1 [4096][768], decoded by the production kernels
+// with one-hot activations (y[m][n] = W[n][m]): the scalar GEMV, the XMX GEMM (fp16 weight tile) and the decode kernel (lane-contiguous expert GEMV).  Dump for tools/dc_compare.
+//   file: per codec: i32 code, i32 raw_bytes, raw rows 0..3 (the bytes the kernels read), then float Y_gemv[768][4], Y_xmx[768][4], Y_lc[768][4];  first: 2048 bytes of the E8P table
+static int decode_check(const std::string& pack, const std::string& out) {
+    ncx::Pack pk;
+    std::string err;
+    if (!pk.open(pack, err)) { std::fprintf(stderr, "decode-check: %s\n", err.c_str()); return 1; }
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const ncx::Tensor* et = pk.find("sq.e8p_tables");
+    if (!et || et->bytes != 2048) { std::fprintf(stderr, "no E8P table\n"); return 1; }
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+    q.memcpy(e8, pk.map + et->off, 2048).wait();
+    std::FILE* f = std::fopen(out.c_str(), "wb");
+    std::fwrite(pk.map + et->off, 1, 2048, f);
+    const int N = 4096, K = 768, M = K;
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
+    sycl::half* Xh = sycl::malloc_device<sycl::half>(static_cast<size_t>(M + 64) * K, q);
+    float* Y = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* Y1 = sycl::malloc_device<float>(N, q);
+    std::vector<float> hx(static_cast<size_t>(M) * K, 0.f);
+    for (int m = 0; m < M; ++m) hx[static_cast<size_t>(m) * K + m] = 1.0f;
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+    ncsy::to_half(q, X, Xh, hx.size());
+    q.memset(Xh + static_cast<size_t>(M) * K, 0, static_cast<size_t>(64) * K * 2).wait();
+    ncsy::MultiItem* items = sycl::malloc_device<ncsy::MultiItem>(1, q);
+    for (int code : {7, 3, 9}) {
+        const ncx::Expert* ex = nullptr;
+        for (auto& e : pk.experts) if (e.c1 == code) { ex = &e; break; }
+        if (!ex) { std::fprintf(stderr, "no expert with w1 codec %d\n", code); continue; }
+        const size_t wb = ncsy::mat_bytes(code, N, K);
+        uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
+        q.memcpy(W, pk.map + ex->off, wb).wait();
+        const int nsb = K / 256;
+        std::vector<uint8_t> raw;
+        auto add = [&](const uint8_t* p, size_t n) { raw.insert(raw.end(), p, p + n); };
+        const uint8_t* hw = pk.map + ex->off;
+        if (code == 9) {
+            for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(n) * (K / 2), K / 2);
+            for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(N) * (K / 2) + static_cast<size_t>(n) * (K / 32), K / 32);
+        } else {
+            add(hw, static_cast<size_t>(4) * nsb * ncsy::sb_bytes(code));
+        }
+        ncsy::gemv(q, code, W, N, K, X, Y, M, e8);
+        q.wait();
+        std::vector<float> a(static_cast<size_t>(M) * N), b, c(static_cast<size_t>(M) * 4);
+        q.memcpy(a.data(), Y, a.size() * 4).wait();
+        std::vector<float> ya(static_cast<size_t>(M) * 4), yb(static_cast<size_t>(M) * 4);
+        for (int m = 0; m < M; ++m) for (int n = 0; n < 4; ++n) ya[static_cast<size_t>(m) * 4 + n] = a[static_cast<size_t>(m) * N + n];
+        const bool xok = ncsy::gemm_xmx(q, code, W, N, K, Xh, Y, M, e8);
+        q.wait();
+        q.memcpy(a.data(), Y, a.size() * 4).wait();
+        for (int m = 0; m < M; ++m) for (int n = 0; n < 4; ++n) yb[static_cast<size_t>(m) * 4 + n] = xok ? a[static_cast<size_t>(m) * N + n] : 0.f;
+        for (int m = 0; m < M; ++m) {
+            ncsy::MultiItem it{W, X + static_cast<size_t>(m) * K, Y1, code, 0};
+            q.memcpy(items, &it, sizeof(it)).wait();
+            ncsy::gemv_multi_lcr<4>(q, items, 1, N, K, e8);
+            q.wait();
+            float h4[4];
+            q.memcpy(h4, Y1, 16).wait();
+            for (int n = 0; n < 4; ++n) c[static_cast<size_t>(m) * 4 + n] = h4[n];
+        }
+        const int32_t hdr[2] = {code, static_cast<int32_t>(raw.size())};
+        std::fwrite(hdr, 4, 2, f);
+        std::fwrite(raw.data(), 1, raw.size(), f);
+        std::fwrite(ya.data(), 4, ya.size(), f);
+        std::fwrite(yb.data(), 4, yb.size(), f);
+        std::fwrite(c.data(), 4, c.size(), f);
+        std::printf("decode-check codec %d: expert slab at %llu, %zu raw bytes, xmx %s\n", code, static_cast<unsigned long long>(ex->off), raw.size(), xok ? "ok" : "n/a");
+        sycl::free(W, q);
+    }
+    std::fclose(f);
+    return 0;
+}
+
 // gemv micro-benchmark on random weight bytes: ncsy --bench-gemv <code> <N> <K> <M>
 static int bench_gemv(int code, int N, int K, int M) {
     sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
@@ -196,7 +270,44 @@ static void bench_launch_q(const char* label, sycl::queue& q) {
     sycl::free(d, q);
 }
 
+// command graph: record 100 spin kernels once, replay it; per-kernel total time against the plain in-order submission of the same kernels
+static void bench_graph() {
+    namespace sx = sycl::ext::oneapi::experimental;
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    float* d = sycl::malloc_device<float>(1 << 16, q);
+    q.memset(d, 0, (1 << 16) * 4).wait();
+    const int it = 2000, nk = 100;
+    auto spin = [&](sycl::queue& qq) { qq.parallel_for(sycl::range<1>(1 << 16), [=](sycl::id<1> id) { float x = d[id[0]]; for (int i = 0; i < it; ++i) x = x * 1.0001f + 0.5f; d[id[0]] = x; }); };
+    auto tiny = [&](sycl::queue& qq) { qq.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
+    try {
+        for (int variant = 0; variant < 2; ++variant) {
+            sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+            g.begin_recording(q);
+            for (int i = 0; i < nk; ++i) { if (variant == 0) spin(q); else tiny(q); }
+            g.end_recording();
+            auto ex = g.finalize();
+            for (int w = 0; w < 5; ++w) q.ext_oneapi_graph(ex);
+            q.wait();
+            const int reps = 20;
+            double t0 = now_s();
+            for (int r = 0; r < reps; ++r) q.ext_oneapi_graph(ex);
+            double t1 = now_s();
+            q.wait();
+            const double tg = (now_s() - t0) / (reps * nk) * 1e6, sub = (t1 - t0) / (reps * nk) * 1e6;
+            t0 = now_s();
+            for (int r = 0; r < reps; ++r) for (int i = 0; i < nk; ++i) { if (variant == 0) spin(q); else tiny(q); }
+            const double t2 = now_s();
+            q.wait();
+            const double tp = (now_s() - t0) / (reps * nk) * 1e6, subp = (t2 - t0) / (reps * nk) * 1e6;
+            std::printf("[graph] %s x%d: graph replay %.2f us/kernel (host submit %.3f us/kernel) | plain in-order %.2f us/kernel (host submit %.2f us/kernel)\n", variant == 0 ? "spin" : "tiny", nk, tg, sub, tp, subp);
+        }
+    } catch (const std::exception& e) {
+        std::printf("[graph] not available: %s\n", e.what());
+    }
+}
+
 static int bench_launch() {
+    bench_graph();
     namespace sp = sycl::property;
     { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order()}); bench_launch_q("in_order", q); }
     { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::oneapi::property::queue::discard_events()}); bench_launch_q("in_order+discard_events", q); }
@@ -278,6 +389,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
+    for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-xmx") return bench_xmx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));

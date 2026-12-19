@@ -273,7 +273,7 @@ class Rows(unittest.TestCase):
             self.assertEqual(s["nemochonk"]["drafting_words"], F.METAL_DRAFTING_WORDS)        # on by default on a Mac
             self.assertTrue(s["nemochonk"]["unified"])
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "A")
-        self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "A")                 # 64 GB of unified memory: a few GiB of Ultra's experts are read from the SSD
+        self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "C")                 # 64 GB of unified memory: Ultra is more than the Metal working set allows (rc0235 measurement), so it is not a fit
 
     def test_off_by_default_the_rows_are_not_offered(self):
         fam = self.table({F.BACKENDS_ENV: ""})

@@ -231,16 +231,24 @@ inline ArchConfig arch_table(ArchClass c) {
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
         case ArchClass::RDNA4:
             k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            k.source = "sp-hip: int8 dot4 experts, not fully measured: R9700 gfx1201"; break;
+            k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
+            k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
-            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            k.source = "sp-hip: int8 dot4 experts, not fully measured: RX 7900 XT gfx1100"; break;
+            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4) int8 experts + trunk with 16-bit activations
+            k.default_tmax = 1024;  // RX 7900 XT 12-19 (Compact, 4096-token prefill / decode 128, 19.6 GiB cap): tmax 512 350 / 63.4, 1024 480 / 62.7, 2048 558 / 60.6 tok/s
+            k.measured = true;
+            k.source = "RX 7900 XT gfx1100 (boxia, sp-hip 12-19): int8 dot4 experts + trunk, prefill chunk 1024"; break;
         case ArchClass::RDNA35:
             k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: Strix Halo gfx1151, UMA"; break;
         case ArchClass::RDNA2:
-            k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            k.source = "sp-hip: int8 dot4 experts, not fully measured: gfx103x"; break;
+            // gfx1030 / 1031 / 1032 have v_dot4_i32_i8 (sdot4, no sudot4 / WMMA); hip_compat __dp4a picks it, other gfx103x fall back to the emulation.
+            k.trunk_dp = true; k.expert_i8 = 2;
+            // RX 6700 XT 12 GB (gfx1031, boxia, pinned H2D only 2.8 GB/s, so most experts are computed on the CPU / streamed): the prefill chunk decides how often an expert
+            // is fetched: tmax 512 23.5 prefill / 19.8 decode, 1024 39 / 19.0, 2048 152 / 17.7, 4096 180 / 13.9 tok/s (4096-token prefill, 128 decode)
+            k.default_tmax = 2048;
+            k.measured = true;
+            k.source = "RX 6700 XT gfx1031 (boxia, sp-hip 12-19): int8 sdot4 experts + trunk, prefill chunk 2048"; break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }

@@ -1283,6 +1283,11 @@ void Engine::setup_experts() {
             // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
             const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
             ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
+#if defined(_WIN32)
+            // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
+            // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
+            if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
+#endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         uint64_t off = 0;
