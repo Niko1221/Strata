@@ -86,9 +86,8 @@ pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, loc
     if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
         return None;
     }
-    let looks_abs = clean.starts_with(r"\\")
-        || (clean.len() >= 3 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':' && (clean.as_bytes()[2] == b'\\' || clean.as_bytes()[2] == b'/'))
-        || dir.is_absolute();
+    // (no indexing: this runs on the update path, where a panic would abort the app)
+    let looks_abs = clean.starts_with(r"\\") || matches!(clean.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) || dir.is_absolute();
     if !looks_abs {
         return None;
     }
@@ -281,27 +280,44 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
     Ok(StagedUpdate { update, bytes })
 }
 
+/// The progress state, also when another thread panicked while holding it (a poisoned lock must not take the update path down with it).
+fn lock_progress(progress: &Arc<Mutex<Progress>>) -> std::sync::MutexGuard<'_, Progress> {
+    progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
     let fail = |message: String| {
-        let mut p = progress.lock().unwrap();
+        let mut p = lock_progress(&progress);
         p.state = "error";
         p.error = Some(message);
     };
-    progress.lock().unwrap().state = "installing";
+    lock_progress(&progress).state = "installing";
+    update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
     #[cfg(windows)]
     {
         // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
         let app_stop = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || crate::stop_host(&app_stop)).await;
+        update_log("the App Host is stopped; starting the installer");
     }
     // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
+    // The release profile is panic = "abort": a panic here would end the whole app with the host already stopped, and catch_unwind cannot stop that. So nothing on this
+    // path may panic: launch_installer and what it calls (path and argument handling, the log, the progress lock) return a reason as a Result instead.
     match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
-            progress.lock().unwrap().state = "done";
+            update_log("the installer started; closing Strata for it");
+            lock_progress(&progress).state = "done";
             app.exit(0);
         }
         Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
+    }
+}
+
+/// One line in the run log for a step of the app update, so a failure always leaves the step it reached (#10194: the log had only the line of a refused start).
+fn update_log(text: &str) {
+    if let Some(log) = crate::desktoplog::run_log() {
+        log.line("shell", &format!("app update: {text}"));
     }
 }
 
@@ -310,10 +326,14 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
 /// The reason goes into the run log and the state, and the app starts again (a new host), so the person has a working Strata and the host can say that the update
 /// did not finish (its saved job names the version it started from).
 #[cfg(windows)]
-fn install_fallback(app: &AppHandle, _staged: &StagedUpdate, _progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
+fn install_fallback(app: &AppHandle, staged: &StagedUpdate, _progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
     if let Some(log) = crate::desktoplog::run_log() {
         log.line("shell", &format!("app update: {first}; starting Strata again"));
     }
+    // The app starts again and its host is a new process: the reason would be gone. It is left in a small file the new host reads (#10194), so the update
+    // job says why the installer did not start instead of only that the old version came back.
+    let from = app.package_info().version.to_string();
+    let _ = write_failure_record(&crate::desktoplog::data_dir(), &from, &staged.update.version, &first);
     fail(first);
     app.restart();
 }
@@ -401,6 +421,30 @@ async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mut
     apply_bytes(app, ready, progress).await;
 }
 
+/// The thread's error mode while a process is created: SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, so Windows returns an error for a file it cannot start
+/// instead of putting up a message box and waiting for it to be closed. The previous mode comes back when the guard is dropped.
+#[cfg(windows)]
+mod errormode {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+    }
+    pub struct Guard(Option<u32>);
+    pub fn quiet() -> Guard {
+        let mut old = 0u32;
+        let ok = unsafe { SetThreadErrorMode(0x0001 | 0x8000, &mut old) };
+        Guard(if ok != 0 { Some(old) } else { None })
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                let mut ignored = 0u32;
+                unsafe { SetThreadErrorMode(old, &mut ignored) };
+            }
+        }
+    }
+}
+
 /// Windows: write the verified installer to a temp folder and start it detached and outside the app's Job Object.
 /// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
 /// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
@@ -411,12 +455,12 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let temp = std::env::temp_dir();
     let dir = temp.join(format!("strata-app-update-{version}"));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make the folder for the installer ({}): {}", dir.display(), plain_os_reason(&e)))?;
     // A new file name for every try: an installer.exe that an earlier try left running (or that a scanner still holds) cannot be written again,
     // and the second press of Update then failed at once with "being used by another process" while the host was already stopped.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let installer = dir.join(format!("installer-{stamp}.exe"));
-    std::fs::write(&installer, bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&installer, bytes).map_err(|e| format!("could not save the installer ({}): {}", installer.display(), plain_os_reason(&e)))?;
     let running = running_install_dir();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let (base_args, d_arg) = installer_cli_args(running.as_deref(), Some(&temp), local_app_data.as_deref());
@@ -427,17 +471,33 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
             // NSIS requires `/D=...` to be the final unquoted argument even when the path contains spaces.
             cmd.raw_arg(d);
         }
-        cmd.creation_flags(flags).spawn().map(|_| ())
+        update_log(&format!("creating the installer process (flags {flags:#x}, arguments {:?}{})", base_args, d_arg.as_deref().map(|d| format!(" {d}")).unwrap_or_default()));
+        // Without this, Windows shows its own "not compatible" / "bad image" box for a file it cannot start and CreateProcess waits for a click (a person on a desktop
+        // saw that box before any word of ours; a session with no desktop waited for ever, found on the clean-PC test, #10194). With it the error comes back at once.
+        let started = {
+            let _quiet = errormode::quiet();
+            cmd.creation_flags(flags).spawn()
+        };
+        update_log(&format!("the process call returned: {}", match &started { Ok(child) => format!("started, pid {}", child.id()), Err(e) => format!("error {e}") }));
+        started.map(|_| ())
     };
+    update_log(&format!("saved the installer to {} ({} bytes); starting it outside the app", installer.display(), bytes.len()));
     match start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
         Ok(()) => Ok(()),
         Err(first) => {
+            update_log(&format!("the first start was refused: {}", plain_os_reason(&first)));
             // A job around this app that does not allow breakaway (a launcher, a scheduled task) refuses the flag. The installer then starts inside
             // this app's own job, and the job is told not to end it when the app exits (the installer must outlive the app, or it is cut off half way).
             if !crate::disarm_app_job() {
-                return Err(format!("could not start the installer outside the app: {first}"));
+                return Err(format!("could not start the installer: {}", plain_os_reason(&first)));
             }
-            start(DETACHED_PROCESS).map_err(|second| format!("could not start the installer outside the app: {first}; and without leaving the job: {second}"))
+            start(DETACHED_PROCESS).map_err(|second| {
+                if first.raw_os_error().is_some() && first.raw_os_error() == second.raw_os_error() {
+                    format!("could not start the installer: {}", plain_os_reason(&second))     // the same refusal twice (a policy, not the job): said once
+                } else {
+                    format!("could not start the installer outside the app: {}; and without leaving the job: {}", plain_os_reason(&first), plain_os_reason(&second))
+                }
+            })
         }
     }
 }
@@ -642,10 +702,49 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })
 }
 
+/// The file that tells the next App Host why the installer could not be started (#10194).
+pub(crate) const FAILURE_FILE: &str = "app-update-failure.json";
+
+/// Windows' own words for the errors a refused installer start gives, in plain English with the number kept: "(Windows error 4551)". Anything else keeps the
+/// system's text. A person (and a bug report) gets the real reason, not only "the old version started again".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn plain_os_reason(err: &std::io::Error) -> String {
+    let words = match err.raw_os_error() {
+        Some(4551) | Some(4552) | Some(1260) => Some("Windows blocked the installer under an application control policy (Smart App Control, App Control for Business or AppLocker)".to_string()),
+        Some(225) | Some(226) => Some("the installer was blocked by security software (Windows reported a virus or unwanted software)".to_string()),
+        Some(5) => Some("Windows denied access to the installer file".to_string()),
+        Some(740) => Some("the installer needs administrator rights".to_string()),
+        Some(193) | Some(216) => Some("the installer file is not a valid Windows program (it may be incomplete or damaged)".to_string()),
+        Some(2) | Some(3) => Some("the installer file could not be found (security software may have removed it)".to_string()),
+        Some(32) | Some(33) => Some("the installer file is in use by another program (a virus scanner may still be reading it)".to_string()),
+        _ => None,
+    };
+    match (words, err.raw_os_error()) {
+        (Some(w), Some(code)) => format!("{w} (Windows error {code})"),
+        (None, Some(code)) => format!("{err} (Windows error {code})"),
+        (_, None) => err.to_string(),
+    }
+}
+
+/// Write the reason an app update could not start its installer, for the next host (which reads it at start, says it in the update job and deletes it).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn write_failure_record(dir: &Path, from: &str, to: &str, reason: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(FAILURE_FILE);
+    let body = serde_json::json!({ "from": from, "to": to, "reason": reason, "at": at });
+    std::fs::write(&path, body.to_string())?;
+    Ok(path)
+}
+
 /// Environment for the App Host: where the bridge is, which app version this is.
 #[allow(dead_code)]
 pub fn apply_env(cmd: &mut std::process::Command, app: &AppHandle, bridge: Option<&Bridge>) {
     cmd.env("STRATA_APP_VERSION", app.package_info().version.to_string());
+    let failure = crate::desktoplog::data_dir().join(FAILURE_FILE);
+    if failure.is_file() {
+        cmd.env("STRATA_APP_UPDATE_FAILURE_FILE", &failure);
+    }
     if let Some(bridge) = bridge {
         cmd.env("STRATA_SHELL_BRIDGE", &bridge.url).env("STRATA_SHELL_TOKEN", &bridge.token);
     }
@@ -766,6 +865,63 @@ mod tests {
         assert!(stale.exists() && fresh.exists());
         assert_eq!(sweep_stale_temp_updates(&root, future, STALE_TEMP_UPDATE_AGE), 2);
         assert!(!stale.exists() && !fresh.exists() && unrelated.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // #10194: the installer could not be started (a user saw WinError 4551) and only "the old version started again" reached the person.
+    #[test]
+    fn a_refused_installer_start_says_why_with_the_windows_error_number() {
+        let blocked = plain_os_reason(&std::io::Error::from_raw_os_error(4551));
+        assert!(blocked.contains("application control policy") && blocked.contains("Smart App Control") && blocked.ends_with("(Windows error 4551)"), "{blocked}");
+        let bad = plain_os_reason(&std::io::Error::from_raw_os_error(193));
+        assert!(bad.contains("not a valid Windows program") && bad.ends_with("(Windows error 193)"), "{bad}");
+        let wrong_machine = plain_os_reason(&std::io::Error::from_raw_os_error(216));      // what a damaged "installer" gave on Windows 11 (strix, 12-18)
+        assert!(wrong_machine.contains("not a valid Windows program") && wrong_machine.ends_with("(Windows error 216)"), "{wrong_machine}");
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(225)).contains("security software"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(5)).contains("denied access"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(740)).contains("administrator"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(32)).contains("in use"));
+        // an error with no OS number keeps its own text; one we have no words for keeps the system's text and the number
+        assert_eq!(plain_os_reason(&std::io::Error::new(std::io::ErrorKind::Other, "boom")), "boom");
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(1234)).ends_with("(Windows error 1234)"));
+    }
+
+    // The release build aborts on a panic (catch_unwind cannot help): the path and argument handling of the installer start must give an answer for any text.
+    #[test]
+    fn the_installer_target_and_arguments_never_panic_on_odd_paths() {
+        for odd in ["", "C", "C:", "C:\\", "c:/", "é:\\x", "日本語", "\\\\", "\\\\?\\", "\\\\?\\UNC\\", "\"", "C:\\a\"b", "C:\\line\nbreak", "ü", "\u{1F600}:\\x"] {
+            let _ = safe_installer_target_dir(Path::new(odd), Some(Path::new("C:\\Temp")), Some(Path::new("C:\\Users\\x\\AppData\\Local")));
+            let _ = installer_cli_args(Some(Path::new(odd)), None, None);
+            let _ = normalize_install_dir(odd);
+        }
+        assert_eq!(safe_installer_target_dir(Path::new("D:\\Apps\\Strata"), None, None).as_deref(), Some("D:\\Apps\\Strata"));
+        assert_eq!(safe_installer_target_dir(Path::new("D:/Apps/Strata/"), None, None).as_deref(), Some("D:/Apps/Strata"));
+        assert!(safe_installer_target_dir(Path::new("C"), None, None).is_none() || Path::new("C").is_absolute());
+    }
+
+    #[test]
+    fn the_progress_lock_is_taken_even_after_a_thread_panicked_while_holding_it() {
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let other = progress.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = other.lock().unwrap();
+            panic!("a thread dies holding the lock");
+        })
+        .join();
+        assert!(progress.is_poisoned());
+        lock_progress(&progress).state = "installing";
+        assert_eq!(lock_progress(&progress).state, "installing");
+    }
+
+    #[test]
+    fn the_failure_record_names_both_versions_and_the_reason_for_the_next_host() {
+        let root = std::env::temp_dir().join(format!("strata-updater-failure-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = write_failure_record(&root, "0.2.33", "0.2.34", "could not start the installer: blocked (Windows error 4551)").unwrap();
+        assert_eq!(path.file_name().unwrap(), FAILURE_FILE);
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((value["from"].as_str(), value["to"].as_str()), (Some("0.2.33"), Some("0.2.34")));
+        assert!(value["reason"].as_str().unwrap().contains("4551") && value["at"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -7614,7 +7614,14 @@ textarea {
 .md-math .katex-display { margin: 0; }
 
 /* A message the person typed keeps its line breaks (#3720). */
-.st-bubble__text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.st-bubble__text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Resolve each paragraph's direction from its text, including each preserved line of a typed message. */
+.st-bubble > :is(.st-bubble__text, p:not(.act__output), h2, h3, h4, blockquote),
+.st-bubble > :is(ul, ol) li,
+.st-bubble > .md-table-wrap :is(th, td) {
+  unicode-bidi: plaintext;
+}
 
 /* ---- the approval dock: a question for the person stays above the message box while a long reply scrolls (#4725) ---- */
 .approvaldock { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; overflow-y: auto; margin: 0 0 10px; }

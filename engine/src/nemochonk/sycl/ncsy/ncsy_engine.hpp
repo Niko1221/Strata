@@ -1,0 +1,331 @@
+#pragma once
+// =============================================================================
+// ncsy_engine.hpp - NemoChonk-Nano-95B-A7B forward pass on Intel SYCL (Arc / Battlemage), from .strata v3.1 packs.
+// Trunk weights live in VRAM; routed experts are VRAM-resident when they fit (hottest first by the pack's p_hit),
+// the rest are streamed from the memory-mapped pack (page cache / SSD) into scratch slots on a miss.
+// =============================================================================
+#include "ncsy_kernels.hpp"
+#include "ncsy_xmx.hpp"
+#include "ncsy_xmx_i8.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ncsy {
+
+inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+inline int code_of(const std::string& f) {
+    if (f == "S8_K") return C_S8K;
+    if (f == "S6_K") return C_S6K;
+    if (f == "S5_K") return C_S5K;
+    if (f == "S4_K") return C_S4K;
+    if (f == "S3_K") return C_S3K;
+    if (f == "S2_K") return C_S2K;
+    if (f == "S2_E8P") return C_E8P;
+    if (f == "MXFP4") return C_MXFP4;
+    if (f == "BF16") return C_BF16;
+    if (f == "F32") return C_F32;
+    if (f == "U8") return 21;
+    return -1;
+}
+
+struct Tensor {
+    std::string name;
+    int code = -1, rows = 0, cols = 0;
+    uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
+    bool fwht = false;
+    bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
+    const uint8_t* host = nullptr;
+    uint8_t* dev = nullptr;
+};
+
+struct ExpertEntry {  // 32 B, same as StrataExpertEntryV11
+    uint16_t expert_id;
+    uint8_t w1_code, w2_code;
+    uint16_t cluster, flags;
+    uint64_t body_off;
+    uint32_t body_bytes, w2_off, aux0, aux1;
+};
+static_assert(sizeof(ExpertEntry) == 32);
+
+struct MappedFile {
+    const uint8_t* p = nullptr;
+    uint64_t size = 0;
+#ifdef _WIN32
+    HANDLE hf = INVALID_HANDLE_VALUE, hm = nullptr;
+#endif
+    bool open(const std::string& path) {
+#ifdef _WIN32
+        hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz;
+        GetFileSizeEx(hf, &sz);
+        size = static_cast<uint64_t>(sz.QuadPart);
+        hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) return false;
+        p = static_cast<const uint8_t*>(MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0));
+        return p != nullptr;
+#else
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st;
+        fstat(fd, &st);
+        size = static_cast<uint64_t>(st.st_size);
+        void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) return false;
+        p = static_cast<const uint8_t*>(m);
+        return true;
+#endif
+    }
+};
+
+struct Opts {
+    std::string pack, idx;
+    int max_ctx = 32768;
+    int chunk = 1024;
+    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
+    double reserve_gib = 1.0;     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom
+    double pool_gib = -1;         // expert pool cap (-1: all that fits)
+    double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
+    bool prof = false;
+};
+
+struct Prof {
+    std::map<std::string, double> t;
+    std::map<std::string, long> n;
+};
+
+// small persistent thread pool: run(n, f) calls f(0..n-1) on the workers and the caller, returns when all are done
+struct Pool {
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, cv_done;
+    std::function<void(int)> fn;
+    std::atomic<int> next{0};
+    int n = 0, active = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+    explicit Pool(int nthreads) {
+        for (int i = 0; i < nthreads; ++i) th.emplace_back([this] { loop(); });
+    }
+    ~Pool() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; ++gen; }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+    }
+    void work() {
+        for (;;) {
+            const int i = next.fetch_add(1);
+            if (i >= n) break;
+            fn(i);
+        }
+    }
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) return;
+                seen = gen;
+            }
+            work();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --active;
+            }
+            cv_done.notify_all();
+        }
+    }
+    void run(int count, std::function<void(int)> f) {
+        if (count <= 0) return;
+        if (count == 1) { f(0); return; }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(f);
+            n = count;
+            next.store(0);
+            active = static_cast<int>(th.size());  // every worker acknowledges every run
+            ++gen;
+        }
+        cv.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return active == 0; });
+    }
+};
+
+class Engine {
+public:
+    sycl::queue q;
+    Opts o;
+    MappedFile mf;
+    uint64_t sec[6][2]{};
+    std::vector<int> lids, moe_lids;
+    std::unordered_map<std::string, Tensor> tens;
+    std::vector<ExpertEntry> ents;  // [28*512]
+    std::vector<float> prior;       // residency prior per expert (STRP prior, Section 2)
+    std::string manifest_text;      // Section 0 JSON (manifest path only)
+    const uint8_t* sec4 = nullptr;
+    uint8_t* e8p = nullptr;
+    int D = 3072, V = 262144;
+    Prof prof;
+
+    // expert residency
+    std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
+    static constexpr int kScratch = 64;  // two banks of 32 expert slots (prefill rounds) / the first 10 slots (decode)
+    uint8_t* scratch[kScratch] = {};
+    uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
+    sycl::queue qc;                      // copy queue (host -> VRAM expert streaming)
+    Tile* tiles_d = nullptr;
+    Tile* tiles_h = nullptr;
+    float *y1 = nullptr, *xall = nullptr;
+    sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (fp16 DPAS) for prefill chunks, the scalar kernels for decode and odd shapes
+    void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
+            if (code == C_S8R && i8pf && K % 64 == 0 && K <= 12288) {  // int8 DPAS: the activations are quantized once per chunk and matrix, the int8 weights are used as they are
+                quant_rows64(q, X, xq8, sx8, M, K);
+                gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                return;
+            }
+            to_half(q, X, xh, static_cast<size_t>(M) * K);
+            if (gemm_xmx(q, code, W, N, K, xh, Y, M, e8p)) return;
+        }
+        gemv(q, code, W, N, K, X, Y, M, e8p);
+    }
+    bool no_xmx = false;
+    bool i8pf = false;           // int8 XMX prefill GEMMs for the S8R trunk (NCSY_I8PF)
+    int8_t* xq8 = nullptr;       // quantized activations [CH + 64][12288]
+    uint8_t* i8tab_d = nullptr;  // E8P magnitudes / negatives and MXFP4 byte -> 2 x int8 tables of the int8 expert tiles
+    int8_t *xq_all = nullptr, *y1q = nullptr;  // int8 activations of the grouped expert GEMMs (w1 input [CH*10+64][768], w2 input [CH*10+64][4096])
+    float *sx_all = nullptr, *y1s = nullptr;   // their scales per 64
+    float* sx8 = nullptr;        // their scales per 64 values
+    uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
+    size_t tiles_cap = 0;
+    struct Pool* pool = nullptr;
+    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, int first_slot, sycl::event* done);
+    size_t scratch_bytes = 0;
+    int scratch_next = 0;
+    bool uniform_flags = false;
+    MultiItem *items_d = nullptr, *items_h = nullptr;
+    float *xin10 = nullptr, *h10 = nullptr;
+    long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
+    // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
+    ExpDev* ed_d = nullptr;
+    uint8_t *f1_d = nullptr, *f2_d = nullptr;
+    unsigned long long* cnt_d = nullptr;
+    bool async_ok = false;
+    void fold_counters();
+    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
+    int n_ram = 0;
+    std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
+    int n_resident = 0;
+
+    // state
+    int past = 0;
+    std::vector<float*> gdp_S, gdp_prev;
+    std::vector<float*> kc, vc, ikc;  // per DSA layer (index by order of appearance)
+    std::unordered_map<int, int> gdp_idx, dsa_idx;
+
+    // activation buffers
+    int CH = 1024;
+    float *qin, *qi, *wi, *scores, *dpart, *dsc;
+    float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
+    int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
+
+    Engine() : q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}), qc(q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}) {}
+
+    template <class T>
+    T* dalloc(size_t n) {
+        void* p = sycl::malloc_device(n * sizeof(T), q);
+        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
+        tracked_bytes += n * sizeof(T);
+        return static_cast<T*>(p);
+    }
+
+    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    double free_gib() {
+        double by_count = q.get_device().get_info<sycl::info::device::global_mem_size>() / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
+        try {
+            if (q.get_device().has(sycl::aspect::ext_intel_free_memory)) {
+                const double d = q.get_device().get_info<sycl::ext::intel::info::device::free_memory>() / 1073741824.0;
+                if (d > 0.5) return std::min(d, by_count);
+            }
+        } catch (...) {}
+        return by_count;
+    }
+
+    const Tensor& T(const std::string& n) const {
+        auto it = tens.find(n);
+        if (it == tens.end()) throw std::runtime_error("missing tensor " + n);
+        return it->second;
+    }
+    bool has(const std::string& n) const { return tens.count(n) != 0; }
+
+    float hostf(const std::string& n, int i) const { return reinterpret_cast<const float*>(T(n).host)[i]; }
+
+    void load(const Opts& op);
+    void alloc_state();
+    void reset();
+    // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
+    void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    int32_t next_token_greedy();  // argmax of the last logits row (device)
+    int32_t next_token_greedy_from(const float* l) const {
+        int b = 0;
+        for (int i = 1; i < V; ++i) if (l[i] > l[b]) b = i;
+        return b;
+    }
+    void prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog);
+    std::function<void(const float* logits, int pos0, int nrows)> all_cb;  // when set, forward() returns the logits of every position through it
+
+    uint8_t* expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot = -1);
+    void sync() { q.wait(); }
+
+    void run_block(int bi, int T, int pos0);
+    void gdp_layer(int lid, int T);
+    void dsa_layer(int lid, int T);
+    void moe_layer(int lid, int T);
+    void moe_layer_simple(int lid, int T);
+    void dense_ffn(int lid, int T);
+
+    float* cur;  // state buffer currently holding the residual streams
+    float* alt;
+    long long dev_ops = 0;
+    void tick(const char* name, double t0) {
+        if (!o.prof) return;
+        q.wait();
+        const double dt = now_s() - t0;
+        prof.t[name] += dt;
+        prof.n[name] += 1;
+    }
+};
+
+}  // namespace ncsy
