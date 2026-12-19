@@ -201,7 +201,6 @@ class LaunchSettings:
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
-    set_keys: list[str] | None = field(default_factory=list)    # the names in `extra` that came from --set (--clear-set drops these only); None: a preset saved before they were recorded
     # filled in by the run, kept in the preset
     tuned_preset: str | None = None            # id of the tuning preset the tuner saved
     tuned_at: str | None = None
@@ -224,10 +223,6 @@ class LaunchSettings:
     def from_dict(cls, data: dict[str, Any]) -> "LaunchSettings":
         known = {f.name for f in fields(cls)}
         clean = {k: v for k, v in (data or {}).items() if k in known}
-        if data and "set_keys" not in clean:
-            clean["set_keys"] = None                       # a preset saved before --set names were recorded (is_set_key: the legacy rule)
-        elif isinstance(clean.get("set_keys"), list):
-            clean["set_keys"] = [str(k) for k in clean["set_keys"]]
         if isinstance(clean.get("extra"), dict):
             clean["extra"] = {str(k): str(v) for k, v in clean["extra"].items()}
         else:
@@ -776,15 +771,6 @@ def split_setting(text: str) -> tuple[str, str]:
     if not _FLAG_NAME.match(flag):
         raise ValueError(f"'{text}' is not a setting name. Write it like prefill=65536 or STRATA_PIN_BY_NEED=1.")
     return "--" + flag, value.strip()
-
-
-#: What other flags put into `extra` (never from --set): a preset that did not record its --set names keeps these when --clear-set runs.
-NON_SET_EXTRA_KEYS: frozenset[str] = frozenset({"--pool-cores", "--cpu-coexec", "--draft", "--expert-host", "STRATA_INK_TAIL_SKIP", "STRATA_INK_FAST_KERNELS", "STRATA_DETERMINISTIC"})
-
-
-def is_set_key(key: str, set_keys: list[str] | None) -> bool:
-    """Did this `extra` name come from --set? Recorded names are exact; a preset without them (saved before) counts everything except NON_SET_EXTRA_KEYS."""
-    return key in set_keys if set_keys is not None else key not in NON_SET_EXTRA_KEYS
 
 
 def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
