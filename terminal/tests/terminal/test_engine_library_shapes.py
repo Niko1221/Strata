@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import contextlib
 from pathlib import Path
 from unittest import mock
 
 from strata_control import engine_component as ec, engine_library as lib, shape_engine, signing, updater
-from tests.terminal.test_shape_engine import SHAPE, Base, tree
+from tests.terminal.test_shape_engine import SHAPE, Base, build, tree
 
 FAMILY = "shape:" + SHAPE
 
@@ -116,17 +117,94 @@ class ShapeEngines(Base):
 
     def test_the_terminal_lists_the_shape_by_name_and_takes_the_family_the_app_passes(self):
         from strata_cli import update_cmd
-        self.assertIn(FAMILY, update_cmd._ENGINE_FAMILIES)
-        self.assertIn("qwen", update_cmd._ENGINE_FAMILIES)
-        self.assertNotIn("shape:Nope", update_cmd._ENGINE_FAMILIES)
-        self.assertEqual(list(update_cmd._ENGINE_FAMILIES), ["qwen"], "help and errors list the Qwen family")
-        self.assertIn("deepseek", update_cmd._ENGINE_FAMILIES)   # accepted, so engine_library answers it in plain words (strata_control/retired.py)
-        self.install("0.1.59")
+        from strata_cli.cli import parser
+        cli = parser()
+        for command in ("use", "remove"):
+            args = ["components", command]
+            help_text = io.StringIO()
+            with contextlib.redirect_stdout(help_text), self.assertRaises(SystemExit):
+                cli.parse_args([*args, "--help"])
+            self.assertIn("qwen", help_text.getvalue())
+            self.assertIn("shape:", help_text.getvalue())
+            for value in (FAMILY, "qwen", "deepseek"):
+                self.assertEqual(cli.parse_args([*args, "0.1.59", "--family", value]).family, value)
+            for bad in ("shape:Nope", "../q4_lite", "engine"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    cli.parse_args([*args, "0.1.59", "--family", bad])
         a = mock.Mock(components_command="engines")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             update_cmd._engines_command(a, self.ctx(), False, None)
+        self.assertNotIn("--family", out.getvalue())
+
+        self.install("0.1.59")
+        out = io.StringIO()
+        with mock.patch.object(shape_engine, "_pc_backend", return_value="cuda"), contextlib.redirect_stdout(out):
+            update_cmd._engines_command(a, self.ctx(), False, None)
         text = out.getvalue()
-        self.assertIn("\n" + SHAPE + "\n", text)
-        self.assertNotIn(FAMILY, text)
+        self.assertIn(f"\nQwen4-35B-A3B (--family {FAMILY})\n", text)
+        self.assertIn("\nQwen and other models (--family qwen)\n", text)
+        self.assertIn("Use the shown `--family`", text)
         self.assertNotIn("None", text)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            update_cmd._engines_command(a, self.ctx(), True, None)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": True, **lib.list_engines(self.ctx())})
+
+    def test_same_folder_in_two_families_needs_a_choice(self):
+        self.install("0.1.58", "0.1.59")
+        listing = lib.list_engines(self.ctx())
+        folder = self.rows()["0.1.58"]["folder"]
+        for spec in ("newest", "0.1.58", folder):
+            with self.assertRaises(updater.UpdateError) as error:
+                lib.find_entry(listing, spec)
+            self.assertEqual(error.exception.exit_code, 2)
+            self.assertIn("--family qwen", str(error.exception))
+            self.assertIn("--family " + FAMILY, str(error.exception))
+        with self.assertRaises(updater.UpdateError):
+            lib.find_entry(listing, "newest", "shape:unknown")
+
+    def test_the_printed_shape_name_selects_only_that_engine(self):
+        from strata_cli import update_cmd
+        from strata_cli.cli import parser
+        self.install("0.1.58", "0.1.59")
+        cli = parser()
+        for action, version, family in (("use", "0.1.58", SHAPE), ("use", "newest", FAMILY), ("remove", "0.1.58", SHAPE)):
+            args = cli.parse_args(["components", action, version, "--family", family])
+            out = io.StringIO()
+            with mock.patch.object(updater, "serving_now", return_value=[]), contextlib.redirect_stdout(out):
+                self.assertEqual(update_cmd._engines_command(args, self.ctx(), True, None), 0)
+            self.assertEqual(json.loads(out.getvalue())["family"], FAMILY)
+            self.assertEqual(self.picked(), "0.1.58" if action == "use" and version == "0.1.58" else "0.1.59")
+        self.assertEqual(self.folders(), ["0.1.59"])
+        self.assertEqual(tree(self.comp / "engine"), self.strata_before)
+
+    def test_update_and_rollback_say_how_to_switch_the_other_engine(self):
+        from strata_cli import update_cmd
+        from strata_cli.cli import parser
+        self.install("0.1.59")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            update_cmd._show_results({"feed": {"sequence": 1, "key_id": "test"}, "results": [
+                {"component": "engine", "status": "updated", "previous": "0.1.57"},
+                {"component": shape_engine.component_id(SHAPE), "shape": SHAPE, "status": "current"}]})
+        command = "strata components use <version> --family " + FAMILY
+        self.assertIn("Qwen", out.getvalue())
+        self.assertIn(command, out.getvalue())
+        args = parser().parse_args(["components", "rollback", "--components-dir", str(self.comp)])
+        previous = build(self.root / "previous", "0.1.57", self.key, shape="")
+        shutil.copytree(previous, self.comp / "engine" / previous.name)
+        state = updater.State(self.comp)
+        state.section("engine")["previous"] = previous.name
+        state.save()
+        out = io.StringIO()
+        with mock.patch.object(updater, "detect_hardware", return_value=self.hw), mock.patch.object(updater, "serving_now", return_value=[]), contextlib.redirect_stdout(out):
+            self.assertEqual(update_cmd.run(args), 0)
+            self.assertEqual(ec.pinned_folder(self.comp), previous.name)
+            self.assertEqual(self.picked(), "0.1.59")
+            self.assertIn("Qwen", out.getvalue())
+            self.assertIn(command, out.getvalue())
+            with mock.patch.object(shape_engine, "installed_shapes", side_effect=OSError):
+                self.assertEqual(update_cmd.run(args), 0)
+            self.assertEqual(ec.resolve(self.comp, backend="cuda").version, "0.1.58")
