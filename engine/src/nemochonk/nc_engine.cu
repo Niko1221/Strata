@@ -6319,6 +6319,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     if (!opts.mmproj_path.empty()) {
         if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        impl_->mmproj.set_keep_weights(opts.mmproj_keep_weights);
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
@@ -7477,6 +7478,10 @@ bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>&
                                  int& out_tokens, std::string& err) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
     return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+}
+
+bool NcEngine::last_image_shrunk() const {
+    return impl_ && impl_->mmproj.last_encode_shrunk();
 }
 
 bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,

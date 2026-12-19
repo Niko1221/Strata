@@ -87,7 +87,27 @@ def engine_args(cfg: dict | None, exe: str | None = None, *, announce: bool = Tr
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return args
+    return image_cache_dir_args(args, announce=announce)
+
+
+def image_cache_dir_args(args: list[str], *, announce: bool = True, environ=None) -> list[str]:
+    """The image disk cache's folder, `<Strata state folder>/images/<projector file name>`, for a start that asks for
+    the cache (`--image-cache-disk-mib N`, N > 0) without naming a folder.  One folder per projector: the engine
+    removes entries of another projector it finds there.  Without --image-cache-disk-mib nothing changes (off)."""
+    if "--image-cache-dir" in args or "--image-cache-disk-mib" not in args or "--mmproj" not in args:
+        return args
+    try:
+        if int(args[args.index("--image-cache-disk-mib") + 1]) <= 0:
+            return args
+        mmproj = args[args.index("--mmproj") + 1]
+    except (ValueError, IndexError):
+        return args
+    name = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in Path(str(mmproj)).name)[:120].strip("._") or "mmproj"
+    from strata_control import paths
+    d = paths.state_base(environ) / "images" / name
+    if announce:
+        print(f"[strata] image disk cache: {d}", flush=True)
+    return [*args, "--image-cache-dir", str(d)]
 
 
 def ready_window(cfg: dict | None) -> float | None:

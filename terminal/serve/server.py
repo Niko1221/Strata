@@ -941,6 +941,7 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        self.img_progress = None         # (encoded, total) pictures before the read starts, from IMG lines (NemoChonk)
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
@@ -1842,6 +1843,14 @@ class StrataEngine:
                     send_stop()
                     stopped = True
                 yield None
+            elif line.startswith("IMG "):             # NemoChonk: <encoded> <of> <ms>, pictures encoded before the read
+                f = line.split()
+                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                    self.img_progress = (int(f[1]), int(f[2]))
+                if not stopped and cancel.is_set():
+                    send_stop()
+                    stopped = True
+                yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
                     self.reused = int(line.split()[1])
@@ -2323,6 +2332,7 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.img_progress = None
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
@@ -2939,6 +2949,7 @@ class StrataEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self.img_progress = None
         self.prefill_tok_s_mean = None
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
         lines_q, stop_line = self.lines, "STOP\n"
@@ -3040,6 +3051,13 @@ class StrataEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
+                    yield None
+                elif line.startswith("IMG "):             # NemoChonk: <encoded> <of> <ms>, pictures encoded before the read
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        self.img_progress = (int(f[1]), int(f[2]))
+                    if cancel.is_set():
+                        return
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
@@ -3327,6 +3345,7 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self.img_progress = None
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -5892,6 +5911,9 @@ class Service:
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
+        img = getattr(self.engine, "img_progress", None)
+        if state == "reading" and img and not progress:     # NemoChonk: pictures are encoded before the read starts
+            live["images_encoded"], live["images_total"] = img
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -6539,6 +6561,10 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
+            img = getattr(self.engine, "img_progress", None)
+            if img and not pr and img[0] < img[1]:
+                print(f"[strata] encoding images: {img[0]} of {img[1]}, {el:.0f} s so far", flush=True)
+                return now
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:

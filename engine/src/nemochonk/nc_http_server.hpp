@@ -1014,7 +1014,7 @@ inline int run_openai_http_server(NcEngine& eng,
                     img_toks[k] = ce->tokens;
                     ++from_cache;
                 } else if (eng.encode_image_url(image_urls[k], img_emb[k], img_toks[k], img_err)) {
-                    http_img_cache.put(img_hash[k], img_emb[k], img_toks[k]);
+                    http_img_cache.put(img_hash[k], img_emb[k], img_toks[k], !eng.last_image_shrunk());
                 }
             }
             if (!img_err.empty()) {

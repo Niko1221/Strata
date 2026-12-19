@@ -12,8 +12,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(NC_MMPROJ_STB_IMPL) && !defined(STB_IMAGE_IMPLEMENTATION)
@@ -76,6 +78,9 @@ struct MmGpu {
     void* pool = nullptr;
     std::string& err;
     bool& oom;
+    // Weight prefetch: a copy stream and, per weight slot, "copied" and "last read by a GEMM" events.
+    cudaStream_t copy = nullptr;
+    cudaEvent_t ready[2] = {nullptr, nullptr}, used[2] = {nullptr, nullptr};
     bool fail(const char* op, int status, bool memory) {
         err = std::string("mmproj ") + op + " status " + std::to_string(status);
         oom = memory;
@@ -93,6 +98,14 @@ struct MmGpu {
         return s == CUBLAS_STATUS_SUCCESS || fail(op, s, s == CUBLAS_STATUS_ALLOC_FAILED);
     }
     bool close() noexcept {
+        if (copy) cudaStreamSynchronize(copy);
+        for (int i = 0; i < 2; ++i) {
+            if (ready[i]) cudaEventDestroy(ready[i]);
+            if (used[i]) cudaEventDestroy(used[i]);
+            ready[i] = used[i] = nullptr;
+        }
+        if (copy) cudaStreamDestroy(copy);
+        copy = nullptr;
         const auto b = handle ? cublasDestroy(handle) : CUBLAS_STATUS_SUCCESS;
         const auto c = pool ? cudaFree(pool) : cudaSuccess;
         handle = nullptr;
@@ -344,7 +357,18 @@ public:
         return true;
     }
 
+    // Keep the projector's linear weights in host RAM, already converted to BF16, after the first image (default
+    // on). Without it every image reads ~210 tensors from the file, converts them to F32 on one CPU core and uploads
+    // twice their BF16 size: ~2.7 s per image on PCIe 3.0, most of it CPU. Costs the projector's BF16 size in
+    // pinned RAM (3.4 GB for NemoChonk-Nano); VRAM use is unchanged.
+    void set_keep_weights(bool on) { keep_weights_ = on; if (!on) free_weight_cache(); }
+    // Whether the last encode had to shrink the picture because GPU memory was short (its tokens then depend on
+    // that moment's free VRAM, so a persistent cache must not keep them).
+    bool last_encode_shrunk() const { return last_shrunk_; }
+
     void unload() {
+        free_weight_cache();
+        lin_order_.clear();
         loaded_ = false;
         is_strata_ = false;
         gguf_.close();
@@ -395,9 +419,11 @@ public:
                     std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
         const int unit = std::max(1, cfg_.patch_size * cfg_.spatial_merge_size);
         int cap = cfg_.image_size;
+        last_shrunk_ = false;
         for (int attempt = 0; attempt < 4; ++attempt) {
             bool oom = false;
             if (encode_rgb_capped(rgb, src_w, src_h, cap, out_bf16, out_tokens, err, oom)) {
+                last_shrunk_ = attempt > 0;
                 if (attempt > 0)
                     std::fprintf(stderr, "[nc-mmproj] image encoded at longest edge %d (GPU memory short at full size)\n", cap);
                 return true;
@@ -504,6 +530,10 @@ public:
         // Two passes over the same layout. Align every allocation for cuBLAS.
         size_t used=0;
         void *d_w, *d_a, *d_b;
+        // With the weights cached in RAM, two more weight buffers let the next layer's weights be copied while the
+        // current layer computes. Only when they fit the arena budget and GPU memory: never at a picture's expense.
+        bool overlap = use_bf16_tc && keep_weights_ && !wcache_.empty() && !lin_order_.empty();
+        void *d_wa = nullptr, *d_wb = nullptr;
         float *d_qh,*d_kh,*d_vh,*d_oh,*d_scores,*dx,*cs,*sn,*norm,*lut;
         auto layout = [&]() {
             used=0;
@@ -527,12 +557,37 @@ public:
                 norm=(float*)take(H*4);
                 lut=(float*)take(65536*4);
             }
+            if (overlap) {
+                d_wa=take(max_w_elems*2);
+                d_wb=take(max_w_elems*2);
+            }
         };
         layout();
+        if (overlap && used>960000000) { overlap=false; layout(); }
         if (used>960000000) return gpu.fail("arena budget",int(used>>20),true);
-        if (!gpu.blas(cublasCreate(&gpu.handle),"create") ||
-            !gpu.check(cudaMalloc(&gpu.pool,used),"arena")) return false;
+        if (!gpu.blas(cublasCreate(&gpu.handle),"create")) return false;
+        if (overlap && cudaMalloc(&gpu.pool,used)!=cudaSuccess) {
+            cudaGetLastError();
+            gpu.pool=nullptr;
+            overlap=false;
+            layout();
+        }
+        if (!gpu.pool && !gpu.check(cudaMalloc(&gpu.pool,used),"arena")) return false;
         layout();
+        if (overlap) {
+            if (!gpu.check(cudaStreamCreateWithFlags(&gpu.copy,cudaStreamNonBlocking),"copy stream")) return false;
+            for (int i=0; i<2; ++i)
+                if (!gpu.check(cudaEventCreateWithFlags(&gpu.ready[i],cudaEventDisableTiming),"event") ||
+                    !gpu.check(cudaEventCreateWithFlags(&gpu.used[i],cudaEventDisableTiming),"event")) return false;
+        }
+        std::vector<std::string> order_now;
+        int lin_idx=0, pref_idx=-1;
+        // Copy a cached weight into slot `slot` on the copy stream once the GEMM that last read the slot is done.
+        auto issue_copy = [&](int slot,const CachedWeight& cw) {
+            return gpu.check(cudaStreamWaitEvent(gpu.copy,gpu.used[slot],0),"wait") &&
+                   gpu.check(cudaMemcpyAsync(slot ? d_wb : d_wa,cw.bf16,cw.count*2,cudaMemcpyHostToDevice,gpu.copy),"upload") &&
+                   gpu.check(cudaEventRecord(gpu.ready[slot],gpu.copy),"event");
+        };
         auto cublas=gpu.handle;
         auto put = [&](void* dst,const void* src,size_t bytes) {
             return gpu.check(cudaMemcpy(dst,src,bytes,cudaMemcpyHostToDevice),"upload");
@@ -639,11 +694,46 @@ public:
         };
         auto linear = [&](const std::string& name,int rows,int in_d,int out_d,
                           const void* input,void* output) {
-            wf.clear();
-            if (!read_linear_f32(name,out_d,in_d,wf)) return false;
-            if (wf.size()!=size_t(in_d)*out_d || wf.size()>max_w_elems) {
-                err="mmproj linear dim mismatch for "+name; return false;
+            const size_t want = size_t(in_d)*out_d;
+            const bool cacheable = keep_weights_ && use_bf16_tc;
+            order_now.push_back(name);
+            const int idx = lin_idx++;
+            const void* wgemm = d_w;
+            int slot = -1;
+            auto hit = cacheable ? wcache_.find(name) : wcache_.end();
+            if (hit == wcache_.end()) {
+                wf.clear();
+                if (!read_linear_f32(name,out_d,in_d,wf)) return false;
+                if (wf.size()!=want || wf.size()>max_w_elems) {
+                    err="mmproj linear dim mismatch for "+name; return false;
+                }
+                if (cacheable) {
+                    // The same bits k_mm_weights and the CPU path produce (round to nearest even).
+                    CachedWeight cw;
+                    cw.count = wf.size();
+                    void* p = nullptr;
+                    if (cudaHostAlloc(&p, cw.count * 2, cudaHostAllocPortable) == cudaSuccess) cw.pinned = true;
+                    else { cudaGetLastError(); p = std::malloc(cw.count * 2); }
+                    if (p) {
+                        cw.bf16 = static_cast<uint16_t*>(p);
+                        for (size_t i = 0; i < cw.count; ++i) cw.bf16[i] = nc_dq::f32_to_bf16_rn(wf[i]);
+                        hit = wcache_.emplace(name, cw).first;
+                        wcache_bytes_ += cw.count * 2;
+                    }
+                }
             }
+            if (hit != wcache_.end()) {
+                if (hit->second.count != want || want > max_w_elems) {
+                    err="mmproj linear dim mismatch for "+name; return false;
+                }
+                if (overlap) {
+                    slot = idx & 1;
+                    const bool have = pref_idx == idx && size_t(idx) < lin_order_.size() && lin_order_[size_t(idx)] == name;
+                    if (!have && !issue_copy(slot,hit->second)) return false;  // not prefetched: copy now
+                    if (!gpu.check(cudaStreamWaitEvent(0,gpu.ready[slot],0),"wait")) return false;
+                    wgemm = slot ? d_wb : d_wa;
+                } else if (!put(d_w,hit->second.bf16,want*2)) return false;
+            } else
 #ifdef __CUDACC__
             if (fast) {
                 auto out=static_cast<MmB*>(d_w);
@@ -664,9 +754,21 @@ public:
             }
             float alpha=1, beta=0;
             auto dtype=use_bf16_tc ? CUDA_R_16BF : CUDA_R_32F;
-            return gpu.blas(cublasGemmEx(cublas,CUBLAS_OP_T,CUBLAS_OP_N,out_d,rows,in_d,&alpha,
-                d_w,dtype,in_d,input,dtype,in_d,&beta,output,dtype,out_d,CUBLAS_COMPUTE_32F,
-                use_bf16_tc ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT),name.c_str());
+            if (!gpu.blas(cublasGemmEx(cublas,CUBLAS_OP_T,CUBLAS_OP_N,out_d,rows,in_d,&alpha,
+                wgemm,dtype,in_d,input,dtype,in_d,&beta,output,dtype,out_d,CUBLAS_COMPUTE_32F,
+                use_bf16_tc ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT),name.c_str())) return false;
+            if (slot >= 0) {
+                if (!gpu.check(cudaEventRecord(gpu.used[slot],0),"event")) return false;
+                // Prefetch the weight the previous picture used next, into the other slot.
+                if (size_t(idx+1) < lin_order_.size()) {
+                    auto nx = wcache_.find(lin_order_[size_t(idx+1)]);
+                    if (nx != wcache_.end() && nx->second.count <= max_w_elems) {
+                        if (!issue_copy(slot^1,nx->second)) return false;
+                        pref_idx = idx+1;
+                    }
+                }
+            }
+            return true;
         };
         auto gpu_linear = [&](const std::string& name,const std::vector<float>& in,int rows,int in_d,
                               int out_d,std::vector<float>& out) {
@@ -858,6 +960,7 @@ public:
                 }
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
+            if (ok) lin_order_ = order_now;
             if (ok) {
                 const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
                 out_tokens = has_brk ? (mh * mw + std::max(0, mh - 1)) : M;
@@ -990,6 +1093,20 @@ private:
     bool loaded_ = false;
     bool is_strata_ = false;
     int cuda_dev_ = 0;
+    bool keep_weights_ = true;
+    mutable bool last_shrunk_ = false;
+    mutable std::vector<std::string> lin_order_;  // the linear layers in the order the last picture ran them
+    struct CachedWeight { uint16_t* bf16 = nullptr; size_t count = 0; bool pinned = false; };
+    mutable std::unordered_map<std::string, CachedWeight> wcache_;
+    mutable size_t wcache_bytes_ = 0;
+    void free_weight_cache() const {
+        for (auto& kv : wcache_) {
+            if (kv.second.pinned) cudaFreeHost(kv.second.bf16);
+            else std::free(kv.second.bf16);
+        }
+        wcache_.clear();
+        wcache_bytes_ = 0;
+    }
     NcMmprojConfig cfg_;
     NcGgufDir gguf_;
     NcStrataFile strata_;

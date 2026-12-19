@@ -32,8 +32,12 @@ struct NcEngineOpts {
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     int conv_cache_mib = 0;             // --conversation-cache-mib: host-RAM copy of prefix checkpoints' DSA KV rows (0 = off)
-    int conv_cache_min_tokens = 0;
-    int image_cache_mib = 2048;         // --image-cache-mib: encoded images kept in RAM by content hash (0 = off)      // --conversation-cache-min-tokens: do not park conversations shorter than this
+    int conv_cache_min_tokens = 0;      // --conversation-cache-min-tokens: do not park conversations shorter than this
+    int image_cache_mib = 2048;         // --image-cache-mib: encoded images kept in RAM by content hash (0 = off)
+    std::string image_cache_dir;        // --image-cache-dir: encoded images also kept on disk (empty = off)
+    int image_cache_disk_mib = 4096;    // --image-cache-disk-mib: disk cache size cap (0 = off)
+    int image_cache_disk_days = 30;     // --image-cache-disk-days: delete entries unused this long (0 = no age limit)
+    bool mmproj_keep_weights = true;    // --mmproj-ram 0|1: projector weights kept in RAM as BF16 after the first image
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
@@ -357,6 +361,8 @@ public:
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const;
+    // The last encode_image_* shrank the picture because GPU memory was short (not for a persistent cache).
+    bool last_image_shrunk() const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                           int& out_tokens, std::string& err) const;
 
