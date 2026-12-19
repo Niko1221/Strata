@@ -5,9 +5,9 @@ import { Btn, Dialog, Icon } from './ui';
 import { api } from '../lib/client';
 import { useStore } from '../lib/store';
 import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
-import { nativeAction, useNative } from '../lib/native';
+import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { NativeProgress } from './NativeModels';
-import { EngineUpdateDialog } from './EngineUpdateDialog';
+import { EngineUpdateDialog, EngineUpdateFailureDialog } from './EngineUpdateDialog';
 import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/native-job-diagnostics';
 import { appVersionLabel, releaseVersionBadge } from '../lib/app-version';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck } from '../lib/update-check';
@@ -25,6 +25,8 @@ export function SettingsUpdates() {
     const [confirm, setConfirm] = useState('');
     // A refusal of the Update press is said inside the dialog: the page error line is behind the modal, and the dialog used to stay open with nothing said.
     const [confirmError, setConfirmError] = useState('');
+    // The plain confirmation closes when the host accepts the job. Only this attempt should open a failure dialog.
+    const [engineJobId, setEngineJobId] = useState('');
     const [starting, setStarting] = useState(false);
     const appVersion = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const engineVersion = useStore(s => s.engine?.engine.version);
@@ -51,7 +53,10 @@ export function SettingsUpdates() {
         try {
             // Strata (the app) goes through the same one-click job as the sidebar button: it stops a loaded model itself and starts it again after the restart.
             if (kind === 'update-strata') await startSeamlessUpdate();
-            else await nativeAction('operations', { kind });
+            else {
+                const job = await nativeAction<NativeJob>('operations', { kind });
+                setEngineJobId(job.id);
+            }
             closeConfirm();
         }
         catch (e) {
@@ -107,6 +112,7 @@ export function SettingsUpdates() {
       {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
     </div>
     {tr(active ? <NativeProgress job={active}/> : null)}
+    {failure && failure.id === engineJobId ? <EngineUpdateFailureDialog job={failure} onClose={() => setEngineJobId('')}/> : null}
     <EngineUpdateDialog open={confirm === 'update-engine' && withModel} onClose={closeConfirm}/>
     <Dialog open={!!confirm && !(confirm === 'update-engine' && withModel)} compact title={tr(confirm === 'update-strata' ? 'Update Strata?' : 'Update engine?')} onClose={closeConfirm} actions={<><Btn onClick={closeConfirm}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!!active || starting || (confirm !== 'update-strata' && (native?.instances.length ?? 0) > 0)} onClick={() => void operate(confirm)}>{tr(starting ? 'Starting…' : 'Update')}</Btn></>}>{confirm === 'update-strata' ? <p>{tr("Strata downloads the update, stops the loaded model if there is one, installs the update and restarts. Your models, chats and settings are kept, and the model is loaded again afterwards.")}</p> : <p>{tr("The native installer updates the installation. Model files and settings are kept. Unload native models before updating.")}</p>}{tr(active ? <p className="small muted" role="status">{tr("Another update is still running. Wait for it to finish.")}</p> : null)}{tr(confirmError ? <p className="inline-error" role="alert">{confirmError}</p> : null)}{tr(confirm === 'update-strata' && result?.strata?.installPathWarning ? <p className="small muted" role="status">{result.strata.installPathWarning}</p> : null)}{tr(confirm !== 'update-strata' && (native?.instances.length ?? 0) > 0 ? <p className="small muted">{tr("Open Models and unload the running native models first.")}</p> : null)}</Dialog>
   </>;

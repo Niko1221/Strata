@@ -8,6 +8,15 @@ const listOf = (names: string[]) => {
   try { return new Intl.ListFormat(localeTag(), { style: 'long', type: 'conjunction' }).format(names); } catch { return names.join(', '); }
 };
 
+const details = (j: NativeJob) => j.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{j.details}</p></details> : null;
+
+export function EngineUpdateFailureDialog({ job, onClose }: { job: NativeJob; onClose: () => void }) {
+  return <Dialog open compact title={tr("The engine was not updated")} onClose={onClose} actions={<Btn variant="primary" onClick={onClose}>{tr("Close")}</Btn>}>
+    <p>{tr(job.error ?? job.summary)}</p>
+    {details(job)}
+  </Dialog>;
+}
+
 /**
  * Update engine with a model loaded (Settings > About). Strata Control does the work (`strata update --stop-model --output jsonl`, through the host); this is the
  * conversation around it, in four plain steps:
@@ -71,7 +80,6 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   }
 
   const percent = Number(job?.result?.install?.download?.percent);
-  const details = (j: NativeJob) => j.details ? <details className="native-settings-diagnostic"><summary className="small">{tr("Details")}</summary><p className="small muted">{j.details}</p></details> : null;
 
   // 3 and 4: the model was stopped for the update.
   if (showOffer && offer) {
@@ -109,10 +117,7 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   }
   // The update ended without stopping anything (declined, refused, or failed before the model was touched).
   if (job?.state === 'error') {
-    return <Dialog open compact title={tr("The engine was not updated")} onClose={() => { setJobId(''); onClose(); }} actions={<Btn variant="primary" onClick={() => { setJobId(''); onClose(); }}>{tr("Close")}</Btn>}>
-      <p>{tr(job.error ?? job.summary)}</p>
-      {details(job)}
-    </Dialog>;
+    return <EngineUpdateFailureDialog job={job} onClose={() => { setJobId(''); onClose(); }}/>;
   }
   if (job?.state === 'done') {
     return <Dialog open compact title={tr("The engine is updated")} onClose={() => { setJobId(''); onClose(); }} actions={<Btn variant="primary" onClick={() => { setJobId(''); onClose(); }}>{tr("Close")}</Btn>}>
