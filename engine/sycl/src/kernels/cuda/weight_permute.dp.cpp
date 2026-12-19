@@ -266,6 +266,7 @@ void b60_build_dense_q8_caches(){
  if(!b60_mtp_q8_cache_requested()||strata::core::kCompiledGeometry.n_embd==2560)return;
  auto& q=dpct::get_in_order_queue();
  if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)return;
+ if(q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu))return;  // #8914: discrete B60-class cards only
  std::vector<B60DenseQ8Cand> cands;
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
