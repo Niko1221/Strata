@@ -1,0 +1,39 @@
+Sanitized supporting excerpt for the A/C startup comparison. Local file paths are replaced with <redacted-path>.
+Source: selected PLE and session lines from each run engine log; harness fields are copied from the allowlisted results.json inputs.
+Expected model ID checked by `/v1/models`: `swift-qwen3.8-flash-next-custom-huihui-qwen3-8-flash-next-swift-iq2-xs`.
+
+## A1
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 46.2 s
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=145.3s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
+
+## A2
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 47.4 s
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=153.2s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
+
+## C1
+strata generate: PLE direct read probe: 37322 rows/s (fine)
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=80.8s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
+
+## C2
+strata generate: PLE direct read probe: 39511 rows/s (fine)
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=82.7s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
+
+## A3
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 64.9 s
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=153.2s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
+
+## C3
+strata generate: WARNING: --ple-io direct measures slow here (6813 rows/s, about 28 MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; --ple-io ram needs the RAM for the table (kept direct: pass --ple-io mmap or --ple-io ram to change it; in a config file's "args" they are two entries: "--ple-io", "mmap")
+strata generate: PLE on, table 320001536 rows of <redacted-path>
+strata generate: session is up (engine 0.1.70)
+Harness: ready=73.7s; /health status=ok; loaded=True; expected /v1/models ID=True; completed requests=6/6; shutdown=graceful-owner-pipe-close; listener_left=False; child_engine_processes_left=0.
