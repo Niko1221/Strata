@@ -291,6 +291,8 @@ struct Engine {
     double pp_t_begin = 0, pp_t_end = 0;
     size_t pp_arena_bytes = 0;
     int pp_evicted = 0, pp_old_nslots = 0, pp_old_nscratch = 0;
+    size_t pp_fb0 = 0;
+    long pp_miss0 = 0;
     template <class F> void row_ptrs(F f) {
         f(d_emb_raw); f(d_streams); f(d_ids); f(d_emb); f(d_normed); f(d_shortcut); f(d_mixer); f(d_ffn_in); f(d_ffn_out); f(d_shared_out); f(d_routed_out); f(d_shared_inter); f(d_dense_inter);
         f(d_gdp_fused); f(d_gdp_q); f(d_gdp_k); f(d_gdp_v); f(d_gdp_qc); f(d_gdp_kc); f(d_gdp_vc); f(d_gdp_gate); f(d_gdp_decay); f(d_gdp_beta); f(d_gdp_o); f(d_gdp_onorm);
@@ -1411,12 +1413,14 @@ void Engine::setup_experts() {
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
     if (tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot < 8) return tmax;
-    static const double frac = std::getenv("NCX_PP_FRAC") ? std::atof(std::getenv("NCX_PP_FRAC")) : 0.55;  // at most this share of the hot region is borrowed
+    static const double frac = std::getenv("NCX_PP_FRAC") ? std::atof(std::getenv("NCX_PP_FRAC")) : 0.8;  // at most this share of the hot region is borrowed
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot - 1] + tier.slot_cap[(size_t)tier.nhot - 1];
-    static const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 192;  // extra uniform staging slots for the missing experts of a layer
+    static const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : 64;  // extra uniform staging slots for the missing experts of a layer
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(pp_max, n_tokens);
     size_t need = 0;
+    pp_saved.clear();
+    row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
     for (;;) {
         dmode = 1; arena_used = 0;
         alloc_row_scratch((size_t)T);
@@ -1425,6 +1429,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         if ((double)need <= frac * (double)hot_end || T <= 2 * tmax) break;
         T = std::max(2 * tmax, (T * 3 / 4) & ~63);
     }
+    { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if (T <= tmax || (double)need > frac * (double)hot_end) return tmax;
     int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -1439,8 +1444,6 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         if (g >= 0) { pp_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
     }
     pp_evicted = tier.nhot - k;
-    pp_saved.clear();
-    row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });
     pp_old_nslots = tier.nslots;
     pp_old_nscratch = tier.nscratch;
     for (int i = 0; i < std::max(0, stage_n); ++i) {  // the staging slots are appended to the scratch region (uniform, never kept)
@@ -1462,6 +1465,8 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_T = T;
     Tcap = T;
     pp_t_begin = now_s();
+    pp_fb0 = tier.fetch_bytes;
+    pp_miss0 = (long)tier.misses;
     std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d): %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
                  pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)hot_end, 1e3 * (now_s() - t0));
     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots\n", std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch);
@@ -1473,6 +1478,8 @@ void Engine::pp_end() {
     if (!pp_on) return;
     const double t0 = now_s();
     CK(cudaStreamSynchronize(st));
+    const double pf_s = now_s() - pp_t_begin;
+    const double pf_gib = (double)(tier.fetch_bytes - pp_fb0) / 1073741824.0;
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
     d_arena = nullptr;
@@ -1497,6 +1504,7 @@ void Engine::pp_end() {
     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
     pp_t_end = now_s();
     std::fprintf(stderr, "[pp-pool] restored %zu experts into their hot slots, %.0f ms issue (prefill %.2fs since begin)\n", pp_ev.size(), 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
+    std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n", pf_gib, pf_s, pf_gib / pf_s, pf_gib * 1.073741824 / pf_s, (long)tier.misses - pp_miss0);
     pp_ev.clear();
 }
 
@@ -1668,7 +1676,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int e = missing[pf_next++];
             const int g = base_g + e;
             const int s = pf_sbase + h * pf_half + n;
-            fetch_expert(g, s, stc);
+            static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;  // timing probe only (wrong tokens): the prefill expert uploads are skipped = the compute-only bound
+            if (!nocopy) fetch_expert(g, s, stc);
             tier.res[(size_t)g] = s;
             tier.slot_g[(size_t)s] = g;
             ++tier.misses;
