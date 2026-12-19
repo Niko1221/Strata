@@ -111,8 +111,12 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 void native_q8_0_packed_unregister(const void* gguf_weights);
 /// STRATA_Q8_INPLACE=1 (opt-in): packs eligible dense Q8_0 matrices in-place (+0 MiB extra VRAM) as split qs/d
 /// planes read by both decode MMVQ (q8sm60::kernel with opt-in SMEM on Volta+) and prefill dequant_f16/f16_ld.
+/// HIP: the shapes STRATA_Q8_PACKED=1 copies, read by the same packed kernel (bitwise the packed copy's outputs).
 bool native_q8_0_inplace_enabled();
 bool native_q8_0_inplace_eligible(int n_in, int n_out);
+/// Is `weights` a matrix packed in place (its GGUF blocks are gone)?  A kernel that reads Q8_0 GGUF blocks directly
+/// (not through native_mmvq / native_q8_0_mmvq or dequant_*) must leave such a matrix alone.
+bool native_q8_0_is_inplace(const void* weights);
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
                                int* n_in, int* n_out);
 /// STRATA_Q8_SM60=1 (opt-in, Pascal GP100): every Q8_0 dense matrix is packed as above whatever its shape, and the
