@@ -346,6 +346,25 @@ class RunConfig(unittest.TestCase):
     Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
 
+    def test_qwen4_vision_cpu_starts_the_installed_reader_without_gpu(self):
+        from serve.server import Vision
+
+        vision = {"exe": "/fixture/strata-vision", "mmproj": "/fixture/vision.gguf",
+                  "model": "/fixture/Compact.gguf", "gpu": True, "max_tokens": 640}
+        base = {**self.Q4_BASE, "vision": vision}
+        for cpu_exe in (None, "/fixture/strata-vision-cpu"):
+            with self.subTest(cpu_exe=cpu_exe):
+                installed = {**vision, **({"cpu_exe": cpu_exe} if cpu_exe else {})}
+                cfg = derive_config({**base, "vision": installed}, S.LaunchSettings(vision="cpu"), bool_flags=frozenset())
+                argv = Vision.reader_args(cfg["vision"])
+                self.assertIs(cfg["vision"]["gpu"], False)
+                self.assertEqual(Path(argv[0]).name, Path(cpu_exe or vision["exe"]).name)
+                self.assertNotIn("--gpu", argv)
+                self.assertEqual(argv[argv.index("--max-tokens") + 1], "640")
+                self.assertIs(installed["gpu"], True)
+        default = derive_config(base, S.LaunchSettings(), bool_flags=frozenset())
+        self.assertEqual(default["vision"], vision)
+
     def test_thinking_level_survives_a_bare_launch_and_a_restart(self):
         # `strata launch --effort off` ran with Off; the next `strata launch` (no flag, or a preset without one) rebuilds the config from the installed one
         # (effort high) and used to think again: the report "the settings in Strata do not stop it from thinking".
