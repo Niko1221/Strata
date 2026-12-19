@@ -9984,7 +9984,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         if is_nemo and home.name.lower() != "tokenizer":
             search_dirs.append(home / "tokenizer")                  # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
         search_dirs.append(home)
-    for d in (tpath, tpath.parent):
+    for d in (tpath, tpath.parent) + ((tpath.parent / "tokenizer",) if is_nemo else ()):       # NemoChonk: serve's own folder (tokenizer-serve) beside the downloaded tokenizer/ (an own pack folder elsewhere, --model-path)
         if d not in search_dirs:
             search_dirs.append(d)
     bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"      # the template of the pack, for a folder that has the tokenizer but not the template

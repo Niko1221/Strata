@@ -151,6 +151,20 @@ class ServeBuildsIt(unittest.TestCase):
             self.assertTrue(self.run_ensure(folder, tpath))
             self.assertEqual((tpath / "chat_template.jinja").read_text(encoding="utf-8"), "{{ bos_token }}mine")
 
+    def test_an_own_pack_folder_and_strata_s_tokenizer_beside_serve_s_folder(self):
+        # --model-path: the pack sits in the person's folder (no tokenizer there); setup fetched tokenizer/ into Strata's own models/nemochonk, and serve's folder is its sibling tokenizer-serve
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            own = Path(td) / "predl"
+            own.mkdir()
+            pack = own / "NemoChonk-Nano-95B-A7B-Compact.strata"
+            pack.write_bytes(b"STRATA\x00\x01")
+            store = Path(td) / "models" / "nemochonk"
+            (store / "tokenizer").mkdir(parents=True)
+            (store / "tokenizer" / "tekken.json").write_text(json.dumps(synthetic_tekken()), encoding="utf-8")
+            tpath = store / "tokenizer-serve"
+            self.assertTrue(self.run_ensure(own, tpath, model=pack))
+            self.assertTrue((tpath / "vocab.json").is_file())
+
     def test_a_pack_next_to_a_tekken_json(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             folder = Path(td) / "models"
