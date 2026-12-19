@@ -719,6 +719,7 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
+#include "ncx_pp_trunk.cuh"
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
