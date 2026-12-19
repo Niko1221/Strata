@@ -201,6 +201,25 @@ class CustomLaunchFlagsTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("--model-path", out + err)
 
+    def test_explicit_family_scopes_colliding_custom_model_label(self):
+        spec = FAMILIES[3]
+        lay = Layout(self.home, spec, both=False)
+        label = "GSQ-RCO-IQ2_S"
+        tag = custom_models.run_tag(spec["key"], label)
+        (lay.install / f"strata-{tag}.json").write_text(json.dumps(custom_config(spec, lay.weights, label)), encoding="utf-8")
+
+        settings = self.plan("--family", "qwen4-35b-a3b", "--model", label)["settings"]
+        self.assertEqual((settings["family"], settings["model"]), ("qwen4-35b-a3b", label))
+        self.assertIsNone(settings["custom_id"])
+        self.assertIsNone(settings["model_path"])
+        for args in ([], ["--family", spec["key"]]):
+            settings = self.plan(*args, "--model", label.lower())["settings"]
+            self.assertEqual((settings["family"], settings["custom_id"]), (spec["key"], tag))
+
+        code, out, err = run_cli(["launch", "--plan", "--family", "qwen4-35b-a3b", "--model", tag])
+        self.assertNotEqual(code, 0)
+        self.assertIn("There is no model called", out + err)
+
     def test_the_label_is_cleaned_never_a_path(self):
         self.assertEqual(custom.clean_label("  a\x1b[0m\n b   "), "a [0m b")
         self.assertLessEqual(len(custom.clean_label("x" * 500)), 80)
