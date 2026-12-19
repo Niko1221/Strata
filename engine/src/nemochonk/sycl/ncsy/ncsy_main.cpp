@@ -166,22 +166,42 @@ static int bench_xmx(int code, int N, int K, int M) {
 }
 
 // launch cost: back-to-back tiny kernels on an in-order queue, plain launches and a recorded command graph
-static int bench_launch() {
-    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
-    float* d = sycl::malloc_device<float>(4096, q);
-    q.memset(d, 0, 4096 * 4).wait();
-    auto one = [&]() { q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
-    for (int i = 0; i < 200; ++i) one();
+static void bench_launch_q(const char* label, sycl::queue& q) {
+    float* d = sycl::malloc_device<float>(1 << 16, q);
+    q.memset(d, 0, (1 << 16) * 4).wait();
+    // tiny kernel (host submit cost) and a kernel with ~spin iterations of dependent work per work-item (GPU time), 4096 work-items
+    auto tiny = [&]() { q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
+    auto spin = [&](int it) { q.parallel_for(sycl::range<1>(1 << 16), [=](sycl::id<1> id) { float x = d[id[0]]; for (int i = 0; i < it; ++i) x = x * 1.0001f + 0.5f; d[id[0]] = x; }); };
+    for (int i = 0; i < 100; ++i) { tiny(); spin(1000); }
     q.wait();
-    for (int rep = 0; rep < 3; ++rep) {
+    for (int rep = 0; rep < 2; ++rep) {
         const int n = 2000;
-        const double t0 = now_s();
-        for (int i = 0; i < n; ++i) one();
-        const double t1 = now_s();
+        double t0 = now_s();
+        for (int i = 0; i < n; ++i) tiny();
+        double t1 = now_s();
         q.wait();
-        const double t2 = now_s();
-        std::printf("launch x%d: submit %.2f us/launch, total %.2f us/launch\n", n, (t1 - t0) / n * 1e6, (t2 - t0) / n * 1e6);
+        double t2 = now_s();
+        std::printf("[%s] tiny x%d: submit %.2f us/launch, total %.2f us/launch\n", label, n, (t1 - t0) / n * 1e6, (t2 - t0) / n * 1e6);
+        // one long kernel of 2000 x the work of the short one gives the pure GPU time of the short one
+        const int it = 2000;
+        t0 = now_s(); spin(it * n / 20); q.wait(); t2 = now_s();
+        const double gpu_one = (t2 - t0) / (n / 20.0) * 1e6;  // us per  iterations kernel, from a kernel 100x longer
+        t0 = now_s();
+        for (int i = 0; i < n / 20; ++i) spin(it);
+        t1 = now_s();
+        q.wait();
+        t2 = now_s();
+        std::printf("[%s] spin x%d: submit %.2f us, total %.2f us per launch, pure GPU %.2f us => per-launch overhead %.2f us\n", label, n / 20, (t1 - t0) / (n / 20) * 1e6, (t2 - t0) / (n / 20) * 1e6, gpu_one, (t2 - t0) / (n / 20) * 1e6 - gpu_one);
     }
+    sycl::free(d, q);
+}
+
+static int bench_launch() {
+    namespace sp = sycl::property;
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order()}); bench_launch_q("in_order", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::oneapi::property::queue::discard_events()}); bench_launch_q("in_order+discard_events", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()}); bench_launch_q("in_order+immediate_cl", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::oneapi::property::queue::discard_events(), sycl::ext::intel::property::queue::immediate_command_list()}); bench_launch_q("in_order+discard+immediate", q); }
     return 0;
 }
 

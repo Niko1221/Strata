@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 
 namespace ncsy {
 
@@ -683,6 +684,108 @@ inline float dot_lc(const uint8_t* W, int N, int K, int n, const float* x, int l
     return acc;
 }
 
+// One 256-weight step (superblock `i`) of row n for lane l, with the lane's 16 activations xv already loaded; returns the lane's partial sum.
+template <int CODE>
+inline float step_lc(const uint8_t* W, int N, int K, int n, int i, const float* xv, int l, const uint8_t* e8p) {
+    if constexpr (CODE == C_E8P) {
+        const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + i) * 70;
+        const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+        const uint32_t b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l), b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
+        const uint64_t m0 = *reinterpret_cast<const uint64_t*>(e8p + (b0 & 255u) * 8), m1 = *reinterpret_cast<const uint64_t*>(e8p + (b1 & 255u) * 8);
+        const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
+        float s = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            s += static_cast<float>(static_cast<uint32_t>(m0 >> (8 * k)) & 255u) * xsign(xv[k], (s0 >> k) & 1u);
+            s += static_cast<float>(static_cast<uint32_t>(m1 >> (8 * k)) & 255u) * xsign(xv[8 + k], (s1 >> k) & 1u);
+        }
+        return s * eff;
+    } else if constexpr (CODE == C_S3K) {
+        const uint8_t* bp = W + (static_cast<size_t>(n) * (K >> 8) + i) * 102;
+        const float eff = ld_f16(bp) * (static_cast<float>(bp[2 + (l >> 2)]) * (1.0f / 255.0f));
+        const uint8_t* pl = bp + 6;
+        const uint32_t L = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l)) | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(pl + 4 * l + 2)) << 16);
+        const uint32_t H = *reinterpret_cast<const uint16_t*>(pl + 64 + 2 * l);
+        float s = 0.f, sx = 0.f;
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const uint32_t q = ((L >> (2 * m)) & 3u) | (((H >> m) & 1u) << 2);
+            s += static_cast<float>(q) * xv[m];
+            sx += xv[m];
+        }
+        return (s - 3.5f * sx) * eff;
+    } else {  // C_MXFP4
+        const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1);
+        const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
+        const int k = (i << 8) + 16 * l;
+        const uint64_t wv = *reinterpret_cast<const uint64_t*>(wr + (k >> 1));
+        const float sc = ue8m0(sr[k >> 5]) * 16384.0f;
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t nb = static_cast<uint32_t>(wv >> (4 * j)) & 15u;
+            const uint16_t hb = static_cast<uint16_t>(((nb & 7u) << 9) | ((nb & 8u) << 12));
+            s += static_cast<float>(sycl::bit_cast<sycl::half>(hb)) * xv[j];
+        }
+        return s * sc;
+    }
+}
+
+// R consecutive rows per sub-group: the lane's 16 activations are loaded once per step and used for all R rows (independent accumulators)
+template <int CODE, int R>
+inline void dot_lc_rows(const uint8_t* W, int N, int K, int n0, const float* x, int l, const uint8_t* e8p, float* acc) {
+    const int nsb = K >> 8;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+    for (int i = 0; i < nsb; ++i) {
+        float xv[16];
+        ld_x16(x + (i << 8) + 16 * l, xv);
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] += step_lc<CODE>(W, N, K, n0 + r, i, xv, l, e8p);
+    }
+}
+
+template <int R>
+inline void gemv_multi_lcr(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
+    const size_t groups_per_item = static_cast<size_t>(N) / R;
+    const size_t ngroups = static_cast<size_t>(nitems) * groups_per_item;
+    const size_t gsz = (ngroups * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t g = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (g >= ngroups) return;
+            const int idx = static_cast<int>(g / groups_per_item);
+            const int n0 = static_cast<int>(g % groups_per_item) * R;
+            const MultiItem& m = it_[idx];
+            float acc[R];
+            switch (m.code) {
+                case C_E8P: dot_lc_rows<C_E8P, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
+                case C_S3K: dot_lc_rows<C_S3K, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
+                case C_MXFP4: dot_lc_rows<C_MXFP4, R>(m.W, N, K, n0, m.x, l, e8p, acc); break;
+                default:
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        switch (m.code) {
+                            case C_S2K: acc[r] = dot_row1<C_S2K>(m.W, N, K, n0 + r, m.x, l, e8p, 0, 1); break;
+                            case C_S4K: acc[r] = dot_row1<C_S4K>(m.W, N, K, n0 + r, m.x, l, e8p, 0, 1); break;
+                            case C_S5K: acc[r] = dot_row1<C_S5K>(m.W, N, K, n0 + r, m.x, l, e8p, 0, 1); break;
+                            case C_S6K: acc[r] = dot_row1<C_S6K>(m.W, N, K, n0 + r, m.x, l, e8p, 0, 1); break;
+                            default: acc[r] = dot_row1<C_S8K>(m.W, N, K, n0 + r, m.x, l, e8p, 0, 1); break;
+                        }
+                    }
+                    break;
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                if (l == 0) m.y[n0 + r] = s;
+            }
+        });
+    });
+}
+
 inline bool lc_ok(int code, int K) { return (code == C_E8P || code == C_S3K) ? (K % 256 == 0) : (code == C_MXFP4 ? (K % 256 == 0) : false); }
 
 // one sub-group per row; the codes E8P / S3K / MXFP4 take the lane-contiguous path, the rest dot_row1
@@ -745,7 +848,16 @@ inline void gemv_multi_short(sycl::queue& q, const MultiItem* it_, int nitems, i
 
 inline bool g_multi_lc = true;  // lane-contiguous expert GEMV (set false by the engine when the expert slabs are not 8-byte aligned, or by NCSY_OLD_MULTI)
 inline void gemv_multi(sycl::queue& q, const MultiItem* it_, int nitems, int N, int K, const uint8_t* e8p) {
-    if (g_multi_lc && K % 256 == 0) { gemv_multi_lc(q, it_, nitems, N, K, e8p); return; }
+    if (g_multi_lc && K % 256 == 0) {
+        static const int rw1 = std::getenv("NCSY_LCR1") ? std::atoi(std::getenv("NCSY_LCR1")) : 4, rw2 = std::getenv("NCSY_LCR2") ? std::atoi(std::getenv("NCSY_LCR2")) : 4;
+        const int R = N >= 2048 ? rw1 : rw2;
+        if (R == 4 && N % 4 == 0) gemv_multi_lcr<4>(q, it_, nitems, N, K, e8p);
+        else if (R == 2 && N % 2 == 0) gemv_multi_lcr<2>(q, it_, nitems, N, K, e8p);
+        else if (R == 8 && N % 8 == 0) gemv_multi_lcr<8>(q, it_, nitems, N, K, e8p);
+        else if (R == 0) gemv_multi_lc(q, it_, nitems, N, K, e8p);
+        else gemv_multi_lcr<1>(q, it_, nitems, N, K, e8p);
+        return;
+    }
     if (K <= 1024) { gemv_multi_short(q, it_, nitems, N, K, e8p); return; }
     const size_t rows = static_cast<size_t>(nitems) * N;
     q.submit([&](sycl::handler& h) {

@@ -258,6 +258,8 @@ void Engine::load(const Opts& op) {
             const ExpertEntry& e = ents[i];
             ExpDev d{};
             d.ptr = exp_dev[i] ? exp_dev[i] : exp_host[i];
+            static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;
+            if ((abl & 8) && !exp_dev[i]) d.ptr = scratch[0];  // timing experiment only (wrong output): the pinned-RAM experts read from VRAM instead of over PCIe
             d.w2_off = e.w2_off;
             d.w1_code = e.w1_code;
             d.w2_code = e.w2_code;
@@ -349,14 +351,19 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
         mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                   \
     } while (0)
 
+static const int g_abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
+
 void Engine::gdp_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int gi = gdp_idx.at(lid);
     GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
+    static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
+    if (!(Tn == 1 && (abl & 16))) {
     gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
     gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
     gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
     gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
+    }
     GEMV_T(pf + "wo.weight", gu, um, Tn);
 }
 
@@ -391,7 +398,8 @@ void Engine::dsa_layer(int lid, int Tn) {
         sel = sel_d;
     }
     tick("dsa_indexer", tt); tt = now_s();
-    if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
+    static const int abl2 = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;
+    if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
     tick("dsa_attn", tt); tt = now_s();
     GEMV_T(pf + "wo.weight", ato, um, Tn);
@@ -492,17 +500,17 @@ void Engine::run_block(int bi, int Tn, int) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        wide_read_rms(q, pre, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
+        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
         if (has(pf + "attention.w_gdp_in.weight")) { gdp_layer(lid, Tn); tick("gdp", t0); }
         else { dsa_layer(lid, Tn); tick("dsa", t0); }
-        wide_write(q, pre, um, st_m, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+        if (!(Tn == 1 && (g_abl & 32))) wide_write(q, pre, um, st_m, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
         mid = st_m;
     }
     if (has(pf + "ffn_norm.weight")) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
+        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
         if (has(pf + "ffn.ffn.w1.weight")) {
             dense_ffn(lid, Tn);
             tick("dense", t0);
@@ -510,14 +518,14 @@ void Engine::run_block(int bi, int Tn, int) {
             float sa[3], sw[3], sg[3];
             for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
             (void)sw; (void)sg;
-            wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+            if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
             moe_layer(lid, Tn);
         }
         if (mid == cur) {  // dense-only block: write into the other buffer
-            wide_write(q, mid, uf, alt, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+            if (!(Tn == 1 && (g_abl & 32))) wide_write(q, mid, uf, alt, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
             std::swap(cur, alt);
         } else {  // `pre` (= cur) is no longer needed once the shortcut reader ran
-            wide_write(q, mid, uf, cur, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+            if (!(Tn == 1 && (g_abl & 32))) wide_write(q, mid, uf, cur, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
         }
     } else {
         // M-only block: the new state is `mid`

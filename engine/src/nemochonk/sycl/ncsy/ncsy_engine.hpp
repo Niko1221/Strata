@@ -110,7 +110,7 @@ struct Opts {
     int max_ctx = 32768;
     int chunk = 1024;
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
-    double reserve_gib = 2.0;     // VRAM kept free for activations, KV and the driver
+    double reserve_gib = 1.0;     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
