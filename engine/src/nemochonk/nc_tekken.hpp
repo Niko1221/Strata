@@ -562,6 +562,7 @@ struct TekkenTokenizer {
         std::string content;
         std::string reasoning_content;
         std::vector<ToolCall> tool_calls;
+        int n_images = 0;  // user message: [IMG] placeholders right after its [INST] (the caller puts the pictures there)
     };
 
     static std::vector<ChatMessage> normalize_v15_messages(const std::vector<ChatMessage>& messages) {
@@ -578,6 +579,7 @@ struct TekkenTokenizer {
                     if (!prev.content.empty()) prev.content += "\n\n";
                     prev.content += m.content;
                 }
+                prev.n_images += m.n_images;
                 if (eff_role == "assistant") {
                     if (!m.reasoning_content.empty()) {
                         if (!prev.reasoning_content.empty()) prev.reasoning_content += "\n\n";
@@ -655,6 +657,7 @@ struct TekkenTokenizer {
                 ids.push_back(ID_TOOL_RESULTS_END);
             } else {
                 ids.push_back(ID_INST);
+                for (int k = 0; k < m.n_images; ++k) ids.push_back(ID_IMG);
                 auto uids = encode_plain(m.content);
                 ids.insert(ids.end(), uids.begin(), uids.end());
                 ids.push_back(ID_INST_END);

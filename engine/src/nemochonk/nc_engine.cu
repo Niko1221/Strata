@@ -6577,16 +6577,20 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
                                        int* out_greedy_id,
-                                       std::string& err) {
-    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+                                       std::string& err,
+                                       const int* emb_ids) {
+    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, emb_ids);
 }
 
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                                   bool need_full_logits,
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
-                                  std::string& err) {
+                                  std::string& err,
+                                  const int* emb_ids) {
     if (T <= 0) return true;
+    // The ids the prefix tracker and active_tokens_ record: the tokens, or the image ids given with embeddings.
+    const int* rec_ids = token_ids ? token_ids : emb_ids;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;
@@ -6608,7 +6612,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const int n_gpus = (int)impl_->gpus.size();
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
-        impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
+        impl_->prefix_kv.on_trunk_write(cur_pos_, rec_ids ? (rec_ids + done) : nullptr,
                                         chunk, impl_->checkpoints);
 
         if (token_ids) {
@@ -6855,7 +6859,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
-            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
+            active_tokens_.push_back(rec_ids ? rec_ids[done - chunk + ci] : -1);
         }
 
         if (is_last_chunk) {

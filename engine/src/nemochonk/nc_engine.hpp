@@ -32,7 +32,8 @@ struct NcEngineOpts {
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     int conv_cache_mib = 0;             // --conversation-cache-mib: host-RAM copy of prefix checkpoints' DSA KV rows (0 = off)
-    int conv_cache_min_tokens = 0;      // --conversation-cache-min-tokens: do not park conversations shorter than this
+    int conv_cache_min_tokens = 0;
+    int image_cache_mib = 2048;         // --image-cache-mib: encoded images kept in RAM by content hash (0 = off)      // --conversation-cache-min-tokens: do not park conversations shorter than this
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
@@ -342,12 +343,15 @@ public:
                             uint64_t rng_seed, int* out_id, std::string& err);
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
-    // an external vision projector) without touching the token embedding table.
+    // an external vision projector) without touching the token embedding table. `emb_ids` (optional, T ids)
+    // names the positions for prefix reuse: ids >= vocab_size that identify the image content (see
+    // nc_image_ids in nc_main.cpp). Without them the positions are unknown (-1) and no checkpoint covers them.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* emb_ids = nullptr);
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
@@ -385,7 +389,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            const int* emb_ids = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -6,6 +6,7 @@
 #include <cuda_profiler_api.h>   // NC_PROF_LAST_TG (CUDA only)
 #endif
 #include "nc_tekken.hpp"
+#include "nc_image_ids.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
 
@@ -28,7 +29,9 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
 
 #ifndef NEMOCHONK_VERSION
 #define NEMOCHONK_VERSION "0.1.83"
@@ -130,6 +133,8 @@ void print_usage() {
         "  --conversation-cache-mib N  Park conversations' K/V rows in host RAM up to N MiB, so a conversation whose\n"
         "                         cache another one overwrote resumes without reading its prompt again (default: 0 = off)\n"
         "  --conversation-cache-min-tokens N  Do not park conversations shorter than N tokens (default: 0)\n"
+        "  --image-cache-mib N    Keep encoded images in RAM by content up to N MiB, so pictures a conversation sends\n"
+        "                         again are not encoded again (default: 2048, 0 = off)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q5_0|q4_0  DSA K/V cache quantization format (default: bf16)\n"
@@ -414,6 +419,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             size_t effective_prompt_tokens = ids.size();
             double pp_ms = 0.0;
 
+            bool img_vids = false;  // the image prompt ran with content ids: its checkpoints are valid
             if (!image_paths.empty()) {
                 if (!eng.has_mmproj()) {
                     std::printf("ERR no_mmproj\n");
@@ -443,7 +449,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 struct EncodedImg {
                     std::vector<uint16_t> bf16;
                     int tokens = 0;
+                    uint64_t hash = 0;
+                    bool hashed = false;
                 };
+                static NcImageCache img_cache;
+                img_cache.budget = (size_t)std::max(0, opts.image_cache_mib) * 1048576u;
+                int img_from_cache = 0;
                 std::vector<EncodedImg> enc_imgs(image_paths.size());
                 size_t img_total_tokens = 0;
                 bool img_encode_err = false;
@@ -453,11 +464,20 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        img_encode_err = true;
-                        break;
+                    enc_imgs[k].hashed = nc_file_hash(image_paths[k], enc_imgs[k].hash);
+                    const NcImageCache::Entry* ce = enc_imgs[k].hashed ? img_cache.get(enc_imgs[k].hash) : nullptr;
+                    if (ce) {
+                        enc_imgs[k].bf16 = ce->bf16;
+                        enc_imgs[k].tokens = ce->tokens;
+                        ++img_from_cache;
+                    } else {
+                        if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            img_encode_err = true;
+                            break;
+                        }
+                        if (enc_imgs[k].hashed) img_cache.put(enc_imgs[k].hash, enc_imgs[k].bf16, enc_imgs[k].tokens);
                     }
                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
                 }
@@ -479,86 +499,82 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     continue;
                 }
 
-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
+                if (img_from_cache > 0)
+                    std::fprintf(stderr, "[nc] images: %d of %zu from the image cache (%zu cached, %.0f MiB)\n",
+                                 img_from_cache, image_paths.size(), img_cache.map.size(),
+                                 (double)img_cache.bytes / 1048576.0);
+                bool all_hashed = true;
+                for (const auto& e : enc_imgs) all_hashed = all_hashed && e.hashed;
+                // MTP and lookup drafting read the recorded ids as tokens; they keep the old path.
+                const bool use_vids = all_hashed && !eng.placement().mtp_loaded && opts.lookup_min_match <= 0;
+                if (use_vids) {
+                    // The whole prompt as ids (text tokens, content ids for each picture), prefilled like a text
+                    // prompt: the prefix is reused through pictures, with a checkpoint at the last turn boundary.
+                    img_vids = true;
+                    static const int kImgEndId = TekkenTokenizer::ID_IMG_END;
+                    struct Seg { bool is_image; int start; int len; const uint16_t* emb; };
+                    std::vector<int> vids;
+                    vids.reserve(effective_prompt_tokens);
+                    std::vector<Seg> segs;
+                    auto add_text = [&](const int* p, int n) {
+                        if (n <= 0) return;
+                        segs.push_back({false, (int)vids.size(), n, nullptr});
+                        vids.insert(vids.end(), p, p + n);
+                    };
+                    auto add_image = [&](size_t k) {
+                        const auto& e = enc_imgs[k];
+                        if (e.tokens > 0) {
+                            segs.push_back({true, (int)vids.size(), e.tokens, e.bf16.data()});
+                            for (int j = 0; j < e.tokens; ++j) vids.push_back(nc_image_id(e.hash, j, cfg.vocab_size));
+                        }
+                        add_text(&kImgEndId, 1);
+                    };
+                    if (replace_placeholders) {
+                        int cur = 0;
+                        for (size_t k = 0; k < image_paths.size(); ++k) {
+                            add_text(ids.data() + cur, img_pos[k] - cur);
+                            add_image(k);
+                            cur = img_pos[k] + 1;
+                        }
+                        add_text(ids.data() + cur, (int)ids.size() - cur);
+                    } else {
+                        add_text(ids.data(), fallback_pos);
+                        for (size_t k = 0; k < image_paths.size(); ++k) add_image(k);
+                        add_text(ids.data() + fallback_pos, (int)ids.size() - fallback_pos);
+                    }
+                    const int N = (int)vids.size();
+                    reused = eng.reuse_prefix(vids.data(), N, err);
                     if (reused < 0) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         continue;
                     }
-                    if (reused > first_img_pos) {
-                        eng.reset_state();
-                        reused = 0;
+                    if (reused > 0) {
+                        std::printf("RESUME %d\n", reused);
+                        std::fflush(stdout);
                     }
-                } else {
-                    eng.reset_state();
-                    reused = 0;
-                }
-                if (reused > 0) {
-                    std::printf("RESUME %d\n", reused);
-                    std::fflush(stdout);
-                }
-
-                static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
-                struct PrefillOp {
-                    bool is_image = false;
-                    const int* ids_ptr = nullptr;
-                    const uint16_t* emb_ptr = nullptr;
-                    int len = 0;
-                };
-                std::vector<PrefillOp> ops;
-                int cur = reused;
-                if (replace_placeholders) {
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (img_pos[k] > cur) {
-                            ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
-                        }
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                        cur = img_pos[k] + 1;
-                    }
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                } else {
-                    if (fallback_pos > cur) {
-                        ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
-                    }
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                    }
-                    cur = fallback_pos;
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                }
-
-                eng.reset_stats();
-                int forwarded = 0;
-                for (size_t oi = 0; oi < ops.size(); ++oi) {
-                    const auto& op = ops[oi];
-                    int op_off = 0;
-                    while (op_off < op.len) {
+                    const int split_pos = nc_prefix_split_pos(
+                        vids.data(), N, reused, TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    eng.reset_stats();
+                    int pos = reused;
+                    size_t si = 0;
+                    while (pos < N) {
                         if (is_stopped()) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
-                        const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
+                        while (segs[si].start + segs[si].len <= pos) ++si;
+                        const Seg& sg = segs[si];
+                        int chunk = std::min(step_chunk, sg.start + sg.len - pos);
+                        if (split_pos > pos && pos + chunk > split_pos) chunk = split_pos - pos;
+                        const bool is_last = (pos + chunk == N);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                        bool fwd_ok = op.is_image
-                            ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
-                                                          chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
-                            : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
+                        const bool fwd_ok = sg.is_image
+                            ? eng.forward_embeddings_bf16(sg.emb + (size_t)(pos - sg.start) * (size_t)cfg.dim, chunk,
+                                                          want_logits, want_logits ? &logits : nullptr, greedy_ptr,
+                                                          err, vids.data() + pos)
+                            : eng.forward_tokens(vids.data() + pos, chunk, want_logits,
                                                  want_logits ? &logits : nullptr, greedy_ptr, err);
                         if (!fwd_ok) {
                             std::printf("ERR %s\n", err.c_str());
@@ -566,19 +582,121 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             prefill_err = true;
                             break;
                         }
-                        op_off += chunk;
-                        forwarded += chunk;
+                        pos += chunk;
+                        if (split_pos > 0 && pos == split_pos && eng.cur_pos() >= 16) {
+                            eng.save_prefix_checkpoint();
+                        }
                         const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
-                        const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
-                        std::printf("PP %d %zu %.2f %.2f\n", reused + forwarded, effective_prompt_tokens, cur_pp_ms, pp_tps);
+                        const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)(pos - reused) * 1000.0 / cur_pp_ms) : 0.0;
+                        std::printf("PP %d %zu %.2f %.2f\n", pos, effective_prompt_tokens, cur_pp_ms, pp_tps);
                         std::fflush(stdout);
                     }
-                    if (prefill_err || stopped_prefill) break;
+                    if (prefill_err) continue;
+                    pp_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                } else {
+                    const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
+                    if (first_img_pos > 0) {
+                        const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
+                        reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
+                        if (reused < 0) {
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            continue;
+                        }
+                        if (reused > first_img_pos) {
+                            eng.reset_state();
+                            reused = 0;
+                        }
+                    } else {
+                        eng.reset_state();
+                        reused = 0;
+                    }
+                    if (reused > 0) {
+                        std::printf("RESUME %d\n", reused);
+                        std::fflush(stdout);
+                    }
+
+                    static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
+                    struct PrefillOp {
+                        bool is_image = false;
+                        const int* ids_ptr = nullptr;
+                        const uint16_t* emb_ptr = nullptr;
+                        int len = 0;
+                    };
+                    std::vector<PrefillOp> ops;
+                    int cur = reused;
+                    if (replace_placeholders) {
+                        for (size_t k = 0; k < image_paths.size(); ++k) {
+                            if (img_pos[k] > cur) {
+                                ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
+                            }
+                            if (enc_imgs[k].tokens > 0) {
+                                ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
+                            }
+                            ops.push_back({false, &kImgEndTok, nullptr, 1});
+                            cur = img_pos[k] + 1;
+                        }
+                        if (cur < (int)ids.size()) {
+                            ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
+                        }
+                    } else {
+                        if (fallback_pos > cur) {
+                            ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
+                        }
+                        for (size_t k = 0; k < image_paths.size(); ++k) {
+                            if (enc_imgs[k].tokens > 0) {
+                                ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
+                            }
+                            ops.push_back({false, &kImgEndTok, nullptr, 1});
+                        }
+                        cur = fallback_pos;
+                        if (cur < (int)ids.size()) {
+                            ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
+                        }
+                    }
+
+                    eng.reset_stats();
+                    int forwarded = 0;
+                    for (size_t oi = 0; oi < ops.size(); ++oi) {
+                        const auto& op = ops[oi];
+                        int op_off = 0;
+                        while (op_off < op.len) {
+                            if (is_stopped()) {
+                                stopped_prefill = true;
+                                break;
+                            }
+                            const int chunk = std::min(op.len - op_off, step_chunk);
+                            const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
+                            const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                            int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                            bool fwd_ok = op.is_image
+                                ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
+                                                              chunk, want_logits,
+                                                              want_logits ? &logits : nullptr, greedy_ptr, err)
+                                : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
+                                                     want_logits ? &logits : nullptr, greedy_ptr, err);
+                            if (!fwd_ok) {
+                                std::printf("ERR %s\n", err.c_str());
+                                std::fflush(stdout);
+                                prefill_err = true;
+                                break;
+                            }
+                            op_off += chunk;
+                            forwarded += chunk;
+                            const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
+                            std::printf("PP %d %zu %.2f %.2f\n", reused + forwarded, effective_prompt_tokens, cur_pp_ms, pp_tps);
+                            std::fflush(stdout);
+                        }
+                        if (prefill_err || stopped_prefill) break;
+                    }
+                    if (prefill_err) continue;
+                    pp_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
                 }
-                if (prefill_err) continue;
-                pp_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
             } else {
                 reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
                 if (reused < 0) {
@@ -634,7 +752,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (!stopped_prefill && (image_paths.empty() || img_vids) && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
@@ -756,7 +874,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16 &&
+            if (gen_cnt > 0 && (image_paths.empty() || img_vids) && eng.cur_pos() >= 16 &&
                 std::strcmp(finish, "hold") != 0 && std::strcmp(finish, "stopped") != 0) {
                 eng.save_prefix_checkpoint();
             }
@@ -830,6 +948,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--image-cache-mib") opts.image_cache_mib = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--elastic") {
             const std::string v = nx();
