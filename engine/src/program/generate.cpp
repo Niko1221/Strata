@@ -20838,6 +20838,12 @@ int main(int argc, char** argv) {
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
             if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
+            if (o.conversation_cache_park_gain > 0 && !sl.partial) {
+                const size_t park_held = conversations.parked_prefix_tokens(sl.ids, {}, sl.checks, sl.cvec);
+                if (strata::program::conv_cache::park_gain_skip((int64_t) sl.ids.size(), park_held,
+                                                                o.conversation_cache_park_gain, sl.partial))
+                    return;
+            }
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
