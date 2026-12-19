@@ -228,6 +228,14 @@ enum class ConversationRestore { restored, invalid, transfer_failed };
 // stage's group ends with it when a draft exists.  The `devices` table here (restore; the capture sibling above
 // takes its own) is parallel to `sessions`: each transfer quiesces and writes the carve's own device, where the
 // residency refresh kernels launch (park's per-stage rule).
+// The small parts of the split validation above — everything before the K/V groups (stage table,
+// geometry, layer range, draft placement, stage-parts count, the running-state view over the
+// carves).  The streaming session-file restore runs this over the file's small parts BEFORE the
+// first pool write; the layers themselves validate individually through conversation_kv_restore.
+bool conversation_snapshot_validate_split_meta(const SavedConversation& image,
+                                               const std::vector<SessionState*>& sessions,
+                                               const std::vector<bool>& draft_of, const QsaState* draft,
+                                               const ModelGeometry& g, std::string& error);
 bool conversation_snapshot_validate_split(const SavedConversation& image, const std::vector<SessionState*>& sessions,
                                           const std::vector<bool>& draft_of, const QsaState* draft,
                                           const ModelGeometry& g, std::string& error);

@@ -322,6 +322,42 @@ void split_battery(const std::vector<bool>& draft_of) {
         check(conversation_snapshot_validate_split(back, carves, draft_of, &sp.draft.state, sp.g, sp.err),
               "validate_split accepts the image of its own runtime");
 
+        // ---- the streaming restore's small-parts validation (spec 2026-12-18 §1): the meta half of
+        // validate_split runs over the file's small parts BEFORE the first pool write; the layers
+        // themselves validate individually through conversation_kv_restore as they land.
+        {
+            SavedConversation small = back;
+            small.kv.clear();   // the streaming reader's `small`: everything but the K/V
+            std::string merr;
+            check(conversation_snapshot_validate_split_meta(small, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "validate_split_meta accepts the small parts of its own runtime");
+            check(!conversation_snapshot_validate_split(small, carves, draft_of, &sp.draft.state, sp.g, merr) &&
+                      merr.find("K/V layer count") != std::string::npos,
+                  "the whole-image validator still refuses the empty kv (meta + kv is the carve point)");
+            SavedConversation wrong = small;
+            wrong.stage_table[0].qsa_alloc = 2;
+            check(!conversation_snapshot_validate_split_meta(wrong, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "meta: a foreign stage table refuses");
+            wrong = small;
+            wrong.geometry[0] ^= 0xFF;
+            check(!conversation_snapshot_validate_split_meta(wrong, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "meta: a foreign geometry refuses");
+            wrong = small;
+            wrong.layer_hi = sp.ss0.layer_hi + 4;
+            check(!conversation_snapshot_validate_split_meta(wrong, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "meta: another layer range refuses");
+            check(!conversation_snapshot_validate_split_meta(small, carves, draft_of, nullptr, sp.g, merr),
+                  "meta: a draft-placement mismatch refuses");
+            wrong = small;
+            wrong.live.stage_parts.clear();
+            check(!conversation_snapshot_validate_split_meta(wrong, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "meta: a stage-parts count mismatch refuses");
+            wrong = small;
+            wrong.live.gdn.pop_back();
+            check(!conversation_snapshot_validate_split_meta(wrong, carves, draft_of, &sp.draft.state, sp.g, merr),
+                  "meta: a short running-state array refuses");
+        }
+
         {   // A stage table that differs from the runtime's carves is another split: refused.
             SavedConversation wrong = back; wrong.stage_table[0].qsa_alloc = 2; std::string werr;
             check(!conversation_snapshot_validate_split(wrong, carves, draft_of, &sp.draft.state, sp.g, werr),
