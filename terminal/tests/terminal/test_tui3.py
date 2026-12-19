@@ -292,6 +292,21 @@ class ReusedDataLine(unittest.TestCase):
         r.say_reused_data(cfg)
         self.assertEqual(r.said, [])
 
+    def test_no_already_stored_line_when_pack_was_freshly_prepared_in_this_run(self):
+        import time
+        other = self.base / "other-data" / "packs" / "x"
+        other.mkdir(parents=True)
+        now = time.time()
+        # Freshly prepared in this run -> mtime >= started_at -> must not say "already stored"
+        r_fresh, cfg = self.runner(["--pack", str(other)], model_path=str(self.base / "docs"), data_dir=str(self.base / "c08-data"))
+        r_fresh.say_reused_data(cfg, started_at=now - 10.0)
+        self.assertEqual(r_fresh.said, [])
+        # Pre-existing pack -> mtime < started_at -> still says "already stored"
+        r_old, cfg2 = self.runner(["--pack", str(other)], model_path=str(self.base / "docs"), data_dir=str(self.base / "c08-data"))
+        r_old.say_reused_data(cfg2, started_at=now + 60.0)
+        self.assertEqual(len(r_old.said), 1)
+        self.assertIn("already stored in", r_old.said[0].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

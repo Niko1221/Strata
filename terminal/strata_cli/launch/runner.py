@@ -2315,6 +2315,7 @@ class Runner:
         for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
             env.pop(k, None)
         env["PYTHONPATH"] = str(cat.src)
+        setup_started_at = time.time()
         p = self._spawn(argv, env=env, cwd=str(cat.src))
         lines: list[str] = []
         already: bool | None = None                          # all the model's files were on disk before this run wrote anything
@@ -2389,7 +2390,7 @@ class Runner:
             raise LaunchError("Setup finished but no run config was written for this model.",
                               "Run `strata launch` again; if it repeats, the setup output above says why.", 6)
         self.emit("model", f"{title} is ready.", 100)
-        self.say_reused_data(path)
+        self.say_reused_data(path, started_at=setup_started_at)
         self.check_pictures(path)
         return path
 
@@ -2434,7 +2435,7 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - the model starts with the draft layer it has
             pass
 
-    def say_reused_data(self, path: Path) -> None:
+    def say_reused_data(self, path: Path, *, started_at: float | None = None) -> None:
         """C08 note: your own model files are used where they are, and when the prepared pack or the draft layer are read from another data folder
         than the one given, one line says where from."""
         s = self.s
@@ -2451,6 +2452,12 @@ class Runner:
                         continue
                     place = Path(value).expanduser().resolve()
                     if not _inside(place, want):
+                        if started_at is not None and place.exists():
+                            try:
+                                if place.stat().st_mtime >= started_at:
+                                    continue
+                            except OSError:
+                                pass
                         elsewhere.append((label, place))
             if elsewhere:
                 folders = sorted({str(pl.parent.parent if pl.parent.name in ("packs", "mtp") else pl.parent) for _l, pl in elsewhere})
