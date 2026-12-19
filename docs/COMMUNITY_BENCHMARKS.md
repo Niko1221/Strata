@@ -20,6 +20,7 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: MSI Thin 15 B12UC — RTX 3050 Laptop 4 GB, 16 GB RAM, Qwen4-35B-A3B GSQ-RCO IQ3_XXS](bench-results/2026-12-08-community-msi-qwen4-gsq-rco-iq3-xxs/README.md): custom `alesha-pro/Strata` CUDA sm_86 build (not upstream main); one 49-token conversational prompt, 15.47 tok/s prefill and 6.34 tok/s decode over 320 tokens. Main answer coherent; turn-end postamble and zero speculative draft acceptance reported as limitations.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
