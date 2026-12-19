@@ -3,6 +3,7 @@
 #include "ncx_kernels.hpp"
 
 #include "ncx_codec.cuh"
+#include "nc_pdl.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -392,8 +393,16 @@ void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
 int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
+static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
+#if !defined(STRATA_USE_HIP)  // TF32 mma.sync PTX: NVIDIA only (the RDNA WMMA version of the grouped prefill experts is not written yet)
+#include "ncx_expert_grouped.inc"
+#else
+static bool launch_expert_pairs_grouped(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
+#endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
+
+void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
@@ -402,6 +411,9 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
+    static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
+    if (x_skip == 1) return;
+    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
@@ -611,9 +623,25 @@ void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M
 template <int KT, bool ACT, typename OutT>
 __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
                            float clamp_scale, OutT* __restrict__ y) {
-    constexpr int K = KT;
+    constexpr int K = KT, NC = K / 512;
     __shared__ __align__(16) float xs[K];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    // sp-trunk: the weight words of the row are requested first, so the DRAM latency overlaps the activation prologue (same arithmetic as before)
+    uint4 qq[NC];
+    float ee[NC];
+    if (row < N) {
+        const int8_t* qr0 = q + (size_t)row * K;
+        const float* sr0 = sc + (size_t)row * (K >> 6);
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int base = c * 512 + lane * 16;
+            qq[c] = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr0 + base));
+            ee[c] = sr0[base >> 6];
+        }
+    }
+    ncpdl::trigger();
+    ncpdl::wait();  // PDL: x is the output of the previous kernel; the weights above are not
     for (int ch = warp; ch < K / 128; ch += 8) {
         float v[4];
         const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
@@ -626,17 +654,14 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
         *reinterpret_cast<float4*>(xs + ch * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
-    const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
     float acc = 0.f;
-    const int8_t* qr = q + (size_t)row * K;
-    const float* sr = sc + (size_t)row * (K >> 6);
     #pragma unroll
-    for (int c = 0; c < K; c += 512) {
+    for (int cc = 0; cc < NC; ++cc) {
+        const int c = cc * 512;
         const int base = c + lane * 16;
-        const uint4 qq = ncx_ldcs_u4(reinterpret_cast<const uint4*>(qr + base));
-        const float e = sr[base >> 6];
-        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
+        const float e = ee[cc];
+        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq[cc]);
         const float4* xp = reinterpret_cast<const float4*>(xs + base);
         float s = 0.f;
         #pragma unroll
@@ -661,10 +686,10 @@ static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfl
     const dim3 grid((N + 7) / 8);
     if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
     switch (K) {
-        case 1536: k_gemv_q8f<1536, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 3072: k_gemv_q8f<3072, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 4096: k_gemv_q8f<4096, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
-        case 6144: k_gemv_q8f<6144, ACT, OutT><<<grid, 256, 0, st>>>(q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 4096: ncpdl::launch(k_gemv_q8f<4096, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
+        case 6144: ncpdl::launch(k_gemv_q8f<6144, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y); break;
         default: std::fprintf(stderr, "fused gemv: unsupported K=%d\n", K); std::abort();
     }
 }

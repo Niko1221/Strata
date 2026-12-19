@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "nc_pdl.cuh"
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -236,6 +237,8 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
     const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
     const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    ncpdl::trigger();
+    ncpdl::wait();  // PDL: the streams are written by earlier kernels
 
     const float4* st0 = reinterpret_cast<const float4*>(streams + (int64_t)t * 3 * H);
     const float4* st1 = st0 + H4;
@@ -347,7 +350,7 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           uint8_t* out_act_q8) {
     if (R == 3 && (H & 3) == 0 && H <= 6144) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
-        k_wide_read_rmsnorm_v4<<<T, 256, 0, stream>>>(
+        ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
             streams, d_read_param, norm_w, out, H, eps, prebaked,
             fuse_q8 ? out_act_q8 : nullptr,
             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
@@ -367,6 +370,7 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
     const int H4 = H >> 2;
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t total = (int64_t)T * H4;
+    ncpdl::trigger();
     if (idx >= total) return;
 
     const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
@@ -376,6 +380,7 @@ __global__ void k_wide_write_v4(float* __restrict__ streams,
     const float r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
     const float r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
 
+    ncpdl::wait();  // PDL: update / streams come from earlier kernels
     const int t = (int)(idx / H4);
     const int i = (int)(idx % H4);
 
@@ -445,7 +450,7 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    float max_forget, int T, int H, int R, cudaStream_t stream, bool prebaked) {
     if (R == 3 && (H & 3) == 0) {
         int64_t total = (int64_t)T * (H >> 2);
-        k_wide_write_v4<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        ncpdl::launch(k_wide_write_v4, dim3((int)((total + 255) / 256)), dim3(256), 0, stream,
             streams, update, extra_update, d_write_param, d_ret_param, max_forget, T, H, prebaked);
     } else {
         int64_t total = (int64_t)T * H;
@@ -829,9 +834,13 @@ k_bf16_gemv_m1(const __nv_bfloat16* __restrict__ A,
     const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
     const uint4* a_row = reinterpret_cast<const uint4*>(A);
 
+    ncpdl::trigger();
+    uint4 wv_first = make_uint4(0, 0, 0, 0);
+    if (lane < K8) wv_first = nc_ld_cs_u4(w_row + lane);  // PDL: the first weight word is requested before the activation is available
+    ncpdl::wait();
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int j = lane; j < K8; j += 32) {
-        uint4 wv = nc_ld_cs_u4(w_row + j);
+        uint4 wv = (j == lane) ? wv_first : nc_ld_cs_u4(w_row + j);
         uint4 av = __ldg(a_row + j);
         float2 w0 = nc_bf162_to_f32x2_dev(wv.x), a0 = nc_bf162_to_f32x2_dev(av.x);
         float2 w1 = nc_bf162_to_f32x2_dev(wv.y), a1 = nc_bf162_to_f32x2_dev(av.y);
@@ -902,7 +911,7 @@ static void launch_bf16_gemv_small(const __nv_bfloat16* A, const __nv_bfloat16* 
                                    OutT* C, int M, int N, int K, cudaStream_t stream) {
     const int blocks = (N + 3) / 4;
     switch (M) {
-        case 1: k_bf16_gemv_m1<OutT><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
+        case 1: ncpdl::launch(k_bf16_gemv_m1<OutT>, dim3(blocks), dim3(128), 0, stream, A, W, C, N, K); break;
         case 2: k_bf16_gemv_m<OutT, 2><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 3: k_bf16_gemv_m<OutT, 3><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;
         case 4: k_bf16_gemv_m<OutT, 4><<<blocks, 128, 0, stream>>>(A, W, C, N, K); break;

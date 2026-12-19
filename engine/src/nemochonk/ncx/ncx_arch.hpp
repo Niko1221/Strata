@@ -77,6 +77,7 @@ struct ArchConfig {
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
+    bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
     bool shortcut_overlap = false;  // nc-fastmtp: decode windows run the mixer on a 2nd stream beside the routed experts (ShortcutMoE: they read the pre-mixer residual)
     bool measured = false;      // true only for entries measured on a card of this class
@@ -137,7 +138,12 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::BW_BIG:
             k.measured = true;
             k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
-            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
+            // sp-moe 12-19: the dp4a expert path (ncx_sm86_experts.cuh, 16-bit activation planes) was Ampere-only; on the PRO 6000 it is 2x faster than the float
+            // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
+            k.expert_i8 = 2;
+            k.grouped_prefill = true;  // sp-moe 12-19: TF32 tensor-core experts grouped by expert for prefill chunks, now also in pool mode: 5090 4096-token prefill 1422 -> 2025 (tmax 1024), 2746 (tmax 4096)
+            k.default_tmax = 2048;  // sp-moe 12-19 (5090, Compact, 4096-token prefill / decode, 2 runs each): tmax 512 1905 / 171, 2048 2649 / 166, 4096 2754 / 160 tok/s (bigger chunks take pool slots: hit 0.992 / 0.987 / 0.981)
+            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::BW_SMALL:
             // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
@@ -146,12 +152,16 @@ inline ArchConfig arch_table(ArchClass c) {
             // NCX_PIN_FRAC experiment (LRU never evicts the top-prior slots) lowered the hit rate (5080 0.829 -> 0.677 at 90%): not kept.
             k.measured = true;
             k.default_tmax = 1024;
-            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
+            k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
+            k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
+            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::ADA:
             // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
             k.measured = true;
             k.default_tmax = 1024;
+            k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
+            k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
             k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
             break;
@@ -161,12 +171,23 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
             k.expert_i8 = 2;
+            k.grouped_prefill = true;  // sp-moe 12-19: 3090 4096-token prefill 745 -> 1192 (tmax 1024), 1469 (tmax 4096); PCIe bound after that
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
-            k.default_tmax = 1024;  // 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            k.default_tmax = 2048;  // sp-moe 12-19 with the grouped pool prefill (3090, 4096-token prefill / decode): tmax 1024 1192 / 91.2, 2048 1348 / 90.7, 4096 1469 / 89.5. Before: 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
             break;
-        case ArchClass::GB10: k.source = "COPY of BW-big (PRO 6000), not measured: UMA, 48 SMs (nc-spark)"; break;
+        case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
+            k.measured = true;
+            k.w1_rows_per_warp = 2;    // decode sweep (Compact, 192 tokens): 34.7-35.3 tok/s for every shape, 2 x 2 best; LPDDR5X-bound, shapes hardly matter
+            k.w2_passes = 2;
+            k.grouped_prefill = true;  // TF32 tensor-core experts for prefill: 181 -> 884 tok/s (Compact, tmax 1024), golden unchanged
+            k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
+            // expert_int8 stays off: +4% decode (36.6 tok/s) but the greedy tokens change (4 prompts x 96 tokens differ), not golden-checked
+            // graphs stay on: 35.1 vs 33.7 tok/s without
+            k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
+            k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
+            break;
         // Measured by nc-vast2 on Vast rentals 12-18 (Compact pack, pool mode, bench prefill 2048 / decode 128, 2 repeats; golden = 10 teacher prompts, 1403 positions).
         // Expert-kernel shapes (W1R/W2P), graphs (pool mode never captures), scratch policy move decode by <= 3% on these cards: decode is bound by PCIe expert
         // fetches and the int8 trunk. What does move: the prefill chunk (tmax) and the int8-activation dp4a expert kernels. Golden with int8 experts:
@@ -197,7 +218,7 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::RDNA2:
             k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: gfx103x"; break;
-        case ArchClass::HOPPER: k.source ="COPY of BW-big (PRO 6000), not measured (no Hopper lane)"; break;
+        case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
     return k;
@@ -225,6 +246,8 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
     k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
+    if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
+    if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
 }
