@@ -2331,9 +2331,14 @@ export function plainGoalError(e) {
   return 'The goal could not be changed right now. Try again in a moment.';
 }
 
-/** The Harness session of a chat that existed before the agent did (or moved folders) knows nothing; carry a bounded summary including prior tool actions. */
+/** Carry bounded text and prior tool actions into a fresh Harness session. */
 export function withEarlierConversation(history, message) {
-  const rows = history.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
+  const rows = history.filter(m => m.role === 'user' || m.role === 'assistant')
+    .map(m => ({ ...m, content: Array.isArray(m.content)
+      ? m.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+      : m.content }))
+    .filter(m => typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length)))
+    .slice(-12);
   if (!rows.length) return message;
   const text = rows.map(m => {
     const toolsNote = m.role === 'assistant' && Array.isArray(m.agentTools) && m.agentTools.length
