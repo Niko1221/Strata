@@ -105,7 +105,7 @@ struct Engine {
     bool mv3_on = getenv("NC_MV3") != nullptr;  // opt-in (no gain measured): shared expert w1 inside the gate/down GEMV dispatch (fused path)
     uint32_t rb_mpp = getenv("NC_RB") ? uint32_t(atoi(getenv("NC_RB"))) : 64u;
     bool gs8 = getenv("NC_NOGS8") == nullptr;  // 8-lane-per-row gdp scan
-    int fuse_wr = getenv("NC_FWR") ? atoi(getenv("NC_FWR")) : 3;  // prefill: wide write + next wide read + rotation in one kernel (the decode path's nc_write_read)
+    int fuse_wr = getenv("NC_FWR") ? atoi(getenv("NC_FWR")) : 0;  // prefill: wide write + next wide read + rotation in one kernel (the decode path's nc_write_read)
     bool half_act = getenv("NC_NOHALFACT") == nullptr;  // prefill: stage-1 activations stored in half for the tensor-op stage 2
     id<MTLBuffer> AQH = nil, AHQH = nil;
     bool s1gen = getenv("NC_S1OLD") == nullptr;  // stage 1 through the generic expert GEMV + act kernel (faster than the 1024-thread fused s1)
