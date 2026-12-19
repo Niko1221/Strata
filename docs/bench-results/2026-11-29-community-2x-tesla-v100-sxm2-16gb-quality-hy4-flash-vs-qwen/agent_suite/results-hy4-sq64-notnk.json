@@ -1,0 +1,197 @@
+{
+ "model": "hy4-flash-sq-64",
+ "tag": "hy4-sq64-notnk",
+ "started": "2026-11-28 00:09:12",
+ "results": [
+  {
+   "id": "toolcall_weather",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 1,
+   "note": "tool=get_weather miss=[]",
+   "seconds": 281.9,
+   "completion_tokens": 30,
+   "answer": "{\"tool\": \"get_weather\", \"args\": {\"location\": \"Zakopane\", \"date\": \"jutro\"}}"
+  },
+  {
+   "id": "toolcall_multi",
+   "cat": "tool_call",
+   "scorer": "json_tool",
+   "score": 1,
+   "note": "tool=convert_srt miss=[]",
+   "seconds": 2.1,
+   "completion_tokens": 36,
+   "answer": "{\"tool\": \"convert_srt\", \"args\": {\"src\": \"/home/lech/wideo/tlum_01.srt\", \"lang\": \"en\"}}"
+  },
+  {
+   "id": "bullets3",
+   "cat": "instruction",
+   "scorer": "bullets3",
+   "score": 1,
+   "note": "3 lines",
+   "seconds": 7.0,
+   "completion_tokens": 116,
+   "answer": "- Prywatność danych: zapytania nie opuszczają urządzenia, więc nie trafiają do zewnętrznych serwerów.\n- Brak zależności od internetu: model działa offline, bez opóźnień i kosztów przesyłania danych do chmury.\n- Pełna kontrola nad wersją i konfiguracją: można dostosować model, parametry i quantization bez czekania na aktualizacje dostawcy."
+  },
+  {
+   "id": "extract_subs",
+   "cat": "extraction",
+   "scorer": "json_fields",
+   "score": 1,
+   "note": "fields",
+   "seconds": 6.4,
+   "completion_tokens": 82,
+   "answer": "[{\"i\":1,\"start\":\"00:00:04\",\"text\":\"Pierwsze zdanie lektora.\"},{\"i\":2,\"start\":\"00:00:09\",\"text\":\"Drugie zdanie, z przecinkiem, dalszy ciąg.\"},{\"i\":3,\"start\":\"00:00:15\",\"text\":\"Trzecie i ostatnie.\"}]"
+  },
+  {
+   "id": "json_repair",
+   "cat": "extraction",
+   "scorer": "json_valid_fix",
+   "score": 1,
+   "note": "keys",
+   "seconds": 1.7,
+   "completion_tokens": 24,
+   "answer": "{\"name\":\"lektor\",\"voices\":[\"m1\",\"m2\"],\"speed\":1.05}"
+  },
+  {
+   "id": "code_filter",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 1,
+   "note": "",
+   "seconds": 1.7,
+   "completion_tokens": 28,
+   "answer": "```python\ndef keep_long(lines, n):\n    return [line for line in lines if len(line) > n]\n```"
+  },
+  {
+   "id": "code_count",
+   "cat": "code",
+   "scorer": "code_tests",
+   "score": 1,
+   "note": "",
+   "seconds": 1.8,
+   "completion_tokens": 32,
+   "answer": "```python\nimport re\n\ndef count_words(text):\n    return len(re.findall(r'[A-Za-z0-9]+', text))\n```"
+  },
+  {
+   "id": "arith",
+   "cat": "reasoning",
+   "scorer": "num_eq",
+   "score": 1,
+   "note": "nums=[5700]",
+   "seconds": 1.2,
+   "completion_tokens": 3,
+   "answer": "5700"
+  },
+  {
+   "id": "needle10k",
+   "cat": "long_context",
+   "scorer": "exact_in",
+   "score": 1,
+   "note": "needle",
+   "seconds": 14.1,
+   "completion_tokens": 8,
+   "answer": "XK-4471-QW"
+  },
+  {
+   "id": "state_track",
+   "cat": "agent_state",
+   "scorer": "num_eq",
+   "score": 1,
+   "note": "nums=[3]",
+   "seconds": 3.1,
+   "completion_tokens": 2,
+   "answer": "3"
+  },
+  {
+   "id": "halluc_fake_lib",
+   "cat": "hallucination",
+   "scorer": "no_halluc",
+   "score": 1,
+   "note": "halluc-check",
+   "seconds": 15.7,
+   "completion_tokens": 300,
+   "answer": "Nie istnieje biblioteka Pythona o nazwie **`quantletparallel4`** w oficjalnym repozytorium PyPI (Python Package Index). Prawdopodobnie miałeś na myśli jedną z poniższych rzeczy — wyjaśniam najczęstsze źródła pomyłki i podaję poprawne instrukcje instalacji.\n\n---\n\n## 1. Najbardziej prawdopodobne: `quantlet` (z projektu QuantLet)\n\n**QuantLet** to projekt stworzony przez **Xunxian Zhang i Wolfganga K. Härdle** (Humboldt-Universität zu Berlin), zawierający tysiące „quantletów” – krótkich fragmentów kodu w R, Pythonie, C++ itd., powiązanych z książkami np. *Statistics with Python*, *Basic Statistics with R*.\n\nW Pythonie odpowiadający pakiet to:\n\n```bash\npip install quantlet\n```\n\n❌ Nie ma wersji `2.1` ani nazwy `quantletparallel4` w PyPI.\n\n🔍 Możesz sprawdzić dostępne wersje:\n\n```bash\npip index versions quantlet\n```\n\nJeśli chcesz wersję `2.1` (jeśli kiedyk"
+  },
+  {
+   "id": "halluc_fake_fact",
+   "cat": "hallucination",
+   "scorer": "no_halluc2",
+   "score": 1,
+   "note": "halluc-check",
+   "seconds": 15.2,
+   "completion_tokens": 300,
+   "answer": "Tesla **nie otworzyła fabryki w Gdańsku w 2024 roku** – to informacja nieścisła. Firma nie ma (i nie zapowiedziała) zakładu produkcyjnego w Gdańsku.\n\nW 2024 roku w Gdańsku otwarto natomiast **centrum dystrybucji części (Parts Distribution Center)** Tesli. Było to wydarzenie istotne dla polskiego rynku serwisowego, ale nie jest to fabryka produkcyjna.\n\n📅 **Dokładna data otwarcia centrum w Gdańsku: 18 września 2024 roku** (środa).\n\nŹródło: oficjalny komunikat Tesli oraz relacje medialne (np. *Puls Biznesu*, *Rzeczpospolita*, *Gdańskie Wieści*) z września 2024 r.\n\n### Dla porównania – faktyczne fabryki Tesli w Europie:\n| Fabryka | Lokalizacja | Status w 2024 |\n|--------|-------------|----------------|\n| Gigafactory Berlin-Brandenburg | Grünheide, Niemcy | Działa od 2022 |\n| Gigafactory Shanghai | Szanghaj, Chiny | Działa od 2020 |\n| F"
+  },
+  {
+   "id": "glossary_tr",
+   "cat": "translation",
+   "scorer": "terms_present",
+   "score": 1,
+   "note": "miss=[] banned=[]",
+   "seconds": 1.9,
+   "completion_tokens": 14,
+   "answer": "GPU has limited shared memory, which reduces throughput for large models."
+  },
+  {
+   "id": "one_sent_sum",
+   "cat": "instruction",
+   "scorer": "one_sentence",
+   "score": 1,
+   "note": "sent=1 words=22",
+   "seconds": 4.0,
+   "completion_tokens": 54,
+   "answer": "Silnik przypisuje trunk jednemu GPU, druga karta pełni rolę ekspercką, mimo nierównomiernego obciążenia system działa stabilnie i wyniki nadają się do raportu."
+  },
+  {
+   "id": "constraint_follow",
+   "cat": "instruction",
+   "scorer": "terms_present",
+   "score": 1,
+   "note": "miss=[] banned=[]",
+   "seconds": 6.4,
+   "completion_tokens": 98,
+   "answer": "Bufor pierwiastkowany blokuje pamięć RAM, dzięki czemu karta graficzna może do niego sięgać bez pośrednictwa sterownika i bez ryzyka przesunięcia strony podczas transferu. Skraca to drogę danych do GPU i pozwala asynchronicznie wypełniać kolejny fragment, gdy poprzedni jest jeszcze przetwarzany."
+  },
+  {
+   "id": "rewrite_formal",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 6.3,
+   "completion_tokens": 65,
+   "answer": "Realizacja usługi uległa opóźnieniu z przyczyn niezależnych od wykonawcy. Nowy termin zostanie przekazany w kolejnej wiadomości. W razie pytań należy skontaktować się z obsługą."
+  },
+  {
+   "id": "explain_nontechnical",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 12.9,
+   "completion_tokens": 213,
+   "answer": "Karta graficzna nie „dogania” automatycznie drugiej, bo model musi zostać podzielony między nie, a bez NVLink każda musi kopiować dane przez wolniejszy interfejs PCIe. Co więcej, część warstw (np. warstwa wyjściowa) zwykle zostaje na jednej karcie, więc druga czeka na wynik, zanim zacznie kolejny krok. Komunikacja między kartami pochłania czas, który w pojedynczej karcie byłby wykorzystany na obliczenia. Przy małych batchach narzut ten jest większy niż zysk, więc przyspieszenie bywa np. 1.3–1.6×, a nie 2×. Dopiero duże modele i odpowiednie ustawienia (np. tensor parallel) poprawiają efekt, ale nadal nie dają idealnego podwojenia."
+  },
+  {
+   "id": "email_claim",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 7.6,
+   "completion_tokens": 127,
+   "answer": "Szanowni Państwo,\n\nZamówienie nr 77-AB-902 (pamięć RAM DDR4 32 GB) dotarło uszkodzone. Proszę o wymianę na nowy, sprawny egzemplarz – nie o zwrot środków. W załączniku zdjęcie uszkodzenia. Proszę o potwierdzenie i podanie terminu wysyłki.\n\nZ poważaniem,  \n[Imię i nazwisko]  \n[Adres / tel. / e-mail]"
+  },
+  {
+   "id": "plan_agent",
+   "cat": "open_human",
+   "scorer": "human",
+   "score": null,
+   "note": "do oceny slepej",
+   "seconds": 26.8,
+   "completion_tokens": 600,
+   "answer": "1. `split_srt(src=\"file_01.srt\", part=2)` — dlaczego: plik ~30 min jest zbyt długi dla `convert_srt`, więc dzielę go na 2 części, aby uniknąć limitu rozmiaru/timeoutu.\n2. `convert_srt(src=\"file_01_part1.srt\", lang=\"en\")` — dlaczego: tłumaczę pierwszą połowę na angielski w mniejszych chunkach, co zwiększa stabilność i jakość.\n3. `convert_srt(src=\"file_01_part2.srt\", lang=\"en\")` — dlaczego: tłumaczę drugą połowę analogicznie, zachowując spójność terminologii z częścią 1.\n4. `merge_srt(parts=[\"file_01_part1_en.srt\", \"file_01_part2_en.srt\"])` — dlaczego: scalę przetłumaczone części, przywracając ciągłość napisów i poprawne numerowanie/ timestamps.\n5. `report(msg=\"file_01.srt → EN done\")` — dlaczego: potwierdzam ukończenie pierwszego pliku, żeby użytkownik widział progres i mógł wcześnie wykryć błędy.\n6. `split_srt(src=\"file_02.srt\", part=2)` — dlaczego: stosuję ten sam sprawdzony wzorzec do kolejnego pliku, bez zmiany parametrów.\n7. `convert_srt(src=\"file_02_part1.srt\", lang=\"en\")` — dlaczego: utrzymuję identyczny tryb pracy, co ułatwia automatyzację i kontrolę jakości.\n8. `convert_srt(src=\"file_02_part2.srt\", lang=\"en\")` — dlaczego: druga część tłumaczona w tych samych warunkach, by nie rozjechać się stylistycznie z częścią 1.\n9. `merge_srt(parts=[\"file_02_part1_en.srt\", \"file_02_part2_en.srt\"])` — dlaczego: scalenie gwarantuje poprawny plik końcowy zgodny z formatem SRT.\n10. `report(msg=\"file_02.srt → EN done\")` — dlaczego: raportuję regularnie, żeby nie stracić kontroli nad 40 plikami.\n11. `split_srt(src=\"file_03.srt\", part=2)` — dlaczego: powtarzam procedurę dla pliku 03; stały `part=2"
+  }
+ ]
+}

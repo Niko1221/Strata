@@ -136,6 +136,8 @@ and their limits. Report what you actually measured and label estimates separate
   profile, so not standard results): sanity 8-11 of 12, every failure a correct value inside a JSON fence. With MTP from
   the files' own draft layer (`qwen4_mtp_rt.py --experts native`, `--spec 3`): IQ2_S 128.9 short-chat / 134.2 agent decode
   tok/s (85.9 / 85.7 without), IQ3_XXS 120.5 / 124.6, at +0.7 GB of VRAM; same text at temperature 0 with MTP on and off.
+- [2026-11-29: 2x Tesla V100-SXM2-16GB, Xeon E5-2699 v4, 125 GiB RAM — quality, not speed](bench-results/2026-11-29-community-2x-tesla-v100-sxm2-16gb-quality-hy4-flash-vs-qwen/README.md):
+  Hy4-Flash SQ-64 (native packs) vs Qwen3.8-Flash-Next IQ3_S on four quality tracks: official `standard-v1` sanity 12/12 for both; a 19-task agent suite, 15/15 machine-scored for both (the Hy4 thinking-ON scorer trap is documented in the raw data); a 23-item reasoning ladder over thinking budgets — Qwen reaches 20/23 at 16,384 for 426 s wall while Hy4 plateaus at 20/23 by 8,192 and slightly regresses at 16,384 for 3,537 s; a 30-case document benchmark with verbatim citation grounding — Hy4 30/30 with 75/76 quotes traceable to source vs Qwen 29/30 with 57/70, at about 15x wall time and 5x completion tokens. The document corpus is private (not redistributed; file hashes and the full gold manifest included), so that track is audit-ready but not byte-reproducible; harnesses, fixtures and per-request data are in the folder.
 
 ## Run the standard benchmark
 

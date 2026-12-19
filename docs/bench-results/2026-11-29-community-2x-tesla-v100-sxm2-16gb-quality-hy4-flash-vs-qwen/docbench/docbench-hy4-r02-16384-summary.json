@@ -1,0 +1,21 @@
+{
+  "tag": "hy4-r02-16384",
+  "budget": 16384,
+  "mode": "think",
+  "total_pass": 1,
+  "total": 1,
+  "prompt_tokens_sum": 12814,
+  "completion_tokens_sum": 13402,
+  "by_kind": {
+    "report": {
+      "n": 1,
+      "ok": 1,
+      "trunc": 0,
+      "wall": 782.4,
+      "qt": 3,
+      "qg": 3,
+      "hall": 0
+    }
+  },
+  "wall_sum_s": 782.4
+}
