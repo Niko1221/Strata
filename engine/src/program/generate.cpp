@@ -4234,10 +4234,14 @@ int main(int argc, char** argv) {
 #endif
                 set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
             }
+            const char* share = std::getenv("STRATA_PREFILL_CPU_SHARE");
+            const char* repeat_note = share != nullptr && std::strcmp(share, "auto") == 0
+                ? "; STRATA_PREFILL_CPU_SHARE=auto is kept, so prompt timing can change the answer even for a single chat"
+                : ": the same answer for a single chat on the same card, whatever the RAM state";
             std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
-                                 "(--pcie-frac 0 unless you give one)%s%s: the same answer for a single chat on the same card, whatever the RAM "
-                                 "state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap\n",
-                         set_note.empty() ? "" : "; set ", set_note.c_str());
+                                 "(--pcie-frac 0 unless you give one)%s%s%s; parallel chats can still differ, because batched arithmetic "
+                                 "depends on how the chats overlap\n",
+                         set_note.empty() ? "" : "; set ", set_note.c_str(), repeat_note);
         }
     }
     {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
