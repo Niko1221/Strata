@@ -16039,7 +16039,14 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     elif pack:
         warn("the tokenizer folder is not complete yet: run this again once a source has it (nothing is downloaded twice)")
     else:
-        ok("tokenizer: read from the model files by the engine and by serve")
+        local_dir = path if path.is_dir() else path.parent
+        found_tok = next((d for d in (local_dir, local_dir / "tokenizer")
+                          if any((d / f).is_file() for f in ("tekken.json", "tokenizer.json"))), None)
+        if found_tok is not None:
+            pack_tok = found_tok
+            ok(f"tokenizer: {pack_tok}")
+        else:
+            warn("no tokenizer folder (tekken.json / tokenizer.json) was found beside the GGUF; provide one before starting serve")
 
     step(7, "writing the start script")
     may_fetch = lambda n: not skip_extras or (folder / n).is_file()                    # a full disk: only a shard that is already there (no download)
@@ -16225,7 +16232,7 @@ def main() -> int:
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in NEMOCHONK_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
