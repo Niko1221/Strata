@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,7 +66,7 @@ def compact_at(t: Target) -> int:
 
 @dataclass
 class FileSpec:
-    path: str                          # may start with ~
+    path: str | Callable[[], str]      # may start with ~ or be resolved when rendered
     kind: str                          # json | toml | yaml | text
     make: Callable[[Target], str]
     merge: bool = False                # json only: merge into an existing file instead of replacing it
@@ -211,6 +212,22 @@ def pi_settings(t: Target) -> str:
                "compaction": {"enabled": True, "reserveTokens": max(1024, t.context - compact_at(t)), "keepRecentTokens": 4000}})
 
 
+def hermes_config_path() -> str:
+    """Resolve the config path the Hermes process will use on this host."""
+    override = os.environ.get("HERMES_HOME", "").strip()
+    if override:
+        home = Path(os.path.expanduser(os.path.expandvars(override)))
+    else:
+        suffix = os.environ.get("HERMES_DATA_DIR_SUFFIX", "")
+        if sys.platform == "win32":
+            local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local_appdata) if local_appdata else Path.home() / "AppData" / "Local"
+            home = base / ("hermes" + suffix)
+        else:
+            home = Path("~") / (".hermes" + suffix)
+    return str(home / "config.yaml")
+
+
 def hermes_file(t: Target) -> str:
     return ("model:\n  default: " + t.model + "\n  provider: lmstudio\n  base_url: " + t.base + "\n  context_length: " + str(t.context) +
             "\ncompression:\n  enabled: true\n  threshold_tokens: " + str(compact_at(t)) + "\nauxiliary:\n  compression:\n    context_length: 65536\n")
@@ -314,7 +331,7 @@ HARNESSES: list[Harness] = [
             env=lambda t: {"PI_SKIP_VERSION_CHECK": "1"}, limits=_limits_pi, run='pi -p "your task"',
             install="npm install -g @earendil-works/pi-coding-agent"),
     Harness("hermes", "Hermes Agent", "chat + tools", tested="Hermes Agent 2026.9.24",
-            files=[FileSpec("~/.hermes/config.yaml", "yaml", hermes_file)], env=lambda t: {"OPENAI_API_KEY": t.key},
+            files=[FileSpec(hermes_config_path, "yaml", hermes_file)], env=lambda t: {"OPENAI_API_KEY": t.key},
             limits=_limits_hermes, run='hermes chat -Q --yolo -q "your task"', aliases=("hermes-agent",)),
     Harness("openclaw", "OpenClaw", "chat + tools", tested="OpenClaw 2026.10.4",
             files=[FileSpec("~/.openclaw/openclaw.json", "json", openclaw_file, merge=True)], limits=_limits_openclaw,
@@ -351,7 +368,8 @@ def target(url: str, key: str | None, model: str, context: int | None = None, *,
 
 def render(h: Harness, t: Target) -> dict:
     """What to show or write for this harness: files with their text, environment lines, the limits in plain words."""
-    files = [{"path": f.path, "kind": f.kind, "merge": f.merge, "text": f.make(t)} for f in h.files]
+    files = [{"path": f.path() if callable(f.path) else f.path,
+              "kind": f.kind, "merge": f.merge, "text": f.make(t)} for f in h.files]
     return {"harness": h.id, "title": h.title, "speaks": h.speaks, "status": h.status, "files": files,
             "env": h.env(t) if h.env else {}, "limits": h.limits(t) if h.limits else [], "run": h.run, "install": h.install,
             "tested": h.tested}

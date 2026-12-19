@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -55,6 +57,42 @@ class ConnectWriteJsonTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(out.getvalue().lstrip().startswith("OpenCode"))
         self.assertFalse((self.dir / "app.toml").exists())
+
+
+class ConnectHermesHomeTests(unittest.TestCase):
+    def test_preview_and_write_follow_hermes_home(self):
+        with tempfile.TemporaryDirectory(prefix="strata-hermes-") as directory:
+            root = Path(directory)
+            home = root / "home"
+            local = root / "Local AppData"
+            default = (local / "hermes" if sys.platform == "win32" else home / ".hermes")
+            fallback = (home / "AppData" / "Local" / "hermes" if sys.platform == "win32" else default)
+            cases = [
+                ("", str(local), "", default),
+                ("  ", str(local), "-work", default.with_name(default.name + "-work")),
+                ("", "  ", "-fallback", fallback.with_name(fallback.name + "-fallback")),
+                ("  ~/$HERMES_TEST_PROFILE  ", str(local), "-ignored", home / "my profile"),
+            ]
+            for override, local_appdata, suffix, expected_home in cases:
+                with self.subTest(override=override, local_appdata=local_appdata, suffix=suffix):
+                    variables = {"HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": local_appdata,
+                                 "HERMES_HOME": override, "HERMES_DATA_DIR_SUFFIX": suffix, "HERMES_TEST_PROFILE": "my profile"}
+                    expected = expected_home / "config.yaml"
+                    args = ["connect", "hermes", "--url", "http://127.0.0.1:1", "--output", "json"]
+                    with mock.patch.dict(os.environ, variables), mock.patch("sys.stdin", io.StringIO("")):
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            self.assertEqual(main(args), 0)
+                        preview = json.loads(out.getvalue())
+                        self.assertEqual(Path(preview["files"][0]["path"]).expanduser(), expected)
+                        self.assertFalse(expected.exists())
+
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            self.assertEqual(main([*args, "--write", "--yes"]), 0)
+                        written = json.loads(out.getvalue())["write"]["written"]
+                        self.assertEqual(written, [{"path": str(expected), "backup": None, "action": "created"}])
+                        self.assertIn("base_url: http://127.0.0.1:1/v1", expected.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
