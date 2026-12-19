@@ -206,8 +206,11 @@ void Engine::moe_layer(int lid, int Tn) {
     }
     tick("moe_experts", t0);
     t0 = now_s();
-    moe_combine(q, eo, wts, zr, Tn);
-    rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
+    {
+        const float* rnw = has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr;
+        if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
+        else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
+    }
     { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
     if (!shared_done) shared_expert();
     add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);

@@ -311,7 +311,7 @@ void Engine::alloc_state() {
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
     qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
     scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
-    dpart = dalloc<float>(16 * 8 * 258);
+    dpart = dalloc<float>(16 * 32 * 258);
     cur = st_a; alt = st_b;
     std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
     reset();

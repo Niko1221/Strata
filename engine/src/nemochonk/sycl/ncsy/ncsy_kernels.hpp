@@ -1127,6 +1127,19 @@ inline void embed_rows(sycl::queue& q, int code, const uint8_t* W, const int32_t
 // ---------------------------------------------------------------------------------------------
 // proj [T, 18528]; conv state prev [3][16896]; co[T][16896] = silu(sum_j full[t+j][c] * wc[c][j]); then prev <- last 3 rows
 inline void gdp_conv(sycl::queue& q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C) {
+    if (T == 1) {  // decode: the conv output and the state shift in one launch (channel c only touches column c of the state)
+        q.parallel_for(sycl::range<1>(static_cast<size_t>(C)), [=](sycl::id<1> id) {
+            const int c = static_cast<int>(id[0]);
+            const float p0 = prev[c], p1 = prev[static_cast<size_t>(C) + c], p2 = prev[2 * static_cast<size_t>(C) + c], x = proj[c];
+            const float acc = p0 * bf16f(wc_bf16[static_cast<size_t>(c) * 4 + 0]) + p1 * bf16f(wc_bf16[static_cast<size_t>(c) * 4 + 1]) + p2 * bf16f(wc_bf16[static_cast<size_t>(c) * 4 + 2]) +
+                              x * bf16f(wc_bf16[static_cast<size_t>(c) * 4 + 3]);
+            co[c] = acc / (1.0f + sycl::exp(-acc));
+            prev[c] = p1;
+            prev[static_cast<size_t>(C) + c] = p2;
+            prev[2 * static_cast<size_t>(C) + c] = x;
+        });
+        return;
+    }
     const size_t n = static_cast<size_t>(T) * C;
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
         const int t = static_cast<int>(id[0] / C), c = static_cast<int>(id[0] % C);
@@ -1154,6 +1167,41 @@ inline void gdp_conv(sycl::queue& q, const float* proj, int proj_stride, float* 
 inline void gdp_prep(sycl::queue& q, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay, int T) {
     // 24 q vectors + 72 k vectors per token, one sub-group each
     const size_t nvec = static_cast<size_t>(T) * 96;
+    if (T == 1) {  // decode: the beta / decay values ride on 6 extra sub-groups of the same launch
+        const size_t gsz1 = ((nvec + 6) * 16 + 63) / 64 * 64;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gsz1, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+                auto sg = it.get_sub_group();
+                const size_t v = it.get_global_id(0) >> 4;
+                const int l = static_cast<int>(sg.get_local_linear_id());
+                if (v >= nvec) {
+                    const int i = static_cast<int>(v - nvec) * 16 + l;  // 0..95: 72 betas then 24 decays
+                    if (v >= nvec + 6) return;
+                    if (i < 72) {
+                        beta[i] = 1.0f / (1.0f + sycl::exp(-proj[18456 + i]));
+                    } else {
+                        const int r = i - 72;
+                        const float a = proj[18432 + r] + dtb[r];
+                        const float sp = a > 20.f ? a : sycl::log1p(sycl::exp(sycl::fmin(a, 20.f)));
+                        decay[r] = sycl::exp(-sycl::exp(Alog[r]) * sp);
+                    }
+                    return;
+                }
+                const int r = static_cast<int>(v);
+                const float* src = (r < 24) ? co + r * 128 : co + 3072 + (r - 24) * 128;
+                float x[8];
+                float ss = 0.f;
+                for (int e = 0; e < 8; ++e) { x[e] = src[l + 16 * e]; ss += x[e] * x[e]; }
+                ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                float sc = sycl::rsqrt(ss + 1e-6f);
+                float* dst;
+                if (r < 24) { sc *= 0.08838834764831845f; dst = qn + r * 128; }
+                else dst = kn + (r - 24) * 128;
+                for (int e = 0; e < 8; ++e) dst[l + 16 * e] = x[e] * sc;
+            });
+        });
+        return;
+    }
     const size_t gsz = (nvec * 16 + 63) / 64 * 64;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
@@ -1329,9 +1377,10 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
     const int n = past + 1;
     const bool use_sel = n > topk;
     const int S = use_sel ? topk : n;
-    const int nch = (S + 255) / 256;
+    constexpr int KC = 64, MAXC = 32;  // keys per work-group chunk (short serial V loop) and the partial-result slots per head (topk <= 2048)
+    const int nch = (S + KC - 1) / KC;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sc(sycl::range<1>(256), h);
+        sycl::local_accessor<float, 1> sc(sycl::range<1>(KC), h);
         sycl::local_accessor<float, 1> red(sycl::range<1>(32), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nch) * 16 * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
             const int grp = static_cast<int>(it.get_group(0));
@@ -1343,7 +1392,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
             const float* qh = qv + static_cast<size_t>(hh) * 256;
             float qr[16];
             for (int e = 0; e < 16; ++e) qr[e] = qh[l + 16 * e];
-            const int j0 = c * 256, j1 = sycl::min(S, j0 + 256);
+            const int j0 = c * KC, j1 = sycl::min(S, j0 + KC);
             float mx = -3.0e38f;
             for (int j = j0 + sgid; j < j1; j += 16) {
                 const int key = use_sel ? sel[j] : j;
@@ -1375,7 +1424,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
                 const int key = use_sel ? sel[j] : j;
                 acc += sc[j - j0] * V[static_cast<size_t>(key) * 256 + tid];
             }
-            float* po = part + (static_cast<size_t>(hh) * 8 + c) * 258;
+            float* po = part + (static_cast<size_t>(hh) * MAXC + c) * 258;
             po[2 + tid] = acc;
             if (tid == 0) { po[0] = gm; po[1] = tot; }
         });
@@ -1383,7 +1432,7 @@ inline void dsa_attn_decode(sycl::queue& q, const float* qv, const float* K, con
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(16 * 256, 256), [=](sycl::nd_item<1> it) {
             const int hh = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
-            const float* base = part + static_cast<size_t>(hh) * 8 * 258;
+            const float* base = part + static_cast<size_t>(hh) * MAXC * 258;
             float M = -3.0e38f;
             for (int c = 0; c < nch; ++c) M = sycl::fmax(M, base[c * 258]);
             float L = 0.f, acc = 0.f;
@@ -1590,6 +1639,39 @@ inline void moe_combine(sycl::queue& q, const float* eo, const float* w, float* 
         float acc = 0.f;
         for (int j = 0; j < 10; ++j) acc += w[t * 10 + j] * eo[(static_cast<size_t>(t) * 10 + j) * 768 + d];
         zr[id[0]] = acc;
+    });
+}
+
+// decode (T = 1): moe_combine and the RMSNorm of its result in one launch (one work-group of 256 threads, 3 outputs per thread)
+inline void moe_combine_rms1(sycl::queue& q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps) {
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(16), h);
+        h.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            const int tid = static_cast<int>(it.get_local_id(0));
+            float v[3];
+            float ss = 0.f;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                const int d = tid + 256 * k;
+                float acc = 0.f;
+                for (int j = 0; j < 10; ++j) acc += w[j] * eo[j * 768 + d];
+                v[k] = acc;
+                zr[d] = acc;
+                ss += acc * acc;
+            }
+            auto sg = it.get_sub_group();
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            if (sg.get_local_linear_id() == 0) red[tid >> 4] = ss;
+            sycl::group_barrier(it.get_group());
+            float tot = 0.f;
+            for (int i = 0; i < 16; ++i) tot += red[i];
+            const float inv = sycl::rsqrt(tot / 768.0f + eps);
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                const int d = tid + 256 * k;
+                zn[d] = v[k] * inv * (nw ? nw[d] : 1.0f);
+            }
+        });
     });
 }
 
