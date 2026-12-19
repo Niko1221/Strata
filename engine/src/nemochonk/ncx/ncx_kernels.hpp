@@ -65,7 +65,8 @@ struct WrArgs {
     float mf = 0.f;              // max_forget
 };
 void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, const WrArgs& wr, cudaStream_t st);
-void dm_init_slots(cudaStream_t second_st);  // sp-trunk: plane scratch of the dp4a trunk GEMV (NCX_DM_SMEM=1 keeps the shared-memory kernel)
+void dm_init_slots(cudaStream_t second_st);  // sp-trunk: plane scratch of the dp4a trunk GEMV
+void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SMEM=1: false keeps the shared-memory kernel
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
