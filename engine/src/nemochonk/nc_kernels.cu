@@ -2152,12 +2152,17 @@ __global__ void k_kv_cache_append_q5_0(const __nv_bfloat16* __restrict__ k,
             const int   oi = __shfl_xor_sync(0xffffffffu, vidx, off);
             if (fabsf(o) > fabsf(vmax) || (fabsf(o) == fabsf(vmax) && oi < vidx)) { vmax = o; vidx = oi; }
         }
-        // Match the CPU reference exactly: float reciprocal, volatile to force
-        // separate multiply/add rounding (prevents FMA contraction).
+        // Match the CPU reference exactly on both CUDA (--use_fast_math) and AMD HIP (-ffp-contract=fast):
+        // CUDA keeps IEEE __frcp_rn + __fmul_rn/__fadd_rn (0 local spills); HIP uses volatile float to block FMA contraction.
         const float d  = vmax / -16.0f;
+#if defined(STRATA_USE_HIP)
         const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
         volatile float t = xf * id;
         const int xi = min(31, (int)(t + 16.5f));
+#else
+        const float id = (d != 0.0f) ? __frcp_rn(d) : 0.0f;
+        const int xi = min(31, (int)__fadd_rn(__fmul_rn(xf, id), 16.5f));
+#endif
         const int xi_hi = __shfl_down_sync(0xffffffffu, xi, 16);
         uint32_t qh = ((uint32_t)(xi >> 4) & 1u) << lane;   // OR-reduce: shuffles only (HIP has them too)
         #pragma unroll
