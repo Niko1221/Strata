@@ -249,6 +249,17 @@ The models, the prepared pack, your preset and tuning stay in the volume `strata
 engine can make an old tuning result less useful: start once with `-e TUNE=quick -e RETUNE=1` to tune again.
 `strata update` inside the container is not the way to update: the engine is part of the image.
 
+### Mirror the engine downloads
+
+Strata can fetch a packaged engine during startup. If GitHub release downloads are slow, add
+`-e STRATA_UPDATE_FEED=https://mirror.example.org/strata/strata-feed.json` to your `docker run` command, using the URL of your HTTPS mirror.
+In Docker Compose, set `STRATA_UPDATE_FEED` in the service's `environment` section.
+
+Copy the official `strata-feed.json` and `strata-feed.json.sig` to the same directory on your mirror. Copy the engine archives you
+need, keeping their paths relative to the feed as published. Relative paths resolve beside the feed, as they do for the Q4 Lite CUDA
+archive in release 0.2.33. Absolute URLs keep their original destinations. Keep the files byte-for-byte identical and refresh them with each release.
+Strata still verifies the feed signature and checks each downloaded archive against the signed size and SHA-256.
+
 ## Troubleshooting
 
 **"The engine in this image does not match this computer's graphics card"** or the container stops right at the start.
