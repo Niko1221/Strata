@@ -1,0 +1,15 @@
+{
+ "elapsed_s": 118.8,
+ "chars": 391182,
+ "request": {
+  "prompt_tokens": 132828,
+  "output_tokens": 96,
+  "decode_tok_s": 95.2,
+  "first_engine_token_s": 117.752,
+  "hit_rate": 0.956,
+  "drafts_offered": 72,
+  "drafts_accepted": 53,
+  "finish": "length",
+  "pcie_share": 0.003
+ }
+}
