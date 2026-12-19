@@ -124,6 +124,25 @@ int main() {
     // the report's host (7,830 MiB available, 0 MiB pinned, reserve 3,072): 32768 needs 4,685 + 3,072 = 7,757 and fits; with the old full count 12,443 it stepped down twice
     CHECK(7830 >= prefill_loan_ram_mib(9371, false) + prefill_ram_reserve_mib(nullptr, false));
     CHECK(7830 < 9371 + prefill_ram_reserve_mib(nullptr, false));
+    // the RAM the guard compares with: no free CMA pages -> the sample as before (bit for bit)
+    CHECK(prefill_pinnable_mib(18600, 18600, 0) == 18600);
+    CHECK(prefill_pinnable_mib(0, 0, 0) == 0);
+    // Kexec HandOver's scratch as CMA pages (three RTX 3090, a 121 GiB PC after its 91.6 GiB expert arena): 18,600 MiB
+    // available, 17,836 MiB of CMA pages (free or holding page cache) -> 764 can be pinned; a 32768 chunk (3,840 + the 3,072
+    // reserve) and 16384 (1,266 + 3,072) no longer fit, 8192 stays
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) == 764);
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    CHECK(prefill_pinnable_mib(18600, 18600, 17836) < prefill_loan_ram_mib(2532, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a big PC with the same scratch still goes above 8192: 60 GiB available, 17,836 MiB CMA -> 43,604 pinnable
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) == 43604);
+    CHECK(prefill_pinnable_mib(61440, 61440, 17836) >= prefill_loan_ram_mib(7680, false) + prefill_ram_reserve_mib(nullptr, false));
+    // a cgroup or the operator's cap below that: the smaller term stays
+    CHECK(prefill_pinnable_mib(500, 18600, 17836) == 500);
+    CHECK(prefill_pinnable_mib(5000, 18600, 15900) == 2700);
+    // more CMA than available: nothing to pin, no underflow
+    CHECK(prefill_pinnable_mib(10000, 10000, 12000) == 0);
+    // MemAvailable unknown (0): the sample itself stands for it
+    CHECK(prefill_pinnable_mib(18600, 0, 15900) == 2700);
     if (fails == 0) std::printf("gfx12_extra_test: OK\n");
     return fails == 0 ? 0 : 1;
 }

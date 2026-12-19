@@ -139,6 +139,16 @@ int main() {
     std::istringstream broken("MemAvailable: 123 kB\n");
     broken.setstate(std::ios::badbit);
     check(!conversation_mem_available(broken), "I/O failure declines admission");
+    // CMA pages per zone (Kexec HandOver's scratch on Ubuntu's 7.0 kernels: meminfo's CmaTotal 0, the zones 17.4 GiB on a 121 GiB PC)
+    std::istringstream kho("Node 0, zone    DMA32\n  pages free     681679\n        managed  684277\n        cma      209408\n"
+                           "    nr_free_cma  209408\nNode 0, zone   Normal\n  pages free     30367181\n        cma      4357632\n"
+                           "    nr_free_cma  4243026\n");
+    check(cma_pages_from_zoneinfo(kho) == 209408ULL + 4357632ULL, "every zone's cma pages are summed (nr_free_cma is not)");
+    std::istringstream no_cma("Node 0, zone   Normal\n  pages free     30367181\n        managed  31152435\n");
+    check(cma_pages_from_zoneinfo(no_cma) == 0, "no cma line (a kernel without CMA): 0");
+    std::istringstream bad_cma("        cma      12x\n");
+    check(cma_pages_from_zoneinfo(bad_cma) == 0, "a malformed cma line: 0");
+    check(cma_total_bytes("/no/such/zoneinfo", "/no/such/meminfo") == 0, "no files (not Linux): 0");
     check(!conversation_memory_admit({}, 0, 0), "unknown fails closed even with zero floor");
     check(conversation_memory_admit(100, 40, 60), "exact allocation plus floor fits");
     check(!conversation_memory_admit(99, 40, 60), "one byte below required memory rejected");

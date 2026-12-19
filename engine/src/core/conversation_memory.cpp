@@ -27,6 +27,9 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
+#if defined(__linux__)
+#include <unistd.h>   // sysconf(_SC_PAGESIZE): cma_total_bytes
+#endif
 
 namespace strata::core {
 
@@ -370,6 +373,41 @@ uint64_t zfs_arc_reclaimable_bytes(const std::string& path) {
 
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
     return meminfo_kb_bytes(meminfo, "MemAvailable:");
+}
+
+uint64_t cma_pages_from_zoneinfo(std::istream& zoneinfo) {
+    uint64_t pages = 0;
+    std::string line;
+    while (std::getline(zoneinfo, line)) {
+        std::istringstream fields(line);
+        std::string key, value, extra;
+        if (!(fields >> key) || key != "cma") continue;
+        uint64_t n = 0;
+        if (!(fields >> value) || (fields >> extra)) return 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || n > std::numeric_limits<uint64_t>::max() - pages)
+            return 0;
+        pages += n;
+    }
+    return pages;
+}
+
+uint64_t cma_total_bytes(const std::string& zoneinfo_path, const std::string& meminfo_path) {
+    // read on every system, like the ZFS figure: only Linux has the files (none: 0)
+    uint64_t bytes = 0;
+    if (std::ifstream zi(zoneinfo_path); zi) {
+#if defined(__linux__)
+        const long page = sysconf(_SC_PAGESIZE);
+        const uint64_t page_bytes = page > 0 ? (uint64_t) page : 4096;
+#else
+        const uint64_t page_bytes = 4096;
+#endif
+        const uint64_t pages = cma_pages_from_zoneinfo(zi);
+        bytes = pages > std::numeric_limits<uint64_t>::max() / page_bytes ? 0 : pages * page_bytes;
+    }
+    if (std::ifstream mi(meminfo_path); mi)
+        bytes = std::max<uint64_t>(bytes, meminfo_kb_bytes(mi, "CmaTotal:").value_or(0));
+    return bytes;
 }
 
 void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, std::memory_order_relaxed); }
