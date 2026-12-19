@@ -1,0 +1,7 @@
+[strata] loading the experts into RAM (about 16 GB) and locking part of them for the GPU.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (10240 experts, 12.22 GiB of VRAM) ...
+[strata] almost ready ...
+ready: http://127.0.0.1:1301/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 524288 tokens, images on)
+[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.35)
+[strata] drafting: draft vocabulary: draft_vocab.bin (the default)
