@@ -151,6 +151,16 @@ static bool pp_dp4a_requested() {
     return value && std::strcmp(value, "1") == 0;
 }
 
+static bool pp_x16_requested() {
+    const char* value = std::getenv("NCX_PP_X16");
+    return !value || std::atoi(value) != 0;
+}
+
+// DP4A reuses the BF16 dequant buffer. Size it for the widest input.
+static size_t pp_scratch_elems(int rows, bool x16) {
+    return ncx::pp_dp4a_bytes(rows, 12288, x16) / sizeof(bf16);
+}
+
 // A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
 struct QLin {
     int N = 0, K = 0;
@@ -844,6 +854,8 @@ struct Engine {
         sc += T * H * 2;                              // final_h
         sc += (double)(want_golden ? std::min(Tmax, 128) : 1) * VOCAB * 4;
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
+        if (Tmax >= 32 && pp_dp4a_requested())
+            wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested()));
         sc += wsc_elems * (Tmax > 8 ? 2 : 0);
         sc += (double)Tmax * emb_rb;                  // device copy of the raw embedding rows
         sc += 64.0 * 1048576.0;                       // allocator slack / per-context buffers that grow with --ctx (measured +45..+105 MiB over 4K..256K)
@@ -1129,12 +1141,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
     use_pp_dp4a = Tmax >= 32 && pp_dp4a_requested();
-    if (use_pp_dp4a) {
-        // The dequant buffer is idle during direct S8_K GEMMs. All prefill launches use st.
-        const char* ppx = std::getenv("NCX_PP_X16");
-        pp_dp4a_x16 = !ppx || std::atoi(ppx) != 0;
-        wscratch_elems = std::max(wscratch_elems, ncx::pp_dp4a_bytes(Tmax, 12288, pp_dp4a_x16) / sizeof(bf16));
-    }
+    pp_dp4a_x16 = pp_x16_requested();
+    if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
     if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
 #if !defined(STRATA_USE_HIP)
     f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
