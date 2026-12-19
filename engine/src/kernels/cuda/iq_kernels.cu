@@ -1206,6 +1206,17 @@ __device__ __forceinline__ int iq2_swar_neg(uint32_t g, uint32_t nib) {
 #endif
 }
 
+__device__ __forceinline__ int iq3_swar_neg(uint32_t g, uint32_t nib) {
+#if STRATA_IQ_W32
+    return iq_sign_negate4(g, nib);
+#else
+    // Every iq3xxs_grid (>= 4) and iq3s_grid (>= 1, odd) byte is nonzero, so (g ^ m) + b negates 1-bit masked bytes with no carry.
+    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
+#endif
+}
+
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
@@ -1366,20 +1377,11 @@ template<> struct Split<18> {   // IQ3_XXS
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, s8);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, s8 >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold one mask per 7-bit sign field; bit 7 of the field is the next group's
-                // first sign, which unpack_ksigns cancels, so masking it off is the same value.
-                const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
-                const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
-                r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) ((grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; skips the sign-mask LDS lookups and __vcmpne4/__vsub4).
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, s >> 4);
 #endif
         }
         r.ls = aux32 >> 28;
@@ -1424,18 +1426,10 @@ template<> struct Split<21> {   // IQ3_S
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, signs_packed_8[l0 / 2]);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, signs_packed_8[l0 / 2] >> 4);
 #else
-            if constexpr (STAGE_GRID) {
-                // The staged tables hold the byte masks of a sign byte's bits 0-3 and 4-7; every iq3s_grid byte is
-                // odd, so (g ^ mask) + (mask & 0x01010101) negates the masked bytes with no carry into the next.
-                const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]], mh = s_grid[768 + signs_packed_8[l0 / 2]];
-                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
-            } else {
-                const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-                const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
-                r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-                r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
-            }
+            // SWAR negation from #8517 (bit-exact; every iq3s_grid byte is odd).
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
+            r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);
 #endif
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
