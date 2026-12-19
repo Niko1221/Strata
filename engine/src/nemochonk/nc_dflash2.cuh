@@ -674,7 +674,7 @@ struct NcDFlash2 {
     }
 
     bool load_tensor_bf16(const std::string& path, const strata::image::StFile& st, const char* name,
-                          __nv_bfloat16*& dst, size_t expected_elems, std::string& err) {
+                          __nv_bfloat16*& dst, size_t expected_elems, std::string& err, bool allow_q8 = true) {
         auto it = st.tensors.find(name);
         if (it == st.tensors.end()) {
             err = std::string("NcDFlash2: missing tensor ") + name;
@@ -690,7 +690,7 @@ struct NcDFlash2 {
         std::vector<unsigned char> host_buf;
         std::string rerr = strata::image::st_read_tensor(path, st, info, host_buf);
         if (!rerr.empty()) { err = rerr; return false; }
-        if (q8 && n >= (size_t)1 << 20 && (n % 64) == 0) {
+        if (allow_q8 && q8 && n >= (size_t)1 << 20 && (n % 64) == 0) {
             __nv_bfloat16* tmp = nullptr;
             if (cudaMalloc(&tmp, n * 2) != cudaSuccess) { err = "NcDFlash2: q8 temp alloc failed"; return false; }
             cudaMemcpy(tmp, host_buf.data(), n * 2, cudaMemcpyHostToDevice);
@@ -716,9 +716,12 @@ struct NcDFlash2 {
         return true;
     }
 
-    bool load(const std::string& dir, int gpu_dev_id, std::string& err) {
+    // max_chunk: largest prefill chunk the engine will run; every token of a chunk is captured and ingested,
+    // so the ingest staging buffers must hold the full chunk (not just the default 512).
+    bool load(const std::string& dir, int gpu_dev_id, std::string& err, int max_chunk = 0) {
         free_all();
         dev_id = gpu_dev_id;
+        max_ingest_chunk = std::max(512, max_chunk);
         cudaSetDevice(dev_id);
         cublasCreate(&cublas);
         {
@@ -795,9 +798,11 @@ struct NcDFlash2 {
         const char* se = std::getenv("STRATA_NC_DF2_SEL");
         if ((!se || std::atoi(se) != 0) && st.tensors.count("candidate_selector.hidden_projection.weight")) {
             std::string serr;
+            // The selector codebooks are read directly as BF16 by k_df2_bilinear_select (never through gemm_bf16 /
+            // qmap), so they must stay BF16 when STRATA_NC_DF2_Q8=1.
             if (load_tensor_bf16(st_path, st, "candidate_selector.hidden_projection.weight", sel_hproj, (size_t)selector_rank * H, serr) &&
-                load_tensor_bf16(st_path, st, "candidate_selector.predecessor_codebook", sel_pred, 0, serr) &&
-                load_tensor_bf16(st_path, st, "candidate_selector.successor_codebook", sel_succ, 0, serr) &&
+                load_tensor_bf16(st_path, st, "candidate_selector.predecessor_codebook", sel_pred, 0, serr, false) &&
+                load_tensor_bf16(st_path, st, "candidate_selector.successor_codebook", sel_succ, 0, serr, false) &&
                 (d_sel_g = dev_alloc<__nv_bfloat16>((size_t)16 * selector_rank, serr)) &&
                 (d_cand_ids = dev_alloc<int32_t>(16 * 32, serr)) &&
                 (d_cand_vals = dev_alloc<float>(16 * 32, serr)) &&

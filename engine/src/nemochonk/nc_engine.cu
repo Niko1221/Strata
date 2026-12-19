@@ -825,14 +825,34 @@ struct NcEngine::Impl {
     // DFlash2 adaptive depth: measured wall-clock cost (ms, EMA) of one verify pass of n tokens, and of one draft pass.
     double df2_vcost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double df2_draft_ms = 0.0;
-    int df2_cooldown = 0;
+    int df2_skip = 0;                 // plain steps left before the drafter is probed again after an adaptive k == 0
+    int df2_probe_every = 16;         // grows (16 -> 32 -> 64) while probes keep yielding k == 0; reset when one pays off
+    bool df2_measured() const {
+        for (int i = 1; i <= 7; ++i) if (df2_vcost[i] > 0) return true;
+        return false;
+    }
+    // Verify cost of n tokens: the measured EMA when there is one, else a line fitted to the measured points
+    // (no hardcoded constant: before the first verify there is no estimate and the caller keeps the full depth).
     double df2_vcost_at(int n) const {
-        const double c1 = df2_vcost[1] > 0 ? df2_vcost[1] : 25.0;
-        if (df2_vcost[n] > 0) return df2_vcost[n];
-        int m = 0;
-        for (int i = 7; i >= 2; --i) if (df2_vcost[i] > 0) { m = i; break; }
-        if (m > 0) return c1 + (df2_vcost[m] - c1) / (double)(m - 1) * (double)(n - 1);
-        return c1 * (1.0 + 0.5 * (double)(n - 1));   // prior until measured
+        if (n < 1) n = 1;
+        if (n <= 7 && df2_vcost[n] > 0) return df2_vcost[n];
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int pts = 0;
+        for (int i = 1; i <= 7; ++i) {
+            if (df2_vcost[i] <= 0) continue;
+            sx += i; sy += df2_vcost[i]; sxx += (double)i * i; sxy += i * df2_vcost[i]; ++pts;
+        }
+        if (pts == 0) return 0.0;
+        if (pts == 1) {
+            const int m = (int)sx;
+            return df2_vcost[m] * (double)n / (double)m;
+        }
+        const double den = pts * sxx - sx * sx;
+        double slope = den > 0 ? (pts * sxy - sx * sy) / den : 0.0;
+        if (slope < 0) slope = 0.0;
+        double icpt = (sy - slope * sx) / pts;
+        if (icpt < 0) icpt = 0.0;
+        return icpt + slope * (double)n;
     }
     // k in [0..kmax] maximizing expected tokens/ms; probs[i] = P(draft i accepted | previous accepted)
     int df2_pick_k(const float* probs, int kmax) const {
@@ -5762,7 +5782,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
         if (!opts.dflash2_dir.empty()) {
-            if (!impl_->dflash2.load(opts.dflash2_dir, impl_->gpus.back().dev_id, err)) return false;
+            if (!impl_->dflash2.load(opts.dflash2_dir, impl_->gpus.back().dev_id, err, opts_.max_chunk)) return false;
         }
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
         if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->has_mtp_strata || impl_->st.find("mtp_linear.weight"))) {
@@ -6411,7 +6431,11 @@ void NcEngine::reset_state() {
         }
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
-    if (impl_->dflash2.loaded) impl_->dflash2.reset();
+    if (impl_->dflash2.loaded) {
+        impl_->dflash2.reset();
+        impl_->df2_skip = 0;   // the costs stay measured, but a new prompt is probed at full depth
+        impl_->df2_probe_every = 16;
+    }
     impl_->shrink_kv_to_init(cfg_, opts_, stats_);
     for (auto& g : impl_->gpus) {
         cudaSetDevice(g.dev_id);
@@ -7144,89 +7168,102 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     if (!used_lookup) {
         if (impl_->dflash2.loaded && req_depth > 0) {
-            // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
-            const auto df2_t0 = std::chrono::steady_clock::now();
-            const int T = impl_->dflash2.block_size;
-            int blk_ids[16];
-            blk_ids[0] = last_token;
-            for (int i = 1; i < T; ++i) blk_ids[i] = impl_->dflash2.mask_token_id;
-            std::vector<uint16_t> fallback_emb;
-            uint16_t* emb_ptr = impl_->h_emb_stage;
-            if (opts_.max_chunk < T) {
-                fallback_emb.resize((size_t)T * H);
-                emb_ptr = fallback_emb.data();
-            }
-            impl_->stage_token_embeddings(blk_ids, T, H, cfg_.vocab_size, emb_ptr);
-            NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_x, emb_ptr, (size_t)T * H * 2,
-                                          cudaMemcpyHostToDevice, gl.stream));
-            impl_->dflash2.draft_hidden(saved_pos, gl.stream);
-
-            // Score slots 1..req_depth through target lm_head (exact full vocab or 32k shortlist)
-            static const bool use_draft32k_df2 = []() {
-                const char* e = std::getenv("STRATA_NC_DF2_DRAFT32K");
-                return e && std::atoi(e) != 0;
-            }();
-            draft_ids.resize((size_t)req_depth);
-            static const bool df2_adapt = []() {
+            static const int df2_adapt_env = []() {
                 const char* e = std::getenv("STRATA_NC_DF2_ADAPT");
-                return !e || std::atoi(e) != 0;
+                return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
             }();
-            float df2_probs[16];
-            for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
-            bool use_prob = false;
-            if (use_draft32k_df2 && gl.draft32k_n > 0) {
-                for (int i = 0; i < req_depth; ++i) {
-                    nc_mxfp4_shortlist_argmax_gpu(impl_->dflash2.d_h_out + (size_t)(i + 1) * H,
-                                                  gl.d_draft32k_w, gl.d_draft32k_s,
-                                                  gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
-                                                  gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
-                }
+            // Explicit env override wins; otherwise --mtp-adaptive drives the DFlash2 adaptive depth too.
+            const bool df2_adapt = df2_adapt_env >= 0 ? (df2_adapt_env != 0) : opts_.mtp_adaptive;
+            if (df2_adapt && impl_->df2_skip > 0) {
+                // The last adaptive pick was k == 0: take plain 1-token steps rather than pay for a draft that
+                // would be thrown away. The drafter is probed again once df2_skip reaches 0.
+                --impl_->df2_skip;
+                draft_ids.clear();
             } else {
-                nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
-                              req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-                if (impl_->dflash2.has_selector) {
-                    impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
-                                             impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
-                    k_df2_top32_tail<<<req_depth, 1024, 0, gl.stream>>>(
-                        gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
-                        impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
-                    k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
-                        last_token, req_depth, cfg_.vocab_size, impl_->dflash2.selector_rank,
-                        impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
-                        impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
-                        gl.d_argmax_id, impl_->dflash2.d_prob);
-                    use_prob = df2_adapt;
-                } else {
+                // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
+                const auto df2_t0 = std::chrono::steady_clock::now();
+                const int T = impl_->dflash2.block_size;
+                int blk_ids[16];
+                blk_ids[0] = last_token;
+                for (int i = 1; i < T; ++i) blk_ids[i] = impl_->dflash2.mask_token_id;
+                std::vector<uint16_t> fallback_emb;
+                uint16_t* emb_ptr = impl_->h_emb_stage;
+                if (opts_.max_chunk < T) {
+                    fallback_emb.resize((size_t)T * H);
+                    emb_ptr = fallback_emb.data();
+                }
+                impl_->stage_token_embeddings(blk_ids, T, H, cfg_.vocab_size, emb_ptr);
+                NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_x, emb_ptr, (size_t)T * H * 2,
+                                              cudaMemcpyHostToDevice, gl.stream));
+                impl_->dflash2.draft_hidden(saved_pos, gl.stream);
+
+                // Score slots 1..req_depth through target lm_head (exact full vocab or 32k shortlist)
+                static const bool use_draft32k_df2 = []() {
+                    const char* e = std::getenv("STRATA_NC_DF2_DRAFT32K");
+                    return e && std::atoi(e) != 0;
+                }();
+                draft_ids.resize((size_t)req_depth);
+                float df2_probs[16];
+                for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
+                bool use_prob = false;
+                if (use_draft32k_df2 && gl.draft32k_n > 0) {
                     for (int i = 0; i < req_depth; ++i) {
-                        nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
-                                      gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                        nc_mxfp4_shortlist_argmax_gpu(impl_->dflash2.d_h_out + (size_t)(i + 1) * H,
+                                                      gl.d_draft32k_w, gl.d_draft32k_s,
+                                                      gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
+                                                      gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
                     }
-                    if (df2_adapt) {
-                        k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
-                        use_prob = true;
-                    }
-                }
-            }
-            NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
-                                          cudaMemcpyDeviceToHost, gl.stream));
-            if (use_prob) {
-                NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
-                                              cudaMemcpyDeviceToHost, gl.stream));
-            }
-            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-            {
-                const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count();
-                impl_->df2_draft_ms = impl_->df2_draft_ms > 0 ? 0.8 * impl_->df2_draft_ms + 0.2 * dms : dms;
-            }
-            if (use_prob) {
-                int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
-                if (k_eff == 0) {
-                    // predicted loss: plain step, re-probe the drafter every 16 steps
-                    if (++impl_->df2_cooldown >= 16) { impl_->df2_cooldown = 0; k_eff = 1; }
                 } else {
-                    impl_->df2_cooldown = 0;
+                    nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
+                                  req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                    if (impl_->dflash2.has_selector) {
+                        impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
+                                                 impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
+                        k_df2_top32_tail<<<req_depth, 1024, 0, gl.stream>>>(
+                            gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
+                            impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
+                        k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
+                            last_token, req_depth, cfg_.vocab_size, impl_->dflash2.selector_rank,
+                            impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
+                            impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
+                            gl.d_argmax_id, impl_->dflash2.d_prob);
+                        use_prob = df2_adapt;
+                    } else {
+                        for (int i = 0; i < req_depth; ++i) {
+                            nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
+                                          gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                        }
+                        if (df2_adapt) {
+                            k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
+                            use_prob = true;
+                        }
+                    }
                 }
-                draft_ids.resize((size_t)k_eff);
+                NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, gl.stream));
+                if (use_prob) {
+                    NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, gl.stream));
+                }
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                {
+                    const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count();
+                    impl_->df2_draft_ms = impl_->df2_draft_ms > 0 ? 0.8 * impl_->df2_draft_ms + 0.2 * dms : dms;
+                }
+                // The first draft has no measured verify cost yet, so it keeps the full requested depth; the
+                // verify that follows measures it and the next drafts pick their depth from real costs.
+                if (use_prob && impl_->df2_measured()) {
+                    int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
+                    if (k_eff == 0) {
+                        // predicted loss: skip drafting for a while; back off exponentially so repeated probes
+                        // (full-depth lm_head scoring) stay a negligible cost on prompts the drafter can't help.
+                        impl_->df2_skip = impl_->df2_probe_every;
+                        impl_->df2_probe_every = std::min(64, impl_->df2_probe_every * 2);
+                    } else {
+                        impl_->df2_probe_every = 16;
+                    }
+                    draft_ids.resize((size_t)k_eff);
+                }
             }
         } else if (!hist_ok || !impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
