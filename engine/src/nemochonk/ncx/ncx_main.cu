@@ -1962,7 +1962,7 @@ int main(int argc, char** argv) {
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
-        g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || !e.cpool) ? 1 : 0);  // no CPU experts in play (fast host link): misses are GPU-only and bit-identical, so drafting is lossless on any pool share
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (covered >= 0.40 ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         NcxVision vision_enc;
