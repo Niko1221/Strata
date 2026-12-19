@@ -1,0 +1,1064 @@
+{
+ "tool_no_description": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "effort": "high",
+  "response_format": null,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   26904,
+   1588,
+   1418,
+   8490,
+   1557,
+   29130,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   1426,
+   3500,
+   3500,
+   1093,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   1120,
+   4
+  ]
+ },
+ "tool_strict_true": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     },
+     "strict": true
+    }
+   }
+  ],
+  "effort": "high",
+  "response_format": null,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1102,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   1100,
+   1588,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2599,
+   11205,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   1120,
+   4
+  ]
+ },
+ "tool_unicode": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "café 你好 \"q\" <b>&",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "low",
+  "response_format": null,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"café 你好 \\\"q\\\" <b>&\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]x[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1102,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2352,
+   61989,
+   48125,
+   6344,
+   5975,
+   1113,
+   1893,
+   1453,
+   1098,
+   24337,
+   1588,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2599,
+   11205,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   1120,
+   4
+  ]
+ },
+ "tool_key_order": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     },
+     "description": "z",
+     "name": "g"
+    }
+   }
+  ],
+  "effort": "high",
+  "response_format": null,
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"g\", \"description\": \"z\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1103,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   1122,
+   1588,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2599,
+   11205,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   1120,
+   4
+  ]
+ },
+ "schema_basic": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Extract."
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "out",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "zeta": {
+       "type": "string"
+      },
+      "alpha": {
+       "type": "integer"
+      },
+      "mid": {
+       "type": "array",
+       "items": {
+        "type": "number"
+       }
+      }
+     },
+     "required": [
+      "zeta",
+      "alpha"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"zeta\": {\"type\": \"string\"}, \"alpha\": {\"type\": \"integer\"}, \"mid\": {\"type\": \"array\", \"items\": {\"type\": \"number\"}}}, \"required\": [\"zeta\", \"alpha\"], \"additionalProperties\": false}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Extract.[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   7928,
+   90526,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   31597,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   4060,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   10274,
+   1418,
+   10740,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   4744,
+   1588,
+   1418,
+   9390,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   12944,
+   62551,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   31597,
+   1588,
+   1418,
+   4060,
+   26477,
+   1418,
+   121068,
+   17157,
+   1557,
+   2954,
+   2424,
+   1418,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   64281,
+   1046,
+   4
+  ]
+ },
+ "schema_strict_named": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be exact."
+   },
+   {
+    "role": "user",
+    "content": "Extract."
+   }
+  ],
+  "tools": null,
+  "effort": "max",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "out",
+    "description": "the output",
+    "strict": true,
+    "schema": {
+     "type": "object",
+     "properties": {
+      "zeta": {
+       "type": "string"
+      },
+      "alpha": {
+       "type": "integer"
+      },
+      "mid": {
+       "type": "array",
+       "items": {
+        "type": "number"
+       }
+      }
+     },
+     "required": [
+      "zeta",
+      "alpha"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  "text": "<s>[SYSTEM_PROMPT]Be exact.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"zeta\": {\"type\": \"string\"}, \"alpha\": {\"type\": \"integer\"}, \"mid\": {\"type\": \"array\", \"items\": {\"type\": \"number\"}}}, \"required\": [\"zeta\", \"alpha\"], \"additionalProperties\": false}, \"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Extract.[/INST]",
+  "tokens": [
+   1,
+   17,
+   5123,
+   7856,
+   1046,
+   18,
+   36,
+   3745,
+   7928,
+   90526,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   31597,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   4060,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   10274,
+   1418,
+   10740,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   4744,
+   1588,
+   1418,
+   9390,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   12944,
+   62551,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   31597,
+   1588,
+   1418,
+   4060,
+   26477,
+   1418,
+   121068,
+   17157,
+   1557,
+   2954,
+   2424,
+   1418,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   5332,
+   23665,
+   37,
+   3,
+   64281,
+   1046,
+   4
+  ]
+ },
+ "schema_with_tools": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Extract."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "f",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "effort": "low",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "o",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "zeta": {
+       "type": "string"
+      },
+      "alpha": {
+       "type": "integer"
+      },
+      "mid": {
+       "type": "array",
+       "items": {
+        "type": "number"
+       }
+      }
+     },
+     "required": [
+      "zeta",
+      "alpha"
+     ],
+     "additionalProperties": false
+    }
+   }
+  },
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"The city\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"zeta\": {\"type\": \"string\"}, \"alpha\": {\"type\": \"integer\"}, \"mid\": {\"type\": \"array\", \"items\": {\"type\": \"number\"}}}, \"required\": [\"zeta\", \"alpha\"], \"additionalProperties\": false}, \"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Extract.[/INST]",
+  "tokens": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1102,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   1100,
+   1588,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2599,
+   11205,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   23665,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   11686,
+   6,
+   36,
+   3745,
+   7928,
+   90526,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   31597,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   10274,
+   1418,
+   4060,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   10274,
+   1418,
+   10740,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   4744,
+   1588,
+   1418,
+   9390,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   12944,
+   62551,
+   2424,
+   1418,
+   21036,
+   1557,
+   10003,
+   31597,
+   1588,
+   1418,
+   4060,
+   26477,
+   1418,
+   121068,
+   17157,
+   1557,
+   2954,
+   2424,
+   1418,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   64281,
+   1046,
+   4
+  ]
+ },
+ "schema_unicode": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "o",
+    "schema": {
+     "type": "object",
+     "description": "café 你好",
+     "properties": {
+      "k": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  },
+  "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"description\": \"café 你好\", \"properties\": {\"k\": {\"type\": \"string\"}}}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   7928,
+   90526,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   2352,
+   61989,
+   48125,
+   6344,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   1107,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   62551,
+   2424,
+   1418,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   1120,
+   4
+  ]
+ },
+ "json_object": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Give json."
+   }
+  ],
+  "tools": null,
+  "effort": "high",
+  "response_format": {
+   "type": "json_object"
+  },
+  "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Give json.[/INST]",
+  "tokens": [
+   1,
+   36,
+   3745,
+   7928,
+   90526,
+   1557,
+   6333,
+   3146,
+   5644,
+   1557,
+   80322,
+   4999,
+   1557,
+   1418,
+   6692,
+   10274,
+   6333,
+   4999,
+   1557,
+   1418,
+   4744,
+   171811,
+   2424,
+   1418,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   129057,
+   10035,
+   1046,
+   4
+  ]
+ }
+}

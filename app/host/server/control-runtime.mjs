@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const PASSIVE_ENGINE_STATUS_MS = 45_000;
 
 export function bundledPython(dir, platform = process.platform) {
   return platform === 'win32' ? join(dir, 'python', 'python.exe') : join(dir, 'python', 'bin', 'python3');
@@ -191,6 +192,8 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
   });
 }
 
+/** The most time the one-time move of a model to the main engine may take (the conversion of the biggest tier on a slow disk): its own limit, never the 300 s an engine start waits. */
+export const MOVE_TIMEOUT_MS = 60 * 60_000;
 /** Control's exit 7 means two things: an engine is serving, or another update holds the update lock (strata_control/updater.py update_lock). The lock is told by its text. */
 export const UPDATE_LOCK_HELD = /another update is already running/i;
 const failure = (result, fallback) => {
@@ -224,6 +227,12 @@ export function createControl({ control = findControl(), env = process.env, run 
   if (!control) return null;
   const checksInFlight = new Map();
   let lastCheck = Promise.resolve();
+  let passiveEngineSnapshot = null;
+  let passiveEnginePromise = null;
+  const invalidateEngineStatus = () => {
+    passiveEngineSnapshot = null;
+    passiveEnginePromise = null;
+  };
   /* The Control programs this host started and that still run: a quit ends them (killChildren). A download or a pack that a closed app leaves running keeps writing to the disk. */
   const children = new Set();
   const track = child => { children.add(child); child.once?.('close', () => children.delete(child)); child.once?.('error', () => children.delete(child)); };
@@ -280,6 +289,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       control = next;
       this.control = next;
       this.version = next.bundle?.version ?? null;
+      invalidateEngineStatus();
       return true;
     },
     /**
@@ -318,7 +328,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
         ...(appVersion ? ['--app-version', appVersion] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
       const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       const failed = result.json?.results?.find?.(r => r.status === 'failed');
       if (failed) throw Object.assign(new ControlError(failed.error, { exitCode: failed.exit_code ?? result.code, output: result.json }), { code: result.code === 7 && !UPDATE_LOCK_HELD.test(failed.error ?? '') ? 'engine_serving' : result.code === 7 ? 'update_busy' : 'update_failed' });
       throw failure(result, 'The update failed.');
@@ -326,12 +336,12 @@ export function createControl({ control = findControl(), env = process.env, run 
     /** Install an engine package the person downloaded and chose (the offline path): no network; Control checks the package's own signature. */
     async installEngineFile(path, { onEvent = null, signal = null } = {}) {
       const result = await call(['components', 'install-file', path, '--output', 'jsonl'], { timeoutMs: 3600_000, onLine: onEvent ?? (() => {}), signal });
-      if (result.json?.ok) return { ok: true, results: [result.json] };
+      if (result.json?.ok) { invalidateEngineStatus(); return { ok: true, results: [result.json] }; }
       throw failure(result, 'This file could not be installed.');
     },
     async rollbackEngine() {
       const result = await call(['components', 'rollback', '--output', 'json'], { timeoutMs: 120_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be rolled back.');
     },
     /** The engines installed on this computer, by family (`strata components engines`): the one list the Terminal prints too. Reads files only. */
@@ -343,19 +353,39 @@ export function createControl({ control = findControl(), env = process.env, run 
     /** Switch to an installed engine (`strata components use`): nothing is downloaded. `root` is kept for older callers. */
     async useEngine({ family, folder }) {
       const result = await call(['components', 'use', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be switched.');
     },
     /** Delete an installed engine (`strata components remove`); Control refuses the one in use. */
     async removeEngine({ family, folder }) {
       const result = await call(['components', 'remove', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
-      if (result.json?.ok) return result.json;
+      if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be deleted.');
     },
-    async engine({ backend = null } = {}) {
-      const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
-      if (result.json) return result.json;                  // exit 5 still carries the report and the notice
-      throw failure(result, 'The engine check failed.');
+    /** A passive Windows poll reuses the usable report. Each CLI process has a separate adapter cache. */
+    async engine({ backend = null, passive = false } = {}) {
+      const read = async () => {
+        const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
+        if (result.json) return result.json;                  // exit 5 still carries the report and the notice
+        throw failure(result, 'The engine check failed.');
+      };
+      if (!passive || backend) {
+        if (!backend) invalidateEngineStatus();
+        return read();
+      }
+      if (passiveEngineSnapshot && now() - passiveEngineSnapshot.at < PASSIVE_ENGINE_STATUS_MS) {
+        return passiveEngineSnapshot.value;
+      }
+      passiveEngineSnapshot = null;
+      if (passiveEnginePromise) return passiveEnginePromise;
+      const pending = read().then(value => {
+        if (passiveEnginePromise === pending && value.usable) passiveEngineSnapshot = { value, at: now() };
+        return value;
+      }).finally(() => {
+        if (passiveEnginePromise === pending) passiveEnginePromise = null;
+      });
+      passiveEnginePromise = pending;
+      return pending;
     },
     async installedModels({ installDir = null } = {}) {
       const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: 60_000 });
@@ -475,6 +505,37 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(['drafting', 'refresh', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (result.json?.ok) return result.json;
       throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The draft layer could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'refresh_failed' });
+    },
+    /**
+     * An installed Qwen4-35B-A3B Compact or Balanced that is still the v2 file is offered the v3 file (`strata models update --check`): resolves { name, from, to, old_bytes, new_bytes, converted } or null (nothing to update,
+     * an older Control without the command, or any failure: no offer). The v2 file is a valid install; nothing changes or downloads here.
+     */
+    async modelUpdateAvailable({ configPath } = {}) {
+      try {
+        const result = await call(['models', 'update', '--config', configPath, '--check', '--output', 'json'], { timeoutMs: 30_000 });
+        return result.json?.ok === true ? (result.json.update ?? null) : null;
+      } catch { return null; }
+    },
+    /**
+     * The v2 -> v3 update of that model (`strata models update`): the new file is downloaded beside the old one, checked, swapped in, the main-route conversion made again for it, and only then the old file is deleted; any failure
+     * leaves the old file running (a result with updated false and the reason in `note`, not an error). `onEvent` gets {event: 'progress', step, done, total} and {event: 'line', text}. An abort (the person's Stop) rejects;
+     * the half-way state is put back at the next call. Resolves { updated, needed, failed, rebuilt, route_changed, note }.
+     */
+    async modelUpdate({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['models', 'update', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'update_failed' });
+    },
+    /**
+     * The one-time move of an installed Qwen4-35B-A3B .strata model from strata-q4-lite to the main engine (`strata models move-to-main`, owner 2026-12-14: one engine): the model is prepared once from the files that are on this PC
+     * (nothing is downloaded: Control forbids it for the whole move), then its run config is written whole. The call has its OWN time limit (MOVE_TIMEOUT_MS), not the engine start's 300 s. `onEvent` gets {event: 'line', text}
+     * and {event: 'progress', step, done, total}. Resolves { moved, needed, failed, reason, note, minutes, seconds }: a move that did not happen (short disk, a conversion that failed) is moved false with the reason in `note`,
+     * not an error, and the run config is as it was. An abort (the person's Stop) rejects; the half-way work is redone by the next call.
+     */
+    async moveToMain({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['models', 'move-to-main', '--config', configPath, '--output', 'jsonl'], { timeoutMs: MOVE_TIMEOUT_MS, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model could not be prepared for the faster engine.'), { exitCode: result.code, output: result.json }), { code: 'move_failed' });
     },
     /** Fetch and pack the drafter when the choice would use it and it is not here (`strata drafting fetch --if-needed`); `onEvent` gets {step, done, total}. */
     async draftingFetch({ configPath, mode = null, noSplit = false, unloading = false, throttle = false, onEvent = null, signal = null } = {}) {
