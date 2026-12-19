@@ -339,13 +339,14 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
-template <int NP_PREP = 3>
-__global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
-                                                          const float* __restrict__ beta, uint16_t* __restrict__ ti,
-                                                          float* __restrict__ te, float4* __restrict__ sc,
-                                                          uint16_t* __restrict__ kq, uint16_t* __restrict__ pi, int64_t t0,
-                                                          int64_t T) {
-    extern __shared__ __align__(16) float gsm[];
+template <bool FUSE_QK, int NP_PREP = 3>
+__device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __restrict__ h,
+                                                 const float* __restrict__ gate, const float* __restrict__ beta,
+                                                 uint16_t* __restrict__ ti, float* __restrict__ te,
+                                                 float4* __restrict__ sc, uint16_t* __restrict__ kq,
+                                                 uint16_t* __restrict__ pi, int64_t t0, int64_t T,
+                                                 const float* __restrict__ qkv, const float* __restrict__ conv_w,
+                                                 const float* __restrict__ hist, float l2eps) {
     uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
     float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
     float* sqk = skk + GCH * GTP;                      // [GCH][GTP]  q_t.k_i
@@ -361,7 +362,66 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
     const bool pv = warp < 2 * VPK && i < n;
     const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
     float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
-    {   // k and q as float4, every load issued before the first store; the images to shared and to global
+    uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
+    if constexpr (FUSE_QK) {
+        (void) h;
+        static_assert(GCH == 32 && S == 128, "gdn_tc_prep_fused_qk_kernel assumes GCH=32 and S=128");
+        // Fuse Q & K 4-tap causal conv + SiLU + L2 norm directly into prep (eliminating m.hbuf Q/K DRAM round-trip).
+        // Warps 0..3 process Q (8 consecutive tokens each), warps 4..7 process K (8 consecutive tokens each);
+        // exact same arithmetic as gdn_conv_w_kernel.
+        const int is_k = warp >> 2;
+        const int w_sub = warp & 3;
+        const int t_start = w_sub * 8;
+        const int c0 = (is_k ? HK * S : 0) + qh * S + lane * 4;
+        float wr[4][4];
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii)
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) wr[ii][kk] = conv_w[(c0 + ii) * 4 + kk];
+        auto input = [&](int64_t gt) -> float4 {
+            if (gt >= 0) return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+            return make_float4(hist[(c0 + 0) * 3 + (int) (gt + 3)], hist[(c0 + 1) * 3 + (int) (gt + 3)],
+                               hist[(c0 + 2) * 3 + (int) (gt + 3)], hist[(c0 + 3) * 3 + (int) (gt + 3)]);
+        };
+        float4 p0 = make_float4(0.f, 0.f, 0.f, 0.f), p1 = p0, p2 = p0;
+        if (t_start < n) {
+            p0 = input(tb + t_start - 3);
+            p1 = input(tb + t_start - 2);
+            p2 = input(tb + t_start - 1);
+        }
+        const int im_base = is_k ? 0 : (2 * GCH * GTC_KP);
+        const int img_base = is_k ? 0 : (2 * GCH * S);
+        const int r = lane * 4;
+#pragma unroll 1
+        for (int t = t_start; t < t_start + 8; ++t) {
+            float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < n) {
+                const float4 x = *reinterpret_cast<const float4*>(qkv + (tb + t) * C + c0);
+                const float xv[4] = {x.x, x.y, x.z, x.w};
+                const float a0[4] = {p0.x, p0.y, p0.z, p0.w};
+                const float a1[4] = {p1.x, p1.y, p1.z, p1.w};
+                const float a2[4] = {p2.x, p2.y, p2.z, p2.w};
+                float o[4];
+                float sq = 0.0f;
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const float sv = a0[ii] * wr[ii][0] + a1[ii] * wr[ii][1] + a2[ii] * wr[ii][2] + xv[ii] * wr[ii][3];
+                    o[ii] = sv / (1.0f + __expf(-sv));
+                    sq = fmaf(o[ii], o[ii], sq);
+                }
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
+                const float rn = rsqrtf(sq + l2eps);
+                fv = make_float4(o[0] * rn, o[1] * rn, o[2] * rn, o[3] * rn);
+                p0 = p1; p1 = p2; p2 = x;
+            }
+            const int o_im = im_base + t * GTC_KP + r;
+            gtc_split_store4(im + o_im, im + o_im + GCH * GTC_KP, fv, 256.0f);
+            const int o_img = img_base + t * S + r;
+            gtc_split_store4(img + o_img, img + o_img + GCH * S, fv, 256.0f);
+        }
+    } else {   // k and q as float4, every load issued before the first store; the images to shared and to global
+        (void) qkv; (void) conv_w; (void) hist; (void) l2eps;
         constexpr int NP = GCH * S / 4 / 256;   // float4 a thread, each of k and q
         float4 kv[NP], qv[NP];
 #pragma unroll
@@ -370,7 +430,6 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
             kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
             qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
-        uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
             const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
@@ -483,6 +542,29 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restric
         if constexpr (NP_PREP >= 2) Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
     }
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
+}
+
+template <int NP_PREP = 3>
+__global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
+                                                          const float* __restrict__ beta, uint16_t* __restrict__ ti,
+                                                          float* __restrict__ te, float4* __restrict__ sc,
+                                                          uint16_t* __restrict__ kq, uint16_t* __restrict__ pi,
+                                                          int64_t t0, int64_t T) {
+    extern __shared__ __align__(16) float gsm[];
+    gdn_tc_prep_body<false, NP_PREP>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
+}
+
+template <int NP_PREP = 3>
+__global__ void __launch_bounds__(256) gdn_tc_prep_fused_qk_kernel(const float* __restrict__ gate,
+                                                                   const float* __restrict__ beta,
+                                                                   uint16_t* __restrict__ ti, float* __restrict__ te,
+                                                                   float4* __restrict__ sc, uint16_t* __restrict__ kq,
+                                                                   uint16_t* __restrict__ pi, int64_t t0, int64_t T,
+                                                                   const float* __restrict__ qkv,
+                                                                   const float* __restrict__ conv_w,
+                                                                   const float* __restrict__ hist, float l2eps) {
+    extern __shared__ __align__(16) float gsm[];
+    gdn_tc_prep_body<true, NP_PREP>(gsm, nullptr, gate, beta, ti, te, sc, kq, pi, t0, T, qkv, conv_w, hist, l2eps);
 }
 
 // ---- the scan: a block per value head (48 blocks, one wave on 48 of the CMP 170HX's 70 SMs), 8 consumer warps of 16
