@@ -387,7 +387,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
-    src/core/cpu_moe_pool.cpp)
+    src/core/cpu_moe_pool.cpp src/core/session_stream.cpp src/core/session_restore_mark.cpp src/core/session_read_admit.cpp)
   if(STRATA_Q4_SM120_FILL_BUILD)
     target_sources(strata_engine PRIVATE src/core/mtp_fuse.cpp src/core/mtp_chats.cpp)
   endif()
