@@ -12699,7 +12699,14 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
         return {"needed": False, "updated": False, "rebuilt": False, "route_changed": False, "failed": False, "note": ""}
     build, name = info["build"], info["name"]
     folder = Path(info["path"]).parent
-    be = str(cfg.get("backend") or "cuda").strip().lower()
+    be, _ = engine_component.split_backend(cfg.get("backend"))
+    if not be:
+        try:
+            be, _ = engine_component.detect_backend(env)
+        except engine_component.ComponentProblem as e:
+            return {"needed": True, "updated": False, "rebuilt": False, "route_changed": False,
+                    "failed": True, "note": str(e)}
+        be = be or "cuda"
     args = [str(x) for x in cfg.get("args") or []]
     was_main = qwen4_family.is_main_converted_config(cfg, args)
     ctx_word = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("--max-ctx", "--max-context")), None)
@@ -12741,8 +12748,11 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
         old_main = qwen4_family.main_paths(folder, build)["dir"].with_name(build.lower() + qwen4_family.UPDATE_OLD_SUFFIX)
         tok = {n: old_main / "hf" / rel for n, rel in qwen4_family.HF_DIR_LAYOUT.items()}
         tok = tok if all(p.is_file() for p in tok.values()) else None
-        out = qwen4_main_prepare_if_needed(cfg, models_folder=folder, tok=tok, free_bytes=None, env=env, rebuild=True)
-        if out is cfg or not qwen4_family.is_main_converted_config(out):
+        rebuild_cfg = cfg
+        if be != str(cfg.get("backend") or "cuda").strip().lower():
+            rebuild_cfg = {**cfg, "backend": be}
+        out = qwen4_main_prepare_if_needed(rebuild_cfg, models_folder=folder, tok=tok, free_bytes=None, env=env, rebuild=True)
+        if out is rebuild_cfg or not qwen4_family.is_main_converted_config(out):
             return False
         result_cfg.update(out)
         return True

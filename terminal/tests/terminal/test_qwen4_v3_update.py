@@ -491,6 +491,60 @@ class SetupUpdate(unittest.TestCase):
         self.assertEqual(self.path.with_name(COMPACT + ".done").read_text(encoding="utf-8"), f"sha256 {V3_SHA}")
         self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), _config(self.folder))          # the run config is as it was: same names, same route
 
+    def test_legacy_backend_uses_hip_from_environment_or_saved_choice(self):
+        from strata_control import engine_component as ec
+
+        settings = Path(self.td.name) / "settings.json"
+        settings.write_text(json.dumps({ec.SAVED_KEY: "hip"}), encoding="utf-8")
+        for env in ({ec.ENV_BACKEND: "hip"}, {"STRATA_SETTINGS_FILE": str(settings)}):
+            with self.subTest(env=env):
+                self.path.write_bytes(V2_BYTES)
+                self.path.with_name(COMPACT + ".done").write_text(f"sha256 {V2_SHA}", encoding="utf-8")
+                with (mock.patch.object(ec, "gpu_makes_present", return_value={"hip", "cuda"}),
+                      mock.patch.object(F, "engine_declares_for", return_value=True),
+                      mock.patch.object(F, "route_ram_gib", return_value=64),
+                      mock.patch.object(setup, "qwen4_main_prepare_if_needed") as rebuild):
+                    result = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12,
+                                                     running=lambda _: False, vram_gib=1, env=env)
+                self.assertEqual((result["updated"], result["rebuilt"], result["route_changed"]), (True, False, False), result)
+                rebuild.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), V3_BYTES)
+                self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), _config(self.folder))
+
+    def test_forced_main_rebuild_uses_the_same_hip_backend(self):
+        from strata_control import engine_component as ec
+
+        original = self.cfg_path.read_bytes()
+        env = {ec.ENV_BACKEND: "hip", F.QWEN4_ON_MAIN_ENV: "1"}
+        # Returning the exact input means the prepare step declined the rebuild.
+        with mock.patch.object(setup, "qwen4_main_prepare_if_needed", side_effect=lambda cfg, **_: cfg) as rebuild:
+            result = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12,
+                                             running=lambda _: False, env=env)
+        self.assertEqual(rebuild.call_args.args[0]["backend"], "hip")
+        self.assertTrue(result["failed"], result)
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+        self.assertEqual(self.cfg_path.read_bytes(), original)
+
+    def test_explicit_backend_does_not_run_host_detection(self):
+        cfg = {**_config(self.folder), "backend": "hip"}
+        self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        with mock.patch.object(setup.engine_component, "detect_backend", side_effect=AssertionError("explicit backend")):
+            result = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12,
+                                             running=lambda _: False, env={setup.engine_component.ENV_BACKEND: "cuda"})
+        self.assertTrue(result["updated"], result)
+        self.assertFalse(result["route_changed"], result)
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), cfg)
+
+    def test_invalid_detected_backend_fails_before_download(self):
+        env = {setup.engine_component.ENV_BACKEND: "invalid"}
+        with mock.patch.object(self, "fetch_ok") as fetch:
+            result = setup.qwen4_update_tier(self.cfg_path, fetch=fetch, free_bytes=10 ** 12,
+                                             running=lambda _: False, env=env)
+        self.assertTrue(result["failed"], result)
+        self.assertIn("STRATA_ENGINE_BACKEND", result["note"])
+        fetch.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+
     def test_a_failed_download_is_a_result_and_v2_runs(self):
         def boom(new):
             raise SystemExit("cannot reach the server")
