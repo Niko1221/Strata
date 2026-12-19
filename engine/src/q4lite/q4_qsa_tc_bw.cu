@@ -93,6 +93,18 @@ __device__ __forceinline__ float ex2_fast(float x) {
 
 __device__ __forceinline__ uint4 fp8_to_h8(const int8_t* codes, const uint16_t* scales, long long r, int pc) {
     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes + r * HD) + pc);
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__) && __CUDA_ARCH__ >= 890
+    const __half sc_h = __ushort_as_half(__ldg(scales + r * 4 + (pc >> 3)));
+    const __half2 sc2 = __half2half2(sc_h);
+    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
+    uint4 o;
+    __half2* h = reinterpret_cast<__half2*>(&o);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        h[j] = __hmul2(K::kv_fp8x2_to_half2(pairs[j]), sc2);
+    }
+    return o;
+#else
     const float sc = __half2float(__ushort_as_half(__ldg(scales + r * 4 + (pc >> 3))));
     const uint8_t* c = reinterpret_cast<const uint8_t*>(&raw);
     uint4 o;
@@ -102,6 +114,7 @@ __device__ __forceinline__ uint4 fp8_to_h8(const int8_t* codes, const uint16_t* 
         h[j] = __floats2half2_rn(K::kv_fp8_to_f32(c[2 * j]) * sc, K::kv_fp8_to_f32(c[2 * j + 1]) * sc);
     }
     return o;
+#endif
 }
 
 // KV_MODE: 0 = FP16, 1 = INT8 (per-64 fp16 scales), 2 = FP8 E4M3 (decoded to fp16 during gather)
