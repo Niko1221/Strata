@@ -72,6 +72,27 @@ test('a proxy address that carries a user name or password stays out of the agen
   assert.equal(proxyHasCredentials('socks5://u:p@10.0.0.1:1080'), true);
 });
 
+test('forwarding proxy env vars auto-enables NODE_USE_ENV_PROXY=1 case-insensitively without leaking on stripped credentials (#6358)', () => {
+  const upper = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://127.0.0.1:10808' }, {});
+  assert.equal(upper.NODE_USE_ENV_PROXY, '1');
+
+  const lower = agentEnvironment({ PATH: '/usr/bin', http_proxy: 'http://127.0.0.1:10808' }, {});
+  assert.equal(lower.NODE_USE_ENV_PROXY, '1');
+
+  const lowerHttps = agentEnvironment({ PATH: '/usr/bin', https_proxy: 'http://127.0.0.1:10808' }, {});
+  assert.equal(lowerHttps.NODE_USE_ENV_PROXY, '1');
+
+  const creds = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://alice:s3cret@proxy.example:3128', http_proxy: 'http://bob:pw@proxy.example:3128' }, {});
+  assert.equal(creds.NODE_USE_ENV_PROXY, undefined);
+
+  const optOutUpper = agentEnvironment({ PATH: '/usr/bin', HTTP_PROXY: 'http://127.0.0.1:10808', NODE_USE_ENV_PROXY: '0' }, {});
+  assert.equal(optOutUpper.NODE_USE_ENV_PROXY, '0');
+
+  const optOutLower = agentEnvironment({ PATH: '/usr/bin', http_proxy: 'http://127.0.0.1:10808', node_use_env_proxy: '0' }, {});
+  assert.equal(optOutLower.node_use_env_proxy, '0');
+  assert.equal(optOutLower.NODE_USE_ENV_PROXY, undefined);
+});
+
 const failure = (code, stderr = '') => Object.assign(new Error(`exit ${code}`), { code, stderr });
 
 test('Linux folder chooser: a zenity that breaks is reported, not taken for a cancel, and the next chooser is tried', async () => {

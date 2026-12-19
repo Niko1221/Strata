@@ -29,7 +29,7 @@ const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USER
  * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
  * can read the environment, so such an address stays out of it (the person's proxy without credentials is passed on, see KEEP).
  */
-const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY|NODE_USE_ENV_PROXY)$/i;
+const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY)$/i;
 export const proxyHasCredentials = (value) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(String(value ?? ''));
 
 /** The environment the agent gets: a filtered copy of the host's, plus exactly the names passed in `extra`. */
@@ -42,6 +42,10 @@ export function agentEnvironment(base = process.env, extra = {}) {
     if (PROXY_NAME.test(k) && proxyHasCredentials(v)) continue;
     out[k] = v;
   }
+  const keys = Object.keys(out);
+  const hasProxy = keys.some(k => PROXY_NAME.test(k) && String(out[k] ?? '').trim() !== '');
+  const hasNodeUseEnvProxy = keys.some(k => /^NODE_USE_ENV_PROXY$/i.test(k));
+  if (hasProxy && !hasNodeUseEnvProxy) out.NODE_USE_ENV_PROXY = '1';
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a
   // seeded session): the strictest sandbox, which matches the Manual preset, never the Harness's wider default.
   return { ...out, DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'read-only', NODE_USE_SYSTEM_CA: '1', ...extra };
