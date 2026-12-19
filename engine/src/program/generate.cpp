@@ -6513,7 +6513,7 @@ int main(int argc, char** argv) {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_context_length = 0;
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -6536,6 +6536,11 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // The window the artifact itself declares (<arch>.context_length): today's artifacts
+                // ship no rope.scaling keys, but they do ship this - the number of positions the
+                // model was trained over. The warning below quotes it when nothing more precise
+                // decided orig_ctx, so a natively-long-context model is never warned at its own window.
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_context_length = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -6596,7 +6601,17 @@ int main(int argc, char** argv) {
             const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
                                o.yarn_attn_factor != 1.0;
             const double base = rope_cfg.freq_base;
-            const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
+            // The warning quotes the trained context. When neither --yarn-orig-ctx nor the file's
+            // rope.scaling keys decided it, rope_cfg.orig_ctx is the struct default - NOT what the
+            // artifact declares. Today's artifacts ship no rope.scaling keys, but they ship their
+            // window: <arch>.context_length is the number of positions the model trained over, and
+            // a natively-1M artifact saw every position its context_length covers. Quote the larger
+            // of the two, so the warning never fires on positions the model actually saw - the
+            // false positive it fired on was a Qwen4-35B-A3B GGUF (context_length 1048576, no
+            // rope.scaling keys) run at its own native window.
+            double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
+            if (o.yarn_orig_ctx <= 0 && gguf_rope_orig_ctx < 1 && gguf_context_length >= 1)
+                trained = std::max(trained, gguf_context_length);
             rope_cfg = strata::kernels::RopeScaling{};
             rope_cfg.freq_base = base;
             if (knobs)
