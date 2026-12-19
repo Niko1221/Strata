@@ -6424,12 +6424,27 @@ class Service:
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                   if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
             kw["add_generation_prompt"] = False
-            if self.inkling:
-                marked = inkling_dialect.prepare_messages(marked)
-                kw = inkling_dialect.template_kwargs(kw)
-            elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
-                kw = qwen4_dialect.template_kwargs(kw)
-            text = self.template.render(marked, tools=marked_tools, **kw)
+            if getattr(self, "nemochonk", False):
+                if kw.get("json_schema") is not None:
+                    marked_schema, schema_changed = mark_json_literals(kw["json_schema"], self.literals)
+                    if schema_changed:
+                        kw = {**kw, "json_schema": marked_schema}
+                        changed = True
+                eff = "none" if kw.get("enable_thinking") is False else (kw.get("reasoning_effort") or "low")
+                text = nemochonk_dialect.render_v15_prompt(
+                    marked,
+                    tools=marked_tools,
+                    reasoning_effort=str(eff),
+                    json_schema=kw.get("json_schema"),
+                    add_generation_prompt=False,
+                )
+            else:
+                if self.inkling:
+                    marked = inkling_dialect.prepare_messages(marked)
+                    kw = inkling_dialect.template_kwargs(kw)
+                elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
+                    kw = qwen4_dialect.template_kwargs(kw)
+                text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
