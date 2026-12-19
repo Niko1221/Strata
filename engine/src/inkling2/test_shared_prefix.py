@@ -17,7 +17,7 @@ B = PREFIX + [31, 32, 33, 34]
 
 
 class Engine:
-    def __init__(self, no_checkpoint=False, tail_role=None, extra_env=None):
+    def __init__(self, no_checkpoint=False, tail_role=None, extra_env=None, dspark=False):
         env = dict(os.environ)
         if extra_env:
             env.update(extra_env)
@@ -26,6 +26,8 @@ class Engine:
         if tail_role is not None:
             env["INK_TEST_TAIL_ROLE"] = str(tail_role)
         env.update(extra_env or {})
+        if dspark:
+            env["INK_TEST_DSPARK"] = "1"
         self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   text=True, env=env)
         self.info = {}
@@ -784,6 +786,158 @@ class ConversationCacheOnDisk(unittest.TestCase):
         tokens, reuse = e2.request(follow, pin=None, images=[self.pic["b"]])          # the same ids behind another picture
         self.assertEqual(reuse, 0)
         self.assertEqual(tokens, self.cold(follow, [self.pic["b"]], vision=True))
+class Logprobs(unittest.TestCase):
+    """Rollout logprobs on GENERATE (logprobs=1) for RL training (GRPO/GSPO).
+
+    MockBackend logits are deterministic: after feeding token x the recurrent state is
+    r = r*131 + x (mod 2^64), the logit row is -10 everywhere except +10 at index
+    1 + r % 62 (vocab 64, eos 63). The test recomputes the exact truncated softmax the
+    sampler uses (normalize over K, then z over the top-p/min-p keep prefix) per step and
+    compares the emitted T-line logprob within 1e-5 — the gate asserts the 4th field EXISTS
+    and matches, not merely that the engine does not crash."""
+
+    IDS = list(range(10, 30))
+
+    @staticmethod
+    def ref_logprobs(ids, toks, temp, top_k, top_p=1.0, min_p=0.0):
+        """Reference recompute of the serve sampler's per-step logprob for the emitted tokens."""
+        import math
+        MASK = (1 << 64) - 1
+        # replay the whole feed sequence: prompt first, then each emitted token in turn
+        r = 0
+        for x in ids:
+            r = (r * 131 + x) & MASK
+        out = []
+        for step, emitted in enumerate(toks):
+            hot = 1 + r % 62
+            tv = sorted((-10.0 if i != hot else 10.0 for i in range(64)), reverse=True)
+            K = min(max(1, top_k), min(64, 128))
+            tv = tv[:K]
+            t = temp if temp > 0 else 1.0   # greedy lp uses temperature 1 (see ink_serve.h)
+            mx = tv[0]
+            p = [math.exp((v - mx) / t) for v in tv]
+            ssum = sum(p)
+            p = [x / ssum for x in p]
+            keep = K
+            if min_p > 0.0:
+                thr = min_p * p[0]
+                keep = 1
+                while keep < K and p[keep] >= thr:
+                    keep += 1
+            if top_p < 1.0:
+                c, k2 = 0.0, 0
+                while k2 < keep:
+                    c += p[k2]
+                    k2 += 1
+                    if c >= top_p:
+                        break
+                keep = max(1, k2)
+            z = sum(p[:keep])
+            lp_emitted = math.exp(((-10.0 if emitted != hot else 10.0) - mx) / t) / ssum
+            out.append(math.log(lp_emitted / z))
+            if step + 1 < len(toks):
+                r = (r * 131 + emitted) & MASK
+        return out
+
+    def _generate(self, e, rid, n, kv, ids):
+        """One GENERATE request; returns (trows, done_line) where trows are raw 'T rid tok[ lp]' lines."""
+        e.p.stdin.write(f"GENERATE {rid} {n} {kv} " + ",".join(map(str, ids)) + "\n")
+        e.p.stdin.flush()
+        trows, done = [], None
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            line = e.p.stdout.readline()
+            if not line:
+                raise AssertionError("engine exited during GENERATE")
+            if line.startswith(f"T {rid} "):
+                trows.append(line.strip())
+            if line.startswith(f"DONE {rid} "):
+                done = line.strip()
+                break
+            if line.startswith("ERR "):
+                raise AssertionError(line)
+        self.assertIsNotNone(done, f"GENERATE {rid} never finished")
+        return trows, done
+
+    def test_logprobs_zero_keeps_t_lines_at_three_fields(self):
+        """Default (and explicit logprobs=0): T rows stay byte-shaped 'T rid tok' — the backward-compat contract."""
+        e = Engine()
+        try:
+            for kv in ("", "logprobs=0"):
+                trows, _ = self._generate(e, "r0", 6, kv, self.IDS)
+                self.assertEqual(len(trows), 6)
+                for row in trows:
+                    self.assertEqual(len(row.split()), 3, row)
+        finally:
+            e.close()
+
+    def test_greedy_logprobs_match_reference(self):
+        e = Engine()
+        try:
+            trows, _ = self._generate(e, "rg", 8, "logprobs=1", self.IDS)
+            self.assertEqual(len(trows), 8)
+            for row in trows:
+                self.assertEqual(len(row.split()), 4, row)
+            toks = [int(row.split()[2]) for row in trows]
+            lps = [float(row.split()[3]) for row in trows]
+            ref = self.ref_logprobs(self.IDS, toks, temp=0.0, top_k=64)
+            for lp, want in zip(lps, ref):
+                self.assertAlmostEqual(lp, want, delta=1e-5)
+            # greedy picks the hot token: its truncated mass is 1 in this mock, so lp is ~0 and never positive
+            for lp in lps:
+                self.assertLessEqual(lp, 0.0)
+                self.assertGreater(lp, -1e-3)
+        finally:
+            e.close()
+
+    def test_sampled_logprobs_match_reference(self):
+        e = Engine()
+        try:
+            # temp 20.0 on the ±10 mock logits: cold mass per step is 63*e^-1/(1+63*e^-1) ≈ 0.3,
+            # so the seeded stream genuinely visits both the hot and the cold probability tier.
+            # seed 1 is pinned because this deterministic stream produces the full 20 tokens
+            # (no eos draw) AND visits both probability tiers.
+            trows, _ = self._generate(e, "rs", 20, "logprobs=1 temperature=20.0 seed=1", self.IDS)
+            self.assertEqual(len(trows), 20)
+            for row in trows:
+                self.assertEqual(len(row.split()), 4, row)
+            toks = [int(row.split()[2]) for row in trows]
+            lps = [float(row.split()[3]) for row in trows]
+            ref = self.ref_logprobs(self.IDS, toks, temp=20.0, top_k=64)
+            for lp, want in zip(lps, ref):
+                self.assertAlmostEqual(lp, want, delta=1e-5)
+            # the two tiers differ by exactly 1.0: the stream must show both, not dead data
+            spread = max(lps) - min(lps)
+            self.assertGreaterEqual(spread, 0.9, "logprobs never moved — dead data?")
+        finally:
+            e.close()
+
+    def test_sampled_logprobs_top_p_truncation_matches_reference(self):
+        """Truncation is part of the distribution: top_p=0.9 on this mock keeps only the hot token."""
+        e = Engine()
+        try:
+            trows, _ = self._generate(e, "rt", 8, "logprobs=1 temperature=2.0 seed=7 top_p=0.9", self.IDS)
+            self.assertEqual(len(trows), 8)
+            toks = [int(row.split()[2]) for row in trows]
+            lps = [float(row.split()[3]) for row in trows]
+            ref = self.ref_logprobs(self.IDS, toks, temp=2.0, top_k=64, top_p=0.9)
+            for lp, want in zip(lps, ref):
+                self.assertAlmostEqual(lp, want, delta=1e-5)
+        finally:
+            e.close()
+
+    def test_draft_and_logprobs_are_mutually_exclusive(self):
+        """draft-on engine + logprobs=1: the request still runs but logprobs degrade to off,
+        announced once on an INFO line — no crash, T rows stay 3 fields."""
+        e = Engine(dspark=True)
+        try:
+            self.assertEqual(e.info.get("drafting"), "dspark", "draft engine expected for the mutex test")
+            trows, _ = self._generate(e, "rd", 6, "logprobs=1", self.IDS)
+            self.assertEqual(len(trows), 6)
+            for row in trows:
+                self.assertEqual(len(row.split()), 3, row)
+        finally:
+            e.close()
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ public:
     void free_slot(int s) override { reset_slot(s); }
     void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
     void snapshot_slot(int) override {}
-    void rollback_slot(int, int) override { std::abort(); }
+    void rollback_slot(int s, int keep_len) override { position[s] = keep_len; }
     bool selfcheck(std::string&) override { return true; }
     bool save_prompt_checkpoint(int s, int n) override { return save(s, n, prompt[s]); }
     bool restore_prompt_checkpoint(int s, int n) override { return restore(s, n, prompt[s]); }
@@ -128,6 +128,21 @@ public:
         position[s] = n;
         recurrent[s] = p->ck.recurrent;
         return true;
+    // INK_TEST_DSPARK=1: a deterministic drafter that predicts the mock model's own argmax chain —
+    // every draft is accepted, which exercises the speculative paths without a GPU. Needed by the
+    // logprobs/draft-mutex regression: the serve loop only reaches the spec paths when use_dspark is on.
+    bool dspark_enabled() const { return std::getenv("INK_TEST_DSPARK") != nullptr; }
+    bool dspark_ready() const override { return dspark_enabled(); }
+    int dspark_draft(int slot, int32_t anchor_tok, int anchor_pos, int max_draft,
+                     int32_t* out, std::string&) override {
+        (void)anchor_pos;
+        if (!dspark_enabled()) return 0;
+        uint64_t r = recurrent[slot];
+        for (int i = 0; i < max_draft; ++i) {
+            r = r * 131 + (i == 0 ? anchor_tok : out[i - 1]);
+            out[i] = 1 + static_cast<int32_t>(r % 62);
+        }
+        return max_draft;
     }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
@@ -164,7 +179,7 @@ int main() {
     cfg.bopts.parallel = 2;
     cfg.bopts.chunk = 64;
     cfg.bopts.max_ctx = 32768;
-    cfg.draft_mode = "off";
+    cfg.draft_mode = std::getenv("INK_TEST_DSPARK") ? "auto" : "off";
     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
     if (const char* v = std::getenv("INK_TEST_VISION")) {   // a folder with config.json + a tiny safetensors of the required tensor names (the test writes it)
         cfg.vision_path = v;
