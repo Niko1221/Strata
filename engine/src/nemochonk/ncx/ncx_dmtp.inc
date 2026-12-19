@@ -165,6 +165,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     Mtp& m = mtp;
     Layer& l = m.l;
     const int64_t NH = (int64_t)N * H;
+    static const int mtp_topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK")))) : TOPK;  // pack: --mtp-top-k 6
     embed_rows(tok, N);  // d_emb [N, H]
     nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
     nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, st);
@@ -178,9 +179,9 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
     // shortcut MoE: routed experts read x_sc, the shared expert reads x_ffn
     nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
-    nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, TOPK, ROUTED_SCALE, true, st);
+    nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, mtp_topk, ROUTED_SCALE, true, st);
     nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
-    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, TOPK, CLAMP, d_e8p, xs, d_zroute, st);
+    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);

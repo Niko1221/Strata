@@ -65,13 +65,24 @@ __device__ __forceinline__ unsigned long long gtimer() {
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
     return t;
 }
+// .acquire / .release need sm_70+ (PTX ISA); Pascal (sm_6x) falls back to volatile accesses + a system fence (nc-vast2)
 __device__ __forceinline__ uint32_t ld_acq(const uint32_t* p) {
     uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    __threadfence_system();
+#else
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 __device__ __forceinline__ void st_rel(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence_system();
+    asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
     asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 // primary: publish ids + latent of this call
 __global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, const uint16_t* lat, int T) {
