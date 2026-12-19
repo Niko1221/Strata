@@ -7088,6 +7088,8 @@ public:
         const int merged_dim = merge * merge * D;
         const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
         if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
+            (void)hipStreamSynchronize(stream_);
+            invalidate_graph();
             free_gpu_buffer(sc_x_bf16_);
             (void)alloc_gpu_buffer(sc_x_bf16_, vit_xbf_need, mem_info_.is_uma);
         }
