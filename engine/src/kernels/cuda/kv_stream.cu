@@ -832,4 +832,74 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     return r;
 }
 
+namespace {
+
+__global__ void k_shared_kv_gather_pages(uint8_t* __restrict__ stage_dst, const uint8_t* __restrict__ arena_base,
+                                         const int32_t* __restrict__ dev_page_table, int64_t start_page,
+                                         int64_t count, int64_t total_pages, size_t page_bytes) {
+    for (int64_t p = blockIdx.x; p < count; p += gridDim.x) {
+        const int32_t phys = dev_page_table[start_page + p];
+        if (phys < 0 || phys >= total_pages) continue;
+        uint8_t* dst = stage_dst + (size_t) p * page_bytes;
+        const uint8_t* src = arena_base + (size_t) phys * page_bytes;
+        if ((page_bytes & 15u) == 0 && ((((uintptr_t) dst) | ((uintptr_t) src)) & 15u) == 0) {
+            const size_t n16 = page_bytes >> 4;
+            auto* d4 = reinterpret_cast<uint4*>(dst);
+            const auto* s4 = reinterpret_cast<const uint4*>(src);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) d4[i] = s4[i];
+        } else if ((page_bytes & 3u) == 0 && ((((uintptr_t) dst) | ((uintptr_t) src)) & 3u) == 0) {
+            const size_t n4 = page_bytes >> 2;
+            auto* d1 = reinterpret_cast<uint32_t*>(dst);
+            const auto* s1 = reinterpret_cast<const uint32_t*>(src);
+            for (size_t i = threadIdx.x; i < n4; i += blockDim.x) d1[i] = s1[i];
+        } else {
+            for (size_t i = threadIdx.x; i < page_bytes; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+__global__ void k_shared_kv_scatter_pages(uint8_t* __restrict__ arena_base, const uint8_t* __restrict__ stage_src,
+                                          const int32_t* __restrict__ dev_page_table, int64_t start_page,
+                                          int64_t count, int64_t total_pages, size_t page_bytes) {
+    for (int64_t p = blockIdx.x; p < count; p += gridDim.x) {
+        const int32_t phys = dev_page_table[start_page + p];
+        if (phys < 0 || phys >= total_pages) continue;
+        uint8_t* dst = arena_base + (size_t) phys * page_bytes;
+        const uint8_t* src = stage_src + (size_t) p * page_bytes;
+        if ((page_bytes & 15u) == 0 && ((((uintptr_t) dst) | ((uintptr_t) src)) & 15u) == 0) {
+            const size_t n16 = page_bytes >> 4;
+            auto* d4 = reinterpret_cast<uint4*>(dst);
+            const auto* s4 = reinterpret_cast<const uint4*>(src);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) d4[i] = s4[i];
+        } else if ((page_bytes & 3u) == 0 && ((((uintptr_t) dst) | ((uintptr_t) src)) & 3u) == 0) {
+            const size_t n4 = page_bytes >> 2;
+            auto* d1 = reinterpret_cast<uint32_t*>(dst);
+            const auto* s1 = reinterpret_cast<const uint32_t*>(src);
+            for (size_t i = threadIdx.x; i < n4; i += blockDim.x) d1[i] = s1[i];
+        } else {
+            for (size_t i = threadIdx.x; i < page_bytes; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+}  // namespace
+
+void kv_shared_gather_pages(void* stage_dst, const void* arena_base, const int32_t* dev_page_table,
+                            int64_t start_page, int64_t count, int64_t total_pages, size_t page_bytes, void* stream) {
+    if (count <= 0 || page_bytes == 0 || !stage_dst || !arena_base || !dev_page_table) return;
+    const unsigned int blocks = (unsigned int) std::min<int64_t>(count, 4096);
+    k_shared_kv_gather_pages<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<uint8_t*>(stage_dst), static_cast<const uint8_t*>(arena_base), dev_page_table,
+        start_page, count, total_pages, page_bytes);
+}
+
+void kv_shared_scatter_pages(void* arena_base, const void* stage_src, const int32_t* dev_page_table,
+                             int64_t start_page, int64_t count, int64_t total_pages, size_t page_bytes, void* stream) {
+    if (count <= 0 || page_bytes == 0 || !arena_base || !stage_src || !dev_page_table) return;
+    const unsigned int blocks = (unsigned int) std::min<int64_t>(count, 4096);
+    k_shared_kv_scatter_pages<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<uint8_t*>(arena_base), static_cast<const uint8_t*>(stage_src), dev_page_table,
+        start_page, count, total_pages, page_bytes);
+}
+
 }  // namespace strata::kernels

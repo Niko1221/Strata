@@ -468,12 +468,283 @@ void swap_transfer_failure() {
           "exchange used the real CPU mapping before the injected post-write failure");
     fail_copy=0;
 }
+
+void shared_kv_transfer_fixture(int format) {
+    ModelGeometry g;
+    g.n_layers = 8; g.n_expert = 256;
+    g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    std::string error;
+    ConversationStateSizes z;
+    check(conversation_state_sizes(g, z, error), "shared_kv state sizes");
+
+    constexpr int64_t total_pages = 32, max_pages = 24, page_size = 4;
+    const size_t page_rows = (size_t) g.n_head_kv * (size_t) page_size;
+    const size_t q8_codes = page_rows * (size_t) g.head_dim;
+    const size_t q8_scales = page_rows * (size_t) (g.head_dim / 64) * 2;
+    const size_t q4_bytes = page_rows * (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim);
+    const size_t f16_bytes = page_rows * (size_t) g.head_dim * 2;
+
+    auto arena = std::make_shared<SharedKvArena>();
+    arena->device = 0;
+    arena->kv_format = format;
+    arena->n_qsa_layers = 2;
+    arena->total_pages = total_pages;
+    arena->page_size = page_size;
+    arena->n_head_kv = g.n_head_kv;
+    arena->head_dim = g.head_dim;
+    if (format == 3) {
+        arena->n_arrays = 3;
+        arena->array_page_bytes[0] = q8_codes;
+        arena->array_page_bytes[1] = q4_bytes;
+        arena->array_page_bytes[2] = q8_scales;
+    } else if (format == 2) {
+        arena->n_arrays = 2;
+        arena->array_page_bytes[0] = q4_bytes;
+        arena->array_page_bytes[1] = q4_bytes;
+    } else if (format == 1) {
+        arena->n_arrays = 4;
+        arena->array_page_bytes[0] = q8_codes;
+        arena->array_page_bytes[1] = q8_codes;
+        arena->array_page_bytes[2] = q8_scales;
+        arena->array_page_bytes[3] = q8_scales;
+    } else {
+        arena->n_arrays = 2;
+        arena->array_page_bytes[0] = f16_bytes;
+        arena->array_page_bytes[1] = f16_bytes;
+    }
+    size_t arena_bytes = 0;
+    for (int a = 0; a < arena->n_arrays; ++a) arena_bytes += (size_t) total_pages * arena->array_page_bytes[a];
+    arena_bytes *= (size_t) arena->n_qsa_layers;
+    std::vector<uint8_t> arena_mem(arena_bytes, 0x11);
+    arena->layers.resize(2);
+    uint8_t* ptr = arena_mem.data();
+    for (int64_t l = 0; l < 2; ++l) {
+        SharedKvLayer& ly = arena->layers[(size_t) l];
+        if (format == 3) {
+            ly.k_q = reinterpret_cast<int8_t*>(ptr); ptr += (size_t) total_pages * q8_codes;
+            ly.v_q4 = ptr; ptr += (size_t) total_pages * q4_bytes;
+            ly.k_scale = reinterpret_cast<uint16_t*>(ptr); ptr += (size_t) total_pages * q8_scales;
+        } else if (format == 2) {
+            ly.k_q4 = ptr; ptr += (size_t) total_pages * q4_bytes;
+            ly.v_q4 = ptr; ptr += (size_t) total_pages * q4_bytes;
+        } else if (format == 1) {
+            ly.k_q = reinterpret_cast<int8_t*>(ptr); ptr += (size_t) total_pages * q8_codes;
+            ly.v_q = reinterpret_cast<int8_t*>(ptr); ptr += (size_t) total_pages * q8_codes;
+            ly.k_scale = reinterpret_cast<uint16_t*>(ptr); ptr += (size_t) total_pages * q8_scales;
+            ly.v_scale = reinterpret_cast<uint16_t*>(ptr); ptr += (size_t) total_pages * q8_scales;
+        } else {
+            ly.k_pool = reinterpret_cast<uint16_t*>(ptr); ptr += (size_t) total_pages * f16_bytes;
+            ly.v_pool = reinterpret_cast<uint16_t*>(ptr); ptr += (size_t) total_pages * f16_bytes;
+        }
+    }
+    arena->core.init(total_pages, page_size);
+
+    std::vector<int32_t> dev_pt(max_pages, -1);
+    auto bind = std::make_shared<SharedKvBinding>();
+    bind->arena = arena;
+    bind->host_page_table = new int32_t[max_pages];
+    bind->host_pinned = false;
+    bind->dev_page_table = dev_pt.data();
+    bind->max_pages = max_pages;
+    std::fill_n(bind->host_page_table, max_pages, -1);
+
+    // Scramble physical page order so logical pages map to non-contiguous physical runs.
+    std::vector<int32_t> scratch_pt(max_pages, -1);
+    int64_t scratch_act = 0;
+    check(arena->core.prepare_write(scratch_pt.data(), max_pages, scratch_act, 0, 12, error).ok &&
+          arena->core.prepare_write(bind->host_page_table, max_pages, bind->active_pages, 0, 4, error).ok,
+          "shared_kv scramble part 1");
+    arena->core.release_from(scratch_pt.data(), scratch_act, 0);
+    check(arena->core.prepare_write(bind->host_page_table, max_pages, bind->active_pages, 4, 13, error).ok,
+          "shared_kv fragmented 17-token allocation");
+    std::copy_n(bind->host_page_table, max_pages, dev_pt.data());
+
+    Pools p0(g, format == 3 ? 1 : format), p1(g, format == 3 ? 1 : format);
+    std::array<QsaState, 2> layers{p0.st, p1.st};
+    for (int64_t l = 0; l < 2; ++l) {
+        QsaState& st = layers[(size_t) l];
+        st.kv_mode = 0;
+        st.kv_int8 = (format == 1);
+        st.kv_q4 = (format == 2);
+        st.kv_hybrid = (format == 3);
+        st.shared_kv = bind;
+        st.shared_kv_layer_idx = l;
+        const SharedKvLayer& ly = arena->layers[(size_t) l];
+        st.k_pool = ly.k_pool; st.v_pool = ly.v_pool;
+        st.k_q = ly.k_q; st.v_q = ly.v_q;
+        st.k_scale = ly.k_scale; st.v_scale = ly.v_scale;
+        st.k_q4 = ly.k_q4; st.v_q4 = ly.v_q4;
+        st.page_table = bind->dev_page_table;
+    }
+    std::vector<uint8_t> gdn(z.gdn, 0x33), ple(z.ple, 0x44);
+    SessionState ss;
+    ss.max_cells = 96; ss.layer_hi = g.n_layers;
+    ss.gdn_alloc = g.n_gdn_layers(); ss.qsa_alloc = 2;
+    ss.qsa_states = layers.data();
+    ss.gdn_state = reinterpret_cast<float*>(gdn.data());
+    ss.ple_hist = reinterpret_cast<float*>(ple.data());
+    ss.shared_kv = bind;
+
+    auto paint_logical_cells = [&](int64_t from_cell, int64_t to_cell, uint8_t salt) {
+        for (int64_t l = 0; l < 2; ++l) {
+            for (int a = 0; a < arena->n_arrays; ++a) {
+                const size_t pb = arena->array_page_bytes[a];
+                const size_t cb = pb / (size_t) page_size;
+                auto* base = static_cast<uint8_t*>(arena->layer_array_ptr(l, a));
+                for (int64_t c = from_cell; c < to_cell; ++c) {
+                    const int32_t phys = bind->host_page_table[c / page_size];
+                    uint8_t* dst = base + (size_t) phys * pb + (size_t) (c % page_size) * cb;
+                    for (size_t j = 0; j < cb; ++j)
+                        dst[j] = (uint8_t) (salt + l * 29 + a * 17 + c * 7 + j);
+                }
+            }
+            const size_t row_b = (size_t) g.idx_key_dim * 4;
+            auto* pooled = reinterpret_cast<uint8_t*>(layers[(size_t) l].idx_pooled);
+            const int64_t r0 = from_cell / 4, r1 = to_cell / 4;
+            for (int64_t r = r0; r <= r1; ++r)
+                for (size_t j = 0; j < row_b; ++j)
+                    pooled[(size_t) r * row_b + j] = (uint8_t) (salt + l * 41 + r * 11 + j);
+            std::memcpy(layers[(size_t) l].idx_dead, pooled + (size_t) r1 * row_b, row_b);
+        }
+    };
+
+    paint_logical_cells(0, 17, 0x21);
+    std::vector<int32_t> ids(17);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i + 1);
+    ConversationCheckpoint cp5;
+    cp5.ids.assign(ids.begin(), ids.begin() + 5);
+    check(conversation_checkpoint_save(cp5, ss, g, error), "shared_kv save 5-token checkpoint");
+    const std::vector<ConversationImageKey> imgs;
+    const std::vector<ConversationCheckpoint> checks_vec{cp5};
+
+    copy_calls = sync_calls = fail_copy = fail_sync = 0;
+    copied_bytes = 0;
+    SavedConversation base17;
+    check(conversation_snapshot_save(base17, {ids, imgs, checks_vec, true}, ss, g, nullptr, error),
+          "shared_kv cold fragmented capture");
+    const size_t cold17_bytes = copied_bytes;
+    check(cold17_bytes > 0, "shared_kv cold capture transfers payload");
+
+    // Verify disk sources & verify() on fragmented physical pages!
+    SavedConversation meta17;
+    std::vector<SessionKvSource> sources17;
+    check(conversation_snapshot_sources(meta17, sources17, {ids, imgs, checks_vec, true}, ss, g, nullptr, error) &&
+          sources17.size() == 2, "shared_kv fragmented disk sources");
+    for (size_t j = 0; j < 2; ++j) {
+        uint64_t fp = 0;
+        check(conversation_kv_verify(base17.kv[j], layers[j], g, 17, true, fp, error),
+              "shared_kv verify matches fragmented physical pages");
+        const auto& kv = base17.kv[j];
+        const std::array<const ConversationBuffer*, 5> parts = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+        for (size_t i = 0; i < 5; ++i) {
+            std::vector<uint8_t> got(sources17[j].sizes[i]), want(parts[i]->size());
+            const size_t cut = got.size() / 3;
+            check(sources17[j].read(i, 0, got.data(), cut) &&
+                  sources17[j].read(i, cut, got.data() + cut, got.size() - cut) &&
+                  parts[i]->read(want.data(), 0, want.size()) && got == want,
+                  "shared_kv disk source matches fragmented Logical-to-Physical bytes across page split");
+        }
+    }
+
+    // Grow from 17 -> 23 tokens (unchanged_tokens = 17, mid-page 4 boundary recopy + new page 5).
+    check(shared_kv_prepare_write(*bind, 17, 6, nullptr, error), "shared_kv grow 17 -> 23");
+    paint_logical_cells(17, 23, 0x67);
+    ids.resize(23);
+    for (size_t i = 17; i < ids.size(); ++i) ids[i] = (int32_t) (i + 1);
+
+    copied_bytes = 0;
+    SavedConversation full23, inc23;
+    check(conversation_snapshot_save(full23, {ids, imgs, checks_vec, true}, ss, g, nullptr, error),
+          "shared_kv full 23-token reference capture");
+    const size_t full23_copied = copied_bytes;
+
+    ConversationKvReuse reuse17;
+    reuse17.kv = base17.kv;
+    reuse17.captured_tokens = 17;
+    reuse17.unchanged_tokens = 17;
+    size_t peak = 0, reused = 0;
+    check(conversation_snapshot_capture_bytes(reuse17, {ids, imgs, checks_vec, true}, ss, g, nullptr, peak, error),
+          "shared_kv incremental capture_bytes");
+    copied_bytes = 0;
+    check(conversation_snapshot_save(inc23, {ids, imgs, checks_vec, true}, ss, g, nullptr, error,
+                                     std::move(reuse17), &reused),
+          "shared_kv incremental 17 -> 23 capture");
+    check(reused > 0 && copied_bytes + reused == full23_copied && inc23.bytes() <= peak,
+          "shared_kv incremental reused_bytes + copied_bytes equals full capture bytes");
+    for (size_t j = 0; j < 2; ++j) {
+        check(inc23.kv[j].k == full23.kv[j].k && inc23.kv[j].v == full23.kv[j].v &&
+              inc23.kv[j].k_scale == full23.kv[j].k_scale && inc23.kv[j].v_scale == full23.kv[j].v_scale &&
+              inc23.kv[j].pooled == full23.kv[j].pooled,
+              "shared_kv incremental 17 -> 23 agrees byte-for-byte with full capture");
+    }
+
+    // Rewind + shrink from 23 -> 11 tokens (unchanged_tokens = 9 -> whole_cells = 8, truncates from 6 pages to 3).
+    shared_kv_truncate(ss, 11, nullptr);
+    paint_logical_cells(9, 11, 0x9c);
+    ids.resize(11);
+    copied_bytes = 0;
+    SavedConversation full11, inc11;
+    check(conversation_snapshot_save(full11, {ids, imgs, checks_vec, true}, ss, g, nullptr, error),
+          "shared_kv full 11-token shrunk reference");
+    const size_t full11_copied = copied_bytes;
+    ConversationKvReuse reuse9;
+    reuse9.kv = inc23.kv;
+    reuse9.captured_tokens = 23;
+    reuse9.unchanged_tokens = 9;
+    size_t reused11 = 0;
+    copied_bytes = 0;
+    check(conversation_snapshot_save(inc11, {ids, imgs, checks_vec, true}, ss, g, nullptr, error,
+                                     std::move(reuse9), &reused11),
+          "shared_kv incremental rewind+shrink 23 -> 11 capture");
+    check(reused11 > 0 && copied_bytes + reused11 == full11_copied,
+          "shared_kv rewind+shrink reused_bytes + copied_bytes equals full capture bytes");
+    for (size_t j = 0; j < 2; ++j) {
+        check(inc11.kv[j].k == full11.kv[j].k && inc11.kv[j].v == full11.kv[j].v &&
+              inc11.kv[j].k_scale == full11.kv[j].k_scale && inc11.kv[j].v_scale == full11.kv[j].v_scale &&
+              inc11.kv[j].pooled == full11.kv[j].pooled,
+              "shared_kv rewind+shrink agrees byte-for-byte with full capture");
+    }
+
+    // Wipe physical arena, scramble free_list again, restore full23 and verify + borrow prefix 5!
+    std::fill(arena_mem.begin(), arena_mem.end(), 0xee);
+    shared_kv_release_from(*bind, 0, nullptr);
+    check(arena->core.prepare_write(scratch_pt.data(), max_pages, scratch_act, 0, 8, error).ok, "rescramble");
+    check(conversation_snapshot_restore(inc23, ss, g, nullptr, error) == ConversationRestore::restored,
+          "shared_kv restore into freshly scrambled physical pages");
+    arena->core.release_from(scratch_pt.data(), scratch_act, 0);
+    SavedConversation roundtrip23;
+    ids.resize(23);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i + 1);
+    check(conversation_snapshot_save(roundtrip23, {ids, imgs, checks_vec, true}, ss, g, nullptr, error),
+          "shared_kv save after scrambled restore");
+    for (size_t j = 0; j < 2; ++j) {
+        check(roundtrip23.kv[j].k == full23.kv[j].k && roundtrip23.kv[j].v == full23.kv[j].v &&
+              roundtrip23.kv[j].k_scale == full23.kv[j].k_scale &&
+              roundtrip23.kv[j].v_scale == full23.kv[j].v_scale &&
+              roundtrip23.kv[j].pooled == full23.kv[j].pooled,
+              "shared_kv save -> scrambled restore -> save is 0-ULP byte-identical");
+    }
+    check(conversation_snapshot_restore_prefix(base17, 5, ss, g, nullptr, error) == ConversationRestore::restored &&
+          conversation_checkpoint_restore(base17.checkpoints[0], ss, g, error),
+          "shared_kv restore_prefix 5 tokens succeeds");
+    ConversationKv got_p0, want_p0;
+    check(conversation_kv_save(got_p0, layers[0], g, 5, true, error), "shared_kv save borrowed 5-token prefix");
+    check(conversation_snapshot_restore(base17, ss, g, nullptr, error) == ConversationRestore::restored &&
+          conversation_checkpoint_restore(base17.checkpoints[0], ss, g, error) &&
+          conversation_kv_save(want_p0, layers[0], g, 5, true, error),
+          "shared_kv save rewound 5-token reference");
+    check(got_p0.k == want_p0.k && got_p0.v == want_p0.v && got_p0.k_scale == want_p0.k_scale &&
+          got_p0.v_scale == want_p0.v_scale && got_p0.pooled == want_p0.pooled,
+          "shared_kv restore_prefix matches full restore + rewind byte-for-byte");
+}
 #endif
 }
 
 int main() {
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     swap_transfer_failure();
+    for (int fmt : {0, 1, 2, 3}) shared_kv_transfer_fixture(fmt);
 #endif
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);

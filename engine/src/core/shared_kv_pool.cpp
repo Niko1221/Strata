@@ -432,7 +432,8 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     return true;
 }
 
-bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
+bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx,
+                                int64_t start_page, int64_t n_pages,
                                 const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
                                 std::string& err) {
     if (!b.arena || array_idx < 0 || array_idx >= b.arena->n_arrays) return true;
@@ -440,10 +441,50 @@ bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, i
     const size_t pb = a.array_page_bytes[array_idx];
     const uint8_t* base = static_cast<const uint8_t*>(a.layer_array_ptr(local_layer, array_idx));
     if (pb == 0 || base == nullptr) return true;
+    if (n_pages > b.max_pages) {
+        err = "shared_kv_pool: save page range exceeds binding max_pages";
+        return false;
+    }
     std::vector<SharedKvPageRun> runs;
-    if (!shared_kv_coalesce_runs(b.host_page_table, n_pages, runs, err)) return false;
+    if (!shared_kv_coalesce_runs(b.host_page_table, start_page, n_pages, runs, err)) return false;
     for (const SharedKvPageRun& r : runs) {
+        if ((int64_t) r.phys_start + r.count > a.total_pages) {
+            err = "shared_kv_pool: physical page out of arena bounds";
+            return false;
+        }
         if (!emit((size_t) r.logical_start * pb, base + (size_t) r.phys_start * pb, (size_t) r.count * pb))
+            return false;
+    }
+    return true;
+}
+
+bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
+                                const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+                                std::string& err) {
+    return shared_kv_save_layer_array(b, local_layer, array_idx, 0, n_pages, emit, err);
+}
+
+bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx,
+                                   int64_t start_page, int64_t n_pages,
+                                   const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
+                                   std::string& err) {
+    if (!b.arena || array_idx < 0 || array_idx >= b.arena->n_arrays) return true;
+    const SharedKvArena& a = *b.arena;
+    const size_t pb = a.array_page_bytes[array_idx];
+    uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(local_layer, array_idx));
+    if (pb == 0 || base == nullptr) return true;
+    if (n_pages > b.max_pages) {
+        err = "shared_kv_pool: restore page range exceeds binding max_pages";
+        return false;
+    }
+    std::vector<SharedKvPageRun> runs;
+    if (!shared_kv_coalesce_runs(b.host_page_table, start_page, n_pages, runs, err)) return false;
+    for (const SharedKvPageRun& r : runs) {
+        if ((int64_t) r.phys_start + r.count > a.total_pages) {
+            err = "shared_kv_pool: physical page out of arena bounds";
+            return false;
+        }
+        if (!fill((size_t) r.logical_start * pb, base + (size_t) r.phys_start * pb, (size_t) r.count * pb))
             return false;
     }
     return true;
@@ -452,18 +493,7 @@ bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, i
 bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
                                    const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
                                    std::string& err) {
-    if (!b.arena || array_idx < 0 || array_idx >= b.arena->n_arrays) return true;
-    const SharedKvArena& a = *b.arena;
-    const size_t pb = a.array_page_bytes[array_idx];
-    uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(local_layer, array_idx));
-    if (pb == 0 || base == nullptr) return true;
-    std::vector<SharedKvPageRun> runs;
-    if (!shared_kv_coalesce_runs(b.host_page_table, n_pages, runs, err)) return false;
-    for (const SharedKvPageRun& r : runs) {
-        if (!fill((size_t) r.logical_start * pb, base + (size_t) r.phys_start * pb, (size_t) r.count * pb))
-            return false;
-    }
-    return true;
+    return shared_kv_restore_layer_array(b, local_layer, array_idx, 0, n_pages, fill, err);
 }
 
 }  // namespace strata::core

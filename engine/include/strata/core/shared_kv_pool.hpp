@@ -161,10 +161,18 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
 bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
                             std::string& err);
 
-/// Save/restore one layer's logical pages [0, n_pages) through `st.shared_kv` (coalesced contiguous runs).
+/// Save/restore one layer's logical pages [start_page, n_pages) (or [0, n_pages)) through `st.shared_kv` (coalesced runs).
+bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx,
+                                int64_t start_page, int64_t n_pages,
+                                const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+                                std::string& err);
 bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
                                 const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
                                 std::string& err);
+bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx,
+                                   int64_t start_page, int64_t n_pages,
+                                   const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
+                                   std::string& err);
 bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
                                    const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
                                    std::string& err);

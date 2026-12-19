@@ -136,4 +136,14 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
 
+/// Gather logical pages [start_page, start_page + count) from `arena_base` (`total_pages` physical pages) via
+/// `dev_page_table` into contiguous `stage_dst` (`count * page_bytes` bytes). Not capturable.
+void kv_shared_gather_pages(void* stage_dst, const void* arena_base, const int32_t* dev_page_table,
+                            int64_t start_page, int64_t count, int64_t total_pages, size_t page_bytes, void* stream);
+
+/// Scatter contiguous `stage_src` (`count * page_bytes` bytes) into `arena_base` (`total_pages` physical pages)
+/// logical pages [start_page, start_page + count) via `dev_page_table`. Not capturable.
+void kv_shared_scatter_pages(void* arena_base, const void* stage_src, const int32_t* dev_page_table,
+                             int64_t start_page, int64_t count, int64_t total_pages, size_t page_bytes, void* stream);
+
 }  // namespace strata::kernels
