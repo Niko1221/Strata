@@ -3,10 +3,63 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import json
 import os
 import re
 import sys
 from pathlib import Path
+
+try:
+    import orjson as _ORJSON
+except ImportError:
+    _ORJSON = None
+
+_ORJSON_OPTS = (
+    (getattr(_ORJSON, "OPT_NON_STR_KEYS", 0) | getattr(_ORJSON, "OPT_PASSTHROUGH_DATACLASS", 0))
+    if _ORJSON is not None
+    else 0
+)
+_TRUE_ENV = frozenset(("1", "on", "true", "yes"))
+
+
+def _orjson_enabled() -> bool:
+    """True only when orjson is importable and STRATA_ORJSON is explicitly enabled."""
+    if _ORJSON is None:
+        return False
+    raw = os.environ.get("STRATA_ORJSON")
+    return raw is not None and raw.strip().lower() in _TRUE_ENV
+
+
+def _json_loads(data):
+    """Parse UTF-8 JSON bytes/str via orjson when opted in, falling back to stdlib json."""
+    if _orjson_enabled():
+        try:
+            return _ORJSON.loads(data)
+        except ValueError:
+            pass
+    if isinstance(data, memoryview):
+        data = bytes(data)
+    return json.loads(data)
+
+
+def _json_dumps_bytes(obj, *, ensure_ascii: bool = False) -> bytes:
+    """Serialize obj to UTF-8 JSON bytes via orjson when opted in, falling back to stdlib json."""
+    if not ensure_ascii and _orjson_enabled():
+        try:
+            return _ORJSON.dumps(obj, option=_ORJSON_OPTS)
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=ensure_ascii).encode("utf-8")
+
+
+def _json_dumps_str(obj, *, ensure_ascii: bool = False) -> str:
+    """Serialize obj to a JSON str via orjson when opted in, falling back to stdlib json."""
+    if not ensure_ascii and _orjson_enabled():
+        try:
+            return _ORJSON.dumps(obj, option=_ORJSON_OPTS).decode("utf-8")
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=ensure_ascii)
 
 
 PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")   # the picture formats a request may send (Pillow decodes them)
