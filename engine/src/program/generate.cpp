@@ -14525,6 +14525,11 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill::arm_cpu_share(serve_share_pool,
                                                 serve_share_pool && serve_share_layout && serve_share_has_work);
     }
+#if defined(STRATA_HAVE_Q4S)
+    if (o.resident_cpu_experts && srcp == &q4s_src) {
+        if (!strata::core::report_q4s_resident_fallback(o.resident_soft, o.resident_budget)) return 1;
+    } else
+#endif
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {

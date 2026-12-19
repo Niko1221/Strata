@@ -50,6 +50,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/gguf_expert_source.hpp"
+#include "strata/core/resident_ram_copy.hpp"
 namespace strata::prefill { void set_nonresident_share(double share); }   // SYCL port: prefill.cpp
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/core/pinned.hpp"
@@ -7761,6 +7762,11 @@ int main(int argc, char **argv) try {
                         : nullptr;
         if (why != nullptr) adapt_async_off(why);
     }
+#if defined(STRATA_HAVE_Q4S)
+    if (o.resident_cpu_experts && srcp == &q4s_src) {
+        if (!strata::core::report_q4s_resident_fallback(o.resident_soft, o.resident_budget)) return 1;
+    } else
+#endif
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {

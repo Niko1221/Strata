@@ -1,6 +1,6 @@
 #pragma once
 // The resident RAM copy of the experts: how STRATA_RESIDENT_PIN is read, the mode the automatic RAM copy takes when the
-// expert arena does not fit, and the line printed when a RAM budget is cut to the available memory.  Header-only, no GPU.
+// expert arena does not fit, and diagnostics for the resident options. Header-only, no GPU.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -60,6 +60,23 @@ inline std::string resident_clamp_line(ResidentBudgetFrom from, uint64_t budget,
             break;
     }
     return line;
+}
+
+/// Q4S maps the .strata file directly. Its resident tier is separate from FileExpertSource's RAM copy.
+struct Q4sResidentRequest { const char* flag; bool fallback; };
+inline Q4sResidentRequest q4s_resident_request(bool soft, uint64_t budget) {
+    if (budget > 0) return {"--resident-budget-gib", true};
+    if (soft) return {"--resident-experts", true};
+    return {"--resident-cpu-experts", false};
+}
+
+/// The soft and budget forms continue with the mapping. The strict form still refuses the start.
+inline bool report_q4s_resident_fallback(bool soft, uint64_t budget) {
+    const auto request = q4s_resident_request(soft, budget);
+    std::fprintf(stderr, "strata generate: %s %s applies to the mapped GGUF or experts.bin RAM copy. "
+                         "This Q4S pack uses its own mapped .strata source.\n",
+                 request.fallback ? "WARNING:" : "CPU expert residency:", request.flag);
+    return request.fallback;
 }
 
 } // namespace strata::core
