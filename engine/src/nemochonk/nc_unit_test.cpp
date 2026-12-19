@@ -341,6 +341,49 @@ static bool test_fp8_block32_linear() {
     return (max_d1 / (std::sqrt(norm1) + 1e-12) < 1e-4) && (cos6 > 0.99999) && (cos8 > 0.99999) && (cos8b > 0.9999);
 }
 
+static bool test_fp8_f32_scale_validation() {
+    bool ok = true;
+    const float valid[] = {1.0f, 0.5f, 2.0f, 0.0f};
+    const uint8_t expected[] = {127, 126, 128, 0};
+    uint8_t converted[4] = {};
+    std::string err;
+    if (!nc_f32_scales_to_e8m0(valid, 4, converted, "valid", err)) {
+        std::printf("[FAIL] valid FP8 scales rejected: %s\n", err.c_str());
+        ok = false;
+    } else {
+        for (size_t i = 0; i < 4; ++i) {
+            if (converted[i] != expected[i]) {
+                std::printf("[FAIL] valid scale %zu converted to %u, expected %u\n", i, converted[i], expected[i]);
+                ok = false;
+            }
+        }
+    }
+
+    const float invalid[] = {
+        1.5f,
+        3.0f,
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    for (float scale : invalid) {
+        uint8_t out = 0xA5;
+        uint32_t bits;
+        std::memcpy(&bits, &scale, sizeof(bits));
+        err.clear();
+        if (nc_f32_scales_to_e8m0(&scale, 1, &out, "invalid", err)) {
+            std::printf("[FAIL] malformed FP8 scale was accepted (bits=%08x)\n", bits);
+            ok = false;
+        } else if (err.empty()) {
+            std::printf("[FAIL] malformed FP8 scale rejection has no error message\n");
+            ok = false;
+        }
+    }
+
+    std::printf("[%s] FP8 F32 scale validation\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool test_grouped_cpu_mxfp4() {
     // Verify grouped 5-token AVX2 MXFP4 matches 5 independent single-token calls bit-for-bit!
     std::mt19937 rng(31415);
@@ -3067,6 +3110,7 @@ int main() {
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
+    ok &= test_fp8_f32_scale_validation();
     ok &= test_prefill_bf16_f16_linear();
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
