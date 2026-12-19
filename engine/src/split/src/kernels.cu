@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "qdot.cuh"        // the quantized decode dots (ggml vecdotq.cuh's arithmetic, MIT; see the file)
+#if FNX_SM75_COMPUTE
+#include "cuda/native_quant.cuh"
+#endif
 #include "iqdot_hip.cuh"   // HIP: the i-quant dots with a cheaper sign expansion (same integers as ggml's)
 
 // compiled in parts (Makefile: build/kernels_pN.o with -DFNX_KPART=N), each with its share of the launchers below and
@@ -115,6 +118,12 @@ __global__ void k_quantize(const float* x, block_q8_1* q, int n, int8_t* tq, flo
 
 // ---------------------------------------------------------------- jobs of quantized matrix x vectors
 template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, const block_q8_1* y, int kbx, int iqs) {
+#if FNX_SM75_COMPUTE
+    if constexpr (type == T_IQ2_XXS) return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ2_XS) return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_Q2_0) return vec_dot_q2_0_q8_1(v, y - (kbx & 1), kbx / 2, kbx & 1);
+    else
+#endif
     if constexpr (type == T_Q8_0) return vec_dot_q8_0_q8_1(v, y, kbx, iqs);
     else if constexpr (type == T_Q4_K) return vec_dot_q4_K_q8_1(v, y, kbx, iqs);
     else if constexpr (type == T_Q5_K) return vec_dot_q5_K_q8_1(v, y, kbx, iqs);
@@ -141,6 +150,11 @@ template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, co
     else return 0.0f;
 }
 template <GgmlType type> constexpr int vdr_of() {
+#if FNX_SM75_COMPUTE
+    if constexpr (type == T_Q2_0) return 1;
+    else if constexpr (type == T_IQ2_XXS || type == T_IQ2_XS) return 2;
+    else
+#endif
     if constexpr (type == T_Q8_0) return VDR_Q8_0;
     else if constexpr (type == T_Q4_K) return VDR_Q4_K;
     else if constexpr (type == T_Q5_K) return VDR_Q5_K;
@@ -1392,6 +1406,12 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     const __half* kc = reinterpret_cast<const __half*>(kc16);
     const __half* vc = reinterpret_cast<const __half*>(vc16);
     cudaStream_t s = (cudaStream_t) st;
+#if FNX_SM75_COMPUTE
+    static const bool warp_attention = env_int("FNX_ATTN_WARPS", 0) != 0;
+    if (warp_attention && T <= MAXT)
+        attn_warps_single(qg, kc16, vc16, g, pos0, T, scratch, st, cells, n_cells, ar.card);
+    else
+#endif
     k_attn_part<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, LaneRows{});
     k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
@@ -2176,6 +2196,11 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
         case T_IQ3_S: moe_launch<T_IQ3_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ3_XXS: moe_launch<T_IQ3_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_IQ2_S: moe_launch<T_IQ2_S>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+#if FNX_SM75_COMPUTE
+        case T_IQ2_XXS: moe_launch<T_IQ2_XXS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_IQ2_XS: moe_launch<T_IQ2_XS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q2_0: moe_launch<T_Q2_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+#endif
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down" : "moe_gate_up");
@@ -2224,6 +2249,11 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         case T_IQ3_S: gu_sd_launch<T_IQ3_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ3_XXS: gu_sd_launch<T_IQ3_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
         case T_IQ2_S: gu_sd_launch<T_IQ2_S>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+#if FNX_SM75_COMPUTE
+        case T_IQ2_XXS: gu_sd_launch<T_IQ2_XXS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_IQ2_XS: gu_sd_launch<T_IQ2_XS>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+        case T_Q2_0: gu_sd_launch<T_Q2_0>(T, w, jobs, njobs, njobs_max, y, gu, s, sd); break;
+#endif
         default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
     }
     ck_launch("moe_gate_up (with the shared expert)");
@@ -2251,6 +2281,11 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_IQ3_S: moe_launch_big<T_IQ3_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ3_XXS: moe_launch_big<T_IQ3_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ2_S: moe_launch_big<T_IQ2_S>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+#if FNX_SM75_COMPUTE
+        case T_IQ2_XXS: moe_launch_big<T_IQ2_XXS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_IQ2_XS: moe_launch_big<T_IQ2_XS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q2_0: moe_launch_big<T_Q2_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+#endif
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");
@@ -2283,6 +2318,21 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 namespace fnx {
 #if FNX_KPART == 6
 namespace {
+#if FNX_SM75_COMPUTE
+// Short decode windows leave few blocks on Turing. Give each warp two
+// output rows and specialize the loop bound for the model's dense widths.
+template <int T, int COLS>
+__global__ void k_q8s_sm75(Q8Segs g, int rows, const int8_t* tq, const float* td) {
+    q8s_block<T, 2, true, false>(g, rows, COLS, nullptr, tq, td, blockIdx.x);
+}
+
+template <int T, int COLS>
+void q8s_sm75(const Q8Segs& g, int rows, const int8_t* tq, const float* td, cudaStream_t stream) {
+    constexpr int tile = 2 * Q8S_THREADS / 32;
+    const int blocks = (rows + tile - 1) / tile;
+    k_q8s_sm75<T, COLS><<<blocks, Q8S_THREADS, 0, stream>>>(g, rows, tq, td);
+}
+#endif
 template <int R, bool SPLIT, bool SEG>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
     const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
@@ -2313,6 +2363,29 @@ void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, int T,
     int8_t* tq;
     float* td;
     twin_of(y, cols, tq, td);
+#if FNX_SM75_COMPUTE
+    if constexpr (!SEG) {
+        static const bool tuned = env_int("FNX_DENSE_TUNED", 0) != 0;
+        if (tuned && tq) {
+            // The output projections won at T=1/3/4. Keep T=7 on the
+            // reference kernel for this shape, where the two-row tile regressed.
+            if (rows == N && cols == 3072) {
+                switch (T) {
+                    case 1: q8s_sm75<1, 3072>(g, rows, tq, td, s); return;
+                    case 3: q8s_sm75<3, 3072>(g, rows, tq, td, s); return;
+                    case 4: q8s_sm75<4, 3072>(g, rows, tq, td, s); return;
+                }
+            }
+            // The two-card recurrent QKV and gate projection.
+            if (rows == 8192 && cols == N) {
+                switch (T) {
+                    case 1: q8s_sm75<1, N>(g, rows, tq, td, s); return;
+                    case 7: q8s_sm75<7, N>(g, rows, tq, td, s); return;
+                }
+            }
+        }
+    }
+#endif
     if (tq) q8s_launch<R, true, SEG>(g, rows, cols, y, tq, td, T, s);
     else q8s_launch<R, false, SEG>(g, rows, cols, y, nullptr, nullptr, T, s);
 }

@@ -63,6 +63,10 @@ TypeInfo type_info(uint32_t t) {
         case T_IQ4_NL: return {32, 18};
         case T_IQ3_XXS: return {256, 98};
         case T_IQ3_S: return {256, 110};
+#if FNX_SM75_COMPUTE
+        case T_IQ2_XXS: return {256, 66};
+        case T_IQ2_XS: return {256, 74};
+#endif
         case T_IQ2_S: return {256, 82};
         case T_IQ4_XS: return {256, 136};
         case T_Q2_0: return {64, 18};
@@ -152,8 +156,12 @@ Gguf::Gguf(const std::string& first) {
 // (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
 void Gguf::convert_small_tensors() {
     bool mixed = false;
-    for (const auto& kv : tensors_)
+    for (const auto& kv : tensors_) {
         mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+#if FNX_SM75_COMPUTE
+        mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_XS;
+#endif
+    }
     iq_experts_ = mixed;
     if (!mixed) return;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
@@ -165,10 +173,18 @@ void Gguf::convert_small_tensors() {
         bool repack;     // the routed Q2_0 -> Q4_0 repack instead (F32 is type 0: it cannot mark it)
         std::vector<uint8_t>* out;
     };
+#if FNX_SM75_COMPUTE
+    const char* native = std::getenv("FNX_NATIVE_Q2_0");
+    const bool native_q2 = native && std::strcmp(native, "1") == 0;
+#else
+    constexpr bool native_q2 = false;
+#endif
     std::vector<Job> jobs;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
-        if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
+        // In native mode the name decides placement: preserve routed Q2_0 and
+        // convert shared expert matrices to the Q8_0 layout their kernel reads.
+        if (t.type == T_Q2_0 && !native_q2) {
             owned_.emplace_back();
             jobs.push_back({&t, 0, true, &owned_.back()});
             continue;
