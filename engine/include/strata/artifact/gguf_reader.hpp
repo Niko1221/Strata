@@ -527,6 +527,12 @@ private:
             MetaType t = (MetaType)c.read<uint32_t>();
             meta_.emplace(std::move(key), read_value(c, t));
         }
+        // Every tensor directory entry this reader accepts is at least 32 bytes (name length, n_dims,
+        // one dimension, type and offset).  Refuse an impossible count before reserving its vector:
+        // a tiny corrupt header otherwise allocates gigabytes or throws bad_alloc instead of the
+        // truncation error its missing directory should produce.
+        if (n_tensors > (size_ - c.pos()) / 32)
+            throw std::runtime_error("GGUF: tensor count exceeds what the file can hold");
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
