@@ -2136,7 +2136,7 @@ class Runner:
         return engine_backend()                              # (the module had no `engine_component` name here: the NameError was swallowed and every computer counted as cuda)
 
     def other_copy(self) -> Path | None:
-        """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
+        """The folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
         copy is not in a folder setup itself takes model files from (setup.data_folder_for keeps the remembered data folder and Strata's own
         folder as sources and uses complete files there where they are; any other folder it does not look at, so everything is fetched)."""
         s = self.s
@@ -2147,9 +2147,11 @@ class Runner:
             if path is None or self.installed_serves_request(path):
                 return None
             from strata_control import discovery
-            found = discovery.footprint(read_config(path), path).data_dir
+            footprint = discovery.footprint(read_config(path), path)
+            found = footprint.data_dir
             if found is None:
-                return None
+                # The config can point to loose weights outside a data folder setup knows how to search.
+                return footprint.weights[0].parent if footprint.weights else None
             here = Path(found).resolve()
             for source in (self.catalog.data_dir(), Path(self.catalog.root)):
                 try:
