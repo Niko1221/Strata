@@ -295,7 +295,7 @@ void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t)sb * 144u;
         const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p));
@@ -338,7 +338,7 @@ void nc_q5k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
     const int nsb = K >> 8;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i m1 = _mm256_set1_epi8(0x01);
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t)sb * 176u;
         const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p));
@@ -385,7 +385,7 @@ void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i m3 = _mm256_set1_epi8(0x03);
     const __m256i bias = _mm256_set1_epi8(32);
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t)sb * 210u;
         const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p + 208));
@@ -433,7 +433,7 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
     const __m256i m3 = _mm256_set1_epi8(0x03);
     const __m256i m1 = _mm256_set1_epi8(0x01);
     const __m256i four = _mm256_set1_epi8(4);
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t)sb * 110u;
         const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -484,7 +484,7 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
                                      int cnt, int K, float* out_m) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int nb = K >> 5;
-    float acc[8] = {};
+    float acc[NC_KQUANT_MAX_GROUP] = {};
     for (int b = 0; b < nb; ++b) {
         const uint8_t* p = row + (size_t)b * 34u;
         const float dw = fp16_u16_to_f32_avx2(rd_u16_avx2(p));
@@ -610,7 +610,7 @@ void nc_s2_e8p_gemm_q8_1_avx2_impl(const uint8_t* weights, const uint8_t* e8p_ta
 
     for (size_t r = 0; r < nrows; ++r) {
         const uint8_t* row = weights + r * row_bytes;
-        float acc[8] = {};
+        float acc[NC_KQUANT_MAX_GROUP] = {};
         for (size_t s = 0; s < n_sb; ++s) {
             const uint8_t* blk = row + s * 70u;
             const float D = fp16_u16_to_f32_avx2(rd_u16_avx2(blk));

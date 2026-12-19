@@ -106,6 +106,7 @@ if(_nc_is_x86)
   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
   list(APPEND _nc_core_srcs
     nc_cpu_mxfp4_avx2.cpp
+    nc_cpu_mxfp4_avx512.cpp
     nc_sk_dispatch.cpp
     ${_engine_root}/src/quant/sk_codecs_base.cpp
     ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
@@ -165,18 +166,28 @@ else()
   )
 endif()
 
-# Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
+# Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C and
+# AVX-512 F/BW/VL/DQ+VNNI isolated in runtime-dispatched TUs only (never compile baseline TUs unconditionally with them)
 option(NEMOCHONK_SAMPLING_AVX2 "Use runtime-dispatched AVX2 scans for host sampling on x86" OFF)
 if(_nc_is_x86)
   if(NEMOCHONK_SAMPLING_AVX2)
     # nc_sampling_dist is inline in both the engine and its callers.
     target_compile_definitions(nemochonk_core PUBLIC NC_SAMPLING_AVX2=1)
   endif()
-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
+  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 NC_HAVE_AVX512_TU=1 STRATA_SK_X86_TIERS=1)
   if(MSVC)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      # clang-cl under /arch:AVX512 enables Skylake-X only; request VNNI explicitly, as the main quant backend does.
+      set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES
+                                  COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
+    else()
+      set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    endif()
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
+    set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES
+                                COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
     set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
                                 COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
