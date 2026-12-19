@@ -35,6 +35,7 @@ extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
+void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
@@ -54,6 +55,16 @@ void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* 
 void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                           cudaStream_t st);
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st);
+// sp-trunk: GEMV whose epilogue applies the residual write of the 3 wide streams (T == 1; streams [3][N], N = hidden size), same arithmetic as nc_wide_write
+struct WrArgs {
+    float* streams = nullptr;
+    const float* wp = nullptr;   // write_logit [3]
+    const float* rp = nullptr;   // retention_logit [3]
+    const __nv_bfloat16* extra = nullptr;  // optional second update row, added in float before the update
+    float mf = 0.f;              // max_forget
+};
+void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, const WrArgs& wr, cudaStream_t st);
+void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);

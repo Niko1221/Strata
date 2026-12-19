@@ -468,6 +468,8 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
                                __nv_bfloat16* __restrict__ out,
                                int H, float eps,
                                uint8_t* __restrict__ out_act_q8, size_t cs, size_t dsz) {
+    ncpdl::trigger();
+    ncpdl::wait();
     int t = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float s_warp[8];
@@ -506,7 +508,7 @@ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
 
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
-    k_rmsnorm_tmpl<__nv_bfloat16><<<T, 256, 0, stream>>>(in, w, out, H, eps, nullptr, 0, 0);
+    ncpdl::launch(k_rmsnorm_tmpl<__nv_bfloat16>, dim3(T), dim3(256), 0, stream, in, w, out, H, eps, (uint8_t*)nullptr, (size_t)0, (size_t)0);
 }
 
 void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
@@ -1435,6 +1437,8 @@ __global__ void k_gdp_conv1d_silu_qkv(
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
     const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
     int T, __nv_bfloat16* __restrict__ q_hist, __nv_bfloat16* __restrict__ k_hist, __nv_bfloat16* __restrict__ v_hist) {
+    ncpdl::trigger();
+    ncpdl::wait();
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     const __nv_bfloat16* in;
     __nv_bfloat16* out;
@@ -1486,7 +1490,7 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
     int tot = dq + dk + dv;
-    k_gdp_conv1d_silu_qkv<<<(tot + 255) / 256, 256, 0, stream>>>(
+    ncpdl::launch(k_gdp_conv1d_silu_qkv, dim3((tot + 255) / 256), dim3(256), 0, stream,
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
         v_in, v_out, v_st, v_w, dv,
@@ -1613,6 +1617,8 @@ __global__ void k_gdp_recurrence_warp128x8(
 
     const int h    = blockIdx.x;
     const int wid  = threadIdx.x >> 5;   // 0..3: 4 warps/block x 2 dv rows = 8 dv rows/block
+    ncpdl::trigger();
+    ncpdl::wait();
     const int lane = threadIdx.x & 31;   // 0..31: each lane owns 4 consecutive dk elems
     const int dv0  = blockIdx.y * 8 + wid * 2;
 
@@ -1687,7 +1693,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
     if (dk == 128 && (dv & 7) == 0 && aligned) {
-        k_gdp_recurrence_warp128x8<<<grid, 128, 0, stream>>>(
+        ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
             decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
         return;
@@ -1954,6 +1960,8 @@ __global__ void k_gdp_o_norm_gated(const __nv_bfloat16* __restrict__ x,
                                    __nv_bfloat16* __restrict__ out,
                                    int n_heads, int dv, float eps,
                                    uint8_t* __restrict__ out_act_q8, int K_tot, size_t cs, size_t dsz) {
+    ncpdl::trigger();
+    ncpdl::wait();
     int th  = blockIdx.x;
     int t   = th / n_heads;
     int h   = th % n_heads;
@@ -2010,7 +2018,7 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
             x, z, w, out, total_heads, n_heads, eps);
         return;
     }
-    k_gdp_o_norm_gated<<<T * n_heads, head_v_dim, 0, stream>>>(
+    ncpdl::launch(k_gdp_o_norm_gated, dim3(T * n_heads), dim3(head_v_dim), 0, stream,
         x, z, w, out, n_heads, head_v_dim, eps,
         fuse_q8 ? out_act_q8 : nullptr, K_tot,
         fuse_q8 ? nc_act_img_col_bytes(K_tot) : 0, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
@@ -3126,6 +3134,8 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       int E, int K, float routed_scale,
                                       bool bias_in_score_space) {
     // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
+    ncpdl::trigger();
+    ncpdl::wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3213,11 +3223,76 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
     }
 }
 
+// sp-trunk: one WARP per token (E <= 512: 16 candidates per lane, no __syncthreads). The winner of each round is the same as in the block version
+// ((key, id) is a total order), the weights are summed in the same order, so ids and weights are bit-identical; ~3 us instead of ~10 us for K = 10.
+__global__ void __launch_bounds__(32) k_moe_router_topk_warp(const float* __restrict__ logits, const float* __restrict__ biases,
+                                                             int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights, int E, int K,
+                                                             float routed_scale, bool bias_in_score_space) {
+    ncpdl::trigger();
+    ncpdl::wait();
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float* l_row = logits + (int64_t)t * E;
+    float ky[16], sc[16];
+    int32_t id[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int e = lane + 32 * j;
+        id[j] = (e < E) ? e : 0x7FFFFFFF;
+        ky[j] = -FLT_MAX;
+        sc[j] = 0.0f;
+        if (e < E) {
+            const float lg = l_row[e];
+            sc[j] = nc_safe_sigmoid(lg);
+            float b = biases ? biases[e] : 0.0f;
+            if (nc_f32_isnan_bits(b)) b = 0.0f;
+            ky[j] = nc_sanitize_router_key(bias_in_score_space ? (sc[j] + b) : (lg + b));
+        }
+    }
+    float sum_w = 0.0f;
+    float out_w[16];
+    int32_t* ids = topk_ids + (int64_t)t * K;
+    float* wts = topk_weights + (int64_t)t * K;
+    for (int k = 0; k < K; ++k) {
+        float bv = ky[0];
+        int32_t bi = id[0];
+        float bs = sc[0];
+        #pragma unroll
+        for (int j = 1; j < 16; ++j)
+            if (better_pair(ky[j], id[j], bv, bi)) { bv = ky[j]; bi = id[j]; bs = sc[j]; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        const bool valid_win = (bi >= 0 && bi < E);
+        const float safe_ws = valid_win ? bs : 0.0f;
+        sum_w += safe_ws;
+        if (lane == 0) ids[k] = valid_win ? bi : 0;
+        if (k < 16 && lane == 0) out_w[k & 15] = safe_ws;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (id[j] == bi) { id[j] = 0x7FFFFFFF; ky[j] = -FLT_MAX; sc[j] = 0.0f; }
+    }
+    if (lane == 0) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        for (int k = 0; k < K; ++k) wts[k] = out_w[k & 15] * inv;
+    }
+}
+
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream) {
-    k_moe_router_topk_par<<<T, 256, 0, stream>>>(
+    static const bool warp_ok = std::getenv("NCX_TOPK_WARP") != nullptr;  // measured slower than the block kernel on the PRO 6000 (147 vs 151.6 tok/s): opt-in
+    if (warp_ok && E <= 512 && K <= 16) {
+        ncpdl::launch(k_moe_router_topk_warp, dim3(T), dim3(32), 0, stream,
+            router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space);
+        return;
+    }
+    ncpdl::launch(k_moe_router_topk_par, dim3(T), dim3(256), 0, stream,
         router_logits, router_biases, topk_ids, topk_weights,
         E, K, routed_scale, bias_in_score_space);
 }
@@ -4500,5 +4575,7 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
     const unsigned gx = (unsigned)std::max<size_t>(1, std::min<size_t>(64, (n16 + 255) / 256));
     k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
 }
+
+#include "nc_trunk_fused.inc"
 
 }  // namespace strata::nemochonk
