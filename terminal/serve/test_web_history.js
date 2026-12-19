@@ -69,6 +69,13 @@ const cases = {
     assert.equal(c.time, 5000, "no timestamps in the file: the time it came back");
     assert.ok(c.id && typeof c.id === "string", "a real chat record");
   },
+  imports_windows_markdown_without_losing_turns_or_closing_fences() {
+    const md = "## You\r\n\r\n` `\r\n\r\n## Model\r\n\r\n```\r\n## heading\r\n```\r\n";
+    const chat = H.parseChatMarkdown(md, 2, 0.5);
+    assert.ok(chat, "Windows Markdown should import");
+    assert.deepEqual(chat.messages.map(({role}) => role), ["user", "assistant"]);
+    assert.equal(chat.messages[1].text, "```\n## heading\n```");
+  },
   import_is_faithful_and_picky() {
     assert.equal(H.parseChatMarkdown(""), null, "empty");
     assert.equal(H.parseChatMarkdown("just some text, no turns"), null);
