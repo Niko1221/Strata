@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
-MODEL_SUFFIXES = (".gguf", ".safetensors", ".pack", ".bin")
+MODEL_SUFFIXES = (".gguf", ".safetensors", ".pack", ".bin", ".strata")
 SECRET_KEY = re.compile(r"(?i)key|token|secret|password|auth")
 
 
