@@ -124,6 +124,23 @@ test('the Settings check says so, in plain words, when the own update check of t
   assert.equal(fine.strata.details, undefined);
 });
 
+test('a signed feed with no app for this platform leaves Control updates available', async () => {
+  let shellChecks = 0;
+  const appUpdater = { check: async () => { shellChecks++; throw new Error('No matching updater target'); } };
+  const make = controlStatus => ({ async updateCheck() {
+    return { app: { status: 'none-for-this-pc' }, control: { status: controlStatus, installed: '0.1.75', offered: '0.1.77' } };
+  } });
+  const held = await checkComponentUpdates({ control: make('current'), appUpdater, appVersion: '0.2.28' });
+  assert.equal(held.strata.status, 'no-releases');
+  assert.equal(held.strata.canInstall, false);
+  assert.match(held.strata.message, /no Strata app update/i);
+  const withControl = await checkComponentUpdates({ control: make('available'), appUpdater, appVersion: '0.2.28' });
+  assert.equal(withControl.strata.status, 'available');
+  assert.equal(withControl.strata.latestVersion, '0.1.77');
+  assert.equal(withControl.strata.canInstall, true);
+  assert.equal(shellChecks, 0);
+});
+
 test('the Settings update check maps the feed to the existing result shape', async () => {
   const report = overrides => ({ ok: true, feed: { sequence: 3 }, engine: { installed: { version: '0.1.45' }, offered: { version: '0.1.46' }, status: 'available', download_bytes: 505_000_000 }, control: { installed: '0.1.45', offered: '0.1.45', status: 'current' }, app: { status: 'not-in-feed' }, ...overrides });
   const make = value => ({ version: '0.1.45', async updateCheck() { if (value instanceof Error) throw value; return value; } });
@@ -160,6 +177,74 @@ test('the Settings update check maps the feed to the existing result shape', asy
   assert.equal(result.strata.status, 'available');
   assert.equal(result.strata.latestVersion, '0.2.0');
   assert.match(result.strata.message, /new version of Strata is available\. Faster starts/);
+});
+
+test('Settings offers one engine update for the installed model engines Control can update', async () => {
+  const qwen = { shape: 'q4_lite', component: 'strata-q4-lite', title: 'Qwen4-35B-A3B', installed: '0.1.76', offered: '0.1.79', status: 'available', download_bytes: 551_668_020 };
+  const inkling = { shape: 'inkling2', component: 'strata-inkling', title: 'Inkling-2-Mini', installed: '0.1.78', offered: '0.1.79', status: 'available', download_bytes: 123_000_000 };
+  const hy4 = { shape: 'hy4', component: 'strata-hy4', title: 'HY4', installed: '0.1.79', offered: '0.1.79', status: 'current', download_bytes: 0 };
+  const current = { installed: { version: '0.1.79' }, offered: { version: '0.1.79' }, status: 'current' };
+  const check = async (engine, shape_engines) => (await checkComponentUpdates({ control: { async updateCheck() { return { engine, shape_engines }; } } })).engine;
+  const result = await check(current, [qwen, inkling, hy4]);
+  assert.equal(result.status, 'available');
+  assert.equal(result.canInstall, true);
+  assert.match(result.message, /Qwen4-35B-A3B 0\.1\.76 → 0\.1\.79 \(552 MB\)/);
+  assert.match(result.message, /Inkling-2-Mini 0\.1\.78 → 0\.1\.79 \(123 MB\)/);
+  assert.doesNotMatch(result.message, /HY4|up to date/);
+  const shapesOnly = { status: 'not-used', installed: null, offered: current.offered };
+  assert.equal((await check(shapesOnly, [qwen])).status, 'available');
+  assert.equal((await check(shapesOnly, [hy4])).status, 'current');
+  assert.deepEqual(await check(current, [hy4, { ...inkling, status: 'none-for-this-pc', offered: null }, { ...qwen, installed: null }]), await check(current, []));
+  const generic = { ...current, installed: { version: '0.1.75' }, status: 'available', download_bytes: 505_000_000 };
+  for (const status of ['skipped', 'wrong-make']) {
+    assert.deepEqual(await check({ ...generic, status }, [qwen]), await check({ ...generic, status }, []));
+  }
+  const retry = await check({ ...generic, status: 'failed-before', note: 'failed its test start' }, [qwen]);
+  assert.equal(retry.retry, true);
+  assert.equal(retry.details, 'failed its test start');
+  assert.match(retry.message, /552 MB/);
+  const both = await check(generic, [qwen]);
+  assert.match(both.message, /505 MB/);
+  assert.match(both.message, /552 MB/);
+  const local = await check({ ...generic, installed_locally: 'local', person_chose: true, download_bytes: 0 }, [qwen]);
+  assert.match(local.message, /switches to it/);
+  assert.doesNotMatch(local.message, /nothing is downloaded/);
+});
+
+test('#10186: a damaged installed engine is said in words and offered as Update engine, which downloads a clean copy', async () => {
+  const check = async engine => (await checkComponentUpdates({ control: { async updateCheck() { return { engine }; } } })).engine;
+  const bad = { folder: '0.1.84-windows-x86_64-hip-rdna3', version: '0.1.84', backend: 'hip', problem: 'amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c)' };
+  // 0.1.83 works, the newest copy is damaged: the update would otherwise have been "already installed, nothing to download"
+  const older = await check({ status: 'available', installed: { version: '0.1.83' }, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(older.status, 'available');
+  assert.equal(older.canInstall, true);
+  assert.equal(older.repair, true);
+  assert.match(older.message, /installed engine 0\.1\.84 is damaged.*Update engine.*clean copy.*signed feed.*505 MB.*models and settings are kept/s);
+  assert.match(older.details, /amdhip64_7\.dll does not match its recorded SHA-256/);
+  // nothing usable is installed
+  const none = await check({ status: 'install', installed: null, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(none.repair, true);
+  assert.doesNotMatch(none.message, /needs an engine to run models/);
+  // an intact install reads as before, and a damaged OLD copy beside a current engine is not made a problem
+  const fine = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' } });
+  assert.deepEqual([fine.status, fine.repair], ['current', undefined]);
+  const oldCopy = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' }, damaged: [{ ...bad, version: '0.1.80' }] });
+  assert.deepEqual([oldCopy.status, oldCopy.repair], ['current', undefined]);
+});
+
+test('packaged: Update engine reports the model engine Control updated and any restart it requires', async () => {
+  const f = fixture();
+  try {
+    const note = 'Engine for Qwen4-35B-A3B updated from 0.1.76 to 0.1.79. Restart the model to use it: the one that is running keeps the old engine.';
+    f.control.update = async ({ engine, control, force }) => {
+      assert.deepEqual({ engine, control, force }, { engine: true, control: false, force: true });
+      return { ok: true, results: [{ component: 'engine', status: 'current' }, { component: 'strata-q4-lite', shape: 'q4_lite', status: 'updated', restart_needed: true, note }] };
+    };
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('update-engine', {}).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(job.summary, note);
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 test('the shell bridge client exists only inside the desktop app, speaks to loopback with the token, and polls to the end', async () => {
@@ -324,6 +409,50 @@ test('packaged: an app update that ends the app is recorded as finished by the n
     assert.match(unfinished.error, /update to 0\.2\.[0-9] did not finish.*releases/s, 'the app came back as the old version: the installer did not finish, and the alert says so');
     await same.close();
   } finally { if (before === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before; await f.native.close(); f.cleanup(); }
+});
+
+test('#10194: an app update whose installer could not be started says why, with the Windows error number the shell recorded', async () => {
+  const before = { v: process.env.STRATA_APP_VERSION, f: process.env.STRATA_APP_UPDATE_FAILURE_FILE };
+  process.env.STRATA_APP_VERSION = '0.2.33';
+  const f = fixture({ withApp: true, appInstall: () => new Promise(() => {}) });
+  try {
+    await f.native.refresh(true);
+    const started = f.native.operation('update-strata', {});
+    await new Promise(r => setTimeout(r, 60));
+    const saved = JSON.parse(readFileSync(join(f.data, 'native-jobs.json'), 'utf8')).find(j => j.id === started.id);
+    assert.equal(saved.appUpdateFrom, '0.2.33');
+    // the shell could not start the installer (updater.rs write_failure_record), started Strata again as 0.2.33, and named the file for the new host
+    const record = join(f.data, 'app-update-failure.json');
+    const reason = 'could not start the installer: Windows blocked the installer under an application control policy (Smart App Control, App Control for Business or AppLocker) (Windows error 4551)';
+    writeFileSync(record, JSON.stringify({ from: '0.2.33', to: saved.appUpdateTo ?? '0.2.34', reason, at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const again = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const job = again.state().jobs.find(j => j.id === started.id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /Windows would not start the installer, so Strata is still 0\.2\.33/);
+    assert.match(job.error, /Windows error 4551/, 'the number the shell recorded is in the message');
+    assert.match(job.error, /not code-signed.*Smart App Control/s, 'and the policy block says what it is');
+    assert.doesNotMatch(job.error, /started again/, 'no longer the unexplained sentence');
+    assert.equal(existsSync(record), false, 'the record is said once and removed');
+    await again.close();
+    // no record (an installer that started and failed, or an older shell): the sentence points at the log line that holds the reason
+    delete process.env.STRATA_APP_UPDATE_FAILURE_FILE;
+    const plain = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const none = plain.state().jobs.find(j => j.id === started.id);
+    assert.match(none.error, /old version 0\.2\.33 started again/);
+    assert.match(none.error, /Save logs.*\[shell\] app update:/s);
+    await plain.close();
+    // a record about another update is not used
+    writeFileSync(record, JSON.stringify({ from: '0.2.30', to: '0.2.31', reason: 'old news (Windows error 5)', at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const other = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    assert.doesNotMatch(other.state().jobs.find(j => j.id === started.id).error, /old news/);
+    await other.close();
+  } finally {
+    if (before.v === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before.v;
+    if (before.f === undefined) delete process.env.STRATA_APP_UPDATE_FAILURE_FILE; else process.env.STRATA_APP_UPDATE_FAILURE_FILE = before.f;
+    await f.native.close(); f.cleanup();
+  }
 });
 
 test('packaged: an update job an OLDER host left running is finished when the app program file is newer than the job', async () => {

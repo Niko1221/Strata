@@ -674,6 +674,27 @@ class DeleteModelTests(unittest.TestCase):
 
 
 class LocalGgufInstallTests(unittest.TestCase):
+    def test_a_plan_from_a_local_qwen36_file_reports_zero_download_gb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "install"
+            root.mkdir()
+            local = Path(tmp) / "custom-qwen36.gguf"
+            local.write_bytes(b"")
+            spec = importlib.util.spec_from_file_location("strata_mcp_for_local_qwen36", ROOT / "tools" / "strata_mcp.py")
+            mcp = importlib.util.module_from_spec(spec)
+            with mock.patch.dict(os.environ, {"STRATA_CONTROL_INSTALL": "1", "STRATA_INSTALL_DIR": str(root)}):
+                spec.loader.exec_module(mcp)
+            tools = mcp.Tools(mcp.Strata(root, ROOT))
+            settings = ("qwen36", "UD-Q4_K_XL", 8192, "no", None, None, None, "cuda", None, None, None)
+            hardware = {"ram_gb": 32, "gpus": [{"index": 0, "vendor": "nvidia", "vram_gb": 12}]}
+            with mock.patch.object(tools.s, "hardware", return_value=hardware):
+                plan, args = tools.install_plan(*settings, gguf_dir=str(local), custom_label="Custom Qwen3.6")
+                catalog_plan, _ = tools.install_plan(*settings)
+            self.assertEqual(plan["download_gb"], 0.0)
+            self.assertEqual(args[args.index("--gguf-dir") + 1], str(local))
+            self.assertEqual(args[args.index("--custom-label") + 1], "Custom Qwen3.6")
+            self.assertGreater(catalog_plan["download_gb"], 0)
+
     def test_a_plan_from_a_local_folder_adopts_the_files_and_needs_no_download_space(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "install"

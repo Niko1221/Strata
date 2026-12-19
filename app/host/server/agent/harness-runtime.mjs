@@ -19,8 +19,18 @@ const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 
 /** Environment names that carry ambient credentials and must not reach the agent unless named. */
 const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
-/** Names the agent and its shell tools need to behave like a normal user process. */
-const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH)$/i;
+/**
+ * Names the agent and its shell tools need to behave like a normal user process. The proxy names are the person's own door to the
+ * internet: without them the agent's web fetch goes direct and fails where direct access is blocked (issue #6358).
+ */
+const KEEP = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(\(X86\))?|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|USERNAME|USERDOMAIN|COMPUTERNAME|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM|SHELL|USER|LOGNAME|XDG_.*|SYSTEMDRIVE|PSMODULEPATH|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_USE_ENV_PROXY)$/i;
+
+/**
+ * A proxy address with a user name or password in it (http://user:pass@host:port) is a credential. The agent's shell tools and the model it talks to
+ * can read the environment, so such an address stays out of it (the person's proxy without credentials is passed on, see KEEP).
+ */
+const PROXY_NAME = /^(HTTP_PROXY|HTTPS_PROXY|NODE_USE_ENV_PROXY)$/i;
+export const proxyHasCredentials = (value) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(String(value ?? ''));
 
 /** The environment the agent gets: a filtered copy of the host's, plus exactly the names passed in `extra`. */
 export function agentEnvironment(base = process.env, extra = {}) {
@@ -29,6 +39,7 @@ export function agentEnvironment(base = process.env, extra = {}) {
   // started from, never Strata's bundled libraries and GTK/GIO settings (external-env.mjs). Outside an AppImage this is `base`.
   for (const [k, v] of Object.entries(externalEnvironment(base))) {
     if (v === undefined || !KEEP.test(k) || SECRET_NAME.test(k)) continue;
+    if (PROXY_NAME.test(k) && proxyHasCredentials(v)) continue;
     out[k] = v;
   }
   // DSH_PERMISSION_MODE is the composition default for a session no chat mode has touched (a child agent, a
@@ -169,6 +180,22 @@ export function stopStaleAgent(pidFile) {
   if (process.platform === 'win32') taskkillTree(pid);
   else { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
   return pid;
+}
+
+/**
+ * Before an update: a record that is left from an app that was killed (agent/harness.pid, no running Harness of this host) is cleared the way the next start would
+ * (stopStaleAgent: the record goes, a process is ended only when it is still our Harness), and the answer says whether a Harness of ours is really still there after
+ * a short wait. `live` true means the update must be refused; a dead PID or one that is some other program's is not a reason (#QA-0229 stale harness.pid).
+ * `stop`, `alive` (the command line of a PID, or null) and `waitMs` are injectable for tests.
+ */
+export async function settleStaleAgent(pidFile, { stop = stopStaleAgent, alive = commandLineOf, waitMs = 4000 } = {}) {
+  if (!existsSync(pidFile)) return { live: false, pid: null };
+  const pid = stop(pidFile);
+  if (!pid) return { live: false, pid: null };
+  const ours = cmd => !!cmd && /lib[\\/]bin\.js/.test(cmd) && /--profile web/.test(cmd);
+  const end = Date.now() + waitMs;
+  while (ours(alive(pid)) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 100));
+  return { live: ours(alive(pid)), pid };
 }
 
 /** How long a taskkill may take. spawnSync blocks the host's whole event loop (every timer and every HTTP call) until the program returns, so it must have an end. */

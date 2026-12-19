@@ -23,7 +23,7 @@ import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
 import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer } from './agent/context-optimizer.mjs';
 import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
 import { skipAutoTitle } from './title-policy.mjs';
-import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
+import { ASSUMED_API_CONTEXT, connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
@@ -70,7 +70,7 @@ import { keepStreamAlive } from './stream-beat.mjs';
 import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
-import { createVisionProbe, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
+import { createVisionProbe, effectiveContext, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
 import { RequestQueue } from './request-queue.mjs';
 import { selectSkills, withSkills, historyWithSkills } from './skill-selection.mjs';
 import { createModelProviders } from './model-providers.mjs';
@@ -81,6 +81,7 @@ import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
+import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -101,7 +102,8 @@ import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
 import { apiPath } from './api-paths.mjs';
-import { findFreePort, listenProblem } from './ports.mjs';
+import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
+import { copyTree } from './copy-tree.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { createTimeSkip, measureFolder, timeskipRevisionMessage, imageTypeOf, forgetTrial } from './timeskip.mjs';
 
@@ -210,7 +212,7 @@ function withPictureAnswers(list) {
   const secrets = new Map(modelProviders.withSecrets().map(c => [c.id, c]));
   const connections = (list.connections ?? []).map(c => ({ ...c, models: c.models.map(m => {
     const asked = visionProbe.known(c, m.id);
-    if ((m.vision == null || m.reasoning == null) && asked === undefined && c.protocol === 'openai-chat' && secrets.has(c.id)) void visionProbe.check(secrets.get(c.id), m.id).catch(() => {});
+    if ((m.vision == null || m.reasoning == null || m.contextMax == null) && asked === undefined && c.protocol === 'openai-chat' && secrets.has(c.id)) void visionProbe.check(secrets.get(c.id), m.id).catch(() => {});
     // Pictures are on unless the person or the server says no; a model that thinks says so too (OpenRouter's supported_parameters).
     return { ...m, reads: readsPicturesByDefault(m, asked), thinks: !!connectionReasoningEfforts(c, { reasoning: m.reasoning ?? visionProbe.knownThinks(c, m.id) }) };
   }) }));
@@ -330,7 +332,7 @@ const agent = createAgentBridge({
     // its "Tool timeout (seconds)": the agent waits as long for those servers as the engine does (#5788)
     mcpTimeoutS: i.mcpTimeoutS ?? null,
   })),
-  connections: () => modelProviders.withSecrets().map(c => ({ ...c, models: c.models.map(m => ({ ...m, vision: readsPicturesByDefault(m, visionProbe.known(c, m.id)), reasoning: m.reasoning ?? visionProbe.knownThinks(c, m.id) ?? null })) })),
+  connections: () => modelProviders.withSecrets().map(c => ({ ...c, models: c.models.map(m => ({ ...m, contextMax: effectiveContext(m, visionProbe.knownContext(c, m.id)), vision: readsPicturesByDefault(m, visionProbe.known(c, m.id)), reasoning: m.reasoning ?? visionProbe.knownThinks(c, m.id) ?? null })) })),
   log: line => console.log(line),
 });
 // The person's choice of when the assistant summarises an old part of a chat, before the first profile is written.
@@ -722,14 +724,14 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
   const started = Date.now();
   try {
     const { connection, model } = modelProviders.resolve(selection);
-    if (connection.protocol === 'openai-chat' && model.reasoning == null) await visionProbe.check(connection, model.id);
+    if (connection.protocol === 'openai-chat' && (model.reasoning == null || model.contextMax == null)) await visionProbe.check(connection, model.id);
     const appliedSkills = selectSkills(skillState, message, workspaceId);
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
     const result = await modelProviders.stream({ selection, message: withSkills(skillState, message, workspaceId), history: historyWithSkills(skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
       if (frame.type === 'start') noteSkillUse(appliedSkills);
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
-      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
+      onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: effectiveContext(model, visionProbe.knownContext(connection, model.id)) ?? model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
     } });
     serving.mark(entry.id,{tps:result.tps??null});
     serving.finish(entry.id, { tokensOut: result.tokensOut, durationMs: Date.now() - started });
@@ -833,7 +835,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -1422,7 +1424,7 @@ async function api(req, res, path, method, url) {
    const body=await readBody(req);
    if(body?.kind==='load'&&(typeof body.args?.model!=='string'||!body.args.model.trim()))
     return error(res,400,'A load operation requires a non-empty args.model string.');
-   return json(res,202,native.operation(body.kind,body.args));
+   return json(res,202,await native.operation(body.kind,body.args));
   }
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});
@@ -1725,7 +1727,7 @@ async function api(req, res, path, method, url) {
 
   // --- Strata Control: what the installed app runs on, and what it will not do ---------------------
   if (path === '/api/control/status' && method === 'GET') {
-    const engine = control ? await control.engine().catch(e => ({ usable: false, notice: e.message })) : null;
+    const engine = control ? await control.engine({passive: process.platform === 'win32' && bundledEngineSettled}).catch(e => ({ usable: false, notice: e.message })) : null;
     // the first start copies the engine that came with the app (about a minute): say so instead of "no engine"
     if (engine && !engine.usable && !bundledEngineSettled) engine.notice = 'The engine that came with the app is being set up. This takes a minute the first time.';
     const shapeEngines = Array.isArray(engine?.shapes)
@@ -1817,7 +1819,7 @@ async function api(req, res, path, method, url) {
     const target = join(folder, name);
     try {
       await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-      return json(res, 202, native.operation('install-engine-file', { path: target }));
+      return json(res, 202, await native.operation('install-engine-file', { path: target }));
     } catch (err) {
       try { rmSync(target, { force: true }); } catch { /* best effort */ }
       throw err;
@@ -2330,7 +2332,7 @@ async function api(req, res, path, method, url) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      cpSync(chosen, dest, { recursive: true });
+      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
       return json(res, 200, { added: base });
     } catch (e) {
       // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
@@ -2732,12 +2734,13 @@ async function api(req, res, path, method, url) {
           try {
             const resolved = modelProviders.resolve(body.remoteModel);
             if (resolved.connection.protocol === 'openai-chat') {
+              if (resolved.model.contextMax == null) await visionProbe.check(resolved.connection, resolved.model.id);
               endpoint = {
                 baseUrl: resolved.connection.baseUrl,
                 apiKey: resolved.connection.apiKey || '',
                 modelId: resolved.model.id,
                 label: resolved.model.name || resolved.model.id,
-                contextMax: resolved.model.contextMax ?? 128000,
+                contextMax: effectiveContext(resolved.model, visionProbe.knownContext(resolved.connection, resolved.model.id)) ?? ASSUMED_API_CONTEXT,
                 vision: resolved.model.vision !== false,
                 remoteModel: true,
               };
@@ -2756,9 +2759,12 @@ async function api(req, res, path, method, url) {
             const inklingLocal = instance.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(instance.model ?? instance.apiModelId ?? ''));
             const lingLocal = isLing32Instance(instance);
             const q4Local = isQwen4Instance(instance);   // Qwen4-35B-A3B: four levels (off, low, high, xhigh), sent as they are
+            const nemoLocal = isNemochonkInstance(instance);   // NemoChonk-Nano-95B-A7B: low, high (default), max; Off sends none
             const thinkKey = String(body.thinking ?? (lingLocal ? 'off' : 'high')).toLowerCase();
             const effortWord = q4Local
               ? qwen4EffortWord(thinkKey)
+              : nemoLocal
+              ? nemochonkEffortWord(thinkKey)
               : lingLocal
               ? ling32EffortWord(thinkKey)
               : hy4Local
@@ -3096,6 +3102,15 @@ server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
   // a taken or Windows-reserved port: one plain sentence instead of a stack trace
   console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+  if (error?.code === 'EADDRINUSE') {
+    // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
+    // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
+    void appHostAnswers(PORT, HOST).then(answers => {
+      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+      process.exit(answers ? 0 : 1);
+    });
+    return;
+  }
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
@@ -3138,6 +3153,16 @@ if (process.env.STRATA_EXIT_WITH_PARENT === '1') {
     try { process.kill(parent, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
   };
   setInterval(() => { if (gone()) void shutdown(); }, 1000).unref();
+}
+// #8819: the same, without guessing from a process id. The Windows/macOS shell starts the host with a pipe as its stdin and keeps the write end open for as long as it lives; the
+// system closes it when the shell ends in any way (window closed, crash, killed in Task Manager, logoff), which a probe of the parent's pid cannot promise (a pid the system gave to another
+// program, or one this user may not open, looks like a parent that is still there). End of input = the shell is gone: stop what this app started and leave.
+if (process.env.STRATA_EXIT_WITH_STDIN === '1') {
+  const lost = () => void shutdown();
+  process.stdin.on('end', lost);
+  process.stdin.on('close', lost);
+  process.stdin.on('error', lost);
+  process.stdin.resume();
 }
 
 export { server, VARIANTS };

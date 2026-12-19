@@ -22,6 +22,14 @@ project(strata_sycl VERSION ${STRATA_SYCL_VERSION} LANGUAGES C CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/strata_symbols.cmake)   # -DSTRATA_KEEP_SYMBOLS=ON: host debug information, same machine code
 set(STRATA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 include(${STRATA_ROOT}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
+# The Qwen4 .strata (Q4S) expert route (Q4sExpertSource, q4s_expert.dp.cpp, the Q4S CPU rows, layout v6, MTP.strata): the q4_lite shape only,
+# as in the CUDA / HIP engines (cmake/strata_geometry.cmake, -DSTRATA_Q4S=OFF leaves it out).  Every other SYCL build - Flash-Next and the
+# other shapes - compiles the sources it had before: no q4lite files, no zstd, no .strata reader.
+if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  set(STRATA_HAVE_Q4S_BUILD ON)
+  add_compile_definitions(STRATA_HAVE_Q4S=1)
+  message(STATUS "Strata SYCL: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -49,6 +57,17 @@ if(STRATA_SYCL_WORKLOAD_TRACE)
 endif()
 
 set(STRATA_SYCL_AOT "" CACHE STRING "AOT device for the GPU code, e.g. bmg-g31 (empty: SPIR-V, JIT at run time)")
+# Maximum verify/batch window width for SYCL (default 8; 64/128 opt-in for Arc Pro B70 wide parallel batching).
+# When STRATA_KQP_B70 is OFF at runtime on a W=64/128 binary, the engine clamps batch windows to 8 so switch-OFF is byte-identical.
+set(STRATA_WINDOW_MAX_T "8" CACHE STRING "Maximum rows in one SYCL verify/batch window (8, 16, 32, 64, 128)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS 8 16 32 64 128)
+if(NOT STRATA_WINDOW_MAX_T MATCHES "^(8|16|32|64|128)$")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be 8, 16, 32, 64 or 128 (got '${STRATA_WINDOW_MAX_T}')")
+endif()
+if(NOT STRATA_WINDOW_MAX_T STREQUAL "8")
+  add_compile_definitions(STRATA_VERIFY_MAX_T=${STRATA_WINDOW_MAX_T})
+  message(STATUS "Strata SYCL: wide verify/batch window enabled (STRATA_WINDOW_MAX_T=${STRATA_WINDOW_MAX_T})")
+endif()
 # PR #4185 (glorysdj): the packed Q2 / IQ4 lookup / IQ3_S sign arithmetic of the mixed-IQ3 decode kernels. Integer arithmetic with the
 # same results as the code it replaces (bit-exact, checked end to end on 2x Arc Pro B65), faster on Battlemage; ON by default in every
 # build, including the JIT release package. -DSTRATA_SYCL_IQ_DECODE_FAST=OFF builds the earlier helpers.
@@ -255,6 +274,32 @@ if(STRATA_NATIVE_EXPERTS)
                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)   # Gyro trellis CPU rows (native_expert.cpp calls them; the SYCL GPU path does not run these types)
   target_sources(strata_kernels_cpu PRIVATE ${_cpu_native})
   target_include_directories(strata_kernels_cpu PRIVATE ${STRATA_ROOT}/third_party/ggml)
+  if(STRATA_HAVE_Q4S_BUILD)
+    # The Q4S (.strata v1.1/v1.2) CPU rows: q4lite's S_K + FWHT-128 expert (q4_moe_cpu.cpp, its pool's CPU check q4_moe_cpu_rdna23.cpp and
+    # AVX-512 kernels q4_moe_cpu_rdna23_avx512.cpp) and the engine's Q4S tiers (q4s_cpu.cpp, q4s_avx2.cpp: AVX2 + FMA + F16C).  Contraction
+    # off on all of them, so every tier is q4_moe_cpu.cpp's scalar expert bit for bit.  native_expert.cpp keeps its flags.
+    set(_q4s_cpu ${STRATA_ROOT}/src/q4lite/q4_moe_cpu.cpp ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23.cpp
+                 ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp
+                 ${STRATA_ROOT}/src/kernels/cpu/q4s_cpu.cpp ${STRATA_ROOT}/src/kernels/cpu/q4s_avx2.cpp)
+    target_sources(strata_kernels_cpu PRIVATE ${_q4s_cpu})
+    target_include_directories(strata_kernels_cpu PRIVATE ${STRATA_ROOT}/src/q4lite)
+    if(WIN32)
+      set(_q4s_fp /fp:precise /clang:-ffp-contract=off)
+      set_source_files_properties(${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+        COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
+    else()
+      set(_q4s_fp -ffp-contract=off)
+      set_source_files_properties(${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+        COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off")
+      # q4lite's own pool asks __builtin_cpu_supports (GCC / Clang on Linux) for its AVX-512 tier; the engine's Q4S rows check the CPU themselves
+      set_property(SOURCE ${STRATA_ROOT}/src/q4lite/q4_moe_cpu.cpp ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23.cpp
+                          ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp
+                   APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+    endif()
+    set_property(SOURCE ${STRATA_ROOT}/src/q4lite/q4_moe_cpu.cpp ${STRATA_ROOT}/src/kernels/cpu/q4s_cpu.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS ${_q4s_fp})
+    set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;${_q4s_fp}")
+  endif()
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/iq_avx512.cpp ${STRATA_ROOT}/src/kernels/cpu/nvfp4_avx512.cpp
     PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")   # (as the root CMakeLists.txt: iq_avx512.cpp uses pdep / pext / vpopcnt)
   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -298,6 +343,14 @@ set(_kernel_cu dequant_s2 s2_gemv s_gemv s2_gemv_quads s2_gemv_fast router_top10
     native_gdn native_gr_postops native_router native_gdn_preprocess native_qsa native_rope native_ple_postops
     native_flash_attn native_qsa_indexer native_qsa_score ple kv_q8 kv_stream kv_q4 fused_gr cvec qsa_decode_attn
     qsa_prompt_attn fused_gdn dequant_bf16 qsa_select verify_kernels iq_kernels dflash2)
+if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels (q4_lite only); their FWHT / dot parity needs contraction off
+  list(APPEND _kernel_cu q4s_expert)
+  if(WIN32)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/q4s_expert.dp.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise /clang:-ffp-contract=off)
+  else()
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/q4s_expert.dp.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  endif()
+endif()
 set(_kernel_files "")
 foreach(k IN LISTS _kernel_cu)
   list(APPEND _kernel_files src/kernels/cuda/${k}.cu)
@@ -311,6 +364,7 @@ list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_att
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.dp.cpp)         # port-only: STRATA_KQP_B70 0-ULP INT8 XMX ESIMD kernels
 add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
@@ -324,9 +378,40 @@ strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_s
                        src/core/peer_experts.cpp src/core/remote_expert_opt_stub.cpp)         # 0.1.36+: --peer-device (a stub in the port: no second GPU tier yet)
 add_library(strata_engine STATIC ${_engine} ${CMAKE_CURRENT_SOURCE_DIR}/src/core/gguf_expert_source.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/shared_kv_pool.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/copy_queue.cpp)   # 0.1.43: a queue on the copy engine
 target_include_directories(strata_engine PRIVATE ${STRATA_ROOT}/src/core)   # conversation_checked.hpp (#include "...")
 target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu)
+if(STRATA_HAVE_Q4S_BUILD)
+  # the .strata container reader (Q4sExpertSource, MTP.strata) and its bundled zstd decoder (Section 0 manifest)
+  set(_sycl_zstd_dir "${STRATA_ROOT}/third_party/zstd-dec")
+  if(NOT TARGET strata_zstd_dec)
+    add_library(strata_zstd_dec STATIC
+      ${_sycl_zstd_dir}/common/debug.c
+      ${_sycl_zstd_dir}/common/entropy_common.c
+      ${_sycl_zstd_dir}/common/error_private.c
+      ${_sycl_zstd_dir}/common/fse_decompress.c
+      ${_sycl_zstd_dir}/common/xxhash.c
+      ${_sycl_zstd_dir}/common/zstd_common.c
+      ${_sycl_zstd_dir}/decompress/huf_decompress.c
+      ${_sycl_zstd_dir}/decompress/zstd_ddict.c
+      ${_sycl_zstd_dir}/decompress/zstd_decompress.c
+      ${_sycl_zstd_dir}/decompress/zstd_decompress_block.c)
+    target_include_directories(strata_zstd_dec PUBLIC ${_sycl_zstd_dir} ${_sycl_zstd_dir}/common ${_sycl_zstd_dir}/decompress)
+    target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  endif()
+  target_sources(strata_engine PRIVATE ${STRATA_ROOT}/src/artifact/strata_reader.cpp ${STRATA_ROOT}/src/q4lite/q4_file.cpp)
+  if(NOT STRATA_OWN_CPU_QUANT)
+    # When strata_quant is not built, supply strata::quant::sk::dequant_sk_row for q4_file.cpp.
+    target_sources(strata_engine PRIVATE ${STRATA_ROOT}/src/quant/sk_codecs.cpp)
+    if(WIN32)
+      set_property(SOURCE ${STRATA_ROOT}/src/quant/sk_codecs.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise /clang:-ffp-contract=off)
+    else()
+      set_property(SOURCE ${STRATA_ROOT}/src/quant/sk_codecs.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    endif()
+  endif()
+  target_link_libraries(strata_engine PRIVATE strata_zstd_dec)
+endif()
 
 # cuBLAS -> oneMKL through dpct::blas (needs the MKL SYCL BLAS domain)
 strata_resolve(_prefill src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
@@ -456,12 +541,24 @@ target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 if(MSVC)
   target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
 endif()
+# 0.2.32 (the kquants on Battlemage): the grouped expert products against the current path on a GGUF's real expert matrices.  Built only on
+# request (cmake --build <dir> --target xmx_kq_parity), in the release configuration: the same Gemm::f16 route as strata.exe.
+add_executable(xmx_kq_parity EXCLUDE_FROM_ALL src/prefill/xmx_kq_parity.cpp)
+target_link_libraries(xmx_kq_parity PRIVATE strata_prefill strata_engine strata_kernels)
+add_executable(b70_xmx_parity EXCLUDE_FROM_ALL src/kernels/b70_xmx_parity.cpp)
+target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
+  add_executable(kq_group_test src/prefill/kq_group_test.cpp)
+  target_link_libraries(kq_group_test PRIVATE strata_includes)
+  if(STRATA_SYCL_NO_ONEMKL)   # the gate's default follows the build's per-expert GEMM (kq_group.hpp)
+    target_compile_definitions(kq_group_test PRIVATE STRATA_SYCL_NO_ONEMKL=1)
+  endif()
+  add_test(NAME kq_group_test COMMAND kq_group_test)
   add_test(NAME bmg_expert_defaults_test COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS --unset=STRATA_SYCL_BMG_EXPERT_WINDOW
     $<TARGET_FILE:bmg_expert_window_plan_test> experts auto)
@@ -481,6 +578,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(gated_proposal_test ${STRATA_ROOT}/src/core/gated_proposal_test.cpp)
   target_include_directories(gated_proposal_test PRIVATE ${STRATA_ROOT}/include)
   add_test(NAME gated_proposal_test COMMAND gated_proposal_test)
+  # Host-only: the B70 burst co-read admission is off unless STRATA_KQP_B70_BURST_ADMIT is set (strata/core/kqp_b70_burst.hpp).
+  add_executable(kqp_b70_burst_test ${STRATA_ROOT}/tests/core/kqp_b70_burst_test.cpp)
+  target_include_directories(kqp_b70_burst_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
   # Host-only: the CPU jobs of a verify window (WindowJobs); no SYCL runtime or GPU.
   add_executable(window_jobs_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_jobs_test.cpp)
   target_include_directories(window_jobs_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
@@ -856,6 +957,19 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     # Gyro-L's pair trellis: the three layer pairs its file uses (TQP5, TQP6, TQP7 for gate/up and down) and one mixed pair
     add_test(NAME tq_sycl_parity_synthetic_tqp COMMAND tq_sycl_parity --synthetic 147/147 148/148 149/149 148/149)
     add_test(NAME tq_sycl_parity_synthetic_tqp_hadamard COMMAND tq_sycl_parity --synthetic --hadamard 147/147 149/149)
+    if(STRATA_HAVE_Q4S_BUILD)
+      # Q4S (.strata v1.1/v1.2 S_K codes 1..8 + FWHT-128) SYCL grouped expert & prefill parity vs q4_moe_cpu.cpp
+      add_executable(sycl_q4s_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/sycl_q4s_parity.cpp)
+      target_include_directories(sycl_q4s_parity PRIVATE ${STRATA_ROOT}/src/q4lite)
+      if(WIN32)
+        target_compile_options(sycl_q4s_parity PRIVATE /fp:precise /clang:-ffp-contract=off)
+      else()
+        target_compile_options(sycl_q4s_parity PRIVATE -ffp-contract=off)
+      endif()
+      target_link_libraries(sycl_q4s_parity PRIVATE strata_kernels strata_kernels_cpu)
+      add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
+      set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
     # MODEL-UPDATE: the CPU pool's expert rows per format against the RAM bandwidth (as the top-level build's)
     add_executable(kq_cpu_bench ${STRATA_ROOT}/src/kernels/cpu/kq_cpu_bench.cpp)
     target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)

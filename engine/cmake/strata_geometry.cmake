@@ -51,6 +51,12 @@ endif()
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
   add_compile_definitions(STRATA_Q4_OPT=1)
 endif()
+# SpecMoEOff++ PLE batch reads (PleTable::issue_batch_raw / collect_batch_raw, the 256-row stack path of PleReader::issue): the q4_lite shape only,
+# on every backend.  Every other build (Flash-Next, Hy4-Flash GGUF, Ling, Inkling ...) compiles ngram.cpp, ngram.hpp and ple_reader.cpp as they were
+# before (STRATA_Q4_PLE_BATCH_BUILD undefined: PleReader keeps its 64-row stack path).
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  add_compile_definitions(STRATA_Q4_PLE_BATCH_BUILD=1)
+endif()
 # Strix Halo (owner/gpu-strixhalo-q4): -DSTRATA_HALO_Q4_BUILD=ON lets q4_opt_enabled() ask the Strix Halo switch (include/strata/core/halo_q4.hpp) on a HIP q4_lite build
 # (STRATA_Q4_OPT itself is already defined for every HIP q4_lite build above).  OFF by default: every build without it compiles the text it had.  With it ON nothing
 # changes at run time either until STRATA_HALO_Q4=1 is set on a Strix Halo (gfx1151, 40 CUs, integrated); every other card refuses the switch, and the
@@ -61,6 +67,19 @@ if(STRATA_HALO_Q4_BUILD AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUA
   message(STATUS "strata: Strix Halo Qwen4 paths compiled in (STRATA_HALO_Q4_BUILD; run-time switch STRATA_HALO_Q4=1)")
 elseif(STRATA_HALO_Q4_BUILD)
   message(STATUS "strata: STRATA_HALO_Q4_BUILD ignored (it applies to -DSTRATA_ENABLE_HIP=ON -DSTRATA_GEOMETRY=q4_lite only)")
+endif()
+
+# Qwen4 .strata experts on the main engine (Q4S: Q4sExpertSource, the q4s_* GPU kernels, the Q4S CPU rows, layout v6, MTP.strata), the q4_lite
+# shape of the CUDA and HIP engines only (STRATA_HAVE_Q4S).  Every other build - Flash-Next and the other shapes, Metal, CPU-only - compiles the
+# text it had before: no q4lite sources, no zstd, no .strata reader, no q4s_expert.cu, and the shared files' Q4S code is compiled out.
+# engine/sycl sets the same definition from its own STRATA_SYCL_Q4S (sycl/CMakeLists.txt).  -DSTRATA_Q4S=OFF leaves it out of a q4_lite build.
+option(STRATA_Q4S "CUDA / HIP q4_lite builds: compile the Qwen4 .strata (Q4S) expert route of the main engine" ON)
+set(STRATA_HAVE_Q4S_BUILD OFF)
+if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+   (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
+  set(STRATA_HAVE_Q4S_BUILD ON)
+  add_compile_definitions(STRATA_HAVE_Q4S=1)
+  message(STATUS "strata: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
 endif()
 
 if(_strata_geo_header)

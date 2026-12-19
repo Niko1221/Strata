@@ -111,10 +111,30 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
+# (opt-in) wave32 HIP variants of the IQ2/IQ3 expert decode kernels for RDNA (gfx11 / gfx12 / gfx103x): the sign math, the DPP
+# reductions, the LDS-only barriers and the smaller LDS staging of iq_kernels.cu (STRATA_IQ_W32 there).  OFF = the kernels of upstream.
+# The variants are written to give the same integers; they are NOT yet proven bitwise equal on every card.
+option(STRATA_HIP_WAVE32_KERNELS "HIP wave32: use the rewritten RDNA IQ2/IQ3 decode kernels (opt-in; OFF keeps upstream's kernels)" OFF)
+if(STRATA_HIP_WAVE32_KERNELS)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_KERNELS=1)
+  message(STATUS "Strata: HIP wave32 kernel variants ON (STRATA_HIP_WAVE32_KERNELS)")
+endif()
+# The same IQ2/IQ3 variants are the default in the RDNA2 device code (gfx1030 / gfx1031 / gfx1032; iq_kernels.cu, measured on an RX 6700 XT:
+# identical tokens, decode +1.0-1.4 %).  OFF keeps upstream's kernels there too.  Other targets are not affected by this switch.
+option(STRATA_HIP_WAVE32_GFX103 "HIP: the wave32 IQ2/IQ3 decode variants in the RDNA2 (gfx103x) device code (default ON)" ON)
+if(NOT STRATA_HIP_WAVE32_GFX103)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_GFX103_OFF=1)
+endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_WMMA_GFX11=1)
+endif()
+# gfx1150 (Strix Point, Radeon 890M / 880M): the host paths that treat it like the Strix Halo are compiled only into a build whose
+# list has gfx1150 (STRATA_HIP_GFX1150), so every build without it compiles to the same translation units as before.
+if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_GFX1150=1)
+  message(STATUS "Strata: gfx1150 (Strix Point) host paths compiled in (STRATA_HIP_GFX1150)")
 endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host

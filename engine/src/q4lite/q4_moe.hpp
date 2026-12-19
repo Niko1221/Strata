@@ -109,6 +109,23 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s);
 
+// Phase 2 PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE (M = 1..8, routed + folded shared expert id=256)
+struct MonoMoeSharedDesc {
+    const uint8_t* gate_p = nullptr;
+    int gate_code = 8;
+    const uint8_t* up_p = nullptr;
+    int up_code = 8;
+    const uint8_t* down_p = nullptr;
+    int down_code = 8;
+};
+bool moe_monomoe_swapab(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
+                        const uint8_t* const* slab_ptrs, const MonoMoeSharedDesc& sh,
+                        const int* ridx, const float* rw, const float* sg,
+                        const float* xr_f32, int M, int top_k, int D, int I,
+                        float* y_out, bool exact, int device, cudaStream_t s);
+void moe_monomoe_prefetch_last32(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
+                                 const uint8_t* const* slab_ptrs, int I, int device, cudaStream_t s);
+
 // ---- test hooks
 namespace debug {
 // out[u] = the kernels' u / 255 (u = 0..255), to be compared with the true division

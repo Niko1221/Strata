@@ -60,6 +60,7 @@ public:
     // with constant arguments and grids, so it may be inside a stream capture and replayed for every token (the host position argument is gone).  Do the first call eagerly
     // (warm-up) before capturing; Mixers::init already warms the kernels up once.
     virtual bool decode_graph_ok() const { return false; }
+    virtual void set_decode_active_blocks(int64_t active_blocks) { (void)active_blocks; }
     virtual bool set_decode_pos(int pos, cudaStream_t s, std::string& err) { (void)pos; (void)s; err = "decode graphs are not supported by these mixers"; return false; }
     virtual bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)y; (void)s; err = "attn_decode: not supported"; return false; }
     // CUDA-graph speculative windows of n = 1..16 tokens (verify without state change + commit with a DEVICE keep count).  Per window:
