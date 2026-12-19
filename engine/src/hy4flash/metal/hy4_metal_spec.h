@@ -744,6 +744,7 @@ public:
         int x = sample_host_row0(samp, tok, rng);
         if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
         auto pcal_fn = [this](float c) { return pcal(c); };
+        r.gap_prev_end = 0;
         for (;;) {
             const int a = (int) tok.size() - 1;
             fwd = a;
@@ -753,6 +754,7 @@ public:
             if (a + Kd + 2 >= max_ctx) Kd = max_ctx - a - 3;
             const bool use_plain = plain_left > 0 || Kd < 1 || !d.can_draft(a, Kd);
             if (use_plain) {
+                r.gap_prev_end = 0;
                 if (plain_left > 0) { --plain_left; ++S.plain_mode_iters; if (plain_left == 0) { probing = true; win.clear(); ++S.probes; } }
                 int nx = 0;
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
@@ -765,6 +767,11 @@ public:
                 continue;
             }
             const double td0 = now_s();
+            if (r.gaps_on) {
+                r.gaps_take(false);  // whatever ran since the last spec iteration
+                r.cx.cbrec = true;
+                r.cx.cb_tag = "draft";
+            }
             TreeSpec tr;
             const float ecut = (cfg.adaptive && cfg.cut < 0 && !cfg.sabotage) ? cfg.early_cut : 0.f;
             if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage, pcal_fn)) {
@@ -805,6 +812,7 @@ public:
                 tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
                 S.t_plain += dtp;
                 ++S.plain_after_draft;
+                if (r.gaps_on) { r.gaps_take(false); r.cx.cbrec = false; }
                 fwd = a + 1;
                 ++S.hist[0];
                 note_iter((now_s() - ti0) * 1000.0, 1, true);
@@ -818,6 +826,12 @@ public:
                 if (tr.parent[i] != i - 1) { is_branched = true; break; }
             if (is_branched) ++S.tree_steps;
             const double tv0 = now_s(), g0 = r.gpu_total, e0 = r.t_engram_wait;
+            const bool kp = r.kprof_n > 0 && S.spec_iters % r.kprof_n == 0;
+            if (kp) {
+                r.run_all();
+                r.cx.dprof_out.clear();
+                r.cx.dprof = true;
+            }
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
                 if (!r.forward_chunk(tok.data(), a, T, err, -1, 0, nullptr)) { finish = "error"; break; }
@@ -825,6 +839,7 @@ public:
                 if (!r.forward_chunk(tok.data(), a, T, err, -1, 0, &tr)) { finish = "error"; break; }
             }
             r.head(T, 0);
+            r.cx.cb_tag = r.route_tag();
             int path[9] = {};
             int n = 0, u = 0, nxt = 0;
             double tver_ms = 0.0;
@@ -833,6 +848,10 @@ public:
                 { static int pc = 0; if (cfg.debug && T == 4 && ++pc == 5) r.kernel_profile(10); }
                 r.run_all();
                 tver_ms = (now_s() - tv0) * 1000.0;
+                if (kp) {
+                    r.cx.dprof = false;
+                    r.kprof_take(T);
+                }
                 const int* h_arg = (const int*) r.d_argmax.ptr;
                 path[0] = 0;
                 for (;;) {
@@ -851,6 +870,10 @@ public:
                 ++S.prob_iters;
                 r.run_all();
                 tver_ms = (now_s() - tv0) * 1000.0;
+                if (kp) {
+                    r.cx.dprof = false;
+                    r.kprof_take(T);
+                }
                 const float* vlogits = (const float*) r.logits.ptr;
                 std::vector<int32_t> cur_hist(tok.begin(), tok.begin() + (size_t) a + 1);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
@@ -945,6 +968,10 @@ public:
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int) tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
+            if (r.gaps_on) {
+                r.gaps_take(!kp);
+                r.cx.cbrec = false;
+            }
             S.t_spec_total += itms;
             if (!det_seed) note_iter(itms, n + 1, true);
             if (!alive) break;
@@ -967,10 +994,51 @@ public:
                 S.n_plainstep ? S.g_plain / S.n_plainstep * 1e3 : 0.0, S.n_plainstep ? S.t_plain / S.n_plainstep : 0.0,
                 S.n_plainstep ? S.b_plain / S.n_plainstep * 1e3 : 0.0, S.n_plainstep ? S.e_plain / S.n_plainstep * 1e3 : 0.0,
                 S.spec_iters ? S.g_verify / S.spec_iters * 1e3 : 0.0, S.spec_iters ? S.e_verify / S.spec_iters * 1e3 : 0.0);
+        // Splits the host build into the cold-expert read and the rest (Metal submit + host encode). On a cold-expert
+        // Mac the read is the part that can be overlapped; the rest is what a shorter step would have to remove.
+        // t_cold_io counts every forward pass (plain and verify), so it is divided by the same step count.
+        if (r.g.cold_experts) {
+            const long fwd = S.n_plainstep + S.spec_iters;
+            const double io = fwd ? r.t_cold_io / fwd * 1e3 : 0.0;
+            const double al = fwd ? r.t_cold_alloc / fwd * 1e3 : 0.0;
+            const double rd = fwd ? r.t_cold_read / fwd * 1e3 : 0.0;
+            const double hb = S.n_plainstep ? S.b_plain / S.n_plainstep * 1e3 : 0.0;
+            fprintf(f, "[spec] of that host build, cold-expert read %.1f ms/forward (alloc %.1f, pread %.1f), other host %.1f ms/plain step\n",
+                    io, al, rd, hb - io);
+        }
         fprintf(f, "[spec] accepted histogram (0..8):");
         for (int i = 0; i < 9; ++i) fprintf(f, " %ld", S.hist[i]);
         fprintf(f, "\n[spec] backoff state: backoffs %ld, probes %ld, plain-mode iterations %ld, plain after draft (K'=0) %ld, P now %d (last %d)\n",
                 S.backoffs, S.probes, S.plain_mode_iters, S.plain_after_draft, P, S.P_final);
+        // Cold-expert cache: turns the read stall into a measurement. misses is what the LRU could not serve;
+        // t_cold_io is the whole ensure, split into the slot choice (alloc) and the pread (read). MB/step is the
+        // expert bytes the SSD delivered per step: with a known SSD bandwidth that is the floor no overlap can beat.
+        if (r.g.cold_experts) {
+            const long fwd = S.n_plainstep + S.spec_iters;
+            const double sp = fwd ? 1.0 / fwd : 0.0;
+            fprintf(f, "[cold] %llu hit / %llu miss (%.1f misses/forward), %.0f MB read/forward, io %.1f ms/forward (alloc %.1f, read %.1f), %llu reads\n",
+                    (unsigned long long) r.exp_cache_hits, (unsigned long long) r.exp_cache_misses,
+                    r.exp_cache_misses * sp, r.exp_bytes * sp / 1e6,
+                    r.t_cold_io * sp * 1e3, r.t_cold_alloc * sp * 1e3, r.t_cold_read * sp * 1e3,
+                    (unsigned long long) r.exp_reads);
+            // read waited = read time the critical path blocked on (all reads, prefill included); overlapped = read time
+            // the GPU spent on the resident experts. The moe2 (decode / verify) part alone: its reads, the GPU time of
+            // the resident passes, the host's wait on them after the reads, and the layers with misses.
+            fprintf(f, "[cold-overlap] read waited %.2f ms/forward, overlapped %.2f; moe2 reads %.2f ms/forward, resident GPU %.2f, wait after reads %.2f, %.2f layers with misses/forward (%s)\n",
+                    (r.t_cold_read - r.t_read_ovl) * sp * 1e3, r.t_read_ovl * sp * 1e3, r.t_dec_read * sp * 1e3,
+                    r.t_dec_res_gpu * sp * 1e3, r.t_dec_gpu_after * sp * 1e3, r.n_dec_split * sp, r.moe_overlap ? "overlap on" : "overlap off");
+            if (!r.exp_trace_path.empty()) {
+                if (FILE* tf = fopen(r.exp_trace_path.c_str(), "wb")) {
+                    fwrite(r.exp_trace.data(), sizeof(int32_t), r.exp_trace.size(), tf);
+                    fclose(tf);
+                }
+                size_t n_hit = 0;
+                for (size_t i = 3; i < r.exp_trace.size(); i += 4) n_hit += r.exp_trace[i];
+                fprintf(f, "[exptrace] %zu records (%zu hit / %zu miss) -> %s\n", r.exp_trace.size() / 4, n_hit,
+                        r.exp_trace.size() / 4 - n_hit, r.exp_trace_path.c_str());
+            }
+            if (r.exp_bad.load()) fprintf(f, "[cold] %llu short reads (slots dropped)\n", (unsigned long long) r.exp_bad.load());
+        }
         fprintf(f, "[spec] verify ms by m:");
         for (int m = 2; m <= 8; ++m) fprintf(f, " m%d=%.1f", m, tv[m]);
         fprintf(f, "\n");

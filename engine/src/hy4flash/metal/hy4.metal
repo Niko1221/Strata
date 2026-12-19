@@ -466,6 +466,23 @@ kernel void add_rms_post(device const float* a [[buffer(0)]], device const float
     }
 }
 
+// refusal-direction ablation: per hyper-connection stream, h -= sum_j (h.d_j) d_j over k unit directions.
+// dirs points at [stream 0][direction 0] of one point; row strides x as [NHC][HID].
+kernel void ablate_proj(device float* x [[buffer(0)]], device const float* dirs [[buffer(1)]], constant int& k [[buffer(2)]],
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[32];
+    for (int s = 0; s < NHC; ++s) {
+        device float* h = x + ((size_t) row * NHC + s) * HID;
+        for (int j = 0; j < k; ++j) {
+            device const float* d = dirs + (size_t) (s * k + j) * HID;
+            float dot = 0;
+            for (int i = 0; i < HID / 256; ++i) { int c = tid + i * 256; dot += h[c] * d[c]; }
+            dot = tg_sum(dot, sh, tid, 256);
+            for (int i = 0; i < HID / 256; ++i) { int c = tid + i * 256; h[c] -= dot * d[c]; }
+        }
+    }
+}
+
 kernel void f2h(device const float* in [[buffer(0)]], device half* out [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n) out[i] = half(in[i]);
 }
@@ -523,6 +540,14 @@ kernel void router_topk(device const float* logits [[buffer(0)]], device const f
 }
 
 // argmax over logits [V] (one row) -> token id; 1 threadgroup of 1024
+// streaming-read bandwidth probe (STRATA_HY4_KPROF): grid-stride sum of n16 float4, one partial per thread
+kernel void bw_read(device const float4* src [[buffer(0)]], device float* dst [[buffer(1)]], constant uint& n16 [[buffer(2)]], uint gid [[thread_position_in_grid]],
+                    uint nth [[threads_per_grid]]) {
+    float4 a = 0.f;
+    for (uint i = gid; i < n16; i += nth) a += src[i];
+    dst[gid & 262143u] = a.x + a.y + a.z + a.w;
+}
+
 kernel void argmax_row(device const float* logits [[buffer(0)]], constant int& V [[buffer(1)]], device int* out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
                        uint nthr [[threads_per_threadgroup]]) {
     threadgroup float sv[32];

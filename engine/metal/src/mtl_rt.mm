@@ -42,8 +42,13 @@ struct Context::Impl {
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
-    id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
+    id<MTLSharedEvent> ev = nil;   // run_graph_seg's and run_graph_commit's handshake timeline
     uint64_t ev_v = 0;
+    id<MTLCommandBuffer> last_cb = nil;   // run_graph_commit's latest buffer (ev_host_wait checks it for a failure)
+    id<MTLSharedEvent> event() {
+        if (ev == nil) ev = [dev newSharedEvent];
+        return ev;
+    }
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
     // next command buffer waits before it starts (M5 Ultra: 0.9-1.1 s between commit and GPUStartTime; M5 Max, Q2_0, a 21-token
     // follow-up: prompt 155 ms after a gap of 1 s or less, 440 ms after 2-4 s): an agent's turn after a tool call paid it in its
@@ -642,13 +647,59 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     }
 }
 
+// The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
+// a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
+static bool spin_wait_on() {
+    static const bool on = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
+    return on;
+}
+static void spin_until_done(id<MTLCommandBuffer> cb) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (cb.status < MTLCommandBufferStatusCompleted &&
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+}
+
+static double g_last_seen = 0.0;  // cbrec: the host's last return from a GPU wait
+double Context::host_now() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+static double run_profiled(id<MTLCommandQueue> q, const std::vector<Dispatch>& ds, size_t nd, std::vector<Context::DProf>& out) {
+    double tot = 0;
+    @autoreleasepool {
+        std::vector<id<MTLCommandBuffer>> cbs;
+        cbs.reserve(nd);
+        for (size_t i = 0; i < nd; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+            encode(enc, ds[i]);
+            [enc endEncoding];
+            [cb commit];
+            cbs.push_back(cb);
+        }
+        for (size_t i = 0; i < nd; ++i) {
+            id<MTLCommandBuffer> cb = cbs[i];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+            const double t = cb.GPUEndTime - cb.GPUStartTime;
+            out.push_back({ds[i].p->name, ds[i].bytes, t});
+            tot += t;
+        }
+    }
+    return tot;
+}
+
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     seg_tm_.n_dis_plain += ds.size();
-    // The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
-    // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
-    static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
+    static const bool spin = spin_wait_on();
+    if (dprof) {
+        impl_->touch();
+        return run_profiled(impl_->q, ds, std::min(count, ds.size()), dprof_out);
+    }
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
+        const double t_enc = cbrec ? host_now() : 0.0;
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const size_t nd = std::min(count, ds.size());
@@ -658,16 +709,17 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
         [enc endEncoding];
         [cb commit];
+        const double t_commit = cbrec ? host_now() : 0.0;
         impl_->touch();
-        if (spin) {
-            const auto t0 = std::chrono::steady_clock::now();
-            while (cb.status < MTLCommandBufferStatusCompleted &&
-                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
-        }
+        if (spin) spin_until_done(cb);
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
+        }
+        if (cbrec) {
+            cbrec_out.push_back({cb_tag, g_last_seen, t_enc, t_commit, cb.GPUStartTime, cb.GPUEndTime, nullptr});
+            g_last_seen = host_now();
         }
         return cb.GPUEndTime - cb.GPUStartTime;
     }
@@ -675,7 +727,13 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
 
 void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     seg_tm_.n_dis_plain += ds.size();
+    if (dprof) {
+        impl_->touch();
+        run_profiled(impl_->q, ds, ds.size(), dprof_out);
+        return nullptr;
+    }
     @autoreleasepool {
+        const double t_enc = cbrec ? host_now() : 0.0;
         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -686,19 +744,33 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
         [enc endEncoding];
         [cb commit];
         impl_->touch();
+        if (cbrec) cbrec_out.push_back({cb_tag, g_last_seen, t_enc, host_now(), 0.0, 0.0, (__bridge const void*) cb});
         return (__bridge_retained void*) cb;
     }
 }
 
-double Context::wait_async(void* token) {
+double Context::wait_async(void* token, bool spin, double* g0, double* g1) {
     if (token == nullptr) return 0.0;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>) token;
+        if (spin && spin_wait_on()) spin_until_done(cb);
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
+        if (cbrec) {
+            for (size_t i = cbrec_out.size(); i-- > 0;)
+                if (cbrec_out[i].cb == (__bridge const void*) cb) {
+                    cbrec_out[i].g0 = cb.GPUStartTime;
+                    cbrec_out[i].g1 = cb.GPUEndTime;
+                    cbrec_out[i].cb = nullptr;
+                    break;
+                }
+            g_last_seen = host_now();
+        }
+        if (g0) *g0 = cb.GPUStartTime;
+        if (g1) *g1 = cb.GPUEndTime;
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
@@ -725,6 +797,58 @@ double spin_budget_s() {
     return b;
 }
 }  // namespace
+
+void* Context::run_graph_commit(const std::vector<Dispatch>& ds) {
+    @autoreleasepool {
+        const double t_enc = cbrec ? host_now() : 0.0;
+        id<MTLSharedEvent> ev = impl_->event();
+        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = nil;
+        bool first = true;
+        for (const Dispatch& d : ds) {
+            if (d.p == nullptr) {
+                if (enc != nil) { [enc endEncoding]; enc = nil; }
+                if (d.ev_signal) [cb encodeSignalEvent:ev value:d.ev_signal];
+                if (d.ev_wait) [cb encodeWaitForEvent:ev value:d.ev_wait];
+                continue;
+            }
+            if (enc == nil) {
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                first = true;
+            }
+            if (!first && d.barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode(enc, d);
+            first = false;
+        }
+        if (enc != nil) [enc endEncoding];
+        [cb commit];
+        impl_->touch();
+        impl_->last_cb = cb;
+        if (cbrec) cbrec_out.push_back({cb_tag, g_last_seen, t_enc, host_now(), 0.0, 0.0, (__bridge const void*) cb});
+        return (__bridge_retained void*) cb;
+    }
+}
+
+uint64_t Context::ev_next() { return ++impl_->ev_v; }
+
+void Context::ev_host_wait(uint64_t v) {
+    id<MTLSharedEvent> ev = impl_->event();
+    long n = 0;
+    while (ev.signaledValue < v) {
+        if ((++n & 1023) == 0) {
+            id<MTLCommandBuffer> cb = impl_->last_cb;
+            if (cb != nil && cb.status == MTLCommandBufferStatusError) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+        }
+    }
+}
+
+void Context::ev_host_signal(uint64_t v) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    impl_->event().signaledValue = v;
+}
 
 double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts, void (*at_cut)(void*, int),
                               void* user) {
@@ -963,8 +1087,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
     const int fill = fill_ == nullptr ? 0 : fill_->armed.load(std::memory_order_acquire);
     if (fill == 2) fill_->last_ns.store(fill_now_ns(), std::memory_order_relaxed);
     @autoreleasepool {
-        if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
-        id<MTLSharedEvent> ev = impl_->ev;
+        id<MTLSharedEvent> ev = impl_->event();
         const uint64_t base = impl_->ev_v;
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         const double t_enc0 = now_s();

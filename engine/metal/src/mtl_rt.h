@@ -64,6 +64,10 @@ struct Dispatch {
     const Buffer* indirect = nullptr; // grid from a GPU buffer (3 x uint32 threadgroup counts) at ind_off
     size_t ind_off = 0;
     bool barrier = true;              // run_graph: a buffer memory barrier before this dispatch
+    uint64_t bytes = 0;               // dispatch profile only: bytes the dispatch moves (0: not known)
+    // run_graph_commit only: with p == nullptr the entry is an event step between two encoders: the GPU signals the
+    // context's shared event to ev_signal, or waits until the event reaches ev_wait (see ev_next).
+    uint64_t ev_signal = 0, ev_wait = 0;
 };
 
 // Zero-heap-allocation flat dispatch representation (opt-in fast path, avoids per-step std::vector mallocs).
@@ -191,8 +195,17 @@ public:
     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
+    // spin: spin on the buffer's status first, as run_graph does (for a wait expected to be short).
     void* run_graph_async(const std::vector<Dispatch>& ds);
-    double wait_async(void* token);
+    double wait_async(void* token, bool spin = false, double* g0 = nullptr, double* g1 = nullptr);   // g0/g1: the GPU start/end (host clock, s)
+    // run_graph on the MAIN queue, committed without waiting (in order with run_graph and earlier commits); `ds` may hold
+    // event steps. Returns a token for wait_async.
+    void* run_graph_commit(const std::vector<Dispatch>& ds);
+    // The host side of the event steps: a fresh event value (increasing; shared with run_graph_seg), a spin until the
+    // GPU signalled `v` (ends the process if a committed command buffer failed meanwhile), and the host's signal.
+    uint64_t ev_next();
+    void ev_host_wait(uint64_t v);
+    void ev_host_signal(uint64_t v);
     // run_graph in segments: the dispatches [cuts[s-1], cuts[s]) are one concurrent encoder; after segment s (for
     // s < cuts.size()) the GPU signals a shared event and waits until the host has run at_cut(s) - the host's turn
     // between two parts of one committed command buffer (the SSD-streaming handshake: the routing is read, the
@@ -278,6 +291,22 @@ public:
     double run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_between);
     // Runs `ds` repeatedly for about `seconds` of wall time: lifts the GPU out of its idle clocks before a timing.
     void warm(const std::vector<Dispatch>& ds, double seconds = 0.3);
+
+    // Dispatch profile: while on, run_graph and run_graph_async run every dispatch as its own command buffer on the main
+    // queue, in order, and wait for all of them (async returns a null token); each dispatch's GPU time is appended here.
+    struct DProf { std::string name; uint64_t bytes; double s; };
+    bool dprof = false;
+    std::vector<DProf> dprof_out;
+
+    // Command-buffer timeline: while cbrec is on, every buffer run_graph / run_graph_async commits is appended to cbrec_out
+    // with cb_tag (the host step that preceded the commit) and host-clock times in seconds (the clock GPUStartTime uses):
+    // t_seen = the host's last return from a GPU wait before the encode began, t_enc / t_commit = encode start / commit,
+    // g0 / g1 = GPU start / end (filled when the buffer is waited on).
+    struct CbRec { const char* tag; double t_seen, t_enc, t_commit, g0, g1; const void* cb; };
+    bool cbrec = false;
+    const char* cb_tag = "";
+    std::vector<CbRec> cbrec_out;
+    static double host_now();
 
     std::string ggml_common_path;                // where strata-quant-common.h (formerly ggml-common.h) is read from
     std::string kernel_dir;                      // where relative kernel paths resolve

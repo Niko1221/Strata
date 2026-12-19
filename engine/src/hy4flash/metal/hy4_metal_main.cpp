@@ -170,7 +170,6 @@ struct Model {
     std::vector<uint32_t> expert_bytes; // [41*512] body_bytes per expert (for cold_experts pread)
     std::vector<uint64_t> expert_file_off; // [41*512] file offset of each expert body (sec4_off + body_offset)
     std::vector<int> expert_hot_order; // global expert indices (layer*512 + id) in hotness order from directory
-    size_t max_expert_bytes = 0;
     std::vector<uint8_t> seed;
     Buffer dfly_ovr_buf;
     std::unordered_map<std::string, size_t> dfly_ovr_off;
@@ -260,7 +259,6 @@ struct Model {
         expert_file_off.assign(41 * 512, 0);
         expert_hot_order.clear();
         expert_hot_order.reserve(dir.size());
-        max_expert_bytes = 0;
         for (size_t i = 0; i < dir.size(); ++i) {
             const auto& e = dir[i];
             const size_t gid = (i / 512) * 512 + e.expert_id;
@@ -268,7 +266,6 @@ struct Model {
             expert_bytes[gid] = e.body_bytes;
             expert_file_off[gid] = sec4_off + e.body_offset;
             expert_hot_order.push_back((int) gid);
-            if (e.body_bytes > max_expert_bytes) max_expert_bytes = e.body_bytes;
         }
         t_load = now_s() - t0;
         return true;
@@ -355,22 +352,175 @@ public:
     int pair_max = 4;  // MoE pair path (per-pair GEMV) up to this many tokens
     std::map<std::string, std::pair<double, int>> pacc;
     double gpu_total = 0;
+    // STRATA_HY4_KPROF=N: every Nth verify step runs each dispatch as its own command buffer; per-kernel GPU time and bytes
+    // are summed per kernel name and printed with the request's [spec] report (the profiled steps run serialized: slower).
+    int kprof_n = getenv("STRATA_HY4_KPROF") ? atoi(getenv("STRATA_HY4_KPROF")) : 0;
+    struct KAcc { double s = 0; uint64_t bytes = 0; long calls = 0; };
+    std::map<std::string, KAcc> kacc;
+    long kp_steps = 0, kp_slots = 0;
+    int cur_il = 0;
+    void kprof_take(int T) {
+        for (const auto& d : cx.dprof_out) {
+            auto& a = kacc[d.name];
+            a.s += d.s;
+            a.bytes += d.bytes;
+            ++a.calls;
+        }
+        cx.dprof_out.clear();
+        ++kp_steps;
+        kp_slots += T;
+    }
+    double read_bw = 0;  // GB/s of a plain streaming read kernel (STRATA_HY4_KPROF), the roofline the table compares to
+    void kprof_report(FILE* f) {
+        if (kp_steps == 0) return;
+        std::vector<std::pair<double, std::string>> v;
+        double tot = 0;
+        for (auto& kv : kacc) { v.push_back({kv.second.s, kv.first}); tot += kv.second.s; }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(f, "[kprof] %ld verify steps, %.2f slots/step, each dispatch alone: %.2f ms/step, %.2f ms/slot; read roofline %.0f GB/s\n", kp_steps,
+                (double) kp_slots / kp_steps, tot / kp_steps * 1e3, tot / kp_slots * 1e3, read_bw);
+        for (auto& p : v) {
+            const KAcc& a = kacc[p.second];
+            const double gbs = a.bytes ? a.bytes / a.s / 1e9 : 0.0;
+            fprintf(f, "[kprof] %-28s %7.1f calls/step %8.3f ms/step %8.2f us/call %8.2f MB/step %7.1f GB/s %5.1f%% roof\n", p.second.c_str(), (double) a.calls / kp_steps,
+                    a.s / kp_steps * 1e3, a.s / a.calls * 1e6, a.bytes / 1e6 / kp_steps, gbs, read_bw > 0 && gbs > 0 ? 100.0 * gbs / read_bw : 0.0);
+        }
+        kacc.clear();
+        kp_steps = kp_slots = 0;
+    }
+    // STRATA_HY4_GAPS=1: every spec iteration records its command buffers (mtl Context cbrec); the GPU-idle time before each
+    // buffer (its GPU start minus the latest GPU end before it) is attributed to the host step that preceded its commit (the
+    // buffer's tag) and split into wake (the GPU end until the host returned from its wait), host (until the encode began),
+    // encode and submit (commit until GPU start). Printed with the request's [spec] report.
+    bool gaps_on = getenv("STRATA_HY4_GAPS") && atoi(getenv("STRATA_HY4_GAPS")) > 0;
+    struct GapAcc { double idle = 0, wake = 0, host = 0, enc = 0, sub = 0; long n = 0; };
+    std::map<std::string, GapAcc> gacc;
+    long g_iters = 0, g_cbs = 0;
+    double g_busy = 0, g_idle = 0, gap_prev_end = 0;
+    bool fwd_first = false, prev_miss = false, eng_since = false;
+    const char* route_tag() {
+        const char* t = fwd_first ? "verify-start" : eng_since ? "engram" : prev_miss ? "after-reads" : "route";
+        fwd_first = eng_since = false;
+        return t;
+    }
+    void gaps_take(bool count) {
+        auto& v = cx.cbrec_out;
+        std::sort(v.begin(), v.end(), [](const mtl::Context::CbRec& a, const mtl::Context::CbRec& b) { return a.g0 < b.g0; });
+        double end = gap_prev_end;
+        for (size_t i = 0; i < v.size(); ++i) {
+            const auto& rc = v[i];
+            if (rc.g1 <= 0) continue;
+            if (count && end > 0) {
+                const double idle = std::max(0.0, rc.g0 - end);
+                auto cl = [&](double t, double lo) { return std::min(rc.g0, std::max(lo, t)); };
+                const double s = cl(rc.t_seen, end), e = cl(rc.t_enc, s), c = cl(rc.t_commit, e);
+                GapAcc& a = gacc[i == 0 ? "iter-boundary" : rc.tag];
+                ++a.n;
+                a.idle += idle;
+                if (idle > 0) { a.wake += s - end; a.host += e - s; a.enc += c - e; a.sub += rc.g0 - c; }
+                g_idle += idle;
+            }
+            if (count) g_busy += std::max(0.0, rc.g1 - std::max(rc.g0, end));
+            end = std::max(end, rc.g1);
+        }
+        if (count) { ++g_iters; g_cbs += (long) v.size(); }
+        gap_prev_end = end;
+        v.clear();
+    }
+    void gaps_report(FILE* f) {
+        if (g_iters == 0) return;
+        const double k = 1e3 / g_iters;
+        fprintf(f, "[gaps] %ld spec iterations: %.1f command buffers/iter, GPU busy %.2f ms/iter, GPU idle %.2f ms/iter (%.0f%% busy)\n", g_iters, (double) g_cbs / g_iters,
+                g_busy * k, g_idle * k, 100.0 * g_busy / std::max(1e-12, g_busy + g_idle));
+        std::vector<std::pair<double, std::string>> v;
+        for (auto& kv : gacc) v.push_back({kv.second.idle, kv.first});
+        std::sort(v.rbegin(), v.rend());
+        for (auto& p : v) {
+            const GapAcc& a = gacc[p.second];
+            fprintf(f, "[gaps] %-14s %5.1f cbs/iter  idle %6.3f ms/iter (%6.1f us/cb): wake %6.3f host %6.3f encode %6.3f submit %6.3f ms/iter\n", p.second.c_str(),
+                    (double) a.n / g_iters, a.idle * k, a.n ? a.idle / a.n * 1e6 : 0.0, a.wake * k, a.host * k, a.enc * k, a.sub * k);
+        }
+        gacc.clear();
+        g_iters = g_cbs = 0;
+        g_busy = g_idle = 0;
+    }
+    void measure_read_bw() {  // 512 MiB streamed by bw_read, best of 5
+        const size_t n = (size_t) 1 << 29;
+        Buffer src = cx.alloc(n), dst = cx.alloc(1 << 20);
+        Dispatch d;
+        d.p = &P("bw_read");
+        d.args = {B(src), B(dst), U((uint32_t) (n / 16))};
+        d.grid[0] = 1024 * 8;
+        d.tg[0] = 256;
+        double best = 1e9;
+        for (int i = 0; i < 6; ++i) best = std::min(best, cx.run({d}));
+        read_bw = n / best / 1e9;
+        cx.free(src);
+        cx.free(dst);
+        fprintf(stderr, "[kprof] streaming read %.1f GB/s (512 MiB, best of 6)\n", read_bw);
+    }
 
     // buffers
     Buffer d_ids, x, pre, post, cur_h, cur_f, F1, F2, F3, F4, sub, H1, qr_h, qa_h, ctx_h, o_h, z_f, z_h, zout_f, moe_idx, moe_w, moe_h2, moe_y, moe_cnt, moe_off, moe_pairs, hfin, logits, d_argmax, er_h, kv_f;
     Buffer d_experts, wk_scr, wv_scr, ivg_dummy; // wk_scr [64][512][192] + wv_scr [64][256][512] = 29.4 MB single-layer prefill scratch (-1.03 GB wired RAM!)
+    Buffer ablate_buf;                            // [point][stream][k][HID] refusal directions (STRATA_HY4_ABLATE)
+    int ablate_np = 0, ablate_k = 0;
+    bool ablate_on = false;
     Buffer m2_uexp, m2_ucnt, m2_upair, m2_meta;
     bool moe2 = true;  // distinct-expert decode / verify MoE (hy4_moe2.metal) for T <= 8 (--no-moe2)
+    // Cold experts, moe2 path: when a layer has misses, the GPU runs the resident experts (and the shared expert's down
+    // projection) while the misses are read, then the missing experts once their reads land. Each pair's output does not
+    // depend on which other experts share its dispatch, so the result is bit-identical. STRATA_HY4_MOE_OVERLAP=0: off.
+    bool moe_overlap = !(getenv("STRATA_HY4_MOE_OVERLAP") && std::string(getenv("STRATA_HY4_MOE_OVERLAP")) == "0");
+    // Event pipeline for the moe2 cold-expert layers (STRATA_HY4_EVPIPE=0: the per-layer round trips). Each layer's
+    // routing is split by residency on the GPU, which signals the shared event (a) and runs the resident experts; the
+    // next command buffer, committed before the host looks at the routing, waits for (b) and runs the missing experts.
+    // The host plans and reads layer il's misses while the GPU runs its resident experts and signals (b): with no misses
+    // the GPU does not stop at all, with misses it waits for the reads only (no encode, no submit in between).
+    bool evpipe = !(getenv("STRATA_HY4_EVPIPE") && std::string(getenv("STRATA_HY4_EVPIPE")) == "0");
+    struct EvPend { int il = -1, Pn = 0; uint64_t a = 0, b = 0; } evp;
+    std::vector<void*> ev_toks;
+    Buffer m2_idx_res, m2_idx_miss;  // moe_idx with the missing (resp. resident) experts masked to -1
     // 32 GB Mac tier: bounded LRU GPU expert cache (only allocated when g.cold_experts is true)
     Buffer exp_cache;
-    size_t exp_slot_bytes = 0;
+    // Size-class slots: experts are quantized to a few body sizes (Hy4-Flash: 256 x 2.24, 176 x 2.83, 80 x 3.71 MB per
+    // layer), and each slot is sized for one class, so the buffer holds ~40% more experts than with every slot at the
+    // largest size. Classes are interleaved in proportion to their expert counts, so every prefix of the slot table (what
+    // the elastic KV leaves free) holds each class in that proportion, within one slot. A miss evicts only within its own
+    // class. exp_n_slots is the usable prefix.
+    std::vector<size_t> exp_cls_bytes;  // [class] -> page-rounded body size
+    std::vector<uint8_t> exp_cls_of;    // [41*512] -> class
+    std::vector<size_t> exp_slot_off;   // [slot] -> byte offset in exp_cache, ascending
+    std::vector<uint8_t> exp_slot_cls;  // [slot] -> class
     int exp_n_slots = 0;
-    std::vector<int> exp_slot_of;   // [41*512] -> slot index or -1
+    int* exp_slot_of = nullptr;     // [41*512] -> slot index or -1 (in d_slot_of: the GPU splits the routing by it)
+    Buffer d_slot_of;
     std::vector<int> exp_owner;     // [exp_n_slots] -> global expert id or -1
     std::vector<uint64_t> exp_lru;  // [exp_n_slots] -> last-used tick
+    // Eviction is LFU with aging: the victim is the resident expert with the fewest uses, ties to the least recent.
+    // Use counts outlive eviction, and all are halved each time the cache has seen 16 uses per slot (the replayed
+    // trace was flat from 8 to 32 per slot): a 512-expert prefill sweep then evicts its own one-off experts first,
+    // instead of the decode working set LRU would drop.
+    std::vector<uint32_t> exp_uses;  // [41*512] -> aged use count
+    uint64_t exp_uses_since_age = 0;
     uint64_t exp_tick = 0;
     uint64_t exp_cache_hits = 0, exp_cache_misses = 0;
-    double t_cold_io = 0;
+    uint64_t exp_bytes = 0;      // expert body bytes read from the SSD
+    uint64_t exp_reads = 0;      // preads issued
+    std::atomic<uint64_t> exp_bad{0};   // preads that returned short: the slot is dropped, never served
+    double t_cold_io = 0;        // time inside ensure_cold_experts (slot choice + pread)
+    double t_cold_read = 0;      // the pread part alone
+    double t_cold_alloc = 0;     // the slot-choice part alone
+    double t_read_ovl = 0;       // read time the GPU was busy with the resident experts (min of the read and that GPU time)
+    double t_dec_read = 0;       // reads of the moe2 (T <= 8) path alone, and the GPU time of their resident-expert passes
+    double t_dec_res_gpu = 0;
+    double t_dec_gpu_after = 0;  // host blocked on the resident pass after its reads had landed
+    uint64_t n_dec_split = 0;    // moe2 layers with misses
+    // STRATA_HY4_EXPTRACE=<path>: one int32[4] record per expert use in ensure_cold_experts: (forward, layer, expert, hit).
+    // Written in full at each report. exp_fwd counts forwards (bumped at layer 1, the first cold layer).
+    std::string exp_trace_path;
+    std::vector<int32_t> exp_trace;
+    int exp_fwd = -1;
     std::vector<Buffer> kcache, ivg, pooled;  // the ACTIVE conversation slot's KV set (serve swaps these with the parked slots)
     size_t kv_set_bytes = 0;
     int plan_slots = 1;              // serve: --conversation-slots, --conversation-cache-mib, SSD tier on: the cold-expert cache leaves room for the KV sets they allocate after init
@@ -394,6 +544,124 @@ public:
             }
         }
         return kvbytes;
+    }
+    // Elastic KV (cold experts, one KV set): the sparse layers' KV sits at the top of exp_cache, sized to a power-of-two
+    // capacity kv_cap that follows the context in use; the expert slots fill the rest of the buffer. The buffer is what the
+    // cache plus a full-context KV set took before, so nothing is allocated at run time: a long prompt takes slots back
+    // (the least used experts go) before its KV grows into them, and a later short conversation returns them.
+    bool kv_elastic = false;
+    int kv_cap = 0;
+    static size_t pg_up(size_t b) { return (b + 4095) / 4096 * 4096; }
+    static int sparse_rows(int cap) { return ((cap + 8 + 15) / 16) * 16; }
+    // the sparse layers' buffers for capacity cap, in layout order (from the top of exp_cache down): kc, iv, pl per layer
+    void kv_layout(int cap, std::vector<Buffer*>& bufs, std::vector<size_t>& sizes) {
+        bufs.clear();
+        sizes.clear();
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) continue;
+            bufs.push_back(&kcache[il]);
+            sizes.push_back((size_t) sparse_rows(cap) * 576 * 2);
+            bufs.push_back(&ivg[il]);
+            sizes.push_back((size_t) (cap + 8) * 256 * 2);
+            bufs.push_back(&pooled[il]);
+            sizes.push_back((size_t) (cap / 4 + 8) * 128 * 2);
+        }
+    }
+    size_t kv_sparse_bytes(int cap) {
+        std::vector<Buffer*> b;
+        std::vector<size_t> sz;
+        kv_layout(cap, b, sz);
+        size_t t = 0;
+        for (size_t x : sz) t += pg_up(x);
+        return t;
+    }
+    int kv_round(int n) const {
+        int p = 1;
+        while (p < n && p < max_ctx) p <<= 1;
+        return std::min(p, max_ctx);
+    }
+    // Before a forward writes positions [0, n): grow the capacity to cover n, or shrink it when n needs a quarter or less.
+    // Positions at or past the forward's p0 hold nothing the model reads again, so a shrink keeps [0, n) only.
+    void ensure_kv(int n) {
+        if (!kv_elastic) return;
+        const int cap = kv_round(n);
+        if (cap > kv_cap || (size_t) cap * 4 <= (size_t) kv_cap) resize_kv(cap);
+    }
+    // GPU idle (between forwards). Slots below the new KV base are kept; of the experts in the slots given up, those used
+    // more than the least used kept ones are copied over them, the rest are dropped. Then each KV buffer moves to its new
+    // place: lowest address first when growing (every buffer moves down), highest first when shrinking (every one moves up).
+    void resize_kv(int cap) {
+        const double t0 = now_s();
+        std::vector<Buffer*> bufs;
+        std::vector<size_t> sz;
+        kv_layout(cap, bufs, sz);
+        const size_t n = bufs.size();
+        std::vector<size_t> off(n);
+        size_t top = exp_cache.bytes;
+        for (size_t i = 0; i < n; ++i) {
+            top -= pg_up(sz[i]);
+            off[i] = top;
+        }
+        int n_new = 0;
+        while (n_new < (int) exp_slot_off.size() && exp_slot_off[n_new] + exp_cls_bytes[exp_slot_cls[n_new]] <= top) ++n_new;
+        const int n_old = exp_n_slots;
+        uint8_t* base = (uint8_t*) exp_cache.ptr;
+        int moved = 0, dropped = 0;
+        for (size_t cl = 0; n_new < n_old && cl < exp_cls_bytes.size(); ++cl) {
+            std::vector<int> keep, tail;
+            for (int s = 0; s < n_new; ++s)
+                if (exp_slot_cls[s] == cl) keep.push_back(s);
+            for (int s = n_new; s < n_old; ++s)
+                if (exp_owner[s] >= 0 && exp_slot_cls[s] == cl) tail.push_back(s);
+            auto less_used = [&](int a, int b) {  // free slots first, then fewest uses, then least recent
+                const int oa = exp_owner[a], ob = exp_owner[b];
+                if ((oa < 0) != (ob < 0)) return oa < 0;
+                if (oa < 0) return a < b;
+                if (exp_uses[oa] != exp_uses[ob]) return exp_uses[oa] < exp_uses[ob];
+                return exp_lru[a] < exp_lru[b];
+            };
+            std::sort(keep.begin(), keep.end(), less_used);
+            std::sort(tail.begin(), tail.end(), [&](int a, int b) { return less_used(b, a); });
+            size_t j = 0;
+            for (int s : tail) {
+                const int own = exp_owner[s];
+                if (j < keep.size() && less_used(keep[j], s)) {
+                    const int k = keep[j++];
+                    if (exp_owner[k] >= 0) {
+                        exp_slot_of[exp_owner[k]] = -1;
+                        ++dropped;
+                    }
+                    std::memcpy(base + exp_slot_off[k], base + exp_slot_off[s], g.expert_bytes[own]);
+                    exp_owner[k] = own;
+                    exp_slot_of[own] = k;
+                    exp_lru[k] = exp_lru[s];
+                    ((ExpertDev*) d_experts.ptr)[own].body_off = exp_slot_off[k];
+                    ++moved;
+                } else {
+                    exp_slot_of[own] = -1;
+                    ++dropped;
+                }
+                exp_owner[s] = -1;
+            }
+        }
+        auto place = [&](size_t i) {
+            Buffer& b = *bufs[i];
+            if (b.ptr) std::memmove(base + off[i], b.ptr, std::min(b.bytes, sz[i]));
+            Buffer v = exp_cache;
+            v.ptr = base + off[i];
+            v.bytes = sz[i];
+            v.bias = exp_cache.bias + off[i];
+            b = v;
+        };
+        if (cap >= kv_cap)
+            for (size_t i = n; i-- > 0;) place(i);
+        else
+            for (size_t i = 0; i < n; ++i) place(i);
+        exp_n_slots = n_new;
+        fprintf(stderr, "[kv] capacity %d -> %d positions (sparse KV %.2f GB): expert slots %d -> %d (moved %d, dropped %d), %.0f ms\n",
+                kv_cap, cap, (exp_cache.bytes - top) / 1e9, n_old, n_new, moved, dropped, (now_s() - t0) * 1e3);
+        kv_cap = cap;
+        slots_sparse = sparse_rows(cap);
     }
     Buffer ik_f, iv_f, ig_f, ik_h, iq_f, iq_h, hw_f, score, keys, nkeys, tmp_pooled;
     size_t ldS = 0;
@@ -461,7 +729,52 @@ public:
     }
     bool pipe_enc = true;  // decode / verify graphs: the dispatch list is cut into ~4 command buffers on the async queue so the GPU runs the first while the host encodes the rest (--no-pipe)
     int pipe_segs = 8;
+    void ev_step(uint64_t sig, uint64_t wait) {
+        Dispatch d;
+        d.ev_signal = sig;
+        d.ev_wait = wait;
+        ds.push_back(std::move(d));
+    }
+    // the pending layer: its routing is in moe_idx once the GPU signalled (a); plan and read its misses, then release (b)
+    void ev_handle() {
+        cx.ev_host_wait(evp.a);
+        const double t0 = now_s();
+        const auto loads = plan_cold_experts(evp.il, evp.Pn);
+        if (!loads.empty()) {
+            t_dec_read += read_cold_experts(loads);
+            ++n_dec_split;
+        }
+        prev_miss = !loads.empty();
+        t_cold_io += now_s() - t0;
+        cx.ev_host_signal(evp.b);
+        evp.il = -1;
+    }
+    void ev_drain() {
+        const bool tail = !ds.empty();
+        if (tail) {
+            ev_toks.push_back(cx.run_graph_commit(ds));
+            ds.clear();
+        }
+        if (evp.il >= 0) {
+            ev_handle();
+            if (tail && cx.cbrec) cx.cbrec_out.back().tag = prev_miss ? "head-after-reads" : "head";
+        }
+        double t = 0, end = 0;
+        std::vector<std::pair<double, double>> iv;
+        for (void* tk : ev_toks) {
+            double g0 = 0, g1 = 0;
+            cx.wait_async(tk, true, &g0, &g1);
+            iv.push_back({g0, g1});
+        }
+        ev_toks.clear();
+        std::sort(iv.begin(), iv.end());
+        for (auto& x : iv) {  // union of the buffers' GPU spans (in-order buffers may overlap at a boundary)
+            if (x.second > end) { t += x.second - std::max(x.first, end); end = x.second; }
+        }
+        gpu_total += t;
+    }
     void run_all() {
+        if (evp.il >= 0 || !ev_toks.empty()) { ev_drain(); return; }
         if (ds.empty()) return;
         double t = 0;
         if (pipe_enc && ds.size() >= 400) {
@@ -508,15 +821,17 @@ public:
                 add("linear_skr_" + f + "_" + std::to_string(M) + "_" + std::to_string(R), (N + 8 * R - 1) / (8 * R), 1, 256, a);
             } else add(std::string("linear_sk_") + f + (M == 1 ? "_1" : "_8"), (N + 7) / 8, 1, 256, a);
         }
+        ds.back().bytes = t.bytes;
     }
     void lin_f32(const std::string& name, const Buffer& X, const Buffer& Y, int M) {
         const TInfo& t = g.ti(name);
         if (M >= 16) {
             add("linear_f32_mm", ((int) t.rows() + 63) / 64, (M + 31) / 32, 128, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
-            return;
-        }
-        if (f32x && M >= 1 && M <= 8 && (t.cols() % 128) == 0) { add("linear_f32x_" + std::to_string(M), ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)}); return; }
-        add("linear_f32", ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        } else if (f32x && M >= 1 && M <= 8 && (t.cols() % 128) == 0)
+            add("linear_f32x_" + std::to_string(M), ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        else
+            add("linear_f32", ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        ds.back().bytes = t.bytes;
     }
 
     // ---- init
@@ -605,6 +920,7 @@ public:
         moe_off = A(520 * 4);
         moe_pairs = A((size_t) T * 16 * 4);
         m2_uexp = A(128 * 4); m2_ucnt = A(128 * 4); m2_upair = A(128 * 8 * 4); m2_meta = A(64);
+        m2_idx_res = A(128 * 4); m2_idx_miss = A(128 * 4);
         hfin = A((size_t) T * HID_ * 2);
         logits = A((size_t) logit_rows * c.vocab * 4);
         d_argmax = A(64);
@@ -612,8 +928,32 @@ public:
         std::memcpy(d_experts.ptr, g.experts.data(), 41 * 512 * sizeof(ExpertDev));
         // kv caches
         ring = ((512 + Tc + ring_slack + 15) / 16) * 16;
-        slots_sparse = ((max_ctx + 8 + 15) / 16) * 16;
-        size_t kvbytes = kv_set_bytes = alloc_kv_set(kcache, ivg, pooled);
+        slots_sparse = sparse_rows(max_ctx);
+        size_t kvbytes = 0;
+        {
+            size_t swa_bytes = 0;
+            for (int il = 0; il < c.n_layers; ++il)
+                if (c.is_swa[il]) swa_bytes += (size_t) ring * 576 * 2;
+            kcache.assign(c.n_layers, Buffer());
+            ivg.assign(c.n_layers, Buffer());
+            pooled.assign(c.n_layers, Buffer());
+            std::vector<Buffer*> b;
+            std::vector<size_t> sz;
+            kv_layout(max_ctx, b, sz);
+            kvbytes = swa_bytes;
+            for (size_t x : sz) kvbytes += x;
+            kv_set_bytes = kvbytes;
+            // more than one KV set (conversation slots, SSD tier) keeps fixed full-context sets
+            const size_t fit = plan_conv_mib * 1048576 / std::max<size_t>(kv_set_bytes, 1);
+            const size_t eff = std::max<size_t>(1, std::min<size_t>((size_t) plan_slots, fit));
+            kv_elastic = g.cold_experts && eff == 1 && !plan_spill;
+            if (kv_elastic) {
+                for (int il = 0; il < c.n_layers; ++il)
+                    if (c.is_swa[il]) kcache[il] = A((size_t) ring * 576 * 2);
+            } else {
+                alloc_kv_set(kcache, ivg, pooled);
+            }
+        }
         ik_f = A((size_t) Tc * 128 * 4);
         iv_f = A((size_t) Tc * 128 * 4);
         ig_f = A((size_t) Tc * 128 * 4);
@@ -636,12 +976,31 @@ public:
         }
         // 32 GB Mac tier: bounded LRU GPU expert cache when g.cold_experts is active
         if (g.cold_experts) {
-            exp_slot_bytes = ((g.max_expert_bytes + 4095) / 4096) * 4096;
+            exp_cls_of.assign(41 * 512, 0);
+            exp_cls_bytes.clear();
+            for (uint32_t b : g.expert_bytes) exp_cls_bytes.push_back(pg_up(b));
+            std::sort(exp_cls_bytes.begin(), exp_cls_bytes.end());
+            exp_cls_bytes.erase(std::unique(exp_cls_bytes.begin(), exp_cls_bytes.end()), exp_cls_bytes.end());
+            const size_t n_cls = exp_cls_bytes.size();
+            std::vector<size_t> cls_n(n_cls, 0);
+            size_t all_bytes = 0, layer_bytes = 0, slack = 0;
+            for (int gid = 0; gid < 41 * 512; ++gid) {
+                const size_t b = pg_up(g.expert_bytes[gid]);
+                exp_cls_of[gid] = (uint8_t) (std::lower_bound(exp_cls_bytes.begin(), exp_cls_bytes.end(), b) - exp_cls_bytes.begin());
+                ++cls_n[exp_cls_of[gid]];
+                all_bytes += b;
+                if (gid < 512) layer_bytes += b;
+            }
+            for (size_t b : exp_cls_bytes) slack += b;
             const size_t work_set = cx.recommended_working_set();
             const size_t used_now = cx.allocated();
-            size_t budget = (work_set > used_now + (size_t) 4 * 1024 * 1024 * 1024ULL) ? (work_set - used_now - (size_t) 4 * 1024 * 1024 * 1024ULL) : ((size_t) 2 * 1024 * 1024 * 1024ULL);
+            // 8 GB left outside the cache for macOS and other apps' working memory: with 4 GB a 64 GB Mac swapped ~10 GB under load
+            size_t budget = (work_set > used_now + (size_t) 8 * 1024 * 1024 * 1024ULL) ? (work_set - used_now - (size_t) 8 * 1024 * 1024 * 1024ULL) : ((size_t) 2 * 1024 * 1024 * 1024ULL);
             const char* env_gb = getenv("STRATA_METAL_EXP_CACHE_GB");
             if (env_gb && *env_gb) budget = (size_t) (atof(env_gb) * 1e9);
+            // elastic KV: the buffer also holds the sparse KV at full context (not yet allocated, so not in used_now)
+            const size_t kv_full = kv_elastic ? kv_sparse_bytes(max_ctx) : 0;
+            if (env_gb && *env_gb) budget += kv_full;
             // later allocations (further conversation-slot KV sets) must still fit the working set
             size_t extra_kv = 0;
             if (plan_slots > 1 || plan_spill) {
@@ -653,30 +1012,70 @@ public:
             // one Metal buffer cannot exceed maxBufferLength
             const size_t max_buf = cx.max_buffer_length();
             budget = std::min(budget, max_buf > ((size_t) 1 << 30) ? max_buf - ((size_t) 1 << 30) : max_buf / 2);
-            budget = std::min(budget, (size_t) 41 * 512 * exp_slot_bytes);
-            budget = std::max(budget, (size_t) 512 * exp_slot_bytes);  // at least 1 full layer (512 experts) for prefill!
-            exp_n_slots = (int) (budget / exp_slot_bytes);
-            exp_cache = A((size_t) exp_n_slots * exp_slot_bytes);
-            exp_slot_of.assign(41 * 512, -1);
-            exp_owner.assign(exp_n_slots, -1);
-            exp_lru.assign(exp_n_slots, 0);
+            // every class interleaves to within one slot of its share, hence the one-slot-per-class slack
+            budget = std::min(budget, all_bytes + slack + kv_full);
+            budget = std::max(budget, layer_bytes + slack + kv_full);  // at least 1 full layer (512 experts) for prefill!
+            exp_cache = A((kv_elastic ? budget : budget - kv_full) / 4096 * 4096);
+            exp_slot_off.clear();
+            exp_slot_cls.clear();
+            {
+                std::vector<size_t> placed(n_cls, 0);
+                size_t off = 0;
+                for (;;) {
+                    size_t c = 0;  // the class furthest below its share once this slot is placed
+                    for (size_t k = 1; k < n_cls; ++k)
+                        if ((placed[k] + 1) * cls_n[c] < (placed[c] + 1) * cls_n[k]) c = k;
+                    if (off + exp_cls_bytes[c] > exp_cache.bytes) break;
+                    exp_slot_off.push_back(off);
+                    exp_slot_cls.push_back((uint8_t) c);
+                    off += exp_cls_bytes[c];
+                    ++placed[c];
+                }
+            }
+            const size_t max_slots = exp_slot_off.size();
+            exp_n_slots = (int) max_slots;
+            d_slot_of = cx.alloc((size_t) 41 * 512 * 4);
+            exp_slot_of = (int*) d_slot_of.ptr;
+            std::fill(exp_slot_of, exp_slot_of + 41 * 512, -1);
+            exp_owner.assign(max_slots, -1);
+            exp_lru.assign(max_slots, 0);
+            if (kv_elastic) {
+                exp_n_slots = 0;
+                resize_kv(kv_round(Tc));
+            }
+            exp_uses.assign(41 * 512, 0);
+            if (const char* e = getenv("STRATA_HY4_EXPTRACE")) exp_trace_path = e;
             // Pre-populate hot experts (first exp_n_slots entries in directory hotness order)
             int preload = std::min(exp_n_slots, (int) g.expert_hot_order.size());
             // Limit startup preload to avoid slow startup if testing cold streaming; load up to min(preload, 512) eagerly, rest on demand
             int eager = std::min(preload, 512);
-            for (int s = 0; s < eager; ++s) {
-                int gid = g.expert_hot_order[s];
-                uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) s * exp_slot_bytes;
+            std::vector<int> next_free(n_cls, 0);
+            for (int i = 0; i < eager; ++i) {
+                int gid = g.expert_hot_order[i];
+                int& s = next_free[exp_cls_of[gid]];
+                while (s < exp_n_slots && (exp_slot_cls[s] != exp_cls_of[gid] || exp_owner[s] >= 0)) ++s;
+                if (s >= exp_n_slots) continue;
+                uint8_t* dst = (uint8_t*) exp_cache.ptr + exp_slot_off[s];
                 ssize_t rd_n = pread(g.fd_model, dst, g.expert_bytes[gid], (off_t) g.expert_file_off[gid]);
                 if (rd_n == (ssize_t) g.expert_bytes[gid]) {
                     exp_slot_of[gid] = s;
                     exp_owner[s] = gid;
                     exp_lru[s] = ++exp_tick;
-                    ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) s * exp_slot_bytes;
+                    ((ExpertDev*) d_experts.ptr)[gid].body_off = exp_slot_off[s];
                 }
             }
-            fprintf(stderr, "[cold-experts] LRU cache %.2f GB (%d slots x %.2f MB, preloaded %d)\n",
-                    (size_t) exp_n_slots * exp_slot_bytes / 1e9, exp_n_slots, exp_slot_bytes / 1e6, eager);
+            std::vector<int> cls_slots(n_cls, 0);
+            for (int s = 0; s < exp_n_slots; ++s) ++cls_slots[exp_slot_cls[s]];
+            std::string cls_txt;
+            for (size_t k = 0; k < n_cls; ++k) {
+                char t[64];
+                snprintf(t, sizeof t, "%s%d x %.2f MB", k ? " + " : "", cls_slots[k], exp_cls_bytes[k] / 1e6);
+                cls_txt += t;
+            }
+            const size_t used_bytes = exp_n_slots > 0 ? exp_slot_off[exp_n_slots - 1] + exp_cls_bytes[exp_slot_cls[exp_n_slots - 1]] : 0;
+            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots: %s, preloaded %d)%s, buffer %.2f GB\n",
+                    used_bytes / 1e9, exp_n_slots, cls_txt.c_str(), eager,
+                    kv_elastic ? " sharing its buffer with the sparse KV" : "", exp_cache.bytes / 1e9);
         }
         // engram
         if (!load_engram_meta_json(g.rd.manifest_json(), emeta, err)) return false;
@@ -744,6 +1143,7 @@ public:
             }
             run_all();
             gpu_total = 0;
+            if (kprof_n > 0) measure_read_bw();
             fprintf(stderr, "[runner] kv cache %.2f GB (ctx %d, chunk %d), metal allocated %.2f GB, warmup %.2f s\n", kvbytes / 1e9, max_ctx, Tc, cx.allocated() / 1e9, now_s() - tw0);
         }
         return true;
@@ -895,11 +1295,36 @@ public:
         add("idx_select", T, 1, 256, {B(score), I((int) ldS), I(p0), I(n_top), I(index_topk), B(keys), B(nkeys)});
     }
 
+    // Read one expert body into its slot. A short read is a real failure (the file shrank, or the read was
+    // interrupted): the old code ignored the return value and left the slot marked resident with stale bytes, so a
+    // later token would silently use another expert's weights. Drop the slot instead.
+    uint64_t exp_read_one(int gid, int s) {
+        uint8_t* dst = (uint8_t*) exp_cache.ptr + exp_slot_off[s];
+        const size_t want = g.expert_bytes[gid];
+        const ssize_t got = pread(g.fd_model, dst, want, (off_t) g.expert_file_off[gid]);
+        if (got != (ssize_t) want) {
+            exp_bad.fetch_add(1, std::memory_order_relaxed);
+            exp_slot_of[gid] = -1;
+            exp_owner[s] = -1;
+            return 0;
+        }
+        return want;
+    }
+
     // 32 GB Mac tier: ensure all experts selected in moe_idx[0..P-1] for layer `il` (il >= 1) are loaded in exp_cache
     void ensure_cold_experts(int il, int P) {
         const double t0 = now_s();
+        read_cold_experts(plan_cold_experts(il, P));
+        t_cold_io += now_s() - t0;
+    }
+
+    // Counts the uses of layer il's selected experts and gives each miss a slot (body_off already points there);
+    // returns the (gid, slot) reads still to do. No GPU work may be in flight on the evicted slots.
+    std::vector<std::pair<int, int>> plan_cold_experts(int il, int P) {
         const int* idx = (const int*) moe_idx.ptr;
         const int base_gid = (il - 1) * 512;
+        if (il == 1) ++exp_fwd;
+        const bool tracing = !exp_trace_path.empty();
         uint8_t needed[512] = {};
         std::vector<int> misses;
         for (int i = 0; i < P; ++i) {
@@ -908,6 +1333,17 @@ public:
             needed[e] = 1;
             int gid = base_gid + e;
             int sl = exp_slot_of[gid];
+            ++exp_uses[gid];
+            if (++exp_uses_since_age >= (uint64_t) 16 * exp_n_slots) {
+                for (uint32_t& u : exp_uses) u >>= 1;
+                exp_uses_since_age = 0;
+            }
+            if (tracing) {
+                exp_trace.push_back(exp_fwd);
+                exp_trace.push_back(il);
+                exp_trace.push_back(e);
+                exp_trace.push_back(sl >= 0);
+            }
             if (sl >= 0) {
                 exp_lru[sl] = ++exp_tick;
                 ++exp_cache_hits;
@@ -916,49 +1352,165 @@ public:
                 ++exp_cache_misses;
             }
         }
-        if (misses.empty()) return;
-        // Allocate free or LRU slots (never evicting any expert needed by this layer!)
         std::vector<std::pair<int, int>> loads;  // (gid, slot)
+        if (misses.empty()) return loads;
+        const double ta0 = now_s();
+        // Allocate free or least-used slots (never evicting any expert needed by this layer!)
         loads.reserve(misses.size());
         for (int gid : misses) {
             int best = -1;
+            uint32_t best_uses = UINT32_MAX;
             uint64_t best_tick = UINT64_MAX;
+            const uint8_t cl = exp_cls_of[gid];
             for (int s = 0; s < exp_n_slots; ++s) {
+                if (exp_slot_cls[s] != cl) continue;
                 int own = exp_owner[s];
                 if (own < 0) { best = s; break; }
                 if (own >= base_gid && own < base_gid + 512 && needed[own - base_gid]) continue;
-                if (exp_lru[s] < best_tick) { best_tick = exp_lru[s]; best = s; }
+                const uint32_t u = exp_uses[own];
+                if (u < best_uses || (u == best_uses && exp_lru[s] < best_tick)) { best_uses = u; best_tick = exp_lru[s]; best = s; }
             }
             if (exp_owner[best] >= 0) exp_slot_of[exp_owner[best]] = -1;
             exp_owner[best] = gid;
             exp_slot_of[gid] = best;
             exp_lru[best] = ++exp_tick;
-            ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) best * exp_slot_bytes;
+            ((ExpertDev*) d_experts.ptr)[gid].body_off = exp_slot_off[best];
             loads.push_back({gid, best});
         }
-        // Parallel pread into shared Metal exp_cache buffer
+        t_cold_alloc += now_s() - ta0;
+        return loads;
+    }
+
+    // Returns the wall time of the reads.
+    double read_cold_experts(const std::vector<std::pair<int, int>>& loads) {
+        if (loads.empty()) return 0.0;
+        const double tr0 = now_s();
+        // Parallel pread into shared Metal exp_cache buffer. The byte/read counters are accumulated per thread and
+        // added once: the worker threads would otherwise race on them.
         const int nth = std::min((int) loads.size(), 8);
         if (nth <= 1) {
             for (auto& kv : loads) {
-                uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
-                (void) pread(g.fd_model, dst, g.expert_bytes[kv.first], (off_t) g.expert_file_off[kv.first]);
+                exp_bytes += exp_read_one(kv.first, kv.second);
+                ++exp_reads;
             }
         } else {
             std::atomic<size_t> next{0};
+            std::vector<uint64_t> nb(nth, 0), nr(nth, 0);
             std::vector<std::thread> th;
             for (int t = 0; t < nth; ++t)
-                th.emplace_back([&]() {
+                th.emplace_back([&, t]() {
                     for (;;) {
                         size_t i = next.fetch_add(1);
                         if (i >= loads.size()) break;
                         auto kv = loads[i];
-                        uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
-                        (void) pread(g.fd_model, dst, g.expert_bytes[kv.first], (off_t) g.expert_file_off[kv.first]);
+                        nb[t] += exp_read_one(kv.first, kv.second);
+                        ++nr[t];
                     }
                 });
             for (auto& x : th) x.join();
+            for (int t = 0; t < nth; ++t) { exp_bytes += nb[t]; exp_reads += nr[t]; }
+        }
+        const double tr = now_s() - tr0;
+        t_cold_read += tr;
+        return tr;
+    }
+
+    void moe2_experts(const Buffer& idx, int Pn, const Arg& sec4, const Arg& exl) {
+        uint64_t gu_b = 0, dn_b = 0;
+        if (cx.dprof && g.cold_experts) {  // the routing is on the host here (moe2_cold ran the graph first)
+            const int* ix = (const int*) idx.ptr;
+            const ExpertDev* ed = (const ExpertDev*) d_experts.ptr + (size_t) (cur_il - 1) * 512;
+            bool seen[512] = {};
+            for (int i = 0; i < Pn; ++i) {
+                const int e = ix[i];
+                if (e < 0 || e >= 512 || seen[e]) continue;
+                seen[e] = true;
+                const int c = ed[e].dn_code;
+                gu_b += ed[e].dn_off;
+                dn_b += (uint64_t) 6 * (c == 2 ? 70 : c == 3 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262) * 1536;
+            }
+        }
+        add("moe2_plan", 1, 1, 512, {B(idx), I(Pn), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta)});
+        add("moe2_gu", 1, 1, 256, {sec4, exl, B(z_h), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2)});
+        ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+        ds.back().bytes = gu_b;
+        add("moe2_dn", 1, 1, 256, {sec4, exl, B(moe_w), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2), B(moe_y)});
+        ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+        ds.back().bytes = dn_b;
+    }
+
+    // The moe2 experts of layer il with cold experts (dispatches appended to ds, ending before moe_reduce_h). With misses
+    // and moe_overlap, the resident experts and the shared expert's down projection run while the misses are read;
+    // returns true when that down projection was issued here.
+    bool moe2_cold(int il, int T, const Arg& sec4, const Arg& exl, const std::string& pm) {
+        if (evpipe && moe_overlap && !cx.dprof && !seg_mode && !dump) {
+            const int Pn = T * 16;
+            add("moe2_split", 1, 1, 128, {B(moe_idx), I(Pn), B(d_slot_of, (size_t) (il - 1) * 512 * 4), B(m2_idx_res), B(m2_idx_miss)});
+            const uint64_t a = cx.ev_next(), b = cx.ev_next();
+            ev_step(a, 0);
+            moe2_experts(m2_idx_res, Pn, sec4, exl);
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+            cx.cb_tag = route_tag();
+            ev_toks.push_back(cx.run_graph_commit(ds));
+            ds.clear();
+            if (evp.il >= 0) {
+                ev_handle();
+                if (cx.cbrec) cx.cbrec_out.back().tag = prev_miss ? "after-reads" : "route";  // this buffer waits for that layer
+            }
+            evp.il = il;
+            evp.Pn = Pn;
+            evp.a = a;
+            evp.b = b;
+            ev_step(0, b);
+            moe2_experts(m2_idx_miss, Pn, sec4, exl);
+            return true;
+        }
+        cx.cb_tag = route_tag();
+        run_all();
+        const double t0 = now_s();
+        const int Pn = T * 16;
+        const auto loads = plan_cold_experts(il, Pn);
+        bool shared_dn = false;
+        if (loads.empty()) {
+            moe2_experts(moe_idx, Pn, sec4, exl);
+        } else if (!moe_overlap) {
+            t_dec_read += read_cold_experts(loads);
+            ++n_dec_split;
+            moe2_experts(moe_idx, Pn, sec4, exl);
+        } else {
+            uint8_t miss[512] = {};
+            for (const auto& kv : loads) miss[kv.first - (il - 1) * 512] = 1;
+            const int* idx = (const int*) moe_idx.ptr;
+            int* ir = (int*) m2_idx_res.ptr;
+            int* im = (int*) m2_idx_miss.ptr;
+            for (int i = 0; i < Pn; ++i) {
+                const int e = idx[i];
+                const bool m = e >= 0 && e < 512 && miss[e];
+                ir[i] = m ? -1 : e;
+                im[i] = m ? e : -1;
+            }
+            moe2_experts(m2_idx_res, Pn, sec4, exl);
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+            shared_dn = true;
+            cx.cb_tag = "miss-plan";
+            void* tk = cx.run_graph_async(ds);  // second queue; waited below, before anything else is committed
+            ds.clear();
+            const double tr = read_cold_experts(loads);
+            const double tw0 = now_s();
+            const double gres = cx.wait_async(tk, true);
+            t_dec_gpu_after += now_s() - tw0;
+            gpu_total += gres;
+            t_dec_read += tr;
+            t_dec_res_gpu += gres;
+            t_read_ovl += std::min(tr, gres);
+            ++n_dec_split;
+            moe2_experts(m2_idx_miss, Pn, sec4, exl);
         }
         t_cold_io += now_s() - t0;
+        prev_miss = !loads.empty();
+        return shared_dn;
     }
 
     // iHC pre/post of a layer part + the reduce and norm into cur_h (fp32 copy cur_f with want_f)
@@ -1131,6 +1683,7 @@ public:
 
     void mlp_layer(int il, int T) {
         const std::string pm = L(il) + ".mlp";
+        cur_il = il;
         hc_pre_norm(L(il) + ".hc_mlp_layer", L(il) + ".post_attention_layernorm.weight", T, true);
         op("hc");
         if (il == 0) {
@@ -1165,19 +1718,16 @@ public:
             save_npy_f32(dump_dir + "/L" + std::to_string(il) + "_cur_mlp.npy", (const float*) cur_f.ptr, {T, HID_});
         }
         op("router_zproj");
-        if (g.cold_experts) {
+        if (g.cold_experts && !(moe2 && T <= 8)) {
             run_all();
             ensure_cold_experts(il, T * 16);
         }
         const Arg sec4 = g.cold_experts ? Arg::B(exp_cache, 0) : Arg::B(g.wbuf, g.sec4_off);
         const Arg exl = Arg::B(d_experts, (size_t) (il - 1) * 512 * sizeof(ExpertDev));
+        bool shared_dn_done = false;
         if (moe2 && T <= 8) {
-            const int Pn = T * 16;
-            add("moe2_plan", 1, 1, 512, {B(moe_idx), I(Pn), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta)});
-            add("moe2_gu", 1, 1, 256, {sec4, exl, B(z_h), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2)});
-            ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
-            add("moe2_dn", 1, 1, 256, {sec4, exl, B(moe_w), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2), B(moe_y)});
-            ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+            if (g.cold_experts) shared_dn_done = moe2_cold(il, T, sec4, exl, pm);
+            else moe2_experts(moe_idx, T * 16, sec4, exl);
             add("moe_reduce_h", T, 1, 256, {B(moe_y), B(z_h)});
         } else if (mpp_ok && T >= moe_mm_min) {
             const int Pn = T * 16;
@@ -1239,8 +1789,10 @@ public:
         }
         op("moe_experts");
         lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
-        lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
-        relax();
+        if (!shared_dn_done) {
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+        }
         op("up_shared");
         add("add_rms_post", T, 1, 256, {B(F2), B(F3), g.tw(pm + ".combine_output_norm.weight"), B(x), B(post), Fl(c.rms_eps), I(1)});
         part("moe(41)");
@@ -1288,16 +1840,55 @@ public:
         run_all();
     }
 
+    // Runtime refusal-direction ablation (alesha-pro Hy4-flash directions, STRATA_HY4_ABLATE=<.bin>): the file holds
+    // int32 [NP, HC, k, E] then float32 out[NP][HC][k][E]; point l is the residual streams entering layer l (0-based),
+    // point NP-1 = before the output head, point 0 (the embedding output) unused. Per stream the unit directions are
+    // orthonormal and harmless-mean removed, so the ablation is h -= sum_j (h.d_j) d_j, alpha 1.
+    bool load_ablate(std::string& err) {
+        const char* p = getenv("STRATA_HY4_ABLATE");
+        if (!p || !*p) return true;
+        FILE* f = fopen(p, "rb");
+        if (!f) { err = std::string("STRATA_HY4_ABLATE: cannot open ") + p; return false; }
+        int32_t hd[4] = {};
+        if (fread(hd, 4, 4, f) != 4) { fclose(f); err = std::string("STRATA_HY4_ABLATE: short header in ") + p; return false; }
+        const int np = hd[0], hc = hd[1], k = hd[2], e = hd[3];
+        if (hc != 4 || e != HID_ || k < 1 || np < 2) {
+            fclose(f);
+            err = "STRATA_HY4_ABLATE: unexpected shape " + std::to_string(np) + "x" + std::to_string(hc) + "x" + std::to_string(k) + "x" + std::to_string(e);
+            return false;
+        }
+        std::vector<float> d((size_t) np * hc * k * e);
+        const size_t got = fread(d.data(), 4, d.size(), f);
+        fclose(f);
+        if (got != d.size()) { err = std::string("STRATA_HY4_ABLATE: short data in ") + p; return false; }
+        ablate_buf = cx.alloc(d.size() * 4);
+        std::memcpy(ablate_buf.ptr, d.data(), d.size() * 4);
+        ablate_np = np;
+        ablate_k = k;
+        ablate_on = true;
+        fprintf(stderr, "[ablate] %s: points=%d streams=%d k=%d dim=%d\n", p, np, hc, k, e);
+        return true;
+    }
+
+    void ablate(int pt, int T) {
+        if (pt <= 0 || pt >= ablate_np) return;
+        add("ablate_proj", (uint32_t) T, 1, 256, {B(x), B(ablate_buf, (size_t) pt * 4 * ablate_k * HID_ * 4), I(ablate_k)});
+    }
+
     // tokens [p0, p0+T) (T <= Tc) of the sequence tok_all (host, positions 0..p0+T-1); optional Tree-8 verify when tree != nullptr
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, int next_p0 = -1, int next_T = 0, const TreeSpec* tree = nullptr) {
         const bool is_tree = tree != nullptr && tree->M > 0;
+        if (evp.il >= 0 || !ev_toks.empty()) run_all();
+        ensure_kv(p0 + T);
         std::memcpy(d_ids.ptr, is_tree ? tree->tok : (tok_all + p0), (size_t) T * 4);
         seg_mode = prof || seg_force;
+        fwd_first = true;
         allow_nb = relax_ok && !(mpp_ok && T >= std::min(mpp_min, moe_mm_min));
         bool eng_prepped = false;
         add("embed_hc", T, 1, 256, {g.tw("model.embed_tokens.weight"), B(d_ids), B(x), I(T)});
         if (!is_tree && vis) vis->embed(ds, x, p0, T);  // HY4-VISION hook: image rows replace the embeddings of the image-pad tokens
         for (int il = 0; il < n_run; ++il) {
+            if (ablate_on) ablate(il, T);  // the streams entering layer il (point 0 = the embedding output stays untouched)
             int mo = -1;
             for (int j = 0; j < 4; ++j)
                 if (emeta.layers[j] == il) mo = j;
@@ -1311,6 +1902,7 @@ public:
                         if (!ok) return false;
                     } else {
                         if (!engram_prep(tok_all, p0, T, err, tree)) return false;
+                        eng_since = true;
                     }
                     eng_prepped = true;
                     if (next_T > 0) prefetch_engram(tok_all, next_p0, next_T);
@@ -1326,6 +1918,7 @@ public:
             // Batch prefill command buffers (every 7 layers -> 6 CBs instead of 88 synchronous flushes!)
             if (T > 8 && !seg_mode && !g.cold_experts && ((il + 1) % 7 == 0)) run_all();
         }
+        if (ablate_on) ablate(ablate_np - 1, T);  // point 42: the streams before the output head (the drafter reads hfin, computed from this x)
         return true;
     }
 
@@ -1713,6 +2306,10 @@ int main(int argc, char** argv) {
     const int eff_chunk = chunk > 0 ? chunk : (g.cold_experts ? 2048 : 4096);
     const int alloc_chunk = std::max(1, std::min(eff_chunk, std::max(T0, 16)));
     Runner r(g, cx, max_ctx, alloc_chunk);
+    {
+        std::string err;
+        if (!r.load_ablate(err)) { fprintf(stderr, "ablate: %s\n", err.c_str()); return 1; }
+    }
     {
         char rp[4096];
         if (realpath(kernels.c_str(), rp)) kernels = rp;
