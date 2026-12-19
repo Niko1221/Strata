@@ -32,6 +32,7 @@ class Target:
     key: str                           # real key, or the placeholder
     model: str
     context: int = 32768
+    vision: bool = False
 
     @property
     def base(self) -> str:
@@ -115,6 +116,8 @@ def _display_name(t: Target) -> str:
         return "Qwen4-35B-A3B (Strata, local)"
     if m.startswith("ling-3.2") or m.startswith("ling32"):
         return "Ling-3.2-Air (Strata, local)"
+    if m.startswith("nemochonk"):
+        return "NemoChonk-Nano-95B-A7B (Strata, local)"
     if m.startswith("qwen3.6") or m.startswith("qwen36"):
         return "Qwen3.6-35B-A3B (Strata, local)"
     if m.startswith("ornith-1.5"):
@@ -133,7 +136,7 @@ def opencode_file(t: Target) -> str:
                                             "type": "chat",
                                             "capabilities": {
                                                 "tools": True,
-                                                "input": ["text"],
+                                                "input": ["text", "image"] if t.vision else ["text"],
                                                 "output": ["text"],
                                                 "reasoning": {"supported": not _is_inkling(t), "effort": ["low", "medium", "high"],
                                                               "toggle": not _is_inkling(t)},
@@ -342,8 +345,8 @@ def server_root(url: str) -> str:
     return root[:-3].rstrip("/") if root.lower().endswith("/v1") else root
 
 
-def target(url: str, key: str | None, model: str, context: int | None = None) -> Target:
-    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=int(context or 32768))
+def target(url: str, key: str | None, model: str, context: int | None = None, *, vision: bool = False) -> Target:
+    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=int(context or 32768), vision=vision)
 
 
 def render(h: Harness, t: Target) -> dict:

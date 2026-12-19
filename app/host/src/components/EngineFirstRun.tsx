@@ -7,7 +7,7 @@ import { useDownloadEta } from '../lib/download-eta';
 import type { NativeJob } from '../lib/native';
 import { megabytes } from '../lib/format';
 import { FirstRunLanguage } from './FirstRunLanguage';
-import { firstRunCard } from '../lib/first-run-card';
+import { firstRunCard, intelProcessorGraphics, memoryWords } from '../lib/first-run-card';
 import { connectOnly } from '../lib/connect-only';
 import { completeSetupStep, openSetup, setSettingsSection } from '../lib/store';
 import { navigate } from '../lib/router';
@@ -75,7 +75,7 @@ function gpuLine(info: FirstRunInfo) {
     // the card with the most memory of its own: a processor's graphics listed first is not the card the engine is for (#6015)
     const first = firstRunCard(info.gpus);
     if (!first) return '';
-    const vram = first.vramGb ? `, ${Math.round(first.vramGb)} GB` : '';
+    const vram = memoryWords(first.vramGb);
     const driver = info.driver ? `, driver ${info.driver}` : '';
     return `${first.name}${vram}${driver}`;
 }
@@ -209,6 +209,11 @@ export function EngineFirstRun({ onDone }: { onDone: () => void }) {
         else if (info.status === 'wrong-make') {
             main = <>{found}<p>{info.message ?? tr("The engine installed here is for another make of graphics card.")}</p></>;
             actions = <><Btn variant="primary" disabled={busy} onClick={look}>{tr("Try again")}</Btn>{pick("Choose a downloaded file…")}</>;
+        }
+        else if (intelProcessorGraphics(info.gpus) && (info.status === 'none' || info.status === 'unavailable')) {
+            // Intel graphics built into the processor: no Windows package is built for it. One plain sentence, not a line for every package of the list (QA0234 GHV-N-10030).
+            main = <>{found}<p>{tr("This Intel graphics built into the processor isn’t supported on Windows yet. Strata’s Windows Intel engine runs on Arc Pro B70 / B65.")}</p></>;
+            actions = <><Btn variant="primary" disabled={busy} onClick={look}>{tr("Try again")}</Btn>{pick("Choose a downloaded file…")}<button type="button" className="onboard-continue-anyway" onClick={onDone}>{tr("Continue without an engine")}</button></>;
         }
         else {
             main = <>{found}<p>{tr("Strata can’t pick an engine for this PC from its update list.")}</p>{info.message ? <p className="small muted">{info.message}</p> : null}{(info.reasons ?? []).length ? <ul className="small muted" style={{ textAlign: 'left', display: 'inline-block' }}>{(info.reasons ?? []).map(r => <li key={r}>{r}</li>)}</ul> : null}</>;

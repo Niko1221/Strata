@@ -1,0 +1,687 @@
+// ncsy_main.cpp - driver of the Intel SYCL NemoChonk engine: greedy generation, logit dumps for golden/KL, speed rows.
+//   ncsy --pack P.strata --idx P.idx --prompts prompts.txt --gen N [--dump out.bin] [--chunk 1024] [--ctx 32768] [--pool-gib X] [--prof]
+//   ncsy --pack ... --bench-prefill 4096 [--bench-decode 64]
+// prompts.txt: one prompt per line: "<name> <id> <id> ..."
+#include "ncsy_engine.hpp"
+#include "ncsy_xmx.hpp"
+#include "ncsy_xmx_i8.hpp"
+#include "ncsy_serve.hpp"
+#include "../../ncx/ncx_pack.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+using namespace ncsy;
+
+static void topk64(const float* l, int V, int32_t* ids, float* vals, float* lse) {
+    std::vector<int> ix(V);
+    std::iota(ix.begin(), ix.end(), 0);
+    std::partial_sort(ix.begin(), ix.begin() + 64, ix.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+    float m = l[ix[0]];
+    double s = 0;
+    for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(l[i] - m));
+    *lse = m + static_cast<float>(std::log(s));
+    for (int i = 0; i < 64; ++i) { ids[i] = ix[i]; vals[i] = l[ix[i]]; }
+}
+
+// unit check of the top-2048 selection kernel against a CPU selection (ties included)
+static int selftest_topk() {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const int T = 4, past = 3000, stride = 8192, k = 2048;
+    std::vector<float> sc(static_cast<size_t>(T) * stride, 0.f);
+    uint32_t s = 12345u;
+    for (auto& v : sc) { s = s * 1664525u + 1013904223u; v = static_cast<float>(static_cast<int>(s >> 20) % 400 - 200) * 0.25f; }  // many ties
+    float* d = sycl::malloc_device<float>(sc.size(), q);
+    int32_t* sel = sycl::malloc_device<int32_t>(static_cast<size_t>(T) * k, q);
+    q.memcpy(d, sc.data(), sc.size() * 4).wait();
+    ncsy::dsa_topk(q, d, stride, sel, T, past, k);
+    std::vector<int32_t> hs(static_cast<size_t>(T) * k);
+    q.memcpy(hs.data(), sel, hs.size() * 4).wait();
+    int bad = 0;
+    for (int t = 0; t < T; ++t) {
+        const int n = past + t + 1;
+        std::vector<float> v(sc.begin() + static_cast<size_t>(t) * stride, sc.begin() + static_cast<size_t>(t) * stride + n);
+        std::vector<float> sorted = v;
+        std::nth_element(sorted.begin(), sorted.begin() + (k - 1), sorted.end(), std::greater<float>());
+        const float thr = sorted[k - 1];
+        int gt = 0;
+        for (float x : v) gt += x > thr;
+        std::vector<char> seen(n, 0);
+        int cgt = 0, ceq = 0, dup = 0, oob = 0, other = 0;
+        for (int j = 0; j < k; ++j) {
+            const int i = hs[static_cast<size_t>(t) * k + j];
+            if (i < 0 || i >= n) { ++oob; continue; }
+            if (seen[i]) ++dup;
+            seen[i] = 1;
+            if (v[i] > thr) ++cgt; else if (v[i] == thr) ++ceq; else ++other;
+        }
+        const bool ok = (cgt == gt && ceq == k - gt && !dup && !oob && !other);
+        std::printf("topk t=%d n=%d thr=%.3f gt=%d  got gt=%d eq=%d dup=%d oob=%d below=%d  %s\n", t, n, thr, gt, cgt, ceq, dup, oob, other, ok ? "OK" : "FAIL");
+        bad += !ok;
+    }
+    return bad;
+}
+
+// every kernel of the binary: spill memory (bytes) and the compiled sub-group size, from the Level Zero module properties
+static int report_spills() {
+    sycl::queue q(sycl::gpu_selector_v);
+    auto dev = q.get_device();
+    int n = 0, spilled = 0;
+    size_t worst = 0;
+    for (auto& id : sycl::get_kernel_ids()) {
+        try {
+            auto kb = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {id});
+            auto k = kb.get_kernel(id);
+            const size_t sp = k.get_info<sycl::ext::intel::info::kernel_device_specific::spill_memory_size>(dev);
+            const size_t priv = k.get_info<sycl::info::kernel_device_specific::private_mem_size>(dev);
+            const size_t sgs = k.get_info<sycl::info::kernel_device_specific::compile_sub_group_size>(dev);
+            ++n;
+            if (sp) { ++spilled; worst = std::max(worst, sp); }
+            std::printf("kernel spill=%zu private=%zu sg=%zu %s\n", sp, priv, sgs, id.get_name());
+        } catch (const std::exception& e) {
+            std::printf("kernel ? %s (%s)\n", id.get_name(), e.what());
+        }
+    }
+    std::printf("SPILL SUMMARY kernels=%d with_spills=%d worst_spill_bytes=%zu\n", n, spilled, worst);
+    return 0;
+}
+
+// decode check: the first expert whose w1 is of codec 7 (E8P), 3 (S3_K) and 9 (MXFP4) of a real pack, rows 0..3 of w1 [4096][768], decoded by the production kernels
+// with one-hot activations (y[m][n] = W[n][m]): the scalar GEMV, the XMX GEMM (fp16 weight tile) and the decode kernel (lane-contiguous expert GEMV).  Dump for tools/dc_compare.
+//   file: per codec: i32 code, i32 raw_bytes, raw rows 0..3 (the bytes the kernels read), then float Y_gemv[768][4], Y_xmx[768][4], Y_lc[768][4];  first: 2048 bytes of the E8P table
+static int decode_check(const std::string& pack, const std::string& out) {
+    ncx::Pack pk;
+    std::string err;
+    if (!pk.open(pack, err)) { std::fprintf(stderr, "decode-check: %s\n", err.c_str()); return 1; }
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const ncx::Tensor* et = pk.find("sq.e8p_tables");
+    if (!et || et->bytes != 2048) { std::fprintf(stderr, "no E8P table\n"); return 1; }
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+    q.memcpy(e8, pk.map + et->off, 2048).wait();
+    std::FILE* f = std::fopen(out.c_str(), "wb");
+    std::fwrite(pk.map + et->off, 1, 2048, f);
+    const int N = 4096, K = 768, M = K;
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
+    sycl::half* Xh = sycl::malloc_device<sycl::half>(static_cast<size_t>(M + 64) * K, q);
+    float* Y = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* Y1 = sycl::malloc_device<float>(N, q);
+    std::vector<float> hx(static_cast<size_t>(M) * K, 0.f);
+    for (int m = 0; m < M; ++m) hx[static_cast<size_t>(m) * K + m] = 1.0f;
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+    ncsy::to_half(q, X, Xh, hx.size());
+    q.memset(Xh + static_cast<size_t>(M) * K, 0, static_cast<size_t>(64) * K * 2).wait();
+    ncsy::MultiItem* items = sycl::malloc_device<ncsy::MultiItem>(1, q);
+    for (int code : {7, 3, 9}) {
+        const ncx::Expert* ex = nullptr;
+        for (auto& e : pk.experts) if (e.c1 == code) { ex = &e; break; }
+        if (!ex) { std::fprintf(stderr, "no expert with w1 codec %d\n", code); continue; }
+        const size_t wb = ncsy::mat_bytes(code, N, K);
+        uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
+        q.memcpy(W, pk.map + ex->off, wb).wait();
+        const int nsb = K / 256;
+        std::vector<uint8_t> raw;
+        auto add = [&](const uint8_t* p, size_t n) { raw.insert(raw.end(), p, p + n); };
+        const uint8_t* hw = pk.map + ex->off;
+        if (code == 9) {
+            for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(n) * (K / 2), K / 2);
+            for (int n = 0; n < 4; ++n) add(hw + static_cast<size_t>(N) * (K / 2) + static_cast<size_t>(n) * (K / 32), K / 32);
+        } else {
+            add(hw, static_cast<size_t>(4) * nsb * ncsy::sb_bytes(code));
+        }
+        ncsy::gemv(q, code, W, N, K, X, Y, M, e8);
+        q.wait();
+        std::vector<float> a(static_cast<size_t>(M) * N), b, c(static_cast<size_t>(M) * 4);
+        q.memcpy(a.data(), Y, a.size() * 4).wait();
+        std::vector<float> ya(static_cast<size_t>(M) * 4), yb(static_cast<size_t>(M) * 4);
+        for (int m = 0; m < M; ++m) for (int n = 0; n < 4; ++n) ya[static_cast<size_t>(m) * 4 + n] = a[static_cast<size_t>(m) * N + n];
+        const bool xok = ncsy::gemm_xmx(q, code, W, N, K, Xh, Y, M, e8);
+        q.wait();
+        q.memcpy(a.data(), Y, a.size() * 4).wait();
+        for (int m = 0; m < M; ++m) for (int n = 0; n < 4; ++n) yb[static_cast<size_t>(m) * 4 + n] = xok ? a[static_cast<size_t>(m) * N + n] : 0.f;
+        for (int m = 0; m < M; ++m) {
+            ncsy::MultiItem it{W, X + static_cast<size_t>(m) * K, Y1, code, 0};
+            q.memcpy(items, &it, sizeof(it)).wait();
+            ncsy::gemv_multi_lcr<4>(q, items, 1, N, K, e8);
+            q.wait();
+            float h4[4];
+            q.memcpy(h4, Y1, 16).wait();
+            for (int n = 0; n < 4; ++n) c[static_cast<size_t>(m) * 4 + n] = h4[n];
+        }
+        const int32_t hdr[2] = {code, static_cast<int32_t>(raw.size())};
+        std::fwrite(hdr, 4, 2, f);
+        std::fwrite(raw.data(), 1, raw.size(), f);
+        std::fwrite(ya.data(), 4, ya.size(), f);
+        std::fwrite(yb.data(), 4, yb.size(), f);
+        std::fwrite(c.data(), 4, c.size(), f);
+        std::printf("decode-check codec %d: expert slab at %llu, %zu raw bytes, xmx %s\n", code, static_cast<unsigned long long>(ex->off), raw.size(), xok ? "ok" : "n/a");
+        sycl::free(W, q);
+    }
+    std::fclose(f);
+    return 0;
+}
+
+// gemv micro-benchmark on random weight bytes: ncsy --bench-gemv <code> <N> <K> <M>
+static int bench_gemv(int code, int N, int K, int M) {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const size_t wb = ncsy::mat_bytes(code, N, K);
+    uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
+    float* Y = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+    std::vector<uint8_t> h(wb);
+    uint32_t s = 7;
+    for (auto& b : h) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>(s >> 24); }
+    // keep fp16 scales finite: first two bytes of every superblock = 0x3C00 (1.0)
+    if (code >= 2 && code <= 8) { const int bs = ncsy::sb_bytes(code); for (size_t o = 0; o + bs <= wb; o += bs) { h[o] = 0; h[o + 1] = 0x3C; } }
+    std::vector<float> hx(static_cast<size_t>(M) * K, 0.01f);
+    q.memcpy(W, h.data(), wb).wait();
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+    q.memset(e8, 1, 2048).wait();
+    for (int i = 0; i < 3; ++i) ncsy::gemv(q, code, W, N, K, X, Y, M, e8);
+    q.wait();
+    const int it = 20;
+    const double t0 = now_s();
+    for (int i = 0; i < it; ++i) ncsy::gemv(q, code, W, N, K, X, Y, M, e8);
+    q.wait();
+    const double dt = (now_s() - t0) / it;
+    std::printf("gemv code %d N %d K %d M %d: %.3f ms  weights %.1f MB -> %.0f GB/s  %.1f GFMA/s (x%d rows)\n", code, N, K, M, dt * 1e3, wb / 1e6, wb / dt / 1e9, 1.0 * N * K * M / dt / 1e9, M);
+    return 0;
+}
+
+// XMX GEMM check + speed against the scalar gemv: ncsy --bench-xmx <code> <N> <K> <M>
+// S8R trunk GEMM micro-benchmark: ncsy --bench-i8 N K M: scalar GEMV, fp16 XMX and int8 XMX on random int8 weights / real-shaped activations
+
+static int bench_i8(int N, int K, int M) {
+
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+
+    const size_t wb = ncsy::mat_bytes(ncsy::C_S8R, N, K);
+
+    uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
+
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M + 64) * K, q);
+
+    sycl::half* Xh = sycl::malloc_device<sycl::half>(static_cast<size_t>(M + 64) * K, q);
+
+    int8_t* Xq = sycl::malloc_device<int8_t>(static_cast<size_t>(M + 64) * K, q);
+
+    float* Sx = sycl::malloc_device<float>(static_cast<size_t>(M + 64) * (K / 64), q);
+
+    float* Y1 = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+
+    float* Y2 = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+
+    float* Y3 = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+
+    std::vector<uint8_t> h(wb);
+
+    uint32_t s = 7;
+
+    for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) { s = s * 1664525u + 1013904223u; h[i] = static_cast<uint8_t>(s >> 24); }
+
+    for (size_t i = 0; i < static_cast<size_t>(N) * (K / 64); ++i) { const sycl::half v = static_cast<sycl::half>(0.001f + ((i * 7919) % 100) * 1e-5f); std::memcpy(&h[static_cast<size_t>(N) * K + 2 * i], &v, 2); }
+
+    std::vector<float> hx(static_cast<size_t>(M + 64) * K, 0.f);
+
+    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i) { s = s * 1664525u + 1013904223u; hx[i] = ((static_cast<int>(s >> 20) % 2000) - 1000) * 0.001f; }
+
+    q.memcpy(W, h.data(), wb).wait();
+
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+
+    ncsy::to_half(q, X, Xh, hx.size());
+
+    ncsy::gemv(q, ncsy::C_S8R, W, N, K, X, Y1, M, e8);
+
+    ncsy::gemm_xmx(q, ncsy::C_S8R, W, N, K, Xh, Y2, M, e8);
+
+    ncsy::quant_rows64(q, X, Xq, Sx, M, K);
+
+    ncsy::gemm_i8(q, W, N, K, Xq, Sx, Y3, M);
+
+    q.wait();
+
+    std::vector<float> a(static_cast<size_t>(M) * N), b(a.size()), c(a.size());
+
+    q.memcpy(a.data(), Y1, a.size() * 4).wait();
+
+    q.memcpy(b.data(), Y2, b.size() * 4).wait();
+
+    q.memcpy(c.data(), Y3, c.size() * 4).wait();
+
+    double s2 = 0, sv = 0, s3 = 0;
+
+    for (size_t i = 0; i < a.size(); ++i) { s2 += (static_cast<double>(a[i]) - b[i]) * (a[i] - b[i]); s3 += (static_cast<double>(a[i]) - c[i]) * (a[i] - c[i]); sv += static_cast<double>(a[i]) * a[i]; }
+
+    std::printf("S8R N %d K %d M %d: rel rms vs scalar: fp16 xmx %.3g, int8 xmx %.3g (y rms %.3g)\n", N, K, M, std::sqrt(s2 / sv), std::sqrt(s3 / sv), std::sqrt(sv / a.size()));
+
+    auto time = [&](const char* name, auto&& fn) {
+
+        for (int i = 0; i < 3; ++i) fn();
+
+        q.wait();
+
+        const int it = 20;
+
+        const double t0 = now_s();
+
+        for (int i = 0; i < it; ++i) fn();
+
+        q.wait();
+
+        const double dt = (now_s() - t0) / it;
+
+        std::printf("   %-22s %8.1f us  %7.2f TMAC/s\n", name, dt * 1e6, 1.0 * N * K * M / dt / 1e12);
+
+    };
+
+    time("fp16 xmx (to_half+mm)", [&] { ncsy::to_half(q, X, Xh, static_cast<size_t>(M) * K); ncsy::gemm_xmx(q, ncsy::C_S8R, W, N, K, Xh, Y2, M, e8); });
+
+    time("int8 xmx (quant+mm)", [&] { ncsy::quant_rows64(q, X, Xq, Sx, M, K); ncsy::gemm_i8(q, W, N, K, Xq, Sx, Y3, M); });
+
+    time("int8 xmx (mm only)", [&] { ncsy::gemm_i8(q, W, N, K, Xq, Sx, Y3, M); });
+
+    return 0;
+
+}
+
+
+
+static int bench_xmx(int code, int N, int K, int M) {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    const size_t wb = ncsy::mat_bytes(code, N, K);
+    uint8_t* W = sycl::malloc_device<uint8_t>(wb + 4096, q);
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M + 64) * K, q);
+    sycl::half* Xh = sycl::malloc_device<sycl::half>(static_cast<size_t>(M + 64) * K, q);
+    float* Y1 = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* Y2 = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+    std::vector<uint8_t> h(wb);
+    uint32_t s = 7;
+    for (auto& b : h) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>(s >> 24); }
+    if (code >= 2 && code <= 8) { const int bs = ncsy::sb_bytes(code); for (size_t o = 0; o + bs <= wb; o += bs) { h[o] = 0; h[o + 1] = 0x30; } }  // fp16 0x3000 = 0.125
+    if (code == 9) { for (size_t o = static_cast<size_t>(N) * K / 2; o < wb; ++o) h[o] = 124 + (h[o] & 3); }  // scales 2^-3 .. 2^0
+    std::vector<float> hx(static_cast<size_t>(M + 64) * K);
+    for (auto& v : hx) { s = s * 1664525u + 1013904223u; v = (static_cast<int>(s >> 20) % 2000 - 1000) * 0.001f; }
+    std::vector<uint8_t> e8h(2048);
+    for (auto& b : e8h) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>((s >> 24) & 7); }
+    q.memcpy(W, h.data(), wb).wait();
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+    q.memcpy(e8, e8h.data(), 2048).wait();
+    ncsy::to_half(q, X, Xh, hx.size());
+    ncsy::gemv(q, code, W, N, K, X, Y1, M, e8);
+    const bool ok = ncsy::gemm_xmx(q, code, W, N, K, Xh, Y2, M, e8);
+    q.wait();
+    if (!ok) { std::printf("xmx not available for code %d\n", code); return 1; }
+    std::vector<float> a(static_cast<size_t>(M) * N), b(a.size());
+    q.memcpy(a.data(), Y1, a.size() * 4).wait();
+    q.memcpy(b.data(), Y2, b.size() * 4).wait();
+    double maxd = 0, maxv = 0, sd = 0, sv = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        maxd = std::max(maxd, static_cast<double>(std::fabs(a[i] - b[i])));
+        maxv = std::max(maxv, static_cast<double>(std::fabs(a[i])));
+        sd += static_cast<double>(a[i] - b[i]) * (a[i] - b[i]);
+        sv += static_cast<double>(a[i]) * a[i];
+    }
+    const int it = 10;
+    double t0 = now_s();
+    for (int i = 0; i < it; ++i) ncsy::gemv(q, code, W, N, K, X, Y1, M, e8);
+    q.wait();
+    const double t_s = (now_s() - t0) / it;
+    t0 = now_s();
+    for (int i = 0; i < it; ++i) ncsy::gemm_xmx(q, code, W, N, K, Xh, Y2, M, e8);
+    q.wait();
+    const double t_x = (now_s() - t0) / it;
+    std::printf("xmx code %d N %d K %d M %d: maxdiff %.3g (maxy %.3g) relrms %.3g | scalar %.3f ms (%.0f GFMA/s)  xmx %.3f ms (%.0f GFMA/s) x%.1f\n", code, N, K, M, maxd, maxv, std::sqrt(sd / sv),
+                t_s * 1e3, 1.0 * N * K * M / t_s / 1e9, t_x * 1e3, 1.0 * N * K * M / t_x / 1e9, t_s / t_x);
+    return 0;
+}
+
+// launch cost: back-to-back tiny kernels on an in-order queue, plain launches and a recorded command graph
+static void bench_launch_q(const char* label, sycl::queue& q) {
+    float* d = sycl::malloc_device<float>(1 << 16, q);
+    q.memset(d, 0, (1 << 16) * 4).wait();
+    // tiny kernel (host submit cost) and a kernel with ~spin iterations of dependent work per work-item (GPU time), 4096 work-items
+    auto tiny = [&]() { q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
+    auto spin = [&](int it) { q.parallel_for(sycl::range<1>(1 << 16), [=](sycl::id<1> id) { float x = d[id[0]]; for (int i = 0; i < it; ++i) x = x * 1.0001f + 0.5f; d[id[0]] = x; }); };
+    for (int i = 0; i < 100; ++i) { tiny(); spin(1000); }
+    q.wait();
+    for (int rep = 0; rep < 2; ++rep) {
+        const int n = 2000;
+        double t0 = now_s();
+        for (int i = 0; i < n; ++i) tiny();
+        double t1 = now_s();
+        q.wait();
+        double t2 = now_s();
+        std::printf("[%s] tiny x%d: submit %.2f us/launch, total %.2f us/launch\n", label, n, (t1 - t0) / n * 1e6, (t2 - t0) / n * 1e6);
+        // one long kernel of 2000 x the work of the short one gives the pure GPU time of the short one
+        const int it = 2000;
+        t0 = now_s(); spin(it * n / 20); q.wait(); t2 = now_s();
+        const double gpu_one = (t2 - t0) / (n / 20.0) * 1e6;  // us per  iterations kernel, from a kernel 100x longer
+        t0 = now_s();
+        for (int i = 0; i < n / 20; ++i) spin(it);
+        t1 = now_s();
+        q.wait();
+        t2 = now_s();
+        std::printf("[%s] spin x%d: submit %.2f us, total %.2f us per launch, pure GPU %.2f us => per-launch overhead %.2f us\n", label, n / 20, (t1 - t0) / (n / 20) * 1e6, (t2 - t0) / (n / 20) * 1e6, gpu_one, (t2 - t0) / (n / 20) * 1e6 - gpu_one);
+    }
+    sycl::free(d, q);
+}
+
+// command graph: record 100 spin kernels once, replay it; per-kernel total time against the plain in-order submission of the same kernels
+static void bench_graph() {
+    namespace sx = sycl::ext::oneapi::experimental;
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    float* d = sycl::malloc_device<float>(1 << 16, q);
+    q.memset(d, 0, (1 << 16) * 4).wait();
+    const int it = 2000, nk = 100;
+    auto spin = [&](sycl::queue& qq) { qq.parallel_for(sycl::range<1>(1 << 16), [=](sycl::id<1> id) { float x = d[id[0]]; for (int i = 0; i < it; ++i) x = x * 1.0001f + 0.5f; d[id[0]] = x; }); };
+    auto tiny = [&](sycl::queue& qq) { qq.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
+    try {
+        for (int variant = 0; variant < 2; ++variant) {
+            sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+            g.begin_recording(q);
+            for (int i = 0; i < nk; ++i) { if (variant == 0) spin(q); else tiny(q); }
+            g.end_recording();
+            auto ex = g.finalize();
+            for (int w = 0; w < 5; ++w) q.ext_oneapi_graph(ex);
+            q.wait();
+            const int reps = 20;
+            double t0 = now_s();
+            for (int r = 0; r < reps; ++r) q.ext_oneapi_graph(ex);
+            double t1 = now_s();
+            q.wait();
+            const double tg = (now_s() - t0) / (reps * nk) * 1e6, sub = (t1 - t0) / (reps * nk) * 1e6;
+            t0 = now_s();
+            for (int r = 0; r < reps; ++r) for (int i = 0; i < nk; ++i) { if (variant == 0) spin(q); else tiny(q); }
+            const double t2 = now_s();
+            q.wait();
+            const double tp = (now_s() - t0) / (reps * nk) * 1e6, subp = (t2 - t0) / (reps * nk) * 1e6;
+            std::printf("[graph] %s x%d: graph replay %.2f us/kernel (host submit %.3f us/kernel) | plain in-order %.2f us/kernel (host submit %.2f us/kernel)\n", variant == 0 ? "spin" : "tiny", nk, tg, sub, tp, subp);
+        }
+    } catch (const std::exception& e) {
+        std::printf("[graph] not available: %s\n", e.what());
+    }
+}
+
+static int bench_launch() {
+    bench_graph();
+    namespace sp = sycl::property;
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order()}); bench_launch_q("in_order", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::oneapi::property::queue::discard_events()}); bench_launch_q("in_order+discard_events", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()}); bench_launch_q("in_order+immediate_cl", q); }
+    { sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sp::queue::in_order(), sycl::ext::oneapi::property::queue::discard_events(), sycl::ext::intel::property::queue::immediate_command_list()}); bench_launch_q("in_order+discard+immediate", q); }
+    return 0;
+}
+
+#ifndef NCSY_VERSION
+#define NCSY_VERSION "0.1.85"
+#endif
+
+// --info FILE [--kv]: what the pack is (section sizes, experts); --kv adds the manifest JSON (Section 0)
+static int cmd_info(const std::string& model, bool kv) {
+    ncx::Pack p;
+    std::string err;
+    if (model.empty() || !p.open(model, err)) { std::fprintf(stderr, "info: %s\n", err.empty() ? "no pack given (--info FILE)" : err.c_str()); return 1; }
+    std::printf("file:        %s\nformat:      NemoChonk .strata v3.1 (profile %u)\nsize:        %.2f GiB\n", model.c_str(), static_cast<unsigned>(p.profile), p.size / 1073741824.0);
+    for (int s = 0; s < 6; ++s) std::printf("section %d:   %.3f GiB\n", s, p.sec_len[s] / 1073741824.0);
+    std::printf("tensors:     %zu\nmoe layers:  %zu\nexperts:     %d per layer (%zu slabs)\n", p.tensors.size(), p.moe_ids.size(), p.n_experts, p.experts.size());
+    if (kv) std::printf("%s\n", p.manifest_text.c_str());
+    return 0;
+}
+
+// strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
+static int strata_entry(int argc, char** argv) {
+    bool serve = false, info = false, kv = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--serve") serve = true;
+        else if (a == "--info") info = true;
+        else if (a == "--kv") kv = true;
+    }
+    std::string model;
+    Opts o;
+    o.chunk = 2048;
+    ServeOpts so;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
+        if (a == "--model") model = nx();
+        else if (a == "--info") { if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) model = nx(); }
+        else if (a == "--serve" || a == "--kv") {}
+        else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--chunk" || a == "--tmax") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
+        else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
+        else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
+        else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
+        else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
+        else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--prof") o.prof = true;
+        else {
+            // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
+            std::string val;
+            if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) val = argv[++i];
+            std::fprintf(stderr, "[ncsy] ignoring %s %s (not used by the SYCL engine)\n", a.c_str(), val.c_str());
+        }
+    }
+    if (info && !serve) return cmd_info(model, kv);
+    if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
+    if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
+    if (o.chunk < 64 || o.chunk > 8192) o.chunk = 2048;
+    o.pack = model;
+    try {
+        Engine E;
+        std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
+        E.load(o);
+        return run_serve(E, so);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ncsy error: %s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
+        std::printf("strata-nemochonk %s (ncsy runtime, NemoChonk .strata v3.1, SYCL)\n", NCSY_VERSION);
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
+    for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
+    for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-i8") return bench_i8(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
+    for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-xmx") return bench_xmx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
+    for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--spills") return report_spills();
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--bench-launch") return bench_launch();
+    Opts o;
+    std::string prompts, dump;
+    int gen = 16, bench_prefill = 0, bench_decode = 0;
+    bool golden = false, golden_decode = false;
+    std::vector<int> speed_sizes;
+    int speed_decode = 64;
+    std::string speed_tokens;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
+        if (a == "--pack") o.pack = nx();
+        else if (a == "--idx") o.idx = nx();
+        else if (a == "--prompts") prompts = nx();
+        else if (a == "--gen") gen = std::atoi(nx().c_str());
+        else if (a == "--dump") dump = nx();
+        else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
+        else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
+        else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
+        else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
+        else if (a == "--prof") o.prof = true;
+        else if (a == "--golden") golden = true;
+        else if (a == "--golden-decode") golden = golden_decode = true;
+        else if (a == "--bench-prefill") bench_prefill = std::atoi(nx().c_str());
+        else if (a == "--speed") { std::istringstream ss(nx()); std::string t; while (std::getline(ss, t, '_')) { std::istringstream s2(t); std::string u; while (std::getline(s2, u, ',')) speed_sizes.push_back(std::atoi(u.c_str())); } }
+        else if (a == "--speed-decode") speed_decode = std::atoi(nx().c_str());
+        else if (a == "--speed-tokens") speed_tokens = nx();
+        else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
+        else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
+    }
+    try {
+        Engine E;
+        std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
+        E.load(o);
+        const int V = E.V;
+        std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
+        if (!prompts.empty()) {
+            std::ifstream f(prompts);
+            std::string line;
+            while (std::getline(f, line)) {
+                std::istringstream ss(line);
+                std::string name;
+                ss >> name;
+                std::vector<int32_t> ids;
+                int x;
+                while (ss >> x) ids.push_back(x);
+                if (ids.empty()) continue;
+                E.reset();
+                if (golden) {  // teacher-forced: top-64 + logsumexp of every position
+                    const double g0 = now_s();
+                    int32_t hdr[3] = {static_cast<int32_t>(name.size()), static_cast<int32_t>(ids.size()), static_cast<int32_t>(ids.size())};
+                    std::fwrite(hdr, 4, 3, df);
+                    std::fwrite(name.data(), 1, name.size(), df);
+                    E.all_cb = [&](const float* l, int, int nr) {
+                        for (int r = 0; r < nr; ++r) {
+                            int32_t tid[64]; float tv[64], lse;
+                            topk64(l + static_cast<size_t>(r) * V, V, tid, tv, &lse);
+                            std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                        }
+                    };
+                    if (golden_decode) {  // the same positions one token at a time through the decode kernels (M=1 GEMVs, lane-contiguous experts, no-sync MoE)
+                        E.all_cb = nullptr;
+                        std::vector<float> l1;
+                        for (size_t i = 0; i < ids.size(); ++i) {
+                            E.forward(&ids[i], 1, &l1, 1);
+                            int32_t tid[64]; float tv[64], lse;
+                            topk64(l1.data(), V, tid, tv, &lse);
+                            std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                        }
+                    } else {
+                    E.forward(ids.data(), static_cast<int>(ids.size()), nullptr, 0);
+                    }
+                    E.all_cb = nullptr;
+                    std::printf("golden %s: %zu positions in %.1fs\n", name.c_str(), ids.size(), now_s() - g0);
+                    std::fflush(stdout);
+                    continue;
+                }
+                const double t0 = now_s();
+                std::vector<float> lg;
+                const int nlog = std::min<int>(64, static_cast<int>(ids.size()));
+                E.forward(ids.data(), static_cast<int>(ids.size()), &lg, nlog);
+                const double t1 = now_s();
+                std::vector<int32_t> gens;
+                // the prompt positions: top-64 per logged position
+                if (df) {
+                    int32_t hdr[3] = {static_cast<int32_t>(name.size()), nlog, static_cast<int32_t>(ids.size())};
+                    std::fwrite(hdr, 4, 3, df);
+                    std::fwrite(name.data(), 1, name.size(), df);
+                    for (int r = 0; r < nlog; ++r) {
+                        int32_t tid[64]; float tv[64], lse;
+                        topk64(lg.data() + static_cast<size_t>(r) * V, V, tid, tv, &lse);
+                        std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                    }
+                }
+                int32_t nxt = E.next_token_greedy_from(lg.data() + static_cast<size_t>(nlog - 1) * V);
+                gens.push_back(nxt);
+                const double t2 = now_s();
+                for (int g = 1; g < gen; ++g) {
+                    std::vector<float> l1;
+                    E.forward(&nxt, 1, &l1, 1);
+                    if (df) {
+                        int32_t tid[64]; float tv[64], lse;
+                        topk64(l1.data(), V, tid, tv, &lse);
+                        std::fwrite(tid, 4, 64, df); std::fwrite(tv, 4, 64, df); std::fwrite(&lse, 4, 1, df);
+                    }
+                    nxt = E.next_token_greedy_from(l1.data());
+                    gens.push_back(nxt);
+                }
+                const double t3 = now_s();
+                std::printf("%s prompt %zu gen", name.c_str(), ids.size());
+                for (auto g : gens) std::printf(" %d", g);
+                std::printf("  | prefill %.2fs (%.1f tok/s) decode %.1f tok/s (incl. host argmax)\n", t1 - t0, ids.size() / (t1 - t0), (gen > 1) ? (gen - 1) / (t3 - t2) : 0.0);
+                std::fflush(stdout);
+            }
+        }
+        if (df) std::fclose(df);
+        if (!speed_sizes.empty()) {
+            // speed rows: real token stream (cycled), prefill at each size then a greedy decode at that context; JSON to stdout lines "SPEED {...}"
+            std::vector<int32_t> pool_ids;
+            {
+                std::ifstream f(speed_tokens);
+                std::string line;
+                while (std::getline(f, line)) {
+                    std::istringstream ss(line);
+                    std::string nm;
+                    ss >> nm;
+                    int x;
+                    while (ss >> x) pool_ids.push_back(x);
+                }
+            }
+            if (pool_ids.empty()) { std::fprintf(stderr, "no --speed-tokens\n"); return 2; }
+            for (int P : speed_sizes) {
+                std::vector<int32_t> ids(P);
+                for (int i = 0; i < P; ++i) ids[i] = pool_ids[i % pool_ids.size()];
+                E.reset();
+                E.n_hit = E.n_miss = E.n_ram_hit = E.n_disk_hit = 0;
+                const double t0 = now_s();
+                E.forward(ids.data(), P, nullptr, 1);
+                const double t1 = now_s();
+                E.fold_counters();
+                const long h1 = E.n_hit, m1 = E.n_miss, rr1 = E.n_ram_hit, dd1 = E.n_disk_hit;
+                if (o.prof) { for (auto& kv : E.prof.t) std::printf("PROF-PREFILL %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]); E.prof.t.clear(); E.prof.n.clear(); }
+                // decode: the first token from the prefill logits, then speed_decode steps
+                int32_t tok = E.next_token_greedy();
+                E.fold_counters();
+                E.n_hit = E.n_miss = 0;
+                const double d0 = now_s();
+                for (int g = 0; g < speed_decode; ++g) {
+                    E.forward(&tok, 1, nullptr, 1);
+                    tok = E.next_token_greedy();
+                }
+                const double d1 = now_s();
+                E.fold_counters();
+                std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
+                            "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
+                            P, t1 - t0, P / (t1 - t0), speed_decode, d1 - d0, speed_decode / (d1 - d0), h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
+                std::fflush(stdout);
+            }
+        }
+        if (bench_prefill > 0) {
+            std::vector<int32_t> ids(bench_prefill);
+            for (int i = 0; i < bench_prefill; ++i) ids[i] = 1000 + (i * 7919) % 50000;
+            E.reset();
+            const double t0 = now_s();
+            E.forward(ids.data(), bench_prefill, nullptr, 1);
+            const double t1 = now_s();
+            std::printf("BENCH prefill %d tokens: %.2fs = %.1f tok/s (expert hits %ld misses %ld)\n", bench_prefill, t1 - t0, bench_prefill / (t1 - t0), E.n_hit, E.n_miss);
+            if (bench_decode > 0) {
+                int32_t tok = ids.back();
+                E.n_hit = E.n_miss = 0;
+                if (o.prof) { for (auto& kv : E.prof.t) std::printf("PROF-PREFILL %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]); E.prof.t.clear(); E.prof.n.clear(); }
+                const double d0 = now_s();
+                for (int g = 0; g < bench_decode; ++g) {
+                    E.forward(&tok, 1, nullptr, 1);
+                    tok = E.next_token_greedy();
+                }
+                const double d1 = now_s();
+                std::printf("BENCH decode %d tokens: %.2fs = %.2f tok/s (expert hits %ld misses %ld)\n", bench_decode, d1 - d0, bench_decode / (d1 - d0), E.n_hit, E.n_miss);
+            }
+        }
+        if (o.prof) for (auto& kv : E.prof.t) std::printf("PROF %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]);
+        std::printf("expert hits %ld misses %ld (from the RAM tier %ld, from the pack file %ld) resident %d ram-tier %d\n", E.n_hit, E.n_miss, E.n_ram_hit, E.n_disk_hit, E.n_resident, E.n_ram);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ncsy error: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.79 LANGUAGES CXX)
+project(strata VERSION 0.1.85 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -125,17 +125,32 @@ endif()
 # and 8 for CUDA, which loads every kernel at start (CUDA_MODULE_LOADING=EAGER: the wide kernels would take VRAM from
 # the expert cache of every card); -DSTRATA_WINDOW_MAX_T=16 builds the wide CUDA engine.
 option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
-set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (Blackwell 64, HIP 16, CUDA 8)")
-set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
-if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16" AND NOT STRATA_WINDOW_MAX_T STREQUAL "32" AND NOT STRATA_WINDOW_MAX_T STREQUAL "64")
-  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32 or 64 (got '${STRATA_WINDOW_MAX_T}')")
+set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64, 128 or auto (Blackwell 64, HIP 16, CUDA 8)")
+set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64 128)
+if(NOT STRATA_WINDOW_MAX_T STREQUAL "auto" AND NOT STRATA_WINDOW_MAX_T STREQUAL "8" AND NOT STRATA_WINDOW_MAX_T STREQUAL "12" AND NOT STRATA_WINDOW_MAX_T STREQUAL "16" AND NOT STRATA_WINDOW_MAX_T STREQUAL "32" AND NOT STRATA_WINDOW_MAX_T STREQUAL "64" AND NOT STRATA_WINDOW_MAX_T STREQUAL "128")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be auto, 8, 12, 16, 32, 64 or 128 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")
     if(STRATA_BW_Q4_BUILD)
       set(_strata_window_max_t 64)
     elseif(STRATA_ENABLE_HIP)
-      set(_strata_window_max_t 16)
+      # gfx12-only builds (the rx9070 package: gfx1200;gfx1201, the R9700's): 64 rows (Tree32, C4..C64). A build that
+      # also holds other cards' code objects (an all-arch source / Windows build) keeps 16, as before.
+      set(_strata_hip_all_gfx12 FALSE)
+      if(";${CMAKE_HIP_ARCHITECTURES};" MATCHES ";gfx1201;")
+        set(_strata_hip_all_gfx12 TRUE)
+        foreach(_a IN LISTS CMAKE_HIP_ARCHITECTURES)
+          if(NOT _a MATCHES "^gfx120[01]$")
+            set(_strata_hip_all_gfx12 FALSE)
+          endif()
+        endforeach()
+      endif()
+      if(_strata_hip_all_gfx12)
+        set(_strata_window_max_t 64)
+      else()
+        set(_strata_window_max_t 16)
+      endif()
     else()
       set(_strata_window_max_t 8)
     endif()
@@ -691,6 +706,36 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(nv8211_rule_test PRIVATE include)
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
 
+  # STRATA_KQP_CUDA switch resolver and per-device capability gate (strata/core/kqp_cuda.hpp, header-only, no GPU)
+  add_executable(kqp_cuda_rule_test tests/core/kqp_cuda_rule_test.cpp)
+  target_include_directories(kqp_cuda_rule_test PRIVATE include)
+  add_test(NAME kqp_cuda_rule_test COMMAND kqp_cuda_rule_test)
+
+  # STRATA_KQP_METAL / STRATA_KQP_SPILL helpers (strata/core/kqp_switches.hpp, header-only, no GPU)
+  add_executable(kqp_switches_test tests/kqp_switches_test.cpp)
+  target_include_directories(kqp_switches_test PRIVATE include)
+  add_test(NAME kqp_switches_test COMMAND kqp_switches_test)
+
+  # --batch with per-chat drafters on a short card: the drafters give way, never the slots (strata/core/slot_drafter_fit.hpp, header-only, no GPU)
+  add_executable(slot_drafter_fit_test tests/core/slot_drafter_fit_test.cpp)
+  target_include_directories(slot_drafter_fit_test PRIVATE include)
+  add_test(NAME slot_drafter_fit_test COMMAND slot_drafter_fit_test)
+
+  # STRATA_REPEATABLE: every miss on the CPU, the adaptive swaps kept, given values win (strata/core/repeatable_mode.hpp, header-only, no GPU)
+  add_executable(repeatable_mode_test tests/core/repeatable_mode_test.cpp)
+  target_include_directories(repeatable_mode_test PRIVATE include)
+  add_test(NAME repeatable_mode_test COMMAND repeatable_mode_test)
+
+  # The SYCL engine's B70 burst co-read admission: off unless STRATA_KQP_B70_BURST_ADMIT is set (strata/core/kqp_b70_burst.hpp, header-only, no GPU)
+  add_executable(kqp_b70_burst_test tests/core/kqp_b70_burst_test.cpp)
+  target_include_directories(kqp_b70_burst_test PRIVATE include)
+  add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
+
+  # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
@@ -738,6 +783,19 @@ if(STRATA_BUILD_TESTS)
   add_executable(run_manifest_test tests/core/run_manifest_test.cpp)
   target_include_directories(run_manifest_test PRIVATE include)
   add_test(NAME run_manifest_test COMMAND run_manifest_test)
+
+  # STRATA_KV_HOST_LAZY / STRATA_KV_HOST_SHRINK: lazy KV host pinning, shrink remap, and split host ranges (header-only, no GPU)
+  if(UNIX)
+    add_executable(kv_lazy_test tests/core/kv_lazy_test.cpp)
+    target_include_directories(kv_lazy_test PRIVATE include)
+    target_link_libraries(kv_lazy_test PRIVATE Threads::Threads)
+    add_test(NAME kv_lazy_test COMMAND kv_lazy_test)
+  endif()
+
+  # STRATA_ROPE_TABLE_SKIP=1: opt-in QSA RoPE table omission decision matrix (header-only, no GPU)
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
 
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
@@ -1115,6 +1173,13 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- NemoChonk pack libraries (.strata v1.2/v3.1 loader, verifier, tiers, DMTP-5, EP planner; CPU sim or GPU) ----
+# OFF in the root build; the runtime itself is src/nemochonk (STRATA_BUILD_NEMOCHONK below).
+option(STRATA_BUILD_NEMOCHONK_PACK "Build the NemoChonk pack libraries + strata-nemochonk-pack + CTest suite" OFF)
+if(STRATA_BUILD_NEMOCHONK_PACK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/pack/CMakeLists.txt")
+  add_subdirectory(src/nemochonk/pack ncpack)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
@@ -1131,4 +1196,14 @@ if(STRATA_BUILD_TESTS)
   message(STATUS "strata tests: ON - ${_strata_test_kinds}")
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+endif()
+
+# ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
+# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
+option(STRATA_BUILD_NEMOCHONK "Build strata-nemochonk: Mistral 5 NemoChonk native CUDA+AVX2 engine" OFF)
+if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_NEMOCHONK requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/nemochonk nemochonk)
 endif()

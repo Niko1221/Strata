@@ -15,6 +15,27 @@ from strata_control import qwen4_family as q4  # noqa: E402
 RELEASED = ("0.1.74", "0.1.74.1", "0.1.73", None)
 NEW = q4.ENGINE_FEATURE_MIN["vision"]
 
+# ---- the 0.2.33 AMD route table (LITE-OUT, 0.2.34): a .strata tier on hip ran on the standalone strata-q4-lite.  No route reaches that host since 0.2.34 (owner 2026-12-16: one engine on AMD
+# too); the cases below pin the host's own behaviour, which a saved config that is not moved yet can still reach, so the module runs with the old table put back.
+_Q4LITE_LEGACY: list = []
+
+
+def setUpModule():
+    from unittest import mock as _mock
+    from strata_control import qwen4_family as _F
+    _Q4LITE_LEGACY[:] = [_mock.patch.object(_F, "Q4LITE_BACKENDS", ("hip",)),
+                         _mock.patch.dict(_F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): _F.STRATA_PROGRAM}),
+                         _mock.patch.dict(_F.PACKAGE_PROGRAMS, {"hip": (_F.GGUF_PROGRAM, _F.STRATA_PROGRAM)}),
+                         _mock.patch.object(_F, "main_route_default", lambda build=None, backend=None, **kw: build in _F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl"))]
+    for p in _Q4LITE_LEGACY:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_Q4LITE_LEGACY):
+        p.stop()
+    _Q4LITE_LEGACY.clear()
+
 
 def on_engine(version):
     return mock.patch.object(q4, "installed_engine_version", lambda components=None: version)
@@ -30,10 +51,9 @@ class VisionGate(unittest.TestCase):
             with on_engine(version):
                 self.assertFalse(q4.strata_vision_ready(), version)
                 for build in q4.BUILDS:
-                    self.assertFalse(q4.vision_ready(build), (version, build))
-                    self.assertFalse(q4.vision_ready(build, "cuda"), (version, build))
-                    self.assertFalse(q4.vision_ready(build, "hip"), (version, build))
-                args = q4.engine_args("/m/Compact.strata", ple="/m/ple.gguf", vision="/m/Vision.strata", ctx=32768)
+                    self.assertFalse(q4.vision_ready(build, "hip"), (version, build))          # AMD: the standalone host (one engine, owner 2026-12-14: the only backend that still has it)
+                    self.assertTrue(q4.vision_ready(build, "cuda"), (version, build))          # NVIDIA: the main route reads pictures with strata-vision, whatever the old engine says
+                args = q4.engine_args("/m/Compact.strata", ple="/m/ple.gguf", vision="/m/Vision.strata", ctx=32768, backend="hip")
                 self.assertNotIn("--vision", args, version)
 
     def test_new_engine_reads_pictures_and_the_flag_comes_with_the_model(self):

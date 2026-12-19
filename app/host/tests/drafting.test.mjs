@@ -124,7 +124,8 @@ test('the Drafting dropdown exists only where there is something to choose: Qwen
   assert.deepEqual(draftingChoices('qwen', true), all);
   assert.deepEqual(draftingChoices('gyro', true), all);
   assert.deepEqual(draftingChoices('unsloth', true), all, "Unsloth's quantizations are the same weights (DFlash2 measured on UD-Q4_K_XL)");
-  for (const family of ['coder', 'swift', 'nvfp4', 'qwen36', undefined]) assert.equal(draftingChoices(family, true), null, `${family}, served`);
+  assert.deepEqual(draftingChoices('coder', true), all, 'the Coder has the dropdown (owner 2026-12-15: Auto = DFlash2 + menu)');
+  for (const family of ['swift', 'nvfp4', 'qwen36', undefined]) assert.equal(draftingChoices(family, true), null, `${family}, served`);
   // the app learns it from Control, once, and false until Control answers
   const host = read('../server/native-control.mjs');
   assert.match(host, /dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split\}/);
@@ -255,7 +256,7 @@ test('where the all-cards split engine takes the start, Auto is the MTP in the l
 
 test('the MTP fetch the app makes names the folder of the model own files, so the installer never downloads the model again', () => {
   const source = read('../server/native-control.mjs');
-  assert.match(source, /async function installMtpLayer\(job,args,config,\{keepRunning=false\}=\{\}\)\{[\s\S]*?const native=\(\(\)=>\{const a=\(config\.args\?\?\[\]\)\.map\(String\),i=a\.indexOf\('--native'\)[\s\S]*?install\(job,\{family:fam\.family,model:size\.model,drafter:'mtp',vision:args\.vision\?\?\(config\.vision\?'yes':'no'\),\.\.\.\(native\?\{gguf_dir:dirname\(native\)\}:\{\}\)(,\.\.\.\(keepRunning\?\{drafterOnly:true\}:\{\}\))?\}\)/);
+  assert.match(source, /async function installMtpLayer\(job,args,config,\{keepRunning=false\}=\{\}\)\{[\s\S]*?const native=\(\(\)=>\{const a=\(config\.args\?\?\[\]\)\.map\(String\),i=a\.indexOf\('--native'\)[\s\S]*?install\(job,\{family:fam\.family,model:size\.model,drafter:'mtp',vision:args\.vision\?\?\(config\.vision\?'yes':'no'\),context:[^}]*?,\.\.\.\(mtpSourceDir\(config,native\)\?\{gguf_dir:mtpSourceDir\(config,native\)\}:\{\}\)(,\.\.\.\(keepRunning\?\{drafterOnly:true\}:\{\}\))?\}\)/);
 });
 
 test('0.2.10.1: the app plans and fetches like the Terminal (no --no-split), and Auto on a computer where Control says split is the MTP in the label and the fit', async () => {

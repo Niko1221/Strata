@@ -24,7 +24,7 @@ from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
-from strata_control import gguf_preflight, hy4_flash, hy4_gguf
+from strata_control import gguf_preflight, hy4_flash, hy4_gguf, nemochonk_family
 from strata_control.gguf_preflight import inspect_metadata, real_model_file
 from strata_control.profiles import ProfileError
 
@@ -163,8 +163,34 @@ def _missing_parts(report: dict) -> list[dict]:
     return found[:12]
 
 
+def context_flags(arch) -> tuple[str, ...]:
+    """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
+    `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
+    them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
+    if arch == "hy4-flash":
+        return ("--context",)
+    if arch == "ling32":
+        return ("--ctx",)
+    if arch == "nemochonk":
+        return ("--ctx", "--max-context")          # both engines write --ctx (ncx for our packs, the PR #10138 engine for GGUF); --max-context is what an earlier build of this lane wrote
+    if arch == "qwen4exp_q4_lite":
+        return ("--max-ctx", "--max-context", "--ctx")
+    return ("--max-context",)
+
+
+def context_word(cfg: dict, args=None) -> str | None:
+    """The context a run config names, as the word in its args (None when it names none)."""
+    args = args if args is not None else cfg.get("args")
+    args = [str(x) for x in args] if isinstance(args, list) else []
+    for flag in context_flags(cfg.get("arch")):
+        word = _arg(args, flag)
+        if word is not None:
+            return word
+    return None
+
+
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
+    context = context_word(cfg, cfg["args"])
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
@@ -425,6 +451,8 @@ def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
                     continue
                 if low.startswith("qwen4-35b-a3b-") and "-mtp" in low:
                     continue                                 # Qwen4-35B-A3B's MTP sidecar is a companion of the model beside it, not a second model
+                if low.startswith("nemochonk-nano-95b-a7b-") and "-dmtp5" in low:
+                    continue                                 # NemoChonk's DMTP5 drafter shard is a companion too
                 models.append(Path(entry.path))
     except OSError:
         raise ProfileError("cannot inspect model directory", 5) from None
@@ -435,6 +463,9 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
     """The closest published build of a .strata file of this family: by a size word in its name (sq-64 ...), else by size."""
     if family == "ling-3.2-air":
         return "SQ-96"                                   # the one build
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.build_of_file(name) or min(nemochonk_family.BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family, qwen4_fit
         return qwen4_family.build_of_file(name) or min(qwen4_fit.BUILD_BYTES, key=lambda b: abs(qwen4_fit.BUILD_BYTES[b] - total_bytes))
@@ -453,6 +484,9 @@ def _official_strata(family: str, name: str, total_bytes: int) -> bool:
     if family == "ling-3.2-air":
         from strata_control import ling32_family
         return ling32_family.size_of(name) == total_bytes
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        return nemochonk_family.size_of(name) == total_bytes
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family
         return qwen4_family.size_matches(name, total_bytes)          # the current pin or the earlier v2 file of Compact / Balanced
@@ -540,8 +574,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     arch = None
     if family and not issues:
         build = _strata_build_for(family, total_bytes, shards[0].name)
-        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32", "qwen4-35b-a3b": "qwen4exp_q4_lite"}.get(family, "hy4flash")
-        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata", "qwen4-35b-a3b": "qwen4_strata"}.get(family, "hy4_strata")
+        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32", "qwen4-35b-a3b": "qwen4exp_q4_lite", "nemochonk": "nemochonk"}.get(family, "hy4flash")
+        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata", "qwen4-35b-a3b": "qwen4_strata", "nemochonk": "nemochonk_strata"}.get(family, "hy4_strata")
         candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
                      "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
         _custom_candidate_info(candidate, official=_official_strata(family, shards[0].name, total_bytes),
@@ -559,6 +593,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "strata",
             "custom": bool(candidate and candidate.get("custom")),
+            # Qwen4 setup needs the checked filename to use a .strata file with an alternate name.
+            **({"setup_path": str(shards[0])} if candidate and family == "qwen4-35b-a3b" else {}),
             "metadata": {"architecture": arch, "tokenizer_model": "gpt2", "tokenizer_tokens_present": True,
                          "tokenizer_merges_present": True, "strata_layout": identity.get("layout"),
                          "manifest_read": identity.get("manifest_read", False)} if arch else None,
@@ -910,15 +946,14 @@ def absolute(picked: str) -> str:
 
 
 def import_target(picked: str, plan: dict) -> str:
-    """What to hand on as the person's model files: the file when they picked a file (a folder of several sizes needs the name), else the
-    folder the model files are really in (they may have picked the folder above it)."""
+    """What to hand on as the person's model files: the picked file, the file the plan names for setup, or the model folder."""
     picked = absolute(picked)
     try:
         if Path(picked).is_file():
             return picked
     except OSError:
         pass
-    return plan.get("model_dir") or picked
+    return plan.get("setup_path") or plan.get("model_dir") or picked
 
 
 def own_path_problem(picked: str) -> tuple[str, str] | None:
@@ -1073,7 +1108,7 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", "nemochonk", *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
@@ -1085,7 +1120,7 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
-        elif arch not in ("qwen4exp", "hy_v4_flash"):
+        elif arch not in ("qwen4exp", "hy_v4_flash", "nemochonk"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
@@ -1119,6 +1154,13 @@ def plan_import(raw_path: str) -> dict:
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    if metadata is not None and metadata["architecture"] == "nemochonk":
+        # Mistral 5 NemoChonk-Nano-95B-A7B as a community GGUF (Unsloth's UD-Q4_K_XL, AtomicChat's MXFP4_MOE ...): the engine strata-nemochonk reads it as it is, from the terminal.  The size name
+        # is the quant word of the file (strata_control/nemochonk_family.py community_size); the expert quantization is the maker's own, so no expert-type list is held against it.
+        candidate = {"family": "nemochonk", "model": nemochonk_family.community_size(shards[0]) or "GGUF", "basis": "nemochonk_gguf", "launch_only": True,
+                     "expected_expert_types": sorted(observed_experts)}
+        if not issues:
+            messages.append(f'NemoChonk GGUF runs from the terminal in this release: strata launch --family nemochonk --model-path "{shards[0]}"')
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1154,7 +1196,7 @@ def plan_import(raw_path: str) -> dict:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
