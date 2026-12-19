@@ -605,9 +605,23 @@ void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M
 template <int KT, bool ACT, typename OutT>
 __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
                            float clamp_scale, OutT* __restrict__ y) {
-    constexpr int K = KT;
+    constexpr int K = KT, NC = K / 512;
     __shared__ __align__(16) float xs[K];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    // sp-trunk: the weight words of the row are requested first, so the DRAM latency overlaps the activation prologue (same arithmetic as before)
+    uint4 qq[NC];
+    float ee[NC];
+    if (row < N) {
+        const int8_t* qr0 = q + (size_t)row * K;
+        const float* sr0 = sc + (size_t)row * (K >> 6);
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int base = c * 512 + lane * 16;
+            qq[c] = __ldcs(reinterpret_cast<const uint4*>(qr0 + base));
+            ee[c] = sr0[base >> 6];
+        }
+    }
     for (int ch = warp; ch < K / 128; ch += 8) {
         float v[4];
         const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
@@ -620,17 +634,14 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
         *reinterpret_cast<float4*>(xs + ch * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
     }
     __syncthreads();
-    const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
     float acc = 0.f;
-    const int8_t* qr = q + (size_t)row * K;
-    const float* sr = sc + (size_t)row * (K >> 6);
     #pragma unroll
-    for (int c = 0; c < K; c += 512) {
+    for (int cc = 0; cc < NC; ++cc) {
+        const int c = cc * 512;
         const int base = c + lane * 16;
-        const uint4 qq = __ldcs(reinterpret_cast<const uint4*>(qr + base));
-        const float e = sr[base >> 6];
-        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq);
+        const float e = ee[cc];
+        const int8_t* qb = reinterpret_cast<const int8_t*>(&qq[cc]);
         const float4* xp = reinterpret_cast<const float4*>(xs + base);
         float s = 0.f;
         #pragma unroll
