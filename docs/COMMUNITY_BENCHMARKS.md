@@ -20,6 +20,25 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-18: NVIDIA GeForce RTX 5060 Ti 16 GB (sm_120), Xeon E5-2699 v3, 62.6 GiB RAM, Ubuntu 26.04.1](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.83/README.md):
+  `Qwen4-35B-A3B` GSQ-RCO-IQ3_XXS as installed by Strata's setup (PLE Q8_0 table, the `UD-Q6_K_XL` shard 2), `strata-q4-lite` engine `0.1.83`, 131,072-token context, `--kv int8 --kv-resident 32768`, MTP spec 3: `tools/strata_bench.py --runs 3 --long` chat decode 163.4 tok/s (140.2–201.7), 4K / 16K / 32K prompt 2,769.9 / 3,308.0 / 3,316.6 tok/s, agent decode 163.9 tok/s (71.4% cache hit); needle 6/6.
+- [2026-12-18: same rig, `strata-q4-lite` 0.1.77](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.77/README.md):
+  the same model and flags on engine `0.1.77`: chat decode 161.4 tok/s (142.3–203.4), 4K / 16K / 32K prompt 2,775.3 / 3,258.1 / 3,249.7 tok/s, agent decode 166.5 tok/s; needle 6/6.
+- [2026-12-18: same rig, `Qwen4-35B-A3B` abliterated GSQ-RCO-IQ3_XXS, PLE Q8_0](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.83/README.md):
+  engine `0.1.83`, same flags, `repetition_penalty` 1.00, `--ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf` (also a Q8_0 table): chat decode 166.5 tok/s (158.1–212.6), 4K / 16K / 32K prompt 2,782.0 / 3,372.5 / 3,395.8 tok/s, agent decode 171.6 tok/s (71.3% cache hit); needle 6/6.
+- [2026-12-18: same rig, abliterated GSQ-RCO-IQ3_XXS, engine 0.1.77](bench-results/2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.77/README.md):
+  chat decode 171.0 tok/s (147.1–208.6), 4K / 16K / 32K prompt 2,778.4 / 3,341.4 / 3,368.0 tok/s, agent decode 172.0 tok/s; needle 6/6.
+- [2026-12-18: same rig, official model, standard-v1, engine 0.1.83](bench-results/2026-12-18-standard-rtx-5060-ti-d063a463/README.md):
+  `strata bench run --track custom` (draft protocol, thinking on, 512-token cap): short decode 175.9 tok/s (173.3–195.2), 16K prompt 3,323.4 tok/s, sanity 11/12; nonconforming (the engine's conversation cache reused the 4K/16K fixtures).
+- [2026-12-18: same rig, official model, standard-v1, engine 0.1.77](bench-results/2026-12-18-standard-rtx-5060-ti-ec5cef86/README.md):
+  short decode 182.7 tok/s (173.5–187.1), 4K prompt 2,758.2 tok/s, sanity 10/12; nonconforming (payload reuse).
+- [2026-12-18: same rig, abliterated model, standard-v1, engine 0.1.83](bench-results/2026-12-18-standard-rtx-5060-ti-4ed60c89/README.md):
+  short decode 178.4 tok/s (170.0–188.7), 4K prompt 2,872.3 tok/s (n=1), sanity 11/12; nonconforming (payload reuse).
+- [2026-12-18: same rig, abliterated model, standard-v1, engine 0.1.77](bench-results/2026-12-18-standard-rtx-5060-ti-5547c3c7/README.md):
+  short decode 173.5 tok/s (167.3–181.8), 4K/16K prompts not measured, sanity 9/12; nonconforming (payload reuse).
+- [2026-12-18: same rig — Qwen4 math answers, engine 0.1.77 vs 0.1.83, default and deterministic flags](bench-results/2026-12-18-qwen4-35b-a3b-math-quality-ab/README.md):
+  five prompts with exact integer answers (including the chip-counting prompt of #10127), temperature 0, `max_tokens` 49,152: deterministic mode gives identical outputs on both engines for both models (P1 902, 16,662 reasoning tokens on the abliterated model, 3,762 on the official one); the only wrong answers were single default-flags runs (official model, 0.1.77: 900 on one of three P1 repeats) and a 9,216-token thinking budget from `max_tokens` 12,288 (002 on both engines). Harness: `harness.py` in the folder.
+
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

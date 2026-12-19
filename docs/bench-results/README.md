@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 192 folders and 3 loose files, 2660 files in all.
 
 
 ## 2026-09
@@ -209,6 +209,15 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d](2026-12-06-standard-gtx-1080-ti-plus-quadro-p6000-9147f80d/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti, Quadro P6000 | 7 |
 | [2026-12-06-standard-rtx-3090-qwen4-ultra](2026-12-06-standard-rtx-3090-qwen4-ultra/) | [Benchmark] Qwen4-35B-A3B Ultra on RTX 3090 (Ampere, sm_86): standard results + Loop silently off when model_name is changed | 1 |
 | [2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd](2026-12-06-standard-rtx-4070-ti-20261206T084831Z-8a415bcd/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 9 |
+| [2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.77](2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.77/) | Community benchmark on NVIDIA GeForce RTX 5060 Ti | 3 |
+| [2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.83](2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-abliterated-iq3-xxs-engine-0.1.83/) | Community benchmark on NVIDIA GeForce RTX 5060 Ti | 3 |
+| [2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.77](2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.77/) | Community benchmark on NVIDIA GeForce RTX 5060 Ti | 3 |
+| [2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.83](2026-12-18-community-rtx-5060-ti-qwen4-35b-a3b-gsq-rco-iq3-xxs-engine-0.1.83/) | Community benchmark on NVIDIA GeForce RTX 5060 Ti | 3 |
+| [2026-12-18-qwen4-35b-a3b-math-quality-ab](2026-12-18-qwen4-35b-a3b-math-quality-ab/) | 2026-12-18 — Qwen4-35B-A3B math answers: engine 0.1.77 versus 0.1.83 on one RTX 5060 Ti 16 GB | 6 |
+| [2026-12-18-standard-rtx-5060-ti-4ed60c89](2026-12-18-standard-rtx-5060-ti-4ed60c89/) | Strata standard benchmark: NVIDIA GeForce RTX 5060 Ti | 8 |
+| [2026-12-18-standard-rtx-5060-ti-5547c3c7](2026-12-18-standard-rtx-5060-ti-5547c3c7/) | Strata standard benchmark: NVIDIA GeForce RTX 5060 Ti | 8 |
+| [2026-12-18-standard-rtx-5060-ti-d063a463](2026-12-18-standard-rtx-5060-ti-d063a463/) | Strata standard benchmark: NVIDIA GeForce RTX 5060 Ti | 8 |
+| [2026-12-18-standard-rtx-5060-ti-ec5cef86](2026-12-18-standard-rtx-5060-ti-ec5cef86/) | Strata standard benchmark: NVIDIA GeForce RTX 5060 Ti | 8 |
 
 ## Loose files
 
