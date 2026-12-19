@@ -501,6 +501,11 @@ struct GpuCtx {
     cudaEvent_t     ev_h2d_groups = nullptr;
     bool            h2d_groups_pending = false;
     float*         h_latent_cpu_ring[CPU_OUT_RING] = {};
+    // STRATA_NC_CPU_SIGNAL: the CPU pool raises this mapped flag; the stream waits on it on the GPU (no host round trip).
+    uint32_t*      h_cpu_flag = nullptr;
+    uint32_t*      d_cpu_flag = nullptr;
+    uint32_t*      d_cpu_flag_to = nullptr;
+    uint32_t       cpu_flag_seq = 0;
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
     bool           cpu_ring_busy[CPU_OUT_RING] = {};
     int            cpu_ring_cur = 0;
@@ -587,6 +592,7 @@ struct GpuCtx {
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
             if (h_latent_cpu_ring[i]) { cudaFreeHost(h_latent_cpu_ring[i]); h_latent_cpu_ring[i] = nullptr; }
+            if (i == 0 && h_cpu_flag) { cudaFreeHost(h_cpu_flag); h_cpu_flag = nullptr; d_cpu_flag = d_cpu_flag_to = nullptr; }
             cpu_ring_busy[i] = false;
         }
         for (auto& kv : seg_graphs) if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -2981,6 +2987,7 @@ struct NcEngine::Impl {
         bool use_group_pkt = false;
         bool use_peer_group_pkt = false;
         bool cpu_async_started = false;
+        uint32_t cpu_signal_seq = 0;   // STRATA_NC_CPU_SIGNAL: flag value the GPU stream waits for (0 = host waits)
         bool strata_gpu_any_w2_fwht = false;
         bool strata_peer_any_w1_fwht = false;
         bool strata_peer_any_w2_fwht = false;
@@ -3841,6 +3848,11 @@ struct NcEngine::Impl {
         }
 
         plan.cpu_async_started = false;
+        plan.cpu_signal_seq = 0;
+        if (g.h_cpu_flag && g.h_cpu_flag[1] != 0u) {
+            std::fprintf(stderr, "[nc] STRATA_NC_CPU_SIGNAL: GPU wait on the CPU experts timed out (2 s), aborting\n");
+            std::abort();
+        }
         if (!plan.cpu_groups.empty()) {
             const int cslot = g.cpu_ring_cur;
             g.cpu_ring_cur = (cslot + 1) % GpuCtx::CPU_OUT_RING;
@@ -3852,9 +3864,12 @@ struct NcEngine::Impl {
             float* h_cpu = g.h_latent_cpu_ring[cslot];
             std::memset(h_cpu, 0, (size_t)T * L * sizeof(float));
             if (overlap_cpu) {
+                const bool sig = g.h_cpu_flag != nullptr && T <= 6;
+                plan.cpu_signal_seq = sig ? ++g.cpu_flag_seq : 0u;
                 cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                              h_latf, h_cpu, T, L,
-                                             cfg.expert_hidden_dim, cfg.clamp_scale);
+                                             cfg.expert_hidden_dim, cfg.clamp_scale,
+                                             sig ? g.h_cpu_flag : nullptr, plan.cpu_signal_seq);
                 plan.cpu_async_started = true;
             }
         }
@@ -4130,7 +4145,11 @@ struct NcEngine::Impl {
 
             if (!plan.cpu_groups.empty()) {
                 float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
-                if (plan.cpu_async_started) {
+                if (plan.cpu_async_started && plan.cpu_signal_seq != 0u) {
+                    // The pool raises the flag after writing h_cpu: the GPU waits, the host goes on queueing (2 s guard).
+                    nc_wait_flag_ge(g.d_cpu_flag, plan.cpu_signal_seq, g.stream, nullptr, 2000000000ULL, g.d_cpu_flag_to);
+                    plan.cpu_async_started = false;
+                } else if (plan.cpu_async_started) {
                     const bool hprof = host_prof_on() && T == 1;
                     const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     cpu_pool->wait_groups_async();
@@ -4141,6 +4160,7 @@ struct NcEngine::Impl {
                     }
                     plan.cpu_async_started = false;
                 } else {
+                    if (g.h_cpu_flag) cpu_pool->wait_groups_async();   // a signalled job may still run
                     const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
                     const size_t lat_off = sd2h ? (single_d2h_ids_bytes(T, cfg.num_experts_per_tok) + single_d2h_wts_bytes(T, cfg.num_experts_per_tok)) : 0u;
                     const float* h_lat_sync = sd2h ? reinterpret_cast<const float*>(g.h_router_d2h + lat_off) : g.h_latent_in;
@@ -4904,6 +4924,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
+        if (std::getenv("STRATA_NC_CPU_SIGNAL")) {
+            NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_cpu_flag, 2 * sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped));
+            g.h_cpu_flag[0] = g.h_cpu_flag[1] = 0u;
+            NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.d_cpu_flag, (void*)g.h_cpu_flag, 0));
+            g.d_cpu_flag_to = g.d_cpu_flag + 1;
+            std::fprintf(stderr, "[nc] STRATA_NC_CPU_SIGNAL: decode CPU experts signal the GPU stream directly\n");
+        }
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
             NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
