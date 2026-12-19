@@ -6,6 +6,7 @@ import errno
 import http.client
 import socket
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
+from tools.test_setup_download import DATA, Server, small_pieces  # noqa: E402
 
 
 class FakeSource:
@@ -61,10 +63,18 @@ class ProbeRetry(unittest.TestCase):
         ok, waits = probe(src)
         self.assertEqual((ok, src.calls, waits), (False, 1, []))
 
-    def test_parallel_download_uses_the_probe(self):
-        text = (ROOT / "setup.py").read_text(encoding="utf-8")
-        at = text.index("def parallel_download(")
-        self.assertIn("if not _probe_ranges(src):", text[at:at + 2400])        # (the header grew by the progress / cancel / quiet arguments, W1-16)
+    def test_parallel_download_retries_the_first_http_range_probe(self):
+        def faults(_path, start, end, nth):
+            if (start, end) == (0, 0) and nth == 1:
+                return ("status", 503)
+            return None
+
+        with small_pieces(), Server(faults=faults, delay=0) as server, tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "model.part"
+            self.assertTrue(setup.parallel_download(server.url, part, len(DATA), "model", 4, "model", quiet=True))
+            self.assertEqual(part.read_bytes(), DATA)
+            self.assertEqual(server.gets[:2], [(0, 0), (0, 0)])
+            self.assertNotIn((0, len(DATA) - 1), server.gets)
 
 
 if __name__ == "__main__":
