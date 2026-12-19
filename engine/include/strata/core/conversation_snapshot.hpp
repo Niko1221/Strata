@@ -121,6 +121,7 @@ struct ConversationView {
     const std::vector<ConversationImageKey>& images;
     const std::vector<ConversationCheckpoint>& checkpoints;
     bool cvec;
+    bool lora = true;
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0;
 #endif

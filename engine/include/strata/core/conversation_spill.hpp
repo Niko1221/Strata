@@ -276,6 +276,7 @@ public:
         std::filesystem::path file;
         uint64_t bytes = 0;
         bool cvec = false;
+        bool lora = true;   // the LoRA adapter's setting the image was made under (kept here so best() skips other settings before any read)
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -347,9 +348,9 @@ public:
         Entry e;
         if (ok) {
 #ifdef STRATA_WITH_LOOP
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.loop_key = image.loop_key;
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.lora = image.lora; e.loop_key = image.loop_key;
 #else
-            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
+            e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec; e.lora = image.lora;
 #endif
             e.live = stub(image.live);
             for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
@@ -379,18 +380,19 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
+                                  bool cvec, bool lora = true, uint64_t loop_key = 0) const {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
+                                  bool cvec, bool lora = true) const {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+            if (e.cvec != cvec || e.lora != lora || e.loop_key != loop_key) continue;
 #else
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.lora != lora) continue;
 #endif
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
@@ -458,14 +460,16 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0) {
+                                        bool cvec, bool lora = true, uint64_t loop_key = 0) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                                        bool cvec, bool lora = true) {
 #endif
         SavedConversation image_live;   // (tokens and pictures only)
         image_live.live.ids = ids;
         image_live.live.imgs = imgs;
         image_live.cvec = cvec;
+        image_live.lora = lora;
 #ifdef STRATA_WITH_LOOP
         image_live.loop_key = loop_key;
 #endif
@@ -508,9 +512,9 @@ private:
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
-        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
+        if (n == 0 || e.cvec != image.cvec || e.lora != image.lora || e.loop_key != image.loop_key || n > image.live.ids.size() ||
 #else
-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
+        if (n == 0 || e.cvec != image.cvec || e.lora != image.lora || n > image.live.ids.size() ||
 #endif
             !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
@@ -538,13 +542,12 @@ private:
         std::string b = "SPM1";
 #endif
         put_pod(b, id.model); put_pod(b, id.config);
+        const uint8_t flags = (uint8_t) ((e.cvec ? 1 : 0) | (e.lora ? 0 : 2));   // bit 1: LoRA off
+        put_pod(b, flags);
 #ifdef STRATA_WITH_LOOP
-        put_pod(b, (uint8_t) e.cvec);
         if (e.loop_key != 0) put_pod(b, e.loop_key);
-        put_pod(b, e.bytes);
-#else
-        put_pod(b, (uint8_t) e.cvec); put_pod(b, e.bytes);
 #endif
+        put_pod(b, e.bytes);
         put_ckpt(b, e.live);
         put_pod(b, (uint64_t) e.checkpoints.size());
         for (const auto& c : e.checkpoints) put_ckpt(b, c);
@@ -620,7 +623,9 @@ private:
                 if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
-                    f.e.cvec = r.pod<uint8_t>() != 0;
+                    const uint8_t flags = r.pod<uint8_t>();
+                    f.e.cvec = (flags & 1) != 0;
+                    f.e.lora = (flags & 2) == 0;
 #ifdef STRATA_WITH_LOOP
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
@@ -679,15 +684,16 @@ template <class Token>
 std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
 #ifdef STRATA_WITH_LOOP
                                                    const std::vector<ConversationImageKey>& images, bool cvec,
-                                                   uint64_t loop_key = 0) {
+                                                   bool lora = true, uint64_t loop_key = 0) {
 #else
-                                                   const std::vector<ConversationImageKey>& images, bool cvec) {
+                                                   const std::vector<ConversationImageKey>& images, bool cvec,
+                                                   bool lora = true) {
 #endif
     std::pair<int64_t, bool> m{0, false};
 #ifdef STRATA_WITH_LOOP
-    if (s.cvec != cvec || s.loop_key != loop_key) return m;
+    if (s.cvec != cvec || s.lora != lora || s.loop_key != loop_key) return m;
 #else
-    if (s.cvec != cvec) return m;
+    if (s.cvec != cvec || s.lora != lora) return m;
 #endif
     const int64_t l = conversation_prefix(s.live, prompt, images);
     if (l > m.first) m = {l, true};
