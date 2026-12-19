@@ -17433,6 +17433,10 @@ int main(int argc, char** argv) {
                 bool no_progress = false;
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
                 if (!fits) {
+                    // make_room's victims above are still with the background writer: their memory is back once written
+                    uint64_t settling = 0;
+                    if (spill_writer)
+                        spill_writer->for_each_held([&](const strata::core::SavedConversation& s) { settling += s.bytes(); });
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
                         admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
                         [&]() -> size_t {
@@ -17443,12 +17447,22 @@ int main(int argc, char** argv) {
                                 spill_reclaim();
                             }
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                            // #9664: with the SSD tier on, evict_oldest()'s release_free_heap ran before the writer had the image,
+                            // so spill_reclaim() freed it after; hand that back too, or the reading shows no gain (no-progress stop)
+                            if (spill_writer) strata::core::release_free_heap();
                             return b;
                         },
                         conversations.slots(),
                         // #2253: short by more than every parked conversation that may go holds: none is evicted
                         (uint64_t) additional > UINT64_MAX - floor ? UINT64_MAX : (uint64_t) additional + floor,
-                        (uint64_t) conversations.evictable_bytes());
+                        (uint64_t) conversations.evictable_bytes(), settling,
+                        [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
+                            if (!spill_writer->wait_done()) return false;
+                            spill_reclaim();
+                            if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                            strata::core::release_free_heap();
+                            return true;
+                        });
                     fits = r.fits;
                     evicted = r.evicted;
                     no_progress = r.no_progress;
