@@ -88,13 +88,15 @@ function verifySeparateWindowsRuntimes(release){
   }
  }
  // SHA-256 of LF-joined, sorted "resource/path digest" records from the verified
- // v0.12.7 payload. Its 193 binaries and archives contain no inference runtime:
- // the delta over the v0.11.16 baseline is the staged irodori/TTS backends
- // (2 irodori executables, 13 speech DLLs) and the speech.cpp 0.18.1 speech.exe.
+ // v0.12.7 payload. Its 194 binaries and archives contain no inference runtime.
+ // Reviewed 2026-12-19 against the 193-member record 8290fd6a…: Control restaged
+ // from the current Terminal sources, speech.cpp upgraded 0.18.1 -> 0.19.0,
+ // rustxng.exe and corresponding-source.tar.gz restaged 2026-12-18, and one added
+ // member, harness/speech/speech.lib (a static import library, not a runtime binary).
  const digest=createHash('sha256').update(binaries.sort().join('\n')).digest('hex');
- if(binaries.length!==193||digest!=='8290fd6ab10cb5bf7d90f2a53e4961f9e155db4244d68a48ad98b158a6147622')
+ if(binaries.length!==194||digest!=='1fb36b732218c21236624e96849ce96b3dbcc20da60f21adeae01b1234b1c27c')
   throw new Error('The Windows binary and archive inventory changed');
- console.log('Verified Windows resource mappings and all 193 binary and archive digests');
+ console.log('Verified Windows resource mappings and all 194 binary and archive digests');
 }
 if(process.platform==='win32')for(const name of ['engine-bundle','local-backends'])if(shellConfig.bundle?.resources?.['resources/'+name])throw new Error('The Windows app must distribute GPU runtimes as a separate engine component');
 if(JSON.stringify(shellConfig.plugins?.updater?.endpoints)!==JSON.stringify(['https://github.com/zapabob/Strata/releases/latest/download/latest.json']))throw new Error('The Hakua shell must use the fork update endpoint');
