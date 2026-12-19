@@ -1076,9 +1076,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #if !defined(STRATA_USE_HIP)
     f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
     if (f16tc) {
-        d_a16 = dalloc<__half>((size_t)Tmax * 12288);
-        c32_elems = (size_t)8 << 20;  // 32 MiB tile
-        d_c32 = dalloc<float>(c32_elems);
+        // no VRAM of its own (a pool slot is worth more on a 11-16 GB card; decode must not change): the expert activation buffers are idle while a trunk GEMM
+        // runs (all on stream `st` for prefill rows; the second stream only exists for T <= 8), so the FP16 activation rows and the FP32 output tile live in them
+        d_a16 = reinterpret_cast<__half*>(xs.a);  // [Tmax * TOPK * IDIM] floats >= [Tmax, 12288] halves
+        c32_elems = (size_t)Tmax * TOPK * IDIM;
+        d_c32 = xs.h;
     }
 #endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
