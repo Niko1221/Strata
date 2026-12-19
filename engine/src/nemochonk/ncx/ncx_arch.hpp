@@ -121,6 +121,7 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::BW_BIG:
             k.measured = true;
             k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
+            k.grouped_prefill = true;   // sp-trunk 12-19: TF32 tensor-core grouped experts for prefill (nc/spark ef143e83de): PRO 6000 Compact 4096 prefill 783 -> 2403 tok/s
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             break;
         case ArchClass::BW_SMALL:
