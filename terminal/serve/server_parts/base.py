@@ -9,6 +9,51 @@ import sys
 from pathlib import Path
 
 
+_TRUE_ENV_CACHE = frozenset(("1", "on", "true", "yes"))
+
+
+def _prompt_encode_cache_enabled() -> bool:
+    """True only when STRATA_PROMPT_ENCODE_CACHE explicitly opts in (default OFF)."""
+    raw = os.environ.get("STRATA_PROMPT_ENCODE_CACHE")
+    return raw is not None and raw.strip().lower() in _TRUE_ENV_CACHE
+
+
+def _total_ram_gib() -> float:
+    """Return physical system memory in GiB, or 0.0 when unavailable."""
+    try:
+        return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / float(1 << 30)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / float(1 << 20)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def _prompt_encoder_keep(slots: int | None, for_serve: bool = False) -> int:
+    """PromptEncoder history cap: explicit env wins, else scale only when prompt cache is opted in."""
+    raw = os.environ.get("STRATA_PROMPT_ENCODER_KEEP")
+    if raw is not None and raw.strip():
+        try:
+            v = int(raw.strip())
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    if _prompt_encode_cache_enabled() and _total_ram_gib() >= 64.0:
+        if slots is not None and slots >= 16:
+            return max(slots, 128)
+        if slots is None and for_serve:
+            return 128
+    if slots is not None and slots > 0:
+        return slots
+    return 4
+
+
 PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")   # the picture formats a request may send (Pillow decodes them)
 
 
