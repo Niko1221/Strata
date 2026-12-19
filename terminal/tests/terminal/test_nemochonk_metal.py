@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from sparse_sized import sparse_sized
 from pathlib import Path
 from unittest import mock
 
@@ -75,7 +76,7 @@ class Adopt(unittest.TestCase):
             d = Path(td)
             for n in (F.MODEL_FILES["Compact"], F.DMTP5_FILE, F.VISION_FILE):
                 with open(d / n, "wb") as f:
-                    f.truncate(F.FILES[n][0])
+                    sparse_sized(f, F.FILES[n][0])
             (d / "tokenizer").mkdir()
             for n in F.TOKENIZER_NEEDED:
                 (d / "tokenizer" / n).write_text("{}", encoding="utf-8")
@@ -135,7 +136,7 @@ class Install(unittest.TestCase):
         folder = home_dir / "models" / F.FAMILY
         (folder / "tokenizer").mkdir(parents=True)
         with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
-            f.truncate(F.FILES[F.MODEL_FILES["Compact"]][0])
+            sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
         for n in F.TOKENIZER_NEEDED:
             (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
         return folder

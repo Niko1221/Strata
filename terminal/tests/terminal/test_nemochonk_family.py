@@ -8,6 +8,7 @@ import sys
 import tempfile
 from unittest import mock
 import unittest
+from sparse_sized import sparse_sized
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -150,7 +151,7 @@ class Sources(unittest.TestCase):
             self.assertFalse(F.shown(env={}, folder=d))
             name = F.DMTP5_FILE
             with open(Path(d) / name, "wb") as f:
-                f.truncate(F.FILES[name][0])                       # a sparse file of the pinned size
+                sparse_sized(f, F.FILES[name][0])                       # a sparse file of the pinned size
             self.assertEqual(set(F.local_files(d)), {name})
             self.assertTrue(F.shown(env={}, folder=d))
 

@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+from sparse_sized import sparse_sized
 from pathlib import Path
 from unittest import mock
 
@@ -178,7 +179,7 @@ class AdoptAndModelFiles(unittest.TestCase):
 
     def sparse(self, name):
         with open(self.dir / name, "wb") as f:
-            f.truncate(F.FILES[name][0])
+            sparse_sized(f, F.FILES[name][0])
         return self.dir / name
 
     def tokenizer(self):

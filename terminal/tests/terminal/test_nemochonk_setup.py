@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+from sparse_sized import sparse_sized
 from pathlib import Path
 from unittest import mock
 
@@ -148,10 +149,10 @@ class Install(unittest.TestCase):
                 folder = home_dir / "models" / F.FAMILY
                 (folder / "tokenizer").mkdir(parents=True)
                 with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
-                    f.truncate(F.FILES[F.MODEL_FILES["Compact"]][0])
+                    sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
                 for n in (F.DMTP5_FILE, F.VISION_FILE):
                     with open(folder / n, "wb") as f:
-                        f.truncate(F.FILES[n][0])
+                        sparse_sized(f, F.FILES[n][0])
                 for n in F.TOKENIZER_NEEDED:
                     (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
                 a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
@@ -184,7 +185,7 @@ class Install(unittest.TestCase):
                 (folder / "tokenizer").mkdir(parents=True)
                 for n in (F.MODEL_FILES["Compact"], F.VISION_FILE) + ((F.DMTP5_FILE,) if want else ()):          # the shard is on the disk only for the opt-in run: nothing is downloaded otherwise
                     with open(folder / n, "wb") as f:
-                        f.truncate(F.FILES[n][0])
+                        sparse_sized(f, F.FILES[n][0])
                 for n in F.TOKENIZER_NEEDED:
                     (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
                 a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, mtp=mtp)
