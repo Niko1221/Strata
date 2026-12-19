@@ -1235,6 +1235,36 @@ int main() {
         rebuilt.kv = std::move(collected);
         check(same(original, rebuilt), "streaming: the reassembled image is identical");
 
+        // The file-size cap (the review's finding): a small file's streaming restore is not charged
+        // the full-window worst-case bound — the need is capped at the file size + the read buffer,
+        // a true upper bound on the host peak (the small parts and the one assembled layer are both
+        // subsets of the file).  Large closed caps would otherwise demand ~1.6 GiB for a 17 MiB
+        // file — more than the whole-image need — and the streaming path would refuse the small
+        // files the whole-image path serves, inverting the chain's promise.
+        {
+            SessionReadLimits biglim;
+            biglim.max_tokens = 262144;
+            biglim.max_checkpoints = 8;
+            biglim.max_kv_layers = 4;
+            biglim.max_stages = 0;
+            biglim.max_state_bytes = {64ull << 20, 8ull << 20, 4ull << 20, 1ull << 20, 1ull << 20};
+            biglim.max_kv_bytes.assign(4, {256ull << 20, 256ull << 20, 32ull << 20, 32ull << 20, 256ull << 20});
+            FakeAdmit bigfake;
+            biglim.admit = [&bigfake](uint64_t need, std::string& w) { return bigfake(need, w); };
+            SavedConversation smallb;
+            size_t readb = 0;
+            SessionStatus stb;
+            std::string serrb;
+            check(session_file_read_streaming(good.string(), id, smallb,
+                    [](const ConversationKv&, uint64_t) { return true; },
+                    readb, serrb, biglim, &stb),
+                  "cap: the small file streams under large closed limits");
+            const uint64_t file = (uint64_t) fs::file_size(good);
+            check(bigfake.last_need != 0 && bigfake.last_need != UINT64_MAX &&
+                  bigfake.last_need <= file + (17ull << 20) && bigfake.last_need < (100ull << 20),
+                  "cap: the need is the file size + buffer, not the full-window bound");
+        }
+
         // the small parts are in `small` BEFORE the first callback: the handler validates them
         // before the first pool write (spec §1 — a malformed checkpoint fails before a pool cell)
         {
