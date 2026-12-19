@@ -1554,7 +1554,7 @@ class StrataEngine:
             if isinstance(tp, (int, float)) and not isinstance(tp, bool) and float(tp) < 1.0:
                 keys += f" top_p={float(tp)!r}"
             mp = sampling.get("min_p")
-            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and float(mp) > 0.0:
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and float(mp) >= 0.0:
                 keys += f" min_p={float(mp)!r}"
             tk = sampling.get("top_k")
             if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:

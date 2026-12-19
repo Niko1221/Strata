@@ -3230,6 +3230,14 @@ class NemochonkOutputParser(OutputParser):
     def clean(self) -> bool:
         return super().clean and not self._dialect.buf and not self._dialect.in_call
 
+    def _apply_parsed_calls(self, evts: list[Event]) -> list[Event]:
+        for ev in evts:
+            if ev.kind == "tool_call" and ev.call is not None and self._dialect.parsed_calls:
+                raw_args = self._dialect.parsed_calls.pop(0)
+                if isinstance(raw_args, dict):
+                    ev.call.arguments = raw_args
+        return evts
+
     def _dispatch(self, chunks: list[tuple[str, str]], *, flush_base: bool = False) -> list[Event]:
         out: list[Event] = []
         fed_content = False
@@ -3238,10 +3246,10 @@ class NemochonkOutputParser(OutputParser):
                 if chunk:
                     out.append(Event("reasoning", chunk))
             elif chunk:
-                out.extend(super().feed(chunk))
+                out.extend(self._apply_parsed_calls(super().feed(chunk)))
                 fed_content = True
         if flush_base and not fed_content:
-            out.extend(super().feed(""))
+            out.extend(self._apply_parsed_calls(super().feed("")))
         return out
 
     def feed(self, delta: str) -> list[Event]:
@@ -3250,7 +3258,7 @@ class NemochonkOutputParser(OutputParser):
 
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True), flush_base=True)
-        return out + super().finish(reason)
+        return out + self._apply_parsed_calls(super().finish(reason))
 
 
 class InklingOutputParser(JsonOutputParser):
