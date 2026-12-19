@@ -1916,6 +1916,18 @@ __device__ __forceinline__ uint32_t strata_ld_acquire_sys_u32(const volatile uin
 #endif
 }
 
+__device__ __forceinline__ uint64_t strata_ld_acquire_sys_u64(const volatile uint64_t* ptr) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    uint64_t v = *ptr;
+    __threadfence_system();
+    return v;
+#endif
+}
+
 __device__ __forceinline__ void strata_st_release_sys_u32(uint32_t* ptr, uint32_t val) {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
@@ -1960,7 +1972,45 @@ k_strata_wait_add_rmsnorm_q8(
     __shared__ uint32_t s_peer_skip;
     if (tid == 0) {
         s_peer_skip = 0u;
-        if (d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) {
+        const bool packed_pair = (d_flag_dev != nullptr) &&
+                                 (d_timed_out == (const uint32_t*)d_flag_dev + 1) &&
+                                 ((((uintptr_t)d_flag_dev) & 7u) == 0u);
+        if (packed_pair) {
+            uint64_t pair = strata_ld_acquire_sys_u64(reinterpret_cast<const volatile uint64_t*>(d_flag_dev));
+            if ((uint32_t)(pair >> 32) != 0u) {
+                s_peer_skip = 1u;
+            } else {
+                if ((uint32_t)pair < want_val) {
+                    const uint64_t t0 = strata_globaltimer_ns();
+                    uint64_t iters = 0;
+                    constexpr uint64_t kMaxSpinIters = 100000000ULL;
+                    while ((uint32_t)pair < want_val) {
+                        if (d_abort_dev && strata_ld_acquire_sys_u32(d_abort_dev) != 0u) {
+                            strata_st_release_sys_u32(d_timed_out, 2u);
+                            s_peer_skip = 1u;
+                            break;
+                        }
+                        if (timeout_ns > 0ULL) {
+                            const uint64_t now = strata_globaltimer_ns();
+                            if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
+                                strata_st_release_sys_u32(d_timed_out, 1u);
+                                s_peer_skip = 1u;
+                                break;
+                            }
+                        }
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                        __nanosleep(64);
+#endif
+                        pair = strata_ld_acquire_sys_u64(reinterpret_cast<const volatile uint64_t*>(d_flag_dev));
+                        if ((uint32_t)(pair >> 32) != 0u) {
+                            s_peer_skip = 1u;
+                            break;
+                        }
+                    }
+                }
+                __threadfence_system();
+            }
+        } else if (d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) {
             s_peer_skip = 1u;
         } else if (d_flag_dev != nullptr) {
             const uint64_t t0 = strata_globaltimer_ns();
@@ -1985,7 +2035,7 @@ k_strata_wait_add_rmsnorm_q8(
 #endif
             }
             __threadfence_system();
-            if (d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) s_peer_skip = 1u;
+            if (!s_peer_skip && d_timed_out && strata_ld_acquire_sys_u32(d_timed_out) != 0u) s_peer_skip = 1u;
         }
     }
     __syncthreads();

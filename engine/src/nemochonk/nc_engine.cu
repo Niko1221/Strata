@@ -7089,6 +7089,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
     }
 
+    bool ran_post_verify_mtp = false;
     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (one copy kernel per GPU)
     if (accepted < (int)draft_ids.size()) {
         const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
@@ -7135,11 +7136,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 if (m.pos < opts_.max_ctx) {
                     impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
                                         opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                    ran_post_verify_mtp = true;
                 }
                 if (accepted > 0 && m.pos < opts_.max_ctx) {
                     const int catchup = std::min(accepted, opts_.max_ctx - m.pos);
                     impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
                                          opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                    ran_post_verify_mtp = true;
                 }
             } else {
                 m.pos = saved_mtp_pos + accepted + 1;
@@ -7153,21 +7156,24 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             if (m.pos < opts_.max_ctx) {
                 impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
                                     opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                ran_post_verify_mtp = true;
             }
             if (accepted > 0 && m.pos < opts_.max_ctx) {
                 const int catchup = std::min(accepted, opts_.max_ctx - m.pos);
                 impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
                                      opts_.shortcut_overlap, opts_.promote_thresh, stats_);
+                ran_post_verify_mtp = true;
             }
         } else {
             m.pos = saved_mtp_pos + accepted;
             if (m.pos < opts_.max_ctx && accepted > 0) {
                 impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
                                     gl.d_mtp_x, false, 0, stats_);
+                ran_post_verify_mtp = true;
             }
         }
     }
-    if (impl_->peer.active()) {
+    if (ran_post_verify_mtp && impl_->peer.active()) {
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         if (!impl_->check_peer_wait(err)) return false;
     }

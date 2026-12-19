@@ -25,6 +25,18 @@ __device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_
 #endif
 }
 
+__device__ __forceinline__ uint64_t nc_ld_acquire_sys_u64(const volatile uint64_t* ptr) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    uint64_t v = *ptr;
+    __threadfence_system();
+    return v;
+#endif
+}
+
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
 
@@ -626,13 +638,36 @@ __global__ void k_add_f32(float* dst, const float* src, int64_t n,
         __syncthreads();
         if (skip) return;
     }
-    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
+    const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u && (n & 3) == 0) {
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        const int64_t n4 = n >> 2;
+        for (int64_t i = tid; i < n4; i += stride) {
+            float4 a = d4[i];
+            const float4 b = s4[i];
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            d4[i] = a;
+        }
+    } else {
+        for (int64_t i = tid; i < n; i += stride) {
+            dst[i] += src[i];
+        }
+    }
 }
 
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
                 const volatile uint32_t* d_wait_timed_out) {
-    k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n, d_wait_timed_out);
+    if (n <= 0) return;
+    const bool vec4 = ((((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u && (n & 3) == 0);
+    const int64_t work = vec4 ? (n >> 2) : n;
+    int blocks = (int)((work + 255) / 256);
+    if (blocks < 1) blocks = 1;
+    // Cap grid when guarded by a host-mapped status flag so large prefill adds do not
+    // issue thousands of redundant PCIe ld.acquire.sys reads (32 blocks saturate PCIe/VRAM).
+    if (d_wait_timed_out != nullptr && blocks > 32) blocks = 32;
+    k_add_f32<<<blocks, 256, 0, stream>>>(dst, src, n, d_wait_timed_out);
 }
 
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out,
@@ -4877,6 +4912,38 @@ __global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
     const volatile uint32_t* __restrict__ d_abort_dev,
     uint64_t timeout_ns,
     uint32_t* __restrict__ d_timed_out) {
+    const bool packed_pair = (d_timed_out == (const uint32_t*)d_flag_dev + 1) &&
+                             ((((uintptr_t)d_flag_dev) & 7u) == 0u);
+    if (packed_pair) {
+        uint64_t pair = nc_ld_acquire_sys_u64(reinterpret_cast<const volatile uint64_t*>(d_flag_dev));
+        if ((uint32_t)(pair >> 32) != 0u) return;
+        if ((uint32_t)pair < want_val) {
+            const uint64_t t0 = nc_globaltimer_ns();
+            uint64_t iters = 0;
+            constexpr uint64_t kMaxSpinIters = 100000000ULL;
+            while ((uint32_t)pair < want_val) {
+                if (d_abort_dev && nc_ld_acquire_sys_u32(d_abort_dev) != 0u) {
+                    nc_st_release_sys_u32(d_timed_out, 2u);
+                    return;
+                }
+                if (timeout_ns > 0ULL) {
+                    const uint64_t now = nc_globaltimer_ns();
+                    if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
+                        nc_st_release_sys_u32(d_timed_out, 1u);
+                        return;
+                    }
+                }
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                __nanosleep(64);
+#endif
+                pair = nc_ld_acquire_sys_u64(reinterpret_cast<const volatile uint64_t*>(d_flag_dev));
+                if ((uint32_t)(pair >> 32) != 0u) return;
+            }
+        }
+        __threadfence_system();
+        return;
+    }
+    if (d_timed_out && nc_ld_acquire_sys_u32(d_timed_out) != 0u) return;
     const uint64_t t0 = nc_globaltimer_ns();
     uint64_t iters = 0;
     constexpr uint64_t kMaxSpinIters = 100000000ULL;
