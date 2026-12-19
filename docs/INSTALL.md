@@ -123,6 +123,8 @@ monitor and the start screen show one quiet line when a newer engine is availabl
 In a script nothing is asked: `--yes` alone never stops a model (exit 7, nothing changed); `--stop-model` lets the update stop it
 and `--start-again` starts it again afterwards (exit 8 if it did not start again). The next Terminal command uses the updated
 Control component. The app, Control and engine have separate version numbers, so they can differ.
+Engines for specific models, such as Qwen4, are separate components with their own versions. To see which engines
+are installed, open **Settings → Engine** or run `strata components engines`.
 
 Use `strata components rollback` to return to the previous engine. See [update details](../tools/packaging/UPDATES.md).
 Source checkouts have a [separate update workflow](SOURCE_INSTALL.md#updating).
