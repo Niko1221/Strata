@@ -6371,7 +6371,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     normed = true;
                 } else if (wnn) {
                     const int64_t row_stride = ldx > 0 ? ldx : D;
-                    if (half == 0 && !core::is_qsa_layer(g, l) && !m.f16_io &&
+                    if (!m.f16_io &&
                         use_bmg_gdn_tiles(*m.cs, T) &&
                         N == strata::core::kCompiledGeometry.n_embd && N % 256 == 0 &&
                         HC == 4 && HC == strata::core::kCompiledGeometry.hc && row_stride % 2 == 0 &&
