@@ -47,7 +47,16 @@ Example engine arguments beside the model and profile arguments:
 --expert-cache auto --expert-cache-device1 auto --remote-expert-opt
 ```
 
-To change slot counts without recompiling, edit the values in the stored config and restart.
+To change slot counts without recompiling, edit `args` in the prepared run JSON. For a foreground server, preview
+its engine arguments and port:
+
+```sh
+strata serve --config /path/to/strata-model.json --plan --output json
+```
+
+Once the old foreground server has stopped, start it with `strata serve --config /path/to/strata-model.json`.
+For a managed runtime profile, follow the [run config restart procedure](TERMINAL.md). In `strata launch`,
+`--model` selects a model by name and `--model-path` selects the model files.
 
 **Size a helper against the card's real free VRAM.** On Windows `auto` reads the process's WDDM budget. It cannot see the
 desktop, the vision encoder (a separate process), a streaming host or other apps. A helper auto-sized on a card that also drives
