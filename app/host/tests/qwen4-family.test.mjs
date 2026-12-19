@@ -11,7 +11,7 @@ import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4EffortPatch, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
   QWEN4_PARALLEL_CHOICES, QWEN4_PARALLEL_MAX, QWEN4_PARALLEL_DEFAULT_CAP, QWEN4_PARALLEL_EXPERT_GIB, QWEN4_PARALLEL_FREE_BY_CARD, QWEN4_PARALLEL_ENGINE_FLOOR_GIB, QWEN4_PARALLEL_SLOT_BASE_GIB, QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, qwen4ParallelOffered, qwen4ParallelDefault, qwen4ParallelFor,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, qwen4MainRouteConfig, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -117,6 +117,25 @@ test('the catalog marks Qwen4 pictures ready only when the engine says it reads 
   assert.equal(off.families[0].sizes[0].images, false);
   assert.equal(off.families[0].sizes[0].imagesCapable, true, 'the size is still picture capable: the engine is what is missing');
   assert.equal(off.families[1].sizes[0].images, false, 'the Qwen engines keep their own rule');
+});
+
+test('AMD (0.2.33 one engine): Read pictures for a .strata tier only where it runs on the main strata', () => {
+  const row = (main_route, engine_images = true) => ({ id: 'qwen4-35b-a3b-ultra', model: 'Ultra', images: true, qwen4: { backend: 'hip', engine_images, ...(main_route === undefined ? {} : { main_route }) } });
+  const mark = (...a) => markPictures({ families: [{ family: 'qwen4-35b-a3b', images: true, sizes: [row(...a)] }] }, false).families[0].sizes[0].images;
+  assert.equal(mark(true), true, 'an AMD tier on the main route reads pictures (no start-time reserve)');
+  assert.equal(mark(false), false, 'still on strata-q4-lite (a card of no gated class, STRATA_QWEN4_ON_MAIN=0): the reserve rule stays');
+  assert.equal(mark(undefined), false, 'a Control that does not say: as before');
+  assert.equal(mark(true, false), false, 'the engine has no reader: never');
+  const cuda = markPictures({ families: [{ family: 'qwen4-35b-a3b', images: true, sizes: [{ ...row(false), qwen4: { backend: 'cuda', engine_images: true, main_route: false } }] }] }, false).families[0].sizes[0].images;
+  assert.equal(cuda, true, 'NVIDIA unchanged');
+  const moved = { model_name: 'qwen4-35b-a3b-ultra', backend: 'hip', args: ['--pack', '/m/main/ultra/pack', '--native', '/m/main/ultra/Ultra.gguf', '--native-dense-gguf', '/m/main/ultra/Ultra.gguf', '--vision'] };
+  const q4lite = { model_name: 'qwen4-35b-a3b-ultra', backend: 'hip', args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata', '--vision', '/m/Qwen4-35B-A3B-Vision.strata'] };
+  assert.equal(qwen4MainRouteConfig(moved), true);
+  assert.equal(qwen4MainRouteConfig(q4lite), false);
+  assert.equal(qwen4VisionReadyFor(moved, undefined, true), true, 'the moved run config keeps --vision at Load');
+  assert.equal(qwen4VisionReadyFor(moved, undefined, false), false, 'Control says the engine reads none: off');
+  assert.equal(qwen4VisionReadyFor(q4lite, undefined, true), false, 'on strata-q4-lite the hip reserve rule stays');
+  assert.equal(qwen4VisionReadyFor({ ...moved, model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }, undefined, true), true, 'the GGUF builds: unchanged');
 });
 
 test('Qwen4 has four effort levels and they are never collapsed', () => {
@@ -784,7 +803,15 @@ test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips clea
   assert.throws(() => validateNativeSettings({ q4_mtp: 'unknown' }));
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Dflash2Ready = !!q4 && q4\.dflash2_ready === true/);
-  assert.match(models, /draftLayerChoices = q4Dflash2Ready \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  // 0.2.33 (owner: everyone can select DFlash2): every Qwen4 build lists it; where it cannot run here it is disabled with Control's line, never hidden
+  assert.match(models, /draftLayerChoices = q4 \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  assert.match(models, /q4Dflash2Note = !!q4 && !q4Dflash2Ready \? \(q4\.dflash2_note \|\| "DFlash2 isn't available on this card yet\."\) : null/);
+  assert.match(models, /\.\.\.\(v === 'dflash2' && q4Dflash2Note \? \{ disabled: true, title: q4Dflash2Note \} : v === 'dflash2' && q4Dflash2Hint \? \{ title: q4Dflash2Hint \} : \{\}\)/);
+  assert.match(models, /\{tr\(q4Dflash2Note \? <span className="small muted native-drafting-note">\{tr\(q4Dflash2Note\)\}<\/span> : q4Dflash2Hint && draftLayerValue === 'dflash2' \? <span className="small muted native-drafting-note">\{tr\(q4Dflash2Hint\)\}<\/span> : null\)\}/);
+  // Pascal (0.2.33 KQV): DFlash2 can be chosen there but is slower than the MTP: Control's line beside the entry, and under the menu while it is the choice
+  assert.match(models, /const q4Dflash2Hint = q4Dflash2Ready && q4\?\.dflash2_hint \? q4\.dflash2_hint : null;/);
+  assert.match(src('src/lib/native.ts'), /dflash2_note\?:string\|null;/);
+  assert.match(src('src/lib/native.ts'), /dflash2_hint\?:string\|null;/);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
   assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);

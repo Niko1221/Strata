@@ -44,12 +44,12 @@ class SavedConfigKeepsItsRoute(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
-            self.assertEqual(F.saved_route_env(Q4L_CFG)[F.QWEN4_ON_MAIN_ENV], "0")
+            self.assertTrue(F.saved_q4lite(F.saved_route_env(Q4L_CFG)))
             self.assertEqual(F.saved_route_env(MAIN_CFG)[F.QWEN4_ON_MAIN_ENV], "1")
             self.assertIsNone(F.saved_route_env({"exe": "component:strata-q4-lite", "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--native", "x.gguf"]}))
             self.assertIsNone(F.saved_route_env({**Q4L_CFG, "backend": "metal"}))
             with mock.patch.dict("os.environ", {F.QWEN4_ON_MAIN_ENV: "1"}):
-                self.assertIsNone(F.saved_route_env(Q4L_CFG))                        # the switch speaks
+                self.assertTrue(F.saved_q4lite(F.saved_route_env(Q4L_CFG)))           # the retired switch changes nothing (0.2.34): the move does
 
     def test_a_q4_lite_config_on_a_card_where_the_rule_says_main_keeps_its_picture_file(self):
         import os
@@ -60,17 +60,6 @@ class SavedConfigKeepsItsRoute(unittest.TestCase):
         self.assertIn(VISION, args)                                                    # `--vision <Vision.strata>`: strata-q4-lite reads images (a bare --vision gave images=0 and a 400)
         self.assertEqual(args[args.index("--vision") + 1], VISION)
 
-    def test_a_plain_v2_compact_install_keeps_its_picture_file_on_every_card(self):
-        """The coordinator's case: a v2 Compact saved on strata-q4-lite (0.2.29's install) on a 12, 16 and 24 GB card, the engine declaring strata_on_main: the start names the picture file, whatever the default rule
-        would say for the pinned v3 size (extra_args knows no model size, the card or the context: it reads the route from the config)."""
-        import os
-        os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
-        for gib in (12.0, 16.0, 24.0, 32.0):
-            with declares("strata_on_main"), mock.patch.object(F, "route_vram_gib", return_value=gib), mock.patch.object(F, "route_ram_gib", return_value=64.0),                     mock.patch.object(K, "engine_reads_pictures", return_value=True):
-                for fn in (K.extra_args, K.strata_engine_args):
-                    args = fn(dict(Q4L_CFG), list(Q4L_CFG["args"]), announce=False) if fn is K.extra_args else fn(dict(Q4L_CFG), announce=False)
-                    self.assertIn("--vision", args, (gib, fn.__name__))
-                    self.assertEqual(args[args.index("--vision") + 1], VISION, (gib, fn.__name__))
 
     def test_a_main_route_config_keeps_the_bare_flag(self):
         import tempfile
@@ -157,7 +146,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
                 self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")                                     # recommend, never force
                 self.assertEqual(F.offered_builds("sycl")[-3:], tuple(F.BUILDS))                              # the UD builds first, the tiers after as options
 
-    def test_cuda_and_hip_declare_the_route_word_and_the_rule_is_main_on_nvidia_only(self):
+    def test_cuda_and_hip_declare_the_route_word_and_the_rule_is_main_on_both(self):
         import os
         os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
         cuda = {"platform": "windows-x86_64", "backend": "cuda", "runtime": "0.1.79"}
@@ -168,7 +157,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
             self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=32.0, ram_gib=64.0))        # a card that holds it: main too (one engine)
             self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=12.0, ram_gib=64.0, pictures=False))
             self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=12.0, ram_gib=64.0))        # Intel with pictures on: main, pictures off
-            self.assertFalse(F.uses_main_converter("Compact", "hip", env={}, vram_gib=12.0, ram_gib=64.0))        # AMD: strata-q4-lite
+            self.assertTrue(F.uses_main_converter("Compact", "hip", env={}, vram_gib=12.0, ram_gib=64.0))         # AMD: main too since 0.2.34
             self.assertEqual(F.engine_declares_for("strata_on_main", None, "cuda"), True)
             self.assertEqual(F.engine_declares_for("strata_tiers", None, "cuda"), False)
 

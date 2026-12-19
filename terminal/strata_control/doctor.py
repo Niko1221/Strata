@@ -172,7 +172,7 @@ def _drafter_is_dflash2(cfg: dict) -> bool:
     """Does this run config's drafting choice mean DFlash2 on this computer (Auto included)? Never raises."""
     try:
         from strata_control import drafting
-        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
+        backend, archs = drafting.hardware_of_config(cfg)   # #5109: the config's card family on a mixed NVIDIA + AMD computer
         return cfg.get("mtp") is not False and drafting.choice_of(cfg.get("drafting"), model_name=cfg.get("model_name"), backend=backend, archs=archs,
                                                                   pack=drafting.custom_pack(cfg)) == "dflash2"
     except Exception:                                    # noqa: BLE001 - unknown means the MTP, which stays required
@@ -348,7 +348,16 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         components[-1]["build_metadata"] = "unavailable"
 
     tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
-    for child in ("vocab.json", "merges.txt", "token_type.json"):
+    # NemoChonk-Nano-95B-A7B: setup downloads the model's own tokenizer files (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve);
+    # vocab.json / merges.txt / token_type.json are written by serve at its start (nemochonk_tokenizer.convert), so a machine that has never run serve does not
+    # have them and "the tokenizer is missing" would stop every first load (0.2.35 release test, clean Mac).  Check the files setup fetched instead.
+    if str(cfg.get("arch") or "") == "nemochonk":
+        children = ("tekken.json", "tokenizer.json", "chat_template.jinja")
+        if tokenizer.name == "tokenizer-serve":                  # serve's own folder: the downloaded files are in its sibling `tokenizer/`
+            tokenizer = tokenizer.parent / "tokenizer"
+    else:
+        children = ("vocab.json", "merges.txt", "token_type.json")
+    for child in children:
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
     args = cfg["args"]

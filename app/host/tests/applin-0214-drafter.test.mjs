@@ -114,14 +114,14 @@ test('where Control\'s Auto means DFlash2, the install skips the MTP layer as be
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('#7918: the first load after a setup never fetches a missing MTP layer (it offers it): the model loads at once', async () => {
+test('0.2.34 fetch at install: the first load after a setup fetches the missing MTP layer the plan lists (a plain load never does, #7918)', async () => {
   const f = fixture({ plan: planner({ atInstall: new Error('no plan'), layerAfter: 2 }) });
   try {
     await f.native.refresh(true);
     const job = await finish(f.native, prepareAndLoad(f).id);
     assert.equal(job.state, 'done', job.error);
     const all = installs(f);
-    assert.equal(all.length, 1, 'the setup only: a load downloads no layer');
+    assert.equal(all.length, 2, 'the setup, then the layer: the load that belongs to an install fetches what its plan lists');
     assert.equal(all[0].arguments.drafter, 'dflash2', 'no plan: the old host rule');
   } finally { await f.native.close(); f.cleanup(); }
 });

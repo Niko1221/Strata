@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--build-dir", type=pathlib.Path, required=True)
     parser.add_argument("--source-ref", help="source revision for a negative control")
     parser.add_argument("--drain-allocation-pools", action="store_true")
+    parser.add_argument("--define", action="append", default=[], help="NAME=VALUE for the harness build, as the engine was built (e.g. STRATA_VERIFY_MAX_T=64 on a wide Metal build)")
     args = parser.parse_args()
     root = pathlib.Path(__file__).resolve().parents[2]
 
@@ -76,6 +77,8 @@ def main():
 #include "engine/msl_libs.h"
 #include "strata/kernels/ngram.hpp"   // NG_HIST, in the geometry block
 #include "strata/core/q4_arch_switch.hpp"   // q4_arch_flag, read by pc_setup (Q4M_PF_SG)
+#include "strata/kernels/window_limits.hpp"   // kWindowMaxT, in the geometry block (window.cpp: MAXT)
+#include "engine/prompt_v6_types.h"   // ExpertTypes / v6_prompt_types, used by pc_setup (prompt_chain.inc)
 #include <mach/mach.h>
 #include <array>
 #include <chrono>
@@ -86,6 +89,7 @@ def main():
 #include <vector>
 
 namespace geo = strata_metal::geo;
+using namespace strata::metal_engine;   // ExpertTypes / v6_prompt_types (window.cpp is inside this namespace)
 @GEOMETRY@
 @CONSTANTS@
 @BUFFERS@
@@ -249,7 +253,7 @@ int main() {
         binary = pathlib.Path(tmp) / "prompt_workspace"
         source.write_text(harness, encoding="utf-8")
         subprocess.run([
-            args.cxx, "-std=c++20", "-O1", "-fobjc-arc",
+            args.cxx, "-std=c++20", "-O1", "-fobjc-arc", *("-D" + d for d in args.define),
             "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve())] + ([str(args.runtime_core.resolve())] if args.runtime_core else []) + [
             "-framework", "Metal", "-framework", "Foundation", "-o", str(binary),
         ], check=True)
