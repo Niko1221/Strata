@@ -12,7 +12,7 @@ const src = path => readFileSync(join(root, path), 'utf8');
 
 test('nc01 (the Effort by default hint) and nc02 (the DMTP5 hint) are the sentences of the code, translated in all nine other languages', () => {
   assert.ok(src('server/native-settings.mjs').includes(`hint:'${catalogs.en.nc01}'`), 'nc01 is the hint of the nemo_effort field, word for word');
-  assert.ok(src('server/native-control.mjs').includes(`{ling_mtp:'${catalogs.en.nc02}'}`), 'nc02 is the DMTP5 hint of the settings, word for word');
+  assert.ok(src('server/native-control.mjs').includes(`{ling_mtp:'${catalogs.en.nc02}',vram_reserve_mib:'${catalogs.en.nc06}'}`), 'nc02 is the DMTP5 hint of the settings, word for word');
   for (const l of langs.slice(1)) for (const k of ['nc01', 'nc02']) {
     assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 20, `${l} ${k}`);
     assert.notEqual(catalogs[l][k], catalogs.en[k], `${l} ${k} is translated`);

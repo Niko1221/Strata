@@ -254,11 +254,11 @@ test('NemoChonk\'s settings: the effort default and the draft layer choice, none
   assert.equal(nativeFieldShown('aliases', { ...none, isNemo: true }), true);
 });
 
-test('the Models panel treats NemoChonk like Ling for the engine and the drafting dropdown, without the Computer use choice', () => {
+test('the Models panel treats NemoChonk like Ling for the engine and the drafting dropdown, with the Computer use choice', () => {
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /isNemoSelected = selectedFamily\?\.family === NEMOCHONK_FAMILY, isLingSelected = selectedFamily\?\.family === LING_FAMILY \|\| isNemoSelected/);
   assert.match(models, /ling = isLingSelected \? selectedSize\?\.ling32 \?\? selectedSize\?\.nemochonk \?\? null : null/);
-  assert.match(models, /\(isLingSelected && !isNemoSelected\) \|\| isQ4Selected/, 'Computer use rewrites nothing for this engine: not offered');
+  assert.match(models, /\{tr\(!isHy4Selected \|\| isLingSelected \|\| isQ4Selected \? <div className="native-choice__col"><span className="native-choice__label">\{tr\("Computer use"\)\}/, 'Computer use is offered for NemoChonk (owner rule 12-19: tests/nemochonk-reserve.test.mjs)');
   assert.match(models, /isNemoSelected \? \[\.\.\.NEMOCHONK_CONTEXTS\] : null/, 'the context menu goes up to 1M');
   assert.match(src('src/lib/native.ts'), /nemochonk\?:\{tier:'A'\|'B'\|'C'\|null;/);
   assert.match(src('src/components/EngineWarning.tsx'), /'nemochonk': 'nemochonk'/);
