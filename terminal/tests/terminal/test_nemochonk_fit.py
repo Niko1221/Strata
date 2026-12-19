@@ -250,12 +250,14 @@ class DraftingDefault(unittest.TestCase):
         self.assertTrue(F.default_dmtp5("metal"))                           # the Mac: unchanged
 
     def test_the_plan_default_per_card(self):
-        for c, build, want in ((RTX5090, "Compact", True), (RTX5090, "Ultra", True), (PRO6000, "Ultra", True), (R9700, "Compact", False), (R9700, "Ultra", False),
+        for c, build, want in ((RTX5090, "Compact", True), (RTX5090, "Ultra", False), (PRO6000, "Ultra", True), (R9700, "Compact", False), (R9700, "Ultra", False),
                                (RX9070_16, "Compact", False), (RTX5080, "Compact", False), (RTX3090, "Compact", False), (RTX4090, "Compact", False), (RX7900, "Compact", False)):
             p = N.plan(build, [c["vram_gb"]], 128, card=c, backend="hip" if "gfx" in c["arch"] else "cuda")
             self.assertEqual(p["dmtp5"], want, (c["name"], build))
             if want:
-                self.assertGreaterEqual(p["resident_pct"], 40.0, (c["name"], build))
+                self.assertGreaterEqual(p["resident_pct"] * N.ENGINE_RESIDENT_FACTOR, 40.0, (c["name"], build))
+        # the live engine on the 5090: Ultra with the drafter kept 39 % of the experts in VRAM and did not draft (speculative decode off): no default there
+        self.assertLess(N.plan("Ultra", [31.4], 128, card=RTX5090, dmtp5="on")["resident_pct"] * N.ENGINE_RESIDENT_FACTOR, 40.0)
         self.assertFalse(N.plan("Ultra", [96], 128)["dmtp5"])                 # no card dict: not known, off
         self.assertFalse(N.plan("Ultra", [], 128, unified=True, backend="cuda")["dmtp5"])     # DGX Spark
         self.assertFalse(N.plan("Ultra", [], 128, unified=True, backend="hip")["dmtp5"])      # Strix Halo

@@ -58,6 +58,9 @@ ELASTIC_ABOVE_CTX = 262_144
 MIN_CONTEXT = 4096
 VISION_SLACK_GIB = 1.0                # a 24 GB card shows 23.5 to 23.99 GiB: it is a 24 GB card for the picture rule
 SSD_NOTICE_GIB = 0.5                # less than this much read from the SSD is page cache, not a tier of its own
+#: ncx counts the experts in VRAM by slots ((nslots - nscratch) / experts, ncx_main.cu g_serve_spec), which comes out lower than this plan's byte share: live 0.2.35 engine vs this plan,
+#: RTX 5090 Compact drafting 52 vs 61.9 %, Ultra drafting 39 vs 44.7 %, Compact plain 60 vs 70.5 %, RTX 3090 Compact plain 37 vs 43.5 % (0.84-0.87).  The 40 % gates read the plan through it.
+ENGINE_RESIDENT_FACTOR = 0.85
 MIN_RAM_GIB = 16
 RECOMMEND_SSD_GIB = 4.0              # Ultra is recommended unless more than this much of it would be read from the SSD (a few GiB of cold experts are served by the OS file cache)
 MAX_GPUS = 2                        # --gpus 1 or 2 (nc_main.cpp)
@@ -477,12 +480,12 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     else:
         chosen = "vram" if ssd <= 0.0 and exp_ram <= 0.0 and exp_vram >= experts - 1e-9 else "hybrid" if ssd <= SSD_NOTICE_GIB else "nvme"
     resident_pct = 100.0 * exp_vram / experts if experts else 100.0
-    if auto_on and resident_pct < 100.0 * F.DRAFT_MIN_RESIDENT:      # the engine would not draft below 40 % of the experts in VRAM (ncx_main.cu g_serve_spec): the default leaves the drafter out
+    if auto_on and resident_pct * ENGINE_RESIDENT_FACTOR < 100.0 * F.DRAFT_MIN_RESIDENT:      # the engine would not draft below 40 % of the experts in VRAM (ncx_main.cu g_serve_spec): the default leaves the drafter out
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card)
     if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
-            and resident_pct >= 100.0 * F.DRAFT_MIN_RESIDENT):
+            and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
         # pool had filled it and the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19): its 1.9 GiB are kept out of the budget too (serve's --vram-gib)
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
