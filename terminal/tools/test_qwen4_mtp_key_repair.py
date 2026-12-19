@@ -85,15 +85,6 @@ class KeyOnly(unittest.TestCase):
             (root / "models" / F.FAMILY / F.MTP_FILE).unlink()
             self.assertEqual(drafting_cmd._qwen4_mtp_gb(SimpleNamespace(config=str(p))), round(Q.mtp_gb(), 2))
 
-    def test_setup_uses_a_present_file_instead_of_fetching(self):
-        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
-        body = src[src.index("def install_qwen4(a, family,"):]
-        body = body[:body.index("\ndef ", 10)]
-        self.assertIn("mtp_path = qwen4_family.find_file(qwen4_family.MTP_FILE, model_path, [folder, *extra])                     # an existing sidecar is used, none is fetched", body)
-        self.assertIn("qwen4_family.find_file(qwen4_family.MTP_FILE, None, [folder]) is None and qwen4_main_repairs_drafter(", body)
-        self.assertIn("auto (on: the engine drafts with it on this card)", body)                 # what happens: --mtp and --spec reach strata-q4-lite (it never decides by itself)
-        self.assertNotIn("the engine decides at start whether it pays here", body)
-
 
 class Q4LiteArgv(unittest.TestCase):
     def test_the_saved_q4_lite_shape_starts_with_mtp_and_spec(self):

@@ -1,0 +1,222 @@
+"""The NemoChonk engine kind (serve/nemochonk_kind.py): detection, the arguments of a start, the refusals, the stats view, the mock engine's protocol, and the server's routing of the family.
+No real engine: tools/nemochonk_mock_engine.py is the stand-in (it follows PR #10138's nc_main.cpp --serve)."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+TERMINAL = Path(__file__).resolve().parents[1]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+if str(TERMINAL / "tools") not in sys.path:
+    sys.path.insert(0, str(TERMINAL / "tools"))
+
+from serve import nemochonk_kind as K
+
+MOCK = TERMINAL / "tools" / "nemochonk_mock_engine.py"
+
+
+class FakeEngine:
+    nemochonk_engine = True
+
+
+class KindTest(unittest.TestCase):
+    def setUp(self):                               # the memory flags (--ram-gib) are made from the live RAM at a start: not in these argument tests
+        self._ram_now = K._ram_now
+        K._ram_now = lambda: (0.0, 0.0)
+        self.addCleanup(lambda: setattr(K, "_ram_now", self._ram_now))
+
+    def test_detection(self):
+        self.assertTrue(K.is_nemochonk({"arch": "nemochonk"}) and K.is_nemochonk({"exe": "component:strata-nemochonk"}) and K.is_nemochonk({"exe": "C:\\x\\strata-nemochonk.exe"}))
+        self.assertFalse(K.is_nemochonk({"arch": "ling32", "exe": "strata-ling32"}) or K.is_nemochonk(None) or K.is_nemochonk({}))
+        self.assertTrue(K.is_nemochonk_exe("/opt/strata-nemochonk") and not K.is_nemochonk_exe("/opt/strata"))
+
+    def test_model_paths(self):
+        for yes in ("D:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "nemochonk-nano-95b-a7b-compact.strata", "/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", "/m/NemoChonk-Nano-95B-A7B-Preview"):
+            self.assertTrue(K.is_nemochonk_model_path(yes), yes)
+        for no in ("D:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata", "NemoChonk-Nano-95B-A7B-Vision.strata", "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+                   "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "Ling-3.2-Air-SQ-96.strata", "Qwen4-35B-A3B-Compact.strata"):
+            self.assertFalse(K.is_nemochonk_model_path(no), no)
+
+    def test_engine_args_keep_the_configs_and_translate_pool_workers(self):
+        cfg = {"args": ["--serve", "--model", "M.strata", "--ctx", "32768", "--promote", "3", "--mtp", "1", "--pool-workers", "8"]}
+        self.assertEqual(K.engine_args(cfg), ["--model", "M.strata", "--ctx", "32768", "--promote", "3", "--mtp", "1", "--cpu-threads", "8"])
+        cfg = {"args": ["--model", "M", "--cpu-threads", "4"], "user_args": ["--cpu-threads", "12", "--elastic", "1"], "args_written": ["--model", "M", "--cpu-threads", "4"]}
+        got = K.engine_args(cfg)
+        self.assertEqual(got[got.index("--cpu-threads") + 1], "12")
+        self.assertIn("--elastic", got)
+        for banned in ("--draft", "--spec", "--batch", "--vram-reserve-mib", "--resident-budget-gib"):
+            self.assertNotIn(banned, K.engine_args({"args": ["--model", "M"]}))
+
+    def test_a_packs_drafter_and_pictures_follow_the_run_configs_keys(self):
+        pack = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
+        base = ["--model", pack, "--ctx", "32768"]
+        # keys set: the flags are made from them (the app's switches edit the keys)
+        cfg = {"args": list(base), "nemochonk_dmtp5": "C:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata", "nemochonk_vision": "C:/m/NemoChonk-Nano-95B-A7B-Vision.strata", "nemochonk_vision_device": "cpu"}
+        self.assertEqual(K.engine_args(cfg), base + ["--dmtp5", "C:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata", "--vision", "C:/m/NemoChonk-Nano-95B-A7B-Vision.strata", "--vision-mode", "cpu"])
+        cfg["nemochonk_vision_device"] = "gpu"
+        self.assertEqual(K.engine_args(cfg)[-2:], ["--vision-mode", "gpu"])
+        cfg.pop("nemochonk_vision_device")
+        self.assertNotIn("--vision-mode", K.engine_args(cfg))                      # no device word: the engine chooses
+        # the flags the launcher wrote beside the keys are replaced, not doubled, and a key that is gone means off
+        written = base + ["--dmtp5", "OLD-DMTP5", "--vision", "OLD-VISION", "--vision-mode", "gpu"]
+        on = {"args": list(written), "nemochonk_dmtp5": "NEW-DMTP5", "nemochonk_vision": "NEW-VISION", "nemochonk_vision_device": "cpu"}
+        self.assertEqual(K.engine_args(on), base + ["--dmtp5", "NEW-DMTP5", "--vision", "NEW-VISION", "--vision-mode", "cpu"])
+        self.assertEqual(K.engine_args({"args": list(written)}), base)             # drafting switched off and pictures off in the app: no key, no flag
+        self.assertEqual(K.engine_args({"args": list(written), "nemochonk_dmtp5": "", "nemochonk_vision": None}), base)
+        # a flag the person wrote by hand (user_args) is theirs
+        hand = {"args": list(base), "user_args": ["--dmtp5", "MY-DMTP5"]}
+        got = K.engine_args(hand)
+        self.assertEqual(got[got.index("--dmtp5") + 1], "MY-DMTP5")
+        self.assertEqual(got.count("--dmtp5"), 1)
+        # a community GGUF (the PR engine) is untouched, keys or not
+        gguf = {"args": ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", "--mtp", "1", "--mmproj", "X.gguf"], "nemochonk_dmtp5": "Z", "nemochonk_vision": "Y"}
+        self.assertEqual(K.engine_args(gguf), gguf["args"])
+        # nemochonk_tier is never a flag
+        self.assertEqual(K.engine_args({"args": list(base), "nemochonk_tier": "hybrid"}), base)
+
+    def test_server_routes_the_family(self):
+        from serve import server
+        got = server.engine_args({"arch": "nemochonk", "args": ["--model", "M.strata", "--ctx", "8192"], "drafting": "auto"}, None)
+        self.assertEqual(got, ["--model", "M.strata", "--ctx", "8192"])
+        self.assertIsNone(server.mtp_retry_args({"arch": "nemochonk", "args": ["--model", "M"], "drafting": "auto"}, None))
+        self.assertIsNone(server.nodraft_retry_args({"arch": "nemochonk", "args": ["--model", "M"], "drafting": "auto"}, None))
+        cfg = {"args": ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Compact.strata"], "exe": "component:strata-engine"}
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual((cfg["arch"], cfg["exe"]), ("nemochonk", "component:strata-nemochonk"))
+
+    def test_ready_window(self):
+        self.assertEqual(K.ready_window({}), K.READY_WINDOW_S)
+        self.assertIsNone(K.ready_window({"engine_ready_s": 60}))
+
+    def test_refusals_and_what_is_allowed(self):
+        e = FakeEngine()
+        for req, word in (({"logit_bias": {"1": 2}}, "logit_bias"), ({"repetition_penalty": 1.05}, "repetition_penalty"), ({"frequency_penalty": 0.1}, "frequency_penalty"),
+                          ({"presence_penalty": -0.1}, "presence_penalty"), ({"logprobs": True, "top_logprobs": 3}, "logprobs")):
+            with self.assertRaises(ValueError) as cm:
+                K.refuse(e, req)
+            self.assertIn(word, str(cm.exception))
+        for ok in ({}, {"min_p": 0.1}, {"min_p": 0.005, "temperature": 1.0}, {"repetition_penalty": 1.0, "frequency_penalty": 0, "presence_penalty": 0}, {"logit_bias": {}}):
+            K.refuse(e, ok)
+        class Other:
+            pass
+        K.refuse(Other(), {"repetition_penalty": 2.0})            # another engine: not this module's business
+
+    def test_effort_defaults(self):
+        self.assertEqual(K.default_effort({}), "high")
+        self.assertEqual(K.default_effort({"reasoning_effort": "xhigh"}), "max")
+        self.assertEqual(K.default_effort({"reasoning_effort": "off"}), "none")
+        self.assertIsNone(K.config_effort({"reasoning_effort": "low"}))
+        self.assertEqual(K.config_effort({}), "high")
+
+    def test_stat_and_stats_view(self):
+        self.assertEqual(K.parse_stat("STAT decode_tps=61.5 prefill_tps=480 unknown=3 bad=x spec_accept=oops"), {"decode_tps": 61.5, "prefill_tps": 480.0})
+        info = {"gpus": 1, "vram_experts": "6468/14336", "mtp": 1}
+        v = K.stats_view(info, {"hits": 3, "lookups": 4}, {"decode_tps": 60.0}, {"drafts_offered": 10, "drafts_accepted": 6})
+        self.assertEqual(v["experts"], {"vram": 6468, "total": 14336, "vram_share": 0.451})
+        self.assertEqual((v["drafting"]["on"], v["drafting"]["acceptance_total"]), (True, 0.6))
+        self.assertEqual((v["last_request"]["expert_hit_rate"], v["last_request"]["decode_tok_s"]), (0.75, 60.0))
+        self.assertEqual(K.stats_view(None, None, None)["experts"], {"vram": None, "total": None, "vram_share": None})
+
+    def test_prediction_text_and_the_predict_key(self):
+        self.assertIsNone(K.prediction_text({}))
+        self.assertIsNone(K.prediction_text({"prediction": None}))
+        self.assertEqual(K.prediction_text({"prediction": {"type": "content", "content": "abc"}}), "abc")
+        self.assertEqual(K.prediction_text({"prediction": {"type": "content", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}}), "ab")
+        self.assertIsNone(K.prediction_text({"prediction": {"type": "content", "content": ""}}))
+        for bad in ("text", {"type": "other", "content": "x"}, {"type": "content"}, {"type": "content", "content": 5}, {"type": "content", "content": [{"type": "image_url"}]}):
+            with self.assertRaises(ValueError) as cm:
+                K.prediction_text({"prediction": bad})
+            self.assertTrue(str(cm.exception).startswith("prediction:"), bad)        # the Responses route names the field by this prefix
+
+        class Tok:
+            def encode(self, text, parse_special=True):
+                self.parse_special = parse_special
+                return [ord(c) for c in text]
+        tok = Tok()
+        self.assertEqual(K.predict_ids(tok, {"prediction": {"type": "content", "content": "ab"}}), [97, 98])
+        self.assertFalse(tok.parse_special)                                              # plain text: a control token's spelling in it stays text
+        self.assertIsNone(K.predict_ids(tok, {"prediction": {"type": "content", "content": "x" * (K.MAX_DRAFT + 1)}}))
+        self.assertIsNone(K.predict_ids(tok, {}))
+        from serve.server import StrataEngine
+        # a greedy request (no temperature key) carries it, a sampled one does not; no other engine is ever sent it
+        self.assertEqual(StrataEngine.sampling_keys({"min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " min_p=0.005 predict=5,6,7")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005")
+        self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
+        self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
+
+    def test_done_line_with_stopped_is_a_cancel(self):
+        from serve import server
+        eng = server.StrataEngine.__new__(server.StrataEngine)
+        eng._parse_done("DONE 3 120 10.5 22.0 stopped 0 0 16")
+        self.assertEqual((eng.last["finish"], eng.last["reused"], eng.last["generated"]), ("cancel", 16, 3))
+        eng._parse_done("DONE 3 120 10.5 22.0 stop 2 3 0")
+        self.assertEqual((eng.last["finish"], eng.last["drafts_accepted"], eng.last["drafts_offered"]), ("stop", 2, 3))
+        self.assertNotIn("pred_drafted", eng.last)
+        # nc/fastmtp's line: ... <finish> 0 0 <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>
+        eng.nemochonk_engine = True
+        eng._parse_done("DONE 12 120 10.5 22.0 stop 0 0 16 300 400 9 7")
+        self.assertEqual((eng.last["reused"], eng.last["hits"], eng.last["lookups"], eng.last["pred_drafted"], eng.last["pred_accepted"]), (16, 300, 400, 9, 7))
+        eng._parse_done("DONE 12 120 10.5 22.0 stop 2 3 16")                       # the PR engine's line: no such fields
+        self.assertNotIn("pred_drafted", eng.last)
+
+
+class MockProtocolTest(unittest.TestCase):
+    """The mock speaks what nc_main.cpp --serve speaks (the engine lane compares its real output with this)."""
+
+    def run_mock(self, stdin: str, *args):
+        done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4", *args], input=stdin, capture_output=True, text=True, timeout=30)
+        return done.stdout.splitlines()
+
+    def test_start_lines_and_a_request(self):
+        out = self.run_mock("GEN 8 temperature=1.0 min_p=0.005 foo=bar 5,6,7,8,9\nQUIT\n")
+        self.assertTrue(out[0].startswith("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=262144 chunk=4 vram_experts="))
+        self.assertEqual(out[1], "READY 64 stop")
+        self.assertEqual([x.split()[0] for x in out[2:]], ["PP", "PP", "T", "T", "T", "DONE"])           # an unknown key (foo) is ignored, no ERR
+        done = out[-1].split()
+        self.assertEqual((done[0], done[1], done[2], len(done)), ("DONE", "3", "5", 9))                   # 8 fields after the word
+        self.assertEqual(done[5], "stop")
+
+    def test_errors_are_the_engines_codes(self):
+        out = self.run_mock("GEN x 1,2\nGEN 4\nGEN 4 " + ",".join(["1"] * 80) + "\nQUIT\n")
+        self.assertEqual(out[2:], ["ERR invalid_max_new", "ERR empty_prompt", "ERR prompt_exceeds_ctx"])
+
+    def test_prefix_reuse_and_length(self):
+        ids = ",".join(str(i) for i in range(1, 25))
+        out = self.run_mock(f"GEN 1 {ids}\nGEN 1 {ids},99\nQUIT\n")
+        self.assertIn("RESUME 24", out)
+        self.assertEqual([l for l in out if l.startswith("DONE")][0].split()[5], "length")
+
+    def test_the_predict_key_in_the_nc_fastmtp_form(self):
+        import os
+        env = {**os.environ, "NEMOCHONK_MOCK_PREDICT": "1"}
+        run = lambda stdin, e=env: subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--ctx", "64", "--chunk", "4"], input=stdin, capture_output=True, text=True, timeout=30, env=e).stdout.splitlines()
+        out = run("GEN 8 predict=111,107,2 5,6,7\nQUIT\n")                            # the default reply is o k </s> = 111 107 2: all three come from the prediction
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual(len(done), 13)
+        self.assertEqual((done[6], done[7], done[8], done[11], done[12]), ("0", "0", "0", "3", "3"))        # reused, then pred_drafted pred_accepted
+        out = run("GEN 8 predict=111,100,2 5,6,7\nQUIT\n")
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual((done[11], done[12]), ("3", "1"))                                 # k was not predicted: a proposal at each of the 3 positions, only the first kept
+        out = run("GEN 8 temperature=0.7 predict=111,107,2 5,6,7\nQUIT\n")
+        done = [l for l in out if l.startswith("DONE")][0].split()
+        self.assertEqual((done[11], done[12]), ("0", "0"))                                 # greedy only
+        out = run("GEN 8 predict=111,107,2 5,6,7\nQUIT\n", {**os.environ, "NEMOCHONK_MOCK_PREDICT": "0"})       # the PR engine: the key is ignored, DONE has 8 fields
+        self.assertEqual(len([l for l in out if l.startswith("DONE")][0].split()), 9)
+        self.assertFalse([l for l in out if l.startswith("STAT")])
+
+    def test_info_is_a_human_summary_not_a_facts_line(self):
+        done = subprocess.run([sys.executable, str(MOCK), "--info", "--model", "M"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0)
+        self.assertNotIn("arch=", done.stdout)
+        self.assertIn("architecture:", done.stdout)
+
+    def test_an_unknown_option_is_refused(self):
+        done = subprocess.run([sys.executable, str(MOCK), "--serve", "--model", "M", "--no-such-flag"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

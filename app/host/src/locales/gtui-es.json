@@ -145,5 +145,11 @@
  "q486": "Tabla de palabras estándar",
  "q487": "Tabla de palabras de precisión completa",
  "q488": "Un poco más cercana al modelo original en las versiones más grandes (hasta unos pocos puntos porcentuales en Q4_K_S), sin cambios en la más pequeña.",
- "q489": "En este PC se lee desde el disco: las respuestas empiezan un poco más tarde."
+ "q489": "En este PC se lee desde el disco: las respuestas empiezan un poco más tarde.",
+ "nc01": "Cuánto piensa NemoChonk-Nano-95B-A7B cuando una petición no dice nada (el menú Razonamiento de un chat sí lo dice). Alto es el valor propio del modelo. Desactivado omite el ajuste de razonamiento y responde de inmediato; Bajo es rápido; Máx es lo más minucioso y necesita espacio para respuestas largas.",
+ "nc02": "DMTP5 es el borrador de NemoChonk-Nano-95B-A7B: un archivo de 1,00 GB (NemoChonk-Nano-95B-A7B-DMTP5.strata) que la instalación descarga junto al modelo y que el motor carga al arrancar. Auto y Activado redactan con él por adelantado, Desactivado nunca lo carga.",
+ "nc03": "Imágenes: se leen en el procesador (necesita ~1,6 GiB de RAM)",
+ "nc04": "Imágenes: se leen en la tarjeta gráfica (usa ~1,6 GiB de memoria de vídeo)",
+ "nc05": "Aún no disponible aquí",
+ "nc06": "El modelo recibe la memoria de la tarjeta menos este número, para otras aplicaciones. Vacío (el valor predeterminado) le da toda la tarjeta."
 }

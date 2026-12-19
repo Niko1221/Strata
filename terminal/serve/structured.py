@@ -120,7 +120,25 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+def format_schema(response_format):
+    """The schema a model that takes its response schema natively (NemoChonk's `[MODEL_SETTINGS]` `json_schema`) is given, as mistral_common's Tekken v15 builds it: the request's
+    own `json_schema.schema` UNCHANGED (name, description and strict are not part of it), or for `json_object` {"anyOf": [{"type": "object"}, {"type": "array"}]}.  None for no format or
+    text.  Call it after prepare_format has accepted the format."""
+    if not isinstance(response_format, dict):
+        return None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        return schema if isinstance(schema, dict) else None
+    return None
+
+
+def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
+    """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
+    format_schema): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -171,6 +189,10 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    if not inject_prompt:
+        if response_format.get("repair_latex_escapes") is True:
+            validator = _Repairing(validator)
+        return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
