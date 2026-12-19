@@ -43,7 +43,7 @@ async function pageOn(chatStore, { active = { turns: [] }, replies = {} }) {
   globalThis.navigator ??= { language: 'en' };
   globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   globalThis.location ??= { hash: '' };
-  const page = { active, replies, attachCalls: [], events: null };
+  const page = { active, replies, attachCalls: [], postCalls: [], events: null };
   globalThis.__page = page;
   globalThis.__answers = ANSWERS;
   const mockClient = {
@@ -60,7 +60,8 @@ async function pageOn(chatStore, { active = { turns: [] }, replies = {} }) {
             if (path in globalThis.__answers) return structuredClone(globalThis.__answers[path]);
             throw new Error('offline');
           },
-          post: none, put: none, patch: none, del: none, delete: none,
+          post: async (path, body) => { globalThis.__page.postCalls.push({ path, body }); return {}; },
+          put: none, patch: none, del: none, delete: none,
         };
         export function onEvent(handler, onStatus) { globalThis.__page.events = { handler, onStatus }; return () => {}; }
         export async function streamPost(path, body, onFrame) {
@@ -117,4 +118,39 @@ test('every way the Chat screen closes the panel goes through closePreviewPanel'
   const closes = chat.match(/onClose=\{\(\) => \{? ?setSelectedPreview\(null\)[^}]*\}?\}/g) ?? [];
   assert.equal(closes.length, 5);
   for (const c of closes) assert.match(c, /closePreviewPanel\(\)/, c);
+  assert.match(chat, /id === liveBrowserId\) \{[\s\S]*?closePreviewPanel\(\);[\s\S]*?return;/);
+  assert.doesNotMatch(chat, /\bcloseBrowserSession\b/);
+});
+
+test('hiding the preview keeps the Browser tab available until the chat is deleted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-browser-preview-'));
+  const chatStore = createChatStore({ dir });
+  const id = 's_browser';
+  const tab = `browser:${id}`;
+  const teardown = { path: '/api/visual-browser/close', body: { sessionId: id } };
+  let rig;
+  try {
+    await chatStore.save(id, JSON.stringify(chatWithPreview(id)));
+    rig = await pageOn(chatStore, {});
+    await rig.store.bootstrap();
+    rig.page.events.handler({ event: 'browser-view', data: { sessionId: id, active: true } });
+    const session = () => rig.store.getState().sessions.find(s => s.id === id);
+    const browserCloses = () => rig.page.postCalls.filter(call => call.path === teardown.path);
+
+    rig.store.setPreviewPanelClosed(id);
+    assert.equal(session().previewOpen, undefined);
+    assert.deepEqual(browserCloses(), [], 'collapsing an artifact preview keeps the background Browser session');
+
+    for (let cycle = 0; cycle < 2; cycle++) {
+      rig.store.setPreviewTabClosed(id, tab, false, tab);
+      assert.equal(session().previewOpen, tab);
+      rig.store.setPreviewPanelClosed(id);
+      assert.equal(session().previewOpen, undefined);
+      assert.ok(!session().closedPreviews?.includes(tab));
+      assert.deepEqual(browserCloses(), []);
+    }
+
+    rig.store.deleteSession(id);
+    assert.deepEqual(browserCloses(), [teardown], 'deleting the chat still releases the live Browser session');
+  } finally { rig?.fake.restore(); rmSync(dir, { recursive: true, force: true }); }
 });
