@@ -1,3 +1,13 @@
+** 20-40% prefill increase on TURING 2xxx and Quadros" 
+
+TESTED ON Qudro RTX 6000 
+
+STRATA                  STRATA TURING
+Decode ~100             ~115-125
+Prefill 80k ~2000       ~2600  
+
+
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

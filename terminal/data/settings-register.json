@@ -13762,6 +13762,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_TC75",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 2504,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/TURING-BUILD-NOTES.md:28",
+    "docs/TURING-BUILD-NOTES.md:31"
+   ],
+   "first_commit": "cf8fd8fe88",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "cf8fd8fe88",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "GDN tensor-core scan path for sm_75 (Turing); ships off; STRATA_GDN_TC75=1 enables it (docs/TURING-BUILD-NOTES.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC_ANY_SMS",
    "backends": [
     "cuda-hip"

@@ -2497,6 +2497,63 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         return v != nullptr && std::atoi(v) != 0;
     }();
     int any_sms_dev = 0, sms_count = 0;
+    {   // sm_75 (Turing): the same scan with every m16n8k16 as two m16n8k8 and a single-buffered 50 KiB plan
+        // (gdn_tc_scan_sm75_kernel).  It is a NEW path and ships OFF: STRATA_GDN_TC75=0/unset returns the serial
+        // recurrence (this returns cudaErrorNotSupported and gdn_recurrence_impl falls through).  Selected on the raw
+        // compute capability 7.5 only (a device pass built for sm_75), never through STRATA_EMULATE_CC, since the
+        // sm_75 kernel body is compiled only for __CUDA_ARCH__ == 750.
+        static signed char raw75[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            if (raw75[dev] == 0) {
+                int mj = 0, mn = 0;
+                raw75[dev] = (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                              mj == 7 && mn == 5) ? 1 : -1;
+                if (raw75[dev] < 0) cudaGetLastError();
+            }
+            if (raw75[dev] > 0) {
+                static const bool tc75 = [] { const char* v = std::getenv("STRATA_GDN_TC75"); return v != nullptr && std::atoi(v) != 0; }();
+                if (!tc75) return cudaErrorNotSupported;
+                if (split || nm != nullptr) return cudaErrorNotSupported;   // the sm_75 kernel writes the FP32 output only
+                int smem = 0;
+                if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+                    cudaGetLastError();
+                    return cudaErrorNotSupported;
+                }
+                if ((size_t) smem < kTcScanSmemSm75<4>) return cudaErrorNotSupported;
+                static int bin75_ok[64] = {};   // 0 = unchecked, 1 = ok, -1 = this binary has no sm_75 code
+                if (bin75_ok[dev] == 0) {
+                    cudaFuncAttributes fa{};
+                    if (cudaFuncGetAttributes(&fa, gdn_tc_scan_sm75_kernel<3, 4>) == cudaSuccess && fa.binaryVersion >= 75) bin75_ok[dev] = 1;
+                    else { cudaGetLastError(); bin75_ok[dev] = -1; }
+                }
+                if (bin75_ok[dev] < 0) return cudaErrorNotSupported;
+                const GtcScratch sc75 = gdn_tc_scratch();
+                if (sc75.ti == nullptr) return cudaErrorMemoryAllocation;
+                static bool attrs75[64] = {};
+                if (!attrs75[dev]) {
+                    cudaFuncSetAttribute(gdn_tc_scan_sm75_kernel<3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSm75<4>);
+                    cudaFuncSetAttribute(gdn_tc_prep_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
+                    attrs75[dev] = true;
+                }
+                static bool logged75 = false;
+                if (!logged75) {
+                    logged75 = true;
+                    std::fprintf(stderr, "prefill: GDN tensor-core scan sm_75 active (STRATA_GDN_TC75=1): %d blocks of %d threads, %zu B shared memory a block\n",
+                                 HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>);
+                }
+                for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+                    const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+                    gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
+                    gdn_tc_scan_sm75_kernel<3, 4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>, s>>>(state, h, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, y, t0, nch, T);
+                }
+                return cudaSuccess;
+            }
+        } else {
+            cudaGetLastError();
+        }
+    }
     {
         int major = 0, smem = 0;
         if (cudaGetDevice(&any_sms_dev) != cudaSuccess ||
