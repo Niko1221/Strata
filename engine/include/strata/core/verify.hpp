@@ -826,6 +826,13 @@ private:
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
+    // Qwen4Exp Oracle trace staging: capture all layer rows, publish only accepted commit rows.
+    bool oracle_trace_window_ = false;
+    int oracle_trace_t_ = 0;
+    std::vector<float> oracle_trace_x_;
+    std::vector<int32_t> oracle_trace_ids_;
+    std::vector<int64_t> oracle_trace_positions_;
+    std::vector<uint8_t> oracle_trace_valid_;
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
@@ -908,6 +915,9 @@ private:
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    void oracle_trace_reset(int T, int64_t pos0);
+    void oracle_trace_capture(int64_t layer, int tb, int n, const float* features, const int32_t* ids);
+    void oracle_trace_publish(const int32_t* rows, int n_keep);
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k

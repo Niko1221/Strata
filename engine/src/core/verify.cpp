@@ -5625,6 +5625,116 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+namespace {
+class Qwen4OracleTraceWriter {
+public:
+    Qwen4OracleTraceWriter() {
+        const char* path = std::getenv("STRATA_QWEN4_ORACLE_TRACE");
+        if (path == nullptr || path[0] == '\0') return;
+        file_ = std::fopen(path, "wb");
+        if (file_ == nullptr) { std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE: cannot write %s\n", path); stopped_ = true; return; }
+        std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE enabled path=%s max_bytes=%llu decode_only=1\n", path,
+                     (unsigned long long) max_bytes_);
+    }
+    ~Qwen4OracleTraceWriter() {
+        if (file_ != nullptr) {
+            std::fflush(file_); std::fclose(file_);
+            std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE records=%llu bytes=%llu stopped=%d\n",
+                         (unsigned long long) records_, (unsigned long long) bytes_, stopped_ ? 1 : 0);
+        }
+    }
+    bool enabled() const { return file_ != nullptr && !stopped_; }
+    void record(int64_t layer, int64_t position, const ModelGeometry& g, int64_t top_k,
+                const float* features, const int32_t* ids) {
+        if (!enabled()) return;
+        if (layer < 0 || position < 0 || layer > UINT32_MAX || position > UINT32_MAX ||
+            g.n_embd <= 0 || g.n_expert <= 0 || top_k <= 0 || top_k > g.n_expert ||
+            g.n_embd > UINT32_MAX || g.n_expert > UINT32_MAX || top_k > UINT32_MAX ||
+            features == nullptr || ids == nullptr) { stop("invalid record geometry or source buffer"); return; }
+        const uint64_t header_bytes=8ULL+5ULL*sizeof(uint32_t);
+        const uint64_t record_bytes=4ULL*sizeof(uint32_t)+(uint64_t)g.n_embd*sizeof(float)+(uint64_t)top_k*sizeof(int32_t);
+        if (bytes_+(header_?0:header_bytes)+record_bytes>max_bytes_) { stop("64 MiB limit reached"); return; }
+        if (!header_) {
+            const char magic[8]={'Q','4','E','X','O','R','C','1'};
+            const uint32_t meta[5]={1U,0x01020304U,(uint32_t)g.n_embd,(uint32_t)g.n_expert,(uint32_t)top_k};
+            if (std::fwrite(magic,1,sizeof(magic),file_)!=sizeof(magic) ||
+                std::fwrite(meta,sizeof(uint32_t),5,file_)!=5) { stop("header write failed"); return; }
+            bytes_+=header_bytes; header_=true;
+        }
+        const uint32_t rec[4]={(uint32_t)layer,(uint32_t)position,(uint32_t)g.n_embd,(uint32_t)top_k};
+        if (std::fwrite(rec,sizeof(uint32_t),4,file_)!=4 ||
+            std::fwrite(features,sizeof(float),(size_t)g.n_embd,file_)!=(size_t)g.n_embd ||
+            std::fwrite(ids,sizeof(int32_t),(size_t)top_k,file_)!=(size_t)top_k) { stop("record write failed"); return; }
+        bytes_+=record_bytes; ++records_;
+    }
+private:
+    void stop(const char* reason) { stopped_=true; std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE stopped: %s\n",reason); }
+    std::FILE* file_=nullptr;
+    bool header_=false,stopped_=false;
+    uint64_t bytes_=0,records_=0;
+    static constexpr uint64_t max_bytes_=64ULL*1024ULL*1024ULL;
+};
+Qwen4OracleTraceWriter& qwen4_oracle_trace_writer() { static Qwen4OracleTraceWriter writer; return writer; }
+} // namespace
+
+void Verifier::oracle_trace_reset(int T, int64_t pos0) {
+    oracle_trace_window_=false; oracle_trace_t_=0;
+    oracle_trace_x_.clear(); oracle_trace_ids_.clear(); oracle_trace_positions_.clear(); oracle_trace_valid_.clear();
+    if (g_==nullptr || ss_==nullptr) return;
+    const ModelGeometry& g=*g_;
+    if (g.family!=strata::ModelFamily::Qwen4Exp || next_!=nullptr || lb_!=0 || le_!=g.n_layers ||
+        T<1 || g.n_layers<1 || g.n_embd<1 || ss_->k<1 || !qwen4_oracle_trace_writer().enabled()) return;
+    const size_t layer_rows=(size_t)g.n_layers*(size_t)T;
+    try {
+        oracle_trace_x_.resize(layer_rows*(size_t)g.n_embd);
+        oracle_trace_ids_.resize(layer_rows*(size_t)ss_->k);
+        oracle_trace_positions_.resize((size_t)T);
+        oracle_trace_valid_.assign(layer_rows,0);
+    } catch (...) {
+        oracle_trace_x_.clear(); oracle_trace_ids_.clear(); oracle_trace_positions_.clear(); oracle_trace_valid_.clear();
+        std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: verify staging allocation failed; window skipped\n"); return;
+    }
+    for(int row=0;row<T;++row) {
+        const int depth=active_tree_!=nullptr ? active_tree_->depth[row] : row;
+        if(depth<0) { oracle_trace_positions_.clear(); oracle_trace_valid_.clear(); return; }
+        oracle_trace_positions_[(size_t)row]=pos0+depth;
+    }
+    oracle_trace_t_=T; oracle_trace_window_=true;
+}
+void Verifier::oracle_trace_capture(int64_t layer,int tb,int n,const float* features,const int32_t* ids) {
+    if(!oracle_trace_window_ || g_==nullptr || ss_==nullptr || features==nullptr || ids==nullptr ||
+       layer<0 || layer>=g_->n_layers || tb<0 || n<0 || tb+n>oracle_trace_t_) return;
+    const size_t base=(size_t)layer*(size_t)oracle_trace_t_;
+    for(int i=0;i<n;++i) {
+        const size_t slot=base+(size_t)(tb+i);
+        std::copy(features+(size_t)i*(size_t)g_->n_embd,features+(size_t)(i+1)*(size_t)g_->n_embd,
+                  oracle_trace_x_.begin()+slot*(size_t)g_->n_embd);
+        std::copy(ids+(size_t)i*(size_t)ss_->k,ids+(size_t)(i+1)*(size_t)ss_->k,
+                  oracle_trace_ids_.begin()+slot*(size_t)ss_->k);
+        oracle_trace_valid_[slot]=1;
+    }
+}
+void Verifier::oracle_trace_publish(const int32_t* rows,int n_keep) {
+    if(!oracle_trace_window_ || g_==nullptr || ss_==nullptr) return;
+    if(n_keep<1 || n_keep>oracle_trace_t_) { oracle_trace_window_=false; return; }
+    for(int64_t layer=0;layer<g_->n_layers;++layer) for(int t=0;t<n_keep;++t) {
+        const int row=rows!=nullptr ? rows[t] : t;
+        if(row<0 || row>=oracle_trace_t_ ||
+           oracle_trace_valid_[(size_t)layer*(size_t)oracle_trace_t_+(size_t)row]==0) {
+            std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: incomplete verify window; accepted rows skipped\n");
+            oracle_trace_window_=false; return;
+        }
+    }
+    for(int64_t layer=0;layer<g_->n_layers;++layer) for(int t=0;t<n_keep;++t) {
+        const int row=rows!=nullptr ? rows[t] : t;
+        const size_t slot=(size_t)layer*(size_t)oracle_trace_t_+(size_t)row;
+        qwen4_oracle_trace_writer().record(layer,oracle_trace_positions_[(size_t)row],*g_,ss_->k,
+            oracle_trace_x_.data()+slot*(size_t)g_->n_embd,
+            oracle_trace_ids_.data()+slot*(size_t)ss_->k);
+    }
+    oracle_trace_window_=false;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     const bool measure = spec_measure_;
@@ -5695,6 +5805,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    oracle_trace_reset(T,pos0); // every attempt/replay owns fresh staging
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
@@ -6010,6 +6121,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
+        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
+        oracle_trace_capture(l,tb,n,h_x_+(size_t)tb*g.n_embd,h_ids_+(size_t)tb*ss.k);
         const Clock::time_point b = Clock::now();
         if (probe_this && k == 0)
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: the first doorbell (layer %lld) seen %.2f ms after the launch began\n", probe_idx, T,
@@ -6024,7 +6137,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
-        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
@@ -6822,6 +6934,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
             kept_toks, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    oracle_trace_publish(path,n_keep);
     ms_commit += ms_since(t0);
     return true;
 #endif
@@ -6891,6 +7004,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    if(next_==nullptr) oracle_trace_publish(nullptr,n_keep);
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }
