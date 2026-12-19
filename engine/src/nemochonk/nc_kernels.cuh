@@ -71,6 +71,8 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
+// Small copy done by one block of SMs instead of the copy engine (one side in mapped host memory). STRATA_NC_KCOPY.
+void nc_copy_bytes_sm(void* dst, const void* src, size_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);

@@ -615,6 +615,24 @@ void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream) {
     k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n);
 }
 
+__global__ void k_copy_bytes_sm(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t n) {
+    if ((((uintptr_t)dst | (uintptr_t)src | n) & 15u) == 0) {
+        for (size_t i = threadIdx.x; i < n / 16; i += blockDim.x)
+            reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    } else if ((((uintptr_t)dst | (uintptr_t)src | n) & 7u) == 0) {
+        for (size_t i = threadIdx.x; i < n / 8; i += blockDim.x)
+            reinterpret_cast<uint2*>(dst)[i] = reinterpret_cast<const uint2*>(src)[i];
+    } else {
+        for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    }
+    __threadfence_system();
+}
+
+void nc_copy_bytes_sm(void* dst, const void* src, size_t n, cudaStream_t stream) {
+    if (n == 0) return;
+    k_copy_bytes_sm<<<1, 256, 0, stream>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), n);
+}
+
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out,
                               int64_t n, uint8_t* __restrict__ out_act_q8,
                               int K_per_tok, size_t col_bytes, size_t dsz) {

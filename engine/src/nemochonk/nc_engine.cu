@@ -523,6 +523,9 @@ struct GpuCtx {
     // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + single D2H router & H2D task/group packet rings!)
     uint8_t*        d_router_d2h = nullptr;
     uint8_t*        h_router_d2h = nullptr;
+    // STRATA_NC_KCOPY: device views of the mapped router-out and group-packet buffers; the small copies run on the SMs.
+    uint8_t*        dm_router_d2h = nullptr;
+    GpuGroupPacket* dm_group_pkt = nullptr;
     GpuTaskPacket*  d_task_pkt = nullptr;
     GpuTaskPacket*  h_task_pkt = nullptr;
     int             task_pkt_cur = 0;
@@ -3175,6 +3178,9 @@ struct NcEngine::Impl {
         }
 
         if (single_d2h) {
+            if (g.dm_router_d2h)   // STRATA_NC_KCOPY
+                nc_copy_bytes_sm(g.dm_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float), g.stream);
+            else
             cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, ids_b + wts_b + (size_t)T * (size_t)L * sizeof(float),
                             cudaMemcpyDeviceToHost, g.stream);
         } else {
@@ -3798,7 +3804,10 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
             if (grp_cnt > 0) {
-                if (hgp) {
+                if (hgp && g.dm_group_pkt) {   // STRATA_NC_KCOPY
+                    nc_copy_bytes_sm(g.d_group_pkt + plan.grp_pkt_slot, g.dm_group_pkt + (hgp - g.h_group_pkt),
+                                     sizeof(GpuGroupPacket), g.stream);
+                } else if (hgp) {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
                                     cudaMemcpyHostToDevice, g.stream);
                 } else {
@@ -5115,10 +5124,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                               + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
         if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
+        static const bool kcopy = std::getenv("STRATA_NC_KCOPY") && std::atoi(std::getenv("STRATA_NC_KCOPY")) > 0;
+        if (kcopy) {
+            std::fprintf(stderr, "[nc] STRATA_NC_KCOPY: router D2H and group packet H2D copied by a kernel, not the copy engine\n");
+            NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_router_d2h, sd2h_cap, cudaHostAllocMapped));
+            NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.dm_router_d2h, (void*)g.h_router_d2h, 0));
+        } else
         NC_CUDA_CHECK(cudaMallocHost(&g.h_router_d2h, sd2h_cap));
         if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
         if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
+        if (kcopy) {
+            NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket), cudaHostAllocMapped));
+            NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.dm_group_pkt, (void*)g.h_group_pkt, 0));
+        } else
         NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
