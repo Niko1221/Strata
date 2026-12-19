@@ -255,7 +255,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     if (g_probe) g_probe("x_prep");
     if (g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
         static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
-        int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : (g_cur_T < 3000 ? 4 : 8));
+        int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
         if (g_grouped_i8 >= 2 && nt > 4) nt = 4;  // two planes of 64 pairs would not fit in shared memory
 #define NCX_I8_GO(NTV)                                                                                                                                       \
     k_group_pairs_t<8 * NTV><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);                \

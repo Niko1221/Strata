@@ -124,7 +124,7 @@ constexpr int NCX_I8_XS2 = 1024 + 32;   // the same for one 1024-wide tile of th
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), z_p), grid (4096 / 128, work items), 256 threads (8 warps x 16 rows). Dynamic smem: planes + scales.
 template <bool X16, int NT>
 __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
-                                                const int* __restrict__ wl_c, const int* __restrict__ ng, const __nv_bfloat16* __restrict__ zb,
+                                                const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ zq, const float* __restrict__ zs,
                                                 const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768, PLANE = (8 * NT) * NCX_I8_XS1;
     const int it = blockIdx.y;
@@ -139,22 +139,22 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
     if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (d.c1 == DC_S3) sm86q::init_s3_lut(lut);
-    if (warp < COLS / 128) {
-        for (int q = 0; q < (8 * NT); ++q) {
-            float v[4] = {0.f, 0.f, 0.f, 0.f};
+    {   // the latents were quantised once per token (k_zq, both with and without the H-transform); here they are only copied
+        const int var = d.flags & 1;
+        for (int i = threadIdx.x; i < (8 * NT) * 48; i += 256) {
+            const int q = i / 48, c16 = i - q * 48;
+            uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
             if (q < cnt) {
-                const int tok = order[s0 + q] / K10;
-                const __nv_bfloat16* zr = zb + (size_t)tok * COLS + warp * 128 + lane * 4;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
-                if (d.flags & 1) warp_fwht128(v, lane);
+                const int8_t* zp = zq + ((size_t)(order[s0 + q] / K10) * 2 + var) * 1536 + c16 * 16;
+                vh = *reinterpret_cast<const uint4*>(zp);
+                if constexpr (X16) vl = *reinterpret_cast<const uint4*>(zp + 768);
             }
-            float sc;
-            uint32_t wh, wl;
-            sm86q::quant128<X16>(v, sc, wh, wl);
-            *reinterpret_cast<uint32_t*>(xh + q * NCX_I8_XS1 + warp * 128 + lane * 4) = wh;
-            if constexpr (X16) *reinterpret_cast<uint32_t*>(xl + q * NCX_I8_XS1 + warp * 128 + lane * 4) = wl;
-            if (lane == 0) xsc[q * 8 + warp] = sc;
+            *reinterpret_cast<uint4*>(xh + q * NCX_I8_XS1 + c16 * 16) = vh;
+            if constexpr (X16) *reinterpret_cast<uint4*>(xl + q * NCX_I8_XS1 + c16 * 16) = vl;
+        }
+        for (int i = threadIdx.x; i < (8 * NT) * 8; i += 256) {
+            const int q = i >> 3, j = i & 7;
+            xsc[q * 8 + j] = q < cnt ? zs[((size_t)(order[s0 + q] / K10) * 2 + var) * 8 + j] : 1.0f;
         }
     }
     __syncthreads();
@@ -266,6 +266,31 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     }
 }
 
+// latent quantisation once per token: variant 0 plain, variant 1 with the H-transform (the expert's flag bit 0 picks); zq[tok][var][plane][768], zs[tok][var][8]; grid ntok, 192 threads
+template <bool X16>
+__global__ void __launch_bounds__(192) k_zq(const __nv_bfloat16* __restrict__ zb, int8_t* __restrict__ zq, float* __restrict__ zs) {
+    const int tok = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float v0[4];
+    const __nv_bfloat16* zr = zb + (size_t)tok * 768 + warp * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v0[i] = __bfloat162float(zr[i]);
+    #pragma unroll
+    for (int var = 0; var < 2; ++var) {
+        float v[4] = {v0[0], v0[1], v0[2], v0[3]};
+        if (var) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<X16>(v, sc, wh, wl);
+        int8_t* o = zq + ((size_t)tok * 2 + var) * 1536;
+        *reinterpret_cast<uint32_t*>(o + warp * 128 + lane * 4) = wh;
+        if constexpr (X16) *reinterpret_cast<uint32_t*>(o + 768 + warp * 128 + lane * 4) = wl;
+        if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
+    }
+}
+static int8_t* g_zq = nullptr;
+static float* g_zs = nullptr;
+static int g_zq_cap = 0;
+
 static int g_grouped_i8 = 0;  // 0 = TF32 grouped experts, 1 = int8 activation plane, 2 = two planes (hi * 256 + lo); arch table / NCX_GROUPED_I8
 
 template <bool X16, int NT>
@@ -279,7 +304,13 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
         cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_i8_w2<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
     }
-    k_i8_w1<X16, NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.z, e8p, K10, sc.h);
+    if (g_cur_T > g_zq_cap) {
+        if (g_zq) { cudaFree(g_zq); cudaFree(g_zs); }
+        g_zq_cap = std::max(g_cur_T, 1024);
+        if (cudaMalloc(&g_zq, (size_t)g_zq_cap * 3072) != cudaSuccess || cudaMalloc(&g_zs, (size_t)g_zq_cap * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
+    }
+    k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq, g_zs);
+    k_i8_w1<X16, NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq, g_zs, e8p, K10, sc.h);
     if (g_probe) g_probe("x_w1");
     k_expert_act_q<X16><<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
     k_i8_w2<X16, NT><<<dim3(768 / 128, need2), 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
