@@ -59,6 +59,9 @@ using bf16 = __nv_bfloat16;
         }                                                                                                  \
     } while (0)
 
+// --vram-reserve-mib N: VRAM left free for other programs (the app's "GPU memory for other apps"); < 0 = the arch table default (0.375 GiB)
+static double g_vram_reserve_mib = -1;
+
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -580,6 +583,9 @@ struct Engine {
             ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
             ncx::launch_gemv_q8_bf16(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
         } else {
+#if defined(STRATA_USE_HIP)
+            if (ncx::launch_gemm_q8_wmma_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st)) return;  // f16 WMMA straight from the int8 weights (no bf16 copy of the matrix)
+#endif
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_wscratch, st);
             nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
         }
@@ -830,7 +836,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0; ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0; ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+#if defined(STRATA_USE_HIP)
+            ncx::set_gemm_wmma(acfg.wmma_gemm);
+#endif
+            ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
@@ -1753,7 +1763,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                            rec ? g.v_hist : nullptr);
     pmark("g_conv");
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
-    const bool use_wy = (T >= 32) && !rec && !no_wy;
+    const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
         nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
@@ -2323,6 +2333,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
         else if (a == "--ram-gib") ram_gib_arg = std::atof(nx().c_str());
+        else if (a == "--vram-reserve-mib") g_vram_reserve_mib = std::atof(nx().c_str());
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
         else if (a == "--no-mtp") no_mtp_arg = true;
@@ -2364,6 +2375,14 @@ int main(int argc, char** argv) {
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // Windows APU (Strix Halo / 890M): the GPU memory is system memory. A VRAM cap below what the pack needs sent the engine into POOL mode there and the first pool copy
+    // failed ("unspecified launch failure", --vram-gib 30 on a 36 GiB pack); the engine takes the whole UMA budget instead (NCX_UMA_CAP=1 keeps the cap).
+    if (vram_cap > 0 && !std::getenv("NCX_UMA_CAP")) {
+        ncx::ArchInfo uai;
+        if (ncx::detect_arch(0, uai) && uai.integrated) { std::fprintf(stderr, "[ncx] integrated GPU (unified memory): --vram-gib %.1f ignored (NCX_UMA_CAP=1 keeps it)\n", vram_cap); vram_cap = 0; }
+    }
+#endif
     e.vram_cap_gib = vram_cap;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
@@ -2735,6 +2754,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < sz; ++i) ids[(size_t)i] = corpus[(size_t)i % corpus.size()];
             e.reset();
             CK(cudaDeviceSynchronize());
+            e.pacc.clear();
             double t0 = now_s();
             for (int o = 0; o < sz; o += tmax) {
                 int T = std::min(tmax, sz - o);
@@ -2745,6 +2765,7 @@ int main(int argc, char** argv) {
             double dt = now_s() - t0;
             pf.emplace_back(sz, sz / dt);
             std::fprintf(stderr, "[bench] prefill %d tokens: %.2fs = %.1f tok/s\n", sz, dt, sz / dt);
+            if (e.prof) { std::fprintf(stderr, "[prof] --- prefill %d (per token) ---\n", sz); e.pprint(sz); }
             if (deep_decode && sz == sizes.back()) {  // NCX_BENCH_DEEP=1: keep the cache of the last prefill and decode from its end
                 CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
             }

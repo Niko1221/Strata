@@ -396,10 +396,9 @@ int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
-#if !defined(STRATA_USE_HIP)  // TF32 mma.sync PTX: NVIDIA only (the RDNA WMMA version of the grouped prefill experts is not written yet)
-#include "ncx_expert_grouped.inc"
-#else
-static bool launch_expert_pairs_grouped(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
+#include "ncx_expert_grouped.inc"  // NVIDIA: TF32 mma.sync experts; AMD: f16 WMMA experts (ncx_expert_grouped_hip.inc)
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_gemm.cuh"  // AMD: f16 WMMA GEMM of the int8 trunk for prefill chunks
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
