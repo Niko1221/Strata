@@ -6195,7 +6195,27 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        thinking = thinking_enabled(kwargs)
+        if thinking:
+            if ids and getattr(self, "tok", None) is not None:
+                tail_ids = ids[-8:]                     # </think> plus trailing whitespace/newlines
+                try:
+                    try:
+                        tail = self.tok.decode(tail_ids, skip_special_tokens=False)
+                    except TypeError:
+                        tail = self.tok.decode(tail_ids)
+                except Exception:  # noqa: BLE001 - minimal test tokenizers may omit decode
+                    tail = ""
+                if tail.rstrip().endswith("</think>"):
+                    thinking = False
+            parser_cls = getattr(self, "parser_cls", None)
+            if thinking and parser_cls is not None:
+                from serve.frontend import JsonOutputParser
+                if parser_cls is JsonOutputParser:
+                    src = getattr(getattr(self, "template", None), "source", None)
+                    if isinstance(src, str) and "<think>" not in src and "[THINK]" not in src:
+                        thinking = False
+        if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6390,7 +6410,7 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
