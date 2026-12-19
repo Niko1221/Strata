@@ -2171,10 +2171,18 @@ MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 
 MAIN_VISION_MMPROJ_BYTES = qwen4_fit.GGUF_MMPROJ_BYTES
 
 
-def main_paths(models_folder, build: str) -> dict:
+def main_source_id(source_path) -> str:
+    """Short stable identifier for a local `.strata` source file so distinct files of the same tier do not collide under `--data-dir`."""
+    import hashlib
+    resolved = str(Path(source_path).expanduser().resolve())
+    return hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+
+
+def main_paths(models_folder, build: str, *, out_dir=None, source_id: str | None = None) -> dict:
     """Every file of the CUDA/HIP/SYCL main-engine conversion of one `.strata` tier:
     {"dir", "hf", "gguf", "pack", "profile", "mtp_dir", "mtp_rt", "vision_dir", "mmproj"}."""
-    d = Path(models_folder) / MAIN_SUBDIR / build.lower()
+    leaf = f"{build.lower()}-{source_id}" if (out_dir is not None and source_id) else build.lower()
+    d = (Path(out_dir) if out_dir is not None else Path(models_folder)) / MAIN_SUBDIR / leaf
     return {
         "dir": d,
         "hf": d / "hf",
@@ -2186,6 +2194,23 @@ def main_paths(models_folder, build: str) -> dict:
         "vision_dir": d / "vision",
         "mmproj": d / "vision" / METAL_VISION_GGUF,
     }
+
+
+def main_paths_for(source_folder, build: str, *, data_dir=None, source_path=None) -> dict:
+    """Resolve main-engine conversion paths: reuse an existing complete `<source_folder>/main/<build>` conversion in place,
+    otherwise write fresh `--model-path` prepared data into `data_dir` when a separate `data_dir` is given."""
+    in_source = main_paths(source_folder, build)
+    if in_source["gguf"].is_file() and in_source["gguf"].stat().st_size > 0:
+        return in_source
+    if data_dir is not None:
+        try:
+            same = Path(data_dir).expanduser().resolve() == Path(source_folder).expanduser().resolve()
+        except OSError:
+            same = False
+        if not same:
+            sid = main_source_id(source_path) if source_path is not None else None
+            return main_paths(source_folder, build, out_dir=Path(data_dir) / "packs" / FAMILY, source_id=sid)
+    return in_source
 
 
 def main_disk_need_bytes(build: str, *, mtp: bool = True, vision: bool = True) -> int:
