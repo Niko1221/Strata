@@ -30390,9 +30390,11 @@ int main(int argc, char** argv) {
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             DraftControl serving_control;
             const bool spans=o.draft_adapter.enabled() && use_mtp && !use_df2 && req_temperature<=0 &&
-                req_logprobs<0 && !linear_on && !o.batch && S_mtp==4 && S_look==16 && DS>=16 && WS>=16 &&
+                req_logprobs<0 && !linear_on && !o.batch && S_mtp==4 &&
+                ((S_look==8 && o.lookup_sizes=="8") || (S_look==16 && o.lookup_sizes=="8,16")) &&
+                DS>=size_t(S_look) && WS>=size_t(S_look) &&
                 n_stages==1 && !o.lookup_chain && !gated_proposal && o.pipeline_windows<2 &&
-                !active_mtp().prob() && !o.spec_corrupt && o.lookup_sizes=="8,16" &&
+                !active_mtp().prob() && !o.spec_corrupt &&
                 serving_control.generation()==0 && o.draft_adapter.connect(serving_control,ids,shadow_codec);
             // STRATA_FOLLOW=<file> (token forcing, measurement only, off by default; tools/force_check.py): one line per request in the order the
             // engine decodes them, comma-separated token ids (an empty line: that request is not forced).  The serial decode windows below
@@ -32157,7 +32159,8 @@ int main(int argc, char** argv) {
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
-                        span=serving_control.offer_span(std::min<int64_t>(cap_now()-produced_n,o.max_context-p));
+                        // The lookup window may be narrower than the output budget, including after a VRAM retry.
+                        span=serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
                         if(span.width) {
                             T=span.width;
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
