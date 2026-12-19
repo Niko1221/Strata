@@ -78,7 +78,14 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// and the engine's host side (STRATA_UMA_HEADROOM_GIB).  Elsewhere it is cudaMemGetInfo's.  On Windows with an NVIDIA
 /// card STRATA_VRAM_FREE=device (opt-in) takes the smaller of that and NVML's figure for the whole card: under WDDM
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
+/// --vram-physical (STRATA_VRAM_FREE=physical) takes NVML's figure as it is, also where it is the larger one: under WDDM
+/// cudaMemGetInfo stops at Windows' budget for this process, about 1 GiB short of an 8 GB card that drives no display.
 size_t device_free_bytes();
+/// --vram-physical: as STRATA_VRAM_FREE=physical.  Call it before the first free-memory read.
+void set_vram_physical();
+/// For a place that reads cudaMemGetInfo itself and sizes from it: `cuda_free` as it is, or with --vram-physical the
+/// current card's own free VRAM (NVML).  Past Windows' budget cudaMemGetInfo reads 0 while the card still has room.
+size_t sizing_free_bytes(size_t cuda_free);
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };

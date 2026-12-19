@@ -10310,6 +10310,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    free_b = strata::core::sizing_free_bytes(free_b);   // --vram-physical
 #ifdef STRATA_RTX30_CUDA
     const int64_t margin_use = lm_margin_bytes(lm_by_default_ && !rtx30_lm);
     const int64_t room = (int64_t) free_b - margin_use;

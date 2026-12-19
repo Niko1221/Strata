@@ -1580,6 +1580,10 @@ void usage() {
                  "                       if that branch is revisited)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
+                 "  --vram-physical      Windows + NVIDIA (opt-in): size VRAM from the card's own free memory (NVML) instead\n"
+                 "                       of Windows' budget for this process, which leaves about 1 GiB of an 8 GB card\n"
+                 "                       unused. Only for a card that drives no display (a laptop whose screen is on\n"
+                 "                       the integrated GPU). STRATA_VRAM_FREE=physical does the same\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
@@ -4461,6 +4465,7 @@ int main(int argc, char** argv) {
         else if (a == "--coupled-draft") o.coupled_draft = true;
         else if (a == "--no-coupled-draft") o.coupled_draft = false;
         else if (a == "--spec-long-ctx") o.spec_long_ctx = std::max<int64_t>(0, std::atoll(next("--spec-long-ctx")));   // (in this first chain: the second one is at MSVC's C1061 limit)
+        else if (a == "--vram-physical") strata::core::set_vram_physical();   // (here for the same reason)
         else parsed = false;
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
@@ -13958,7 +13963,7 @@ int main(int argc, char** argv) {
             const uint64_t keep = strata::core::slot_kv_free_vram_keep_bytes(o.vram_reserve_mib, o.vram_reserve_given);
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                 const int64_t take_free = strata::core::slot_kv_free_vram_chunks(
-                    (uint64_t) fb, keep, G, need - (int64_t) kvg.spare.size());
+                    (uint64_t) strata::core::sizing_free_bytes(fb), keep, G, need - (int64_t) kvg.spare.size());
                 for (int64_t k = 0; k < take_free; ++k) {
                     const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
                     if (h == 0) break;
@@ -14148,6 +14153,7 @@ int main(int argc, char** argv) {
             if (lay.sk) {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    free_b = strata::core::sizing_free_bytes(free_b);
                     const uint64_t keep_b = std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL) * 1048576ULL + G;
                     if (free_b > keep_b) {
                         const int64_t fresh_avail = (int64_t) ((free_b - keep_b) / G);
@@ -15660,6 +15666,7 @@ int main(int argc, char** argv) {
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+            free_b = strata::core::sizing_free_bytes(free_b);
             static constexpr int64_t candidates[] = {2048, 1536, 1024, 512};
             for (const int64_t candidate : candidates)
                 if (strata::prefill::Prefill::bytes_needed(g, ss, candidate) + (512ull << 20) <=
@@ -15909,6 +15916,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
+                    fb = strata::core::sizing_free_bytes(fb);
                     const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
                     if (need + kHeadroom > (int64_t) fb) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
@@ -19378,7 +19386,7 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             // STRATA_VRAM_FREE=device: the whole card's figure when it is the smaller one (the same value otherwise)
-            free_b = std::min(free_b, strata::core::device_free_bytes());
+            free_b = std::min(strata::core::sizing_free_bytes(free_b), strata::core::device_free_bytes());
             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
@@ -19475,6 +19483,7 @@ int main(int argc, char** argv) {
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+            free_b = strata::core::sizing_free_bytes(free_b);
             // "Experts in VRAM" is every tier, not one card's.  This used to report `xcache` alone, so a layer split
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
             // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
@@ -19987,6 +19996,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(cd.dev);
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
+                fb = strata::core::sizing_free_bytes(fb);
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
                     const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
@@ -20069,6 +20079,7 @@ int main(int argc, char** argv) {
             relend();
             res_upload();
             cudaMemGetInfo(&free_b, &total_b);
+            free_b = strata::core::sizing_free_bytes(free_b);
             long long sum_slots = 0, sum_full = 0;
             int64_t sum_mapped = 0, sum_bytes = 0;
             std::string card_detail;
@@ -20077,6 +20088,7 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(cd.dev);
                 size_t f2 = 0, t2 = 0;
                 cudaMemGetInfo(&f2, &t2);
+                f2 = strata::core::sizing_free_bytes(f2);
                 sum_slots += cd.c->slots();
                 sum_full += cd.c->full_slots();
                 sum_mapped += cd.c->mapped_bytes();
@@ -23763,7 +23775,7 @@ int main(int argc, char** argv) {
                 size_t vf_b = 0, vt_b = 0;
                 if (cudaMemGetInfo(&vf_b, &vt_b) == cudaSuccess) {
                     // the same figure as the start-up line's: the smaller of the runtime's and the card's own (strata/core/device.hpp)
-                    const int64_t vf = (int64_t) (std::min(vf_b, strata::core::device_free_bytes()) >> 20);
+                    const int64_t vf = (int64_t) (std::min(strata::core::sizing_free_bytes(vf_b), strata::core::device_free_bytes()) >> 20);
                     g_req_vram_free_mib.store(vf);
                     static int64_t low_said_at = INT64_MAX;
                     static bool uma_said = false;
@@ -25114,7 +25126,7 @@ int main(int argc, char** argv) {
                         sampled = false;   // no sample: the restore goes ahead as it always did
                         break;
                     }
-                    restore_free.push_back((uint64_t) fb);
+                    restore_free.push_back((uint64_t) strata::core::sizing_free_bytes(fb));
                     restore_ready.push_back(strata::core::conversation_copy_stream_ready(cur) ? 1 : 0);
                 }
                 if (sampled &&
@@ -31815,6 +31827,7 @@ int main(int argc, char** argv) {
                     size_t fb = 0, tb = 0;
                     const bool have_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
                     if (!have_mem) (void) cudaGetLastError();
+                    fb = strata::core::sizing_free_bytes(fb);
                     const uint64_t own_need =
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
                     if (have_mem && fb > own_need + (4ull << 30)) {

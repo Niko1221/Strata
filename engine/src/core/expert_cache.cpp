@@ -83,6 +83,41 @@ bool nvml_device_free(size_t& out) {
 #endif
 
 namespace {
+std::atomic<bool> g_vram_physical{false};   // set_vram_physical
+
+bool vram_physical() {
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_VRAM_FREE");
+        return v != nullptr && std::strcmp(v, "physical") == 0;
+    }();
+    return env || g_vram_physical.load(std::memory_order_relaxed);
+}
+}  // namespace
+
+void set_vram_physical() { g_vram_physical.store(true, std::memory_order_relaxed); }
+
+size_t sizing_free_bytes(size_t cuda_free) {
+    if (!vram_physical()) return cuda_free;
+    static std::atomic<bool> said{false};
+    const bool say = !said.exchange(true);
+#if defined(STRATA_EC_NVML_FREE)
+    size_t nvml_b = 0;
+    if (nvml_device_free(nvml_b)) {
+        if (say)
+            std::fprintf(stderr, "strata generate: --vram-physical: VRAM is sized from the card's own free memory (NVML: %lld MiB "
+                                 "now; CUDA, within Windows' budget for this process: %lld MiB). Only for a card that drives no "
+                                 "display: past the budget Windows may move GPU memory to system RAM\n",
+                         (long long) (nvml_b >> 20), (long long) (cuda_free >> 20));
+        return nvml_b;
+    }
+    if (say) std::fprintf(stderr, "strata generate: --vram-physical: NVML did not answer (nvml.dll); free VRAM stays CUDA's figure\n");
+#else
+    if (say) std::fprintf(stderr, "strata generate: --vram-physical does nothing here: it is for Windows with an NVIDIA card\n");
+#endif
+    return cuda_free;
+}
+
+namespace {
 // STRATA_EXPERT_NIBBLE: a write into a sealed cache (see ExpertCache::seal).  Says which call and stops: the slots hold
 // 4-bit codes the GGUF bytes would overwrite, or a GGUF expert where a 4-bit one is expected - a wrong reply, not an error.
 [[noreturn]] void sealed_write(const char* call, int32_t slot) {
@@ -155,7 +190,7 @@ size_t device_free_bytes() {
         const char* v = std::getenv("STRATA_VRAM_FREE");
         return v != nullptr && std::strcmp(v, "device") == 0;
     }();
-    if (device_wide) {
+    if (device_wide && !vram_physical()) {
         size_t nvml_b = 0;
         const bool got = nvml_device_free(nvml_b);
         static std::atomic<bool> said{false};
@@ -171,7 +206,7 @@ size_t device_free_bytes() {
         if (got) free_b = std::min(free_b, nvml_b);
     }
 #endif
-    return free_b;
+    return sizing_free_bytes(free_b);
 }
 
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
