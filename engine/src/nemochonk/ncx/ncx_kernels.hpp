@@ -1,6 +1,7 @@
 // ncx_kernels.hpp - host-callable launchers of the ncx kernels (ncx_kernels.cu)
 #pragma once
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -36,6 +37,7 @@ extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activa
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
+void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
@@ -70,6 +72,13 @@ void dm_init_slots(cudaStream_t second_st);  // sp-trunk: plane scratch of the d
 void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SMEM=1: false keeps the shared-memory kernel
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
+// sp-pp-old (sm_70 / sm_75, NVIDIA): FP16 tensor-core prefill of the trunk (ncx_oldtc.cuh)
+#if !defined(STRATA_USE_HIP)
+void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);
+void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
+void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
+void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
+#endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,

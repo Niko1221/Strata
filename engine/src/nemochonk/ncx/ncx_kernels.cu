@@ -398,7 +398,11 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 #if !defined(STRATA_USE_HIP)  // TF32 mma.sync PTX: NVIDIA only (the RDNA WMMA version of the grouped prefill experts is not written yet)
 #include "ncx_expert_grouped.inc"
+#include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
+void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
 #else
+void set_grouped_f16(bool) {}
+static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 static bool launch_expert_pairs_grouped(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
@@ -421,6 +425,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (np <= 0) return;
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
+    if (launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
@@ -735,6 +740,9 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
+#if !defined(STRATA_USE_HIP)
+#include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
+#endif
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
