@@ -142,10 +142,10 @@ inline ArchConfig arch_table(ArchClass c) {
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             // sp-moe 12-19: the dp4a expert path (ncx_sm86_experts.cuh, 16-bit activation planes) was Ampere-only; on the PRO 6000 it is 2x faster than the float
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
-            k.expert_i8 = 2;
+            k.expert_i8 = 1;
             k.trunk_dp = true;  // sp-trunk 12-19: dp4a trunk GEMV (ncx_sm86_trunk.cuh) on BW-big: Compact decode 194 -> 200.8, Ultra 176.9 -> 210.8 tok/s (PRO 6000); decode-path golden (--tmax 1) Compact top-1 0.9305 KL 0.0673 vs 0.9291 / 0.0674 without
             k.default_tmax = 1024;  // sp-trunk: PRO 6000 Compact prefill 4096: tmax 512 2454, 1024 2921, 2048 3196, 4096 3334 tok/s (decode unchanged in full mode); 5090 pool mode 1024 is the compromise (scratch grows with tmax and takes pool slots: 2048 cost 1.2 GiB of experts, decode -4..-8%)
-            k.expert_i8 = 2;
+            k.expert_i8 = 1;  // sp-moe 12-19: int8 activations (one dp4a plane) instead of 16-bit: golden unchanged (PRO 6000 36 prompts: Compact 0.9297 / KL 0.0675, Ultra 0.9730 / 0.0117 vs 0.9299 / 0.0675, 0.9736 / 0.0117), identity kept; 3090 +2.5% decode (87.7 vs 85.6), drafted +3%
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts";
             break;
         case ArchClass::BW_SMALL:
@@ -155,7 +155,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // NCX_PIN_FRAC experiment (LRU never evicts the top-prior slots) lowered the hit rate (5080 0.829 -> 0.677 at 90%): not kept.
             k.measured = true;
             k.default_tmax = 1024;
-            k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
+            k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
@@ -164,7 +164,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
             k.measured = true;
             k.default_tmax = 1024;
-            k.expert_i8 = 2;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
+            k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
@@ -175,7 +175,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // golden unchanged); the launch shapes only matter for the float path (kept at the measured best 2 / 2); default_tmax is re-measured below.
             k.measured = true;
             k.source = "RTX 3090 sm_86 (82 SMs, 6 MiB L2, PCIe4 x16) nc-sm86 12-18";
-            k.expert_i8 = 2;
+            k.expert_i8 = 1;
             k.grouped_prefill = true;  // sp-moe 12-19: 3090 4096-token prefill 745 -> 1192 (tmax 1024), 1469 (tmax 4096); PCIe bound after that
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
