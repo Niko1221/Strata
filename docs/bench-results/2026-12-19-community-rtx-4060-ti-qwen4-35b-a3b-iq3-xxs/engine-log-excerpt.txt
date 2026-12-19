@@ -1,0 +1,80 @@
+strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 1.3 s, on the CPU, 8 threads
+[strata] 2026-12-19 23:16:40 engine started: ~/q4lite-0.1.84/strata --serve --pack ~/Strata-data/packs/qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated --native ~/Strata-data/models/qwen4-35b-a3b/prepared/GSQ-RCO-IQ3_XXS-abliterated/trunk40-GSQ-RCO-IQ3_XXS-abliterated.gguf --native-dense-gguf ~/Strata-data/models/qwen4-35b-a3b/prepared/GSQ-RCO-IQ3_XXS-abliterated/trunk40-GSQ-RCO-IQ3_XXS-abliterated.gguf --ple-gguf ~/official-incoming/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf --expert-profile ~/qwen4-work/expert-profile.bin --expert-cache auto --aux-cpus auto --prefill auto:16384 --max-context 1048576 --rope-scaling yarn --rope-scale 4 --kv int8 --vram-reserve-mib 512 --mtp ~/qwen4-work/mtp/rt --kv-resident 20480 --conversation-cache-mib 24576 --conversation-cache-min-free-mib 8192 --ple-io direct --adapt-every 1 --adapt-swaps 160 --adapt-decay 0.97 --draft dflash2 --draft-model ~/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack --draft-tap block-input --draft-fallback mtp --mtp-draft-vocab ~/dflash2/draft_vocab.bin --spec 6 --draft-conf 0.35 --vision --batch 2 --conversation-cache-min-tokens 1024
+strata: sm_89 (Ada): 16 exact speed switches on by default (STRATA_SM89_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): ADAPT_LAG ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS HC_UPMIX Q80_ROWS1 EXP_MODE SIDE_MIXER DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_CPU_SHARE_NT PREFILL_CPU_SHARE_MAX
+strata generate: memory guard: limit 125.8 GiB (source: meminfo), current 8.7 GiB, reclaimable cache credited 0.0 GiB; available 117.0 GiB (MemAvailable 117.0 GiB), floor 8192 MiB
+strata generate: PCIe probe: 6.1 GB/s host->device (best of 6.1 6.1 6.1 6.1) -> pcie_frac 0.17 (default 0.55)
+strata generate: CPU expert kernels: AVX-2
+strata generate: rope scaling yarn, factor 4 (freq_scale 0.25, base 1e+07, mscale 1.138629), --max-context 1048576 against a trained context of 262144
+strata generate: note: the YaRN magnitude correction scales cos and sin by 1.138629 at every position
+strata generate: native pack: ~/Strata-data/packs/qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated experts (largest blob 1.35 MB), token embedding BF16 in mapped host memory (970 MiB, 0.8 s)
+strata generate: 172 MiB of weights loaded from ~/Strata-data/packs/qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated in 0.1 s (392 canonical tensors skipped: served natively)
+native dense: blk.3.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.3.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.7.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.7.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.11.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.11.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.15.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.15.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.19.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.19.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.23.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.23.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.27.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.27.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.31.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.31.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.35.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.35.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.39.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.39.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+strata: STRATA_HC_Q8=1: 0.33 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 490 native projection matrices, 1241.47 MiB of weights, in 0.4 s
+strata generate: PLE direct read probe: 71405 rows/s (fine)
+strata generate: the SSD is kept awake while rows are read: one page of the table after 100 ms without a read, until 60 s after the last request (STRATA_SSD_KEEPALIVE=0 turns it off)
+strata generate: profile ~/qwen4-work/expert-profile.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: KV streaming: 20480 of 1048576 cells per QSA layer in VRAM, the K/V in 10.31 GiB of pinned RAM
+strata generate: PLE on, table 160003584 rows of ~/official-incoming/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
+strata generate: --batch 2: the slots' K/V takes 10.31 GiB of pinned RAM each; 105.0 GiB are available, of which the engine still loads 35.3 GiB
+strata generate: --batch: 2 slot sessions on CUDA0 (1.78 GiB each); 7.95 GiB free
+strata generate: --batch 2: the slot sessions take 3.57 GiB of VRAM on CUDA0 that the expert cache would otherwise hold
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1958 MiB of VRAM (experts 816, dense 580), files read in 2.38 s (585 MiB/s)
+strata generate: STRATA_BATCH_DF2: 2 slot drafters on CUDA0 (13 MiB of private K/V ring and buffers each, sharing the solo drafter's pack); 5.76 GiB free there
+strata generate: experimental native Q6_K head, 417177600 bytes, in 0.1 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4060 Ti, compute capability 8.9
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 7379 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read through the file cache (buffered (not Windows))
+strata generate: expert arena: cudaHostRegister PORTABLE ok; large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages; NUMA slice-placed (STRATA_NUMA_ARENA=1: slice 0 -> node 0, slice 1 -> node 1 in 1.48 s)
+strata generate: loaded 11.28 GiB at 4.33 GiB/s
+strata generate: GPU host-callback thread started before host-core pinning
+strata cpu pool: NUMA pool on: 2 NUMA nodes found, one slice of the pool per node (STRATA_NUMA_POOL=0 turns it off)
+strata cpu pool: NUMA split on: slice 0 = node 0 (17 threads), slice 1 = node 1 (16 threads)
+strata generate: CPU pool tasks/phase: 99 (automatic), participating threads: 33
+strata generate: CPU pool: 32 workers by default (40 physical cores, 80 logical processors; bounded by the measured cap)
+strata generate: 32 pool workers on logical processors 1,20,2,21,3,22,4,23,5,24,6,25,7,26,8,27,9,28,10,29,11,30,12,31,13,32,14,33,15,34,16,35, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 1,20,2,21,3,22,4,23,5,24,6,25,7,26,8,27,9,28,10,29,11,30,12,31,13,32,14,33,15,34,16,35 (32 workers, one per physical core; host on 0)
+strata aux cpus: threads that are neither pool workers nor the host go to CPUs 40,17,18,19,36,37,38,39,57,58,59,76,77,78,79 (on; 22 threads placed so far)
+strata generate: expert cache auto: 5.14 GiB free, 512 MiB reserved (+338 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 3685 slots
+strata generate: expert cache 3687 slots, 4.06 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: pre-filled 3687 of 3687 slots from the profile in 0.8 s (5807 MB/s); slot 0 verified
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 32 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.84)
+strata generate: token graph hit path: 3687 resident experts, decided on the device
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the FP16 path; shorter chunks run 39 on the staged fused entry and 1 on the FP16 path.
+strata serve: small expert cache: the default prompt path would read in chunks of 6400 tokens (under 8192), so prompts are read the way that suits a card with little memory and, from two chunks, the layer-major walk (chunk 6400 tokens); STRATA_PF_SMALL=0 keeps the default path, STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win
+strata serve: prompt chunk auto: 6400 tokens, a 384-slot ring
+strata serve: the prompt path borrows 3256 CUDA0 cache slots (3.59 GiB)
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 8 tokens, 61.7 MiB of device buffers
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata dflash2: 106299-token draft head (170.3 MiB, the MTP drafter's copy, no second one), drafter 228 MiB of VRAM (Q4_0 weights)
+strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)
+strata serve: DFlash2 drafter on (~/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack, graphs captured in 8 ms); windows up to 8 tokens; the MTP layer stays as the fallback
+strata serve: STRATA_BATCH_DF2: 2 slot drafters ready (batch windows carry each slot's token and its spare-row drafts)
+strata verify: batch windows of up to 2 sequences (layers [0, 40)), one-row windows keep their rows
+strata verify: batch rows in one launch: attention on (STRATA_BATCH_ATTN_ROWS), GDN on (STRATA_BATCH_GDN_GROUPS); the KV streams (--kv-resident), so attention keeps one launch per row
