@@ -26,6 +26,8 @@
 #                 not serve beyond loopback without a key, so one is always on: yours, or one made on the first start and kept in /data.
 #   PRESET        preset name in /data (default "docker"). Settings above are saved into it; with no settings given a saved preset is reused.
 #   STRATA_SET    advanced engine settings, space separated KEY=VALUE (like `strata launch --set`)
+#   STRATA_LAZY_LOAD      true or false (lazy loading is for text-only configs)
+#   STRATA_IDLE_UNLOAD_S  idle seconds before unloading the model (0 keeps it loaded)
 set -u
 
 APP=/opt/strata
@@ -247,6 +249,8 @@ if [ -n "$roles" ]; then
   set -- "$@" --gpu-roles "$roles"; have=1
 fi
 [ -n "${STRATA_SET:-}" ] && { for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
+[ -n "${STRATA_LAZY_LOAD:-}" ] && { set -- "$@" --set "lazy-load=$STRATA_LAZY_LOAD"; have=1; }
+[ -n "${STRATA_IDLE_UNLOAD_S:-}" ] && { set -- "$@" --set "idle-unload=$STRATA_IDLE_UNLOAD_S"; have=1; }
 [ -n "${DRAFTING:-}" ] && { set -- "$@" --drafting "$DRAFTING"; have=1; }
 # LOOP=on|off: Loop (2 steps), Qwen4-35B-A3B only, off unless asked. It goes through `launch --loop`, the same path the app and the Terminal use, so off really clears an earlier on in the saved
 # preset (the key, the flags in both spellings and the person's copy of them). Another family: said once and left out (the launcher would say it too).
