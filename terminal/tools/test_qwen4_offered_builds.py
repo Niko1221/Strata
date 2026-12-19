@@ -134,7 +134,7 @@ class OfferedBuilds(unittest.TestCase):
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
         """Control 0.1.76 under the 0.2.28 app (STRATA_APP_VERSION from the desktop shell): GSQ-RCO is Terminal-only until app 0.2.29 (owner 12-07)."""
         h = hw("nvidia", "RTX 4090", 24.0)
-        for app, gsq, q4km, kq in (("0.2.28", False, False, False), ("garbage", False, False, False), ("0.2.29", True, False, False), ("0.2.30", True, False, False), ("0.2.31", True, True, False), (None, True, True, True)):          # q4km: UD-Q4_K_M is in the app's tables from 0.2.31; kq: the kquants from app 0.2.32
+        for app, gsq, q4km, kq, hui in (("0.2.28", False, False, False, False), ("garbage", False, False, False, False), ("0.2.29", True, False, False, False), ("0.2.30", True, False, False, False), ("0.2.31", True, True, False, False), ("0.2.33", True, True, True, False), ("0.2.34", True, True, True, True), (None, True, True, True, True)):          # q4km: UD-Q4_K_M is in the app's tables from 0.2.31; kq: the kquants from app 0.2.32; hui: Huihui's UD-Q4_K_XL-abliterated from app 0.2.34
             with self.subTest(app=app), tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {} if app is None else {"STRATA_APP_VERSION": app}), \
                     mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 s = M.Strata(Path(d), HERE.parent)
@@ -142,7 +142,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS) and (hui or g not in F.HUIHUI_BUILDS)], app)
 
 
 if __name__ == "__main__":

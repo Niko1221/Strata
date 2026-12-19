@@ -12152,7 +12152,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
                 return (hits or [None])[0]
         if role == "shard2":
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
-            own_first = [p for p in found if f"-{build}-" in p.name]
+            own = qwen4_family.gguf_base(build) if build in qwen4_family.GGUF_QUANTS else build          # Huihui's UD-Q4_K_XL-abliterated reads Unsloth's UD-Q4_K_XL table (qwen4_family.gguf_base); no build or an unknown one: as before
+            own_first = [p for p in found if f"-{own}-" in p.name]
             if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo
                 core = str(build).split("GSQ-RCO-", 1)[-1]          # `GSQ-RCO-IQ3_S` and `UkisAI-GSQ-RCO-IQ3_S` both name the same shard-2 table
                 # file 2 of 2 under ISTA's name, under the build's own id (an Unsloth-style folder: UkisAI-GSQ-RCO-IQ3_S's id is not its file name), and beside file 1 under that file's own name (UkisAI's

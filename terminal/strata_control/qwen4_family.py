@@ -304,9 +304,12 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
 def gsq_hidden(build, backend=None, components=None, *, public: bool | None = None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
     NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
-    is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
+    is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"]), and so are Huihui's
+    abliterated UD builds (HUIHUI_BUILDS, APP_FEATURE_MIN["ud_huihui"])."""
     if build == "UD-Q4_K_M" and app_too_old("ud_q4_k_m"):
         return f"UD-Q4_K_M needs Strata app {APP_FEATURE_MIN['ud_q4_k_m']} or newer"
+    if build in HUIHUI_BUILDS and app_too_old("ud_huihui"):                     # Huihui's abliterated UD-Q4_K_XL: in the app's tables from 0.2.34 (0.2.32 and 0.2.33 were released without it), the Terminal has it with Control
+        return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['ud_huihui']} or newer"
     if build not in GSQ_BUILDS:
         return None
     be = str(backend or "cuda").lower()
@@ -704,7 +707,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31", "gsq_ukis": "0.2.31", "gsq_kq": "0.2.32", "ple_choice": "0.2.32"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31", "gsq_ukis": "0.2.31", "gsq_kq": "0.2.32", "ple_choice": "0.2.32", "ud_huihui": "0.2.34"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -1618,6 +1621,7 @@ BUILD_ABOUT = {
     "GSQ-RCO-Q3_K": "ISTA-DASLab's GSQ-RCO K-quant Q3_K GGUF of the model, 3.5 bits per weight (community-supported): a balance of size and quality for 16 to 24 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q3_K_XL": "ISTA-DASLab's GSQ-RCO K-quant Q3_K_XL GGUF of the model, 4.0 bits per weight (community-supported): higher quality, for 24 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q4_K_S": "ISTA-DASLab's GSQ-RCO K-quant Q4_K_S GGUF of the model, 4.5 bits per weight (community-supported): the best quality of their builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
+    "UD-Q4_K_XL-abliterated": "Huihui's abliterated (uncensored) UD-Q4_K_XL GGUF of the model (community-made): Unsloth's UD-Q4_K_XL with fewer refusals, for 24 GB cards; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -1631,10 +1635,16 @@ BUILD_ABOUT = {
 GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
                "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
                "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
-               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS): GSQ_BUILDS; the first is the default pick
+               "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S",
+               "UD-Q4_K_XL-abliterated")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS), UkisAI's four Swift builds (UKIS_BUILDS) and ISTA-DASLab's four K-quant builds (KQ_BUILDS): GSQ_BUILDS; then Huihui's abliterated UD-Q4_K_XL (HUIHUI_BUILDS); the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift), appended after the seven
+#: Huihui's abliterated UD GGUF (huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF, folder unsloth/, Apache-2.0): Unsloth's current UD-Q4_K_XL shard 1 with 87 writers of layers 3-31 (ffn_down_exps,
+#: ffn_down_shexp, ssm_out, attn_output) changed to lower refusals; the header (metadata, every tensor's name, type and offset) is byte-identical to Unsloth's, every other tensor and the draft layer blk.40 are
+#: the same at the three places sampled in each (start, middle, end: 64 KiB each, by range reads), and shard 2 IS Unsloth's IQ4_NL table (the same LFS oid).  So it is an Unsloth-layout build (the BF16-route
+#: drafter, Unsloth's trunk view and pack numbers), not a GSQ-RCO one.  Opt-in only: never recommended by the fit rule.
+HUIHUI_BUILDS = ("UD-Q4_K_XL-abliterated",)
+GSQ_BUILDS = tuple(b for b in GGUF_BUILDS[7:] if b not in HUIHUI_BUILDS)          # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift, ISTA's four K-quant), appended after the seven
 #: SC117's abliterated GSQ-RCO GGUFs (SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF, Apache-2.0): ISTA's IQ3_XXS / IQ2_S shard 1 with 78 middle-layer writers (L8-L33) changed to lower refusals and every other
 #: tensor, the Dec-7 draft layer blk.40 included, byte-identical to ISTA's (same size, same layout: the trunk view, the in-file drafter and the PLE table are ISTA's).  Opt-in only: never recommended by the fit rule.
 ABL_BUILDS = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")
@@ -1792,6 +1802,15 @@ GGUF_QUANTS = {
                        "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"),
                        "remote": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
+    # Huihui's abliterated UD-Q4_K_XL (HUIHUI_BUILDS): the same size, header and metadata as Unsloth's UD-Q4_K_XL (current revision), so its trunk_view / pack / vram / ple numbers are that row's; `base` names that
+    # row (the shard-2 table a person's own folder holds is the IQ4_NL one).  The file in Huihui's repo has Unsloth's exact name, so the local name says "-abliterated": both builds share the model folder.
+    # Pinned at Huihui's revision cd4a6a66 (2026-12-13).  Its speed, refusal rate and answer quality are not measured.
+    "UD-Q4_K_XL-abliterated": {"title": "UD-Q4_K_XL uncensored (Huihui GGUF)", "hint": "uncensored: Unsloth's UD-Q4_K_XL with fewer refusals, by Huihui", "top1": None, "kl": None, "vram_min_gib": 22.0, "extra_gb": 27.0,
+                               "trunk_view": 24_125_226_112, "pack": 782_000_000, "maker": "Huihui", "base": "UD-Q4_K_XL",
+                               "repo": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF", "revision": "cd4a6a66a2fa23be677e1fca1a415361aa894ecb",
+                               "credit": "abliterated by Huihui (huihui-ai) from Unsloth's UD-Q4_K_XL file",
+                               "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-abliterated-00001-of-00002.gguf", 24_719_106_144, "b0c91ab0199b50748a499ec539b38b30be6cdf03e14939d217406c8ce2d30c3c"),
+                               "remote": "unsloth/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
@@ -2716,8 +2735,16 @@ def gguf_title(build=None) -> str:
     return GGUF_QUANTS[_quant(build)]["title"]
 
 
+def gguf_base(build=None) -> str:
+    """The Unsloth quant a build is a changed copy of (its row's "base": Huihui's UD-Q4_K_XL-abliterated -> UD-Q4_K_XL), else the build itself."""
+    q = _quant(build)
+    return str(GGUF_QUANTS[q].get("base") or q)
+
+
 def gguf_about(build=None, backend=None) -> str:
     q = _quant(build)
+    if q in HUIHUI_BUILDS:
+        return f"Huihui's abliterated (uncensored) {gguf_base(q)} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
     if q in ABL_BUILDS:
         return mac_draft_words(f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes", q, backend)
     if q in GSQ_BUILDS:

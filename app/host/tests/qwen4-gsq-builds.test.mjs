@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4BuildOfConfig, isQwen4GgufBuild, qwen4GgufBuildOf } from '../server/qwen4.mjs';
+import { QWEN4_GGUF_BUILDS, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLES, qwen4BuildOfConfig, isQwen4GgufBuild, qwen4GgufBuildOf } from '../server/qwen4.mjs';
 
 const GSQ = ['GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S'];          // ISTA-DASLab's, then SC117's abliterated two
 
@@ -38,4 +38,17 @@ test('the page and the host name the same GSQ-RCO builds, and no other list in a
     const names = re.exec(server)[1].toLowerCase().split('|');
     for (const build of GSQ) assert.ok(names.includes(build.toLowerCase()), `${re} lists ${build}`);
   }
+});
+
+test("Huihui's abliterated UD-Q4_K_XL is a Qwen4 GGUF build of its own: titled, and found again apart from Unsloth's UD-Q4_K_XL", () => {
+  const build = 'UD-Q4_K_XL-abliterated';
+  assert.equal(QWEN4_GGUF_BUILDS.at(-1), build, 'appended after every other build');
+  assert.equal(QWEN4_GGUF_BUILD, 'UD-Q4_K_XL', 'the default pick is still Unsloth\'s');
+  assert.equal(QWEN4_GGUF_TITLES[build], 'UD-Q4_K_XL uncensored (Huihui GGUF)');
+  assert.equal(qwen4GgufBuildOf(`qwen4-35b-a3b-${build.toLowerCase()}`), build);
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl-abliterated' }), build);
+  assert.equal(qwen4BuildOfConfig({ model_name: 'x', args: ['--native', '/m/trunk40-UD-Q4_K_XL-abliterated.gguf'] }), build, 'by its trunk file');
+  // Unsloth's own UD-Q4_K_XL is still Unsloth's, by name and by its trunk file (trunk40.gguf, the default build's)
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }), 'UD-Q4_K_XL');
+  assert.equal(qwen4BuildOfConfig({ model_name: 'x', args: ['--native', '/m/trunk40.gguf'] }), 'UD-Q4_K_XL');
 });
