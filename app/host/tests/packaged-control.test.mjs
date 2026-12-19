@@ -88,6 +88,13 @@ test('runCli passes the arguments untouched (no shell) and reads JSON', async ()
   assert.equal(seen[0].options.env.STRATA_NO_ACQUIRE, '1');
 });
 
+test('Control running inside a macOS app bundle cannot write Python bytecode', () => {
+  const dir = join(tmpdir(), 'Strata.app', 'Contents', 'Resources', 'control');
+  const options = { env: {}, components: join(tmpdir(), 'components') };
+  assert.equal(controlEnvironment({ dir }, options).PYTHONDONTWRITEBYTECODE, '1');
+  assert.equal(controlEnvironment({ dir: join(options.components, 'control') }, options).PYTHONDONTWRITEBYTECODE, undefined);
+});
+
 // ---------------------------------------------------------------------------------- native-control in packaged mode
 
 function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
