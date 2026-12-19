@@ -572,6 +572,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_GDN_FUSE_IN_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_GDN_TC_NORM` | text | NVIDIA and AMD | - |
 | `STRATA_Q4_GDN_TC_TILES` | number | NVIDIA and AMD | - |
+| `STRATA_Q4_GEMV_LOG` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_HC_BF16` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_HC_BF16_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_HC_DPB` | number | NVIDIA and AMD | - |
@@ -586,6 +587,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_M_NORM_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_NO_SCREEN` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_FORCE` | on / off | Intel Arc | - |
+| `STRATA_Q4_PACK_PARTIAL` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_S8` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
