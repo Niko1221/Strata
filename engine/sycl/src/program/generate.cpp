@@ -219,9 +219,24 @@ std::string vram_free_note() try {
         (void)0;
         return {};
     }
-    char buf[96];
-    std::snprintf(buf, sizeof buf, " (%llu MiB of %llu MiB VRAM free on this GPU)", (unsigned long long) (free_b >> 20),
-                  (unsigned long long) (total_b >> 20));
+    // The runtime's own read is what this footnote has always quoted, and on `xe` without ext_intel_free_memory it is
+    // 0 whatever the card holds - so "0 MiB of 15473 MiB VRAM free" says nothing about the card.  As in the prefill
+    // refusals, every figure names its source and its meaning: the runtime's pool (its reported device-memory total),
+    // the runtime's free answer (with the reason when it reads 0), the DRM client usage stats for this process
+    // (the kernel's per-client figures, from fdinfo), and `leaves` - the room the engine sizes from, pool less hold.  When the hold passes the pool the two
+    // are different ledgers and there is no room figure to print.
+    const size_t own_b = strata::core::device_held_drm_bytes();
+    char buf[320];
+    if (own_b > 0 && own_b < total_b)
+        std::snprintf(buf, sizeof buf,
+                      " (the runtime's pool on this GPU is %llu MiB, its free answer %llu MiB%s; the DRM "
+                      "client usage stats for this process hold %llu MiB, leaving %llu MiB to allocate against)",
+                      (unsigned long long) (total_b >> 20), (unsigned long long) (free_b >> 20),
+                      free_b == 0 ? " (what xe answers without ext_intel_free_memory)" : "",
+                      (unsigned long long) (own_b >> 20), (unsigned long long) ((total_b - own_b) >> 20));
+    else
+        std::snprintf(buf, sizeof buf, " (%llu MiB of %llu MiB VRAM free on this GPU)",
+                      (unsigned long long) (free_b >> 20), (unsigned long long) (total_b >> 20));
     return buf;
 }
 catch (sycl::exception const &exc) {
@@ -1422,13 +1437,9 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 void mem_mark(const char* where) {
     static const bool on = std::getenv("STRATA_TRACE") != nullptr;
     if (!on) return;
-    size_t free_b = 0, total_b = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
-    dpct::get_current_device().get_memory_info(free_b, total_b);
+    // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+    // Arc under xe without ext_intel_free_memory, whatever the card holds.
+    const size_t free_b = strata::core::device_free_bytes();
     std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
 }
 
@@ -3289,13 +3300,14 @@ int main(int argc, char **argv) try {
         /*
         DPCT1001: The statement could not be removed.
         */
-        size_t free_b = 0, total_b = 0;
+        size_t rt_free = 0, total_b = 0; // #486: the pool that card had; only that total is quoted here
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
         for device information which may not be supported by all compilers or
         runtimes. You may need to adjust the code.
         */
-        dpct::get_current_device().get_memory_info(free_b, total_b);
+        dpct::get_current_device().get_memory_info(rt_free, total_b);
+        const size_t free_b = strata::core::device_free_bytes();   // the room, from the reader the sizing uses
         std::fprintf(
             stderr,
             "strata generate: cudaMalloc(%llu) for the weight arena failed "
@@ -3668,13 +3680,9 @@ int main(int argc, char **argv) try {
 #else
                 pairs_bytes += native_pack ? ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256 : (int64_t) lay.max_blob;
 #endif
-            size_t fb = 0, tb = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(fb, tb);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t fb = strata::core::device_free_bytes();
             const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
             const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + 1000 + 96) << 20);   // + drafter/head, windows
             const int64_t room = (int64_t) fb - held_back;
@@ -3810,13 +3818,14 @@ int main(int argc, char **argv) try {
             DPCT1026: The call to cudaGetLastError was removed because this
             functionality is redundant in SYCL.
             */
-            size_t free_b = 0, total_b = 0; // #486: what that card had free
+            size_t rt_free = 0, total_b = 0; // #486: the pool that card had; only that total is quoted here
             /*
             DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
             extensions for device information which may not be supported by all
             compilers or runtimes. You may need to adjust the code.
             */
-            dpct::get_current_device().get_memory_info(free_b, total_b);
+            dpct::get_current_device().get_memory_info(rt_free, total_b);
+            const size_t free_b = strata::core::device_free_bytes();   // the room, from the reader the sizing uses
             std::fprintf(stderr, "strata generate: layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
                                  "MiB free on that card)\n", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str(),
@@ -3911,13 +3920,9 @@ int main(int argc, char **argv) try {
                                  "%.2f\n", st.dev, bw, bursts.c_str(), st.pcie_frac);
         }
         if (!late_weights) {
-            size_t fb = 0, tb = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(fb, tb);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t fb = strata::core::device_free_bytes();
             std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                                  "follows the split search)\n", st.dev, (double) fb / 1073741824.0);
         }
@@ -4044,13 +4049,10 @@ int main(int argc, char **argv) try {
                           bool search = false) -> int64_t {
         try {
     const strata::core::OnDevice on(dev);
-        size_t fb = 0, tb = 0;
-        dpct::get_current_device().get_memory_info(fb, tb);   // #423 (tmking01): dpct dropped cudaMemGetInfo here
-        /*
-        DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
-        for device information which may not be supported by all compilers or
-        runtimes. You may need to adjust the code.
-        */
+        // The room a stage plan is priced against: the reader the sizing uses.  The runtime query
+        // this site carried - restored by hand after #423 (tmking01) noted dpct had dropped it -
+        // answers 0 free on an Arc under xe without ext_intel_free_memory, whatever the card holds.
+        const size_t fb = strata::core::device_free_bytes();
 
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         const int64_t base_reserve =
@@ -4363,13 +4365,9 @@ int main(int argc, char **argv) try {
             GpuStage& st = *stages[i];
             const strata::core::OnDevice on(st.dev);
             if (!load_stage_weights(st, st.lb, st.le, true)) return 1;
-            size_t fb = 0, tb = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(fb, tb);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t fb = strata::core::device_free_bytes();
             std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
@@ -4528,13 +4526,9 @@ int main(int argc, char **argv) try {
                          wo_s == nullptr ? "" : vram_free_note().c_str());
             return 1;
         }
-        size_t fb = 0, tb = 0;
-        /*
-        DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
-        for device information which may not be supported by all compilers or
-        runtimes. You may need to adjust the code.
-        */
-        dpct::get_current_device().get_memory_info(fb, tb);
+        // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+        // Arc under xe without ext_intel_free_memory, whatever the card holds.
+        const size_t fb = strata::core::device_free_bytes();
         std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free\n", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
@@ -4678,14 +4672,9 @@ int main(int argc, char **argv) try {
                     */
                     if (buf != nullptr)
                         sycl::free(buf, dpct::get_in_order_queue());
-                    size_t fb = 0, tb = 0;
-                    /*
-                    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-                    extensions for device information which may not be supported
-                    by all compilers or runtimes. You may need to adjust the
-                    code.
-                    */
-                    dpct::get_current_device().get_memory_info(fb, tb);
+                    // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+                    // Arc under xe without ext_intel_free_memory, whatever the card holds.
+                    const size_t fb = strata::core::device_free_bytes();
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
@@ -4707,13 +4696,9 @@ int main(int argc, char **argv) try {
                 bslot_ss[k].push_back(std::move(u));
             }
             dpct::get_current_device().queues_wait_and_throw();
-            size_t fb = 0, tb = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(fb, tb);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t fb = strata::core::device_free_bytes();
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
@@ -5322,13 +5307,9 @@ int main(int argc, char **argv) try {
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
-        size_t free_b = 0, total_b = 0;
-        /*
-        DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
-        for device information which may not be supported by all compilers or
-        runtimes. You may need to adjust the code.
-        */
-        dpct::get_current_device().get_memory_info(free_b, total_b);
+        // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+        // Arc under xe without ext_intel_free_memory, whatever the card holds.
+        const size_t free_b = strata::core::device_free_bytes();
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * lay.max_blob;
@@ -6133,13 +6114,14 @@ int main(int argc, char **argv) try {
         const int64_t room = stage_room(st.dev, true, false);
         const strata::core::OnDevice on(st.dev);
         {
-            size_t fb = 0, tb = 0;
+            size_t rt_free = 0, tb = 0;   // the runtime's pair: kept only for the pool figure this line prints
             /*
             DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
             extensions for device information which may not be supported by all
             compilers or runtimes. You may need to adjust the code.
             */
-            dpct::get_current_device().get_memory_info(fb, tb);
+            dpct::get_current_device().get_memory_info(rt_free, tb);
+            const size_t fb = strata::core::device_free_bytes();   // the room, from the reader the sizing uses
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
@@ -8204,14 +8186,9 @@ int main(int argc, char **argv) try {
                     if (loan) continue;
                     const int dev = i == 0 ? -1 : stages[i - 1]->dev;
                     const strata::core::OnDevice on(dev);
-                    size_t fb = 0, tb = 0;
-                    /*
-                    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-                    extensions for device information which may not be supported
-                    by all compilers or runtimes. You may need to adjust the
-                    code.
-                    */
-                    dpct::get_current_device().get_memory_info(fb, tb);
+                    // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+                    // Arc under xe without ext_intel_free_memory, whatever the card holds.
+                    const size_t fb = strata::core::device_free_bytes();
                     const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
                     if (need + kHeadroom > (int64_t) fb) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
@@ -10244,13 +10221,9 @@ int main(int argc, char **argv) try {
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
-            size_t free_b = 0, total_b = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(free_b, total_b);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t free_b = strata::core::device_free_bytes();
             // below ~256 MiB a later allocation (a first-used window's buffers, the desktop, another program) can make
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
@@ -10271,13 +10244,9 @@ int main(int argc, char **argv) try {
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
-            size_t free_b = 0, total_b = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(free_b, total_b);
+            // The room, read by the same function the sizing uses; the runtime's free answer is 0 on an
+            // Arc under xe without ext_intel_free_memory, whatever the card holds.
+            const size_t free_b = strata::core::device_free_bytes();
             // "Experts in VRAM" is every tier, not one card's.  This used to report `xcache` alone, so a layer split
             // showed CUDA0's cache as if it were the whole GPU's: a 4-GPU 256K run read 3327 experts when the four
             // cards held 13320, and the Monitor tab was wrong by 4x for every multi-GPU config.  The tiers are
@@ -10428,13 +10397,8 @@ int main(int argc, char **argv) try {
                 return false;
             }
             const auto t0 = Clock::now();
-            size_t free_b = 0, total_b = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(free_b, total_b);
+            // The room the resize is decided and reported against, from the reader the sizing uses.
+            size_t free_b = strata::core::device_free_bytes();
             const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
             const int64_t before = xcache.slots();
             // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
@@ -10508,12 +10472,7 @@ int main(int argc, char **argv) try {
                 res_upload();
             }
             relend();
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
-            dpct::get_current_device().get_memory_info(free_b, total_b);
+            free_b = strata::core::device_free_bytes();   // re-read after the cache moved
             std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
                                  "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
                          reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),

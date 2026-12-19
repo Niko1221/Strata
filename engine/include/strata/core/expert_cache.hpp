@@ -78,6 +78,13 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// and the engine's host side (STRATA_UMA_HEADROOM_GIB).  Elsewhere it is cudaMemGetInfo's.  On Windows with an NVIDIA
 /// card STRATA_VRAM_FREE=device (opt-in) takes the smaller of that and NVML's figure for the whole card: under WDDM
 /// cudaMemGetInfo does not count what other processes hold.  It can only make the figure smaller.
+/// What this process already holds on the card, by the kernel's own accounting: `drm-total-local0` / `drm-total-vram0`
+/// summed over the process's DRM clients (`/proc/self/fdinfo`).  It is the subtrahend `device_free_bytes()` uses on the
+/// cards whose runtime reports no free memory, exposed separately so a report can name both readings, and so a sizing
+/// check can ask whether the engine's tally of its *own* allocations is complete: `device_alloc_map()` only knows what
+/// was allocated through `strata::malloc_device_guarded` or registered by hand.
+size_t device_held_drm_bytes();
+
 size_t device_free_bytes();
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.

@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -472,6 +473,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             const dpct::err0 info =
                 DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(
                     free_bytes, total_bytes));
+            // The figure the line quotes is the room this port sizes from, not the runtime's answer,
+            // which is 0 on an Arc under xe without ext_intel_free_memory whatever the card holds.
+            free_bytes = strata::core::device_free_bytes();
             /*
             DPCT1009: SYCL reports errors using exceptions and does not use
             error codes. Please replace the "get_error_string_dummy(...)" with a
@@ -1053,9 +1057,11 @@ namespace {
 // ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
 // head does not fit" with no hint.  Text only, after the failure: nothing changes for a start that fits.
 void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
-    size_t free_b = 0, total_b = 0;
-    bool have_free = true;   // SYCL port: the device's own free-memory figure
-    try { dpct::get_current_device().get_memory_info(free_b, total_b); } catch (...) { have_free = false; }
+    size_t free_b = 0;
+    bool have_free = true;   // the port's room figure: the runtime's free answer is 0 on an Arc under xe
+    try {
+        free_b = strata::core::device_free_bytes();
+    } catch (...) { have_free = false; }
     auto mib = [&](int64_t n) { return (double) (n * row_bytes) / 1048576.0; };
     std::string free_s;
     if (have_free) {

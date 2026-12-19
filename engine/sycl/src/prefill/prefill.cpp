@@ -29,6 +29,9 @@
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #endif
 
+
+#include "strata/core/expert_cache.hpp"   // device_free_bytes / device_held_drm_bytes, for the refusal reports below
+
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -1818,10 +1821,23 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
         You need to rewrite this code.
         */
         (void)0;
-        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit (" +
-              std::to_string(fb >> 20) + " of " + std::to_string(tb >> 20) + " MiB free at the failure; " +
-              std::to_string(o.used >> 20) + " MiB taken, the failing buffer wanted " +
-              std::to_string(o.failed_bytes >> 20) + " MiB)";
+        // The runtime's own read is kept because it is the number this message used to quote, and on `xe`
+        // without ext_intel_free_memory it reads 0 whatever the card holds.
+        const size_t own_b = core::device_held_drm_bytes();
+        // Every figure names its source and its meaning: the runtime's pool (the device-memory total the
+        // compute runtime reports), the runtime's free answer (its free query, with the reason when it reads 0),
+        // the DRM client usage stats for this process (the kernel's per-client figures, from fdinfo), and
+        // `leaving` - the room the engine sizes from,
+        // the pool less that hold, which is what `device_free_bytes()` answers with.  When the hold passes the
+        // pool there is no room figure to give: the two are different ledgers, and the message says so.
+        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit: " +
+              "the runtime's pool is " + std::to_string(tb >> 20) + " MiB, its free answer " + std::to_string(fb >> 20) + " MiB" +
+              (fb == 0 ? " (what xe answers without ext_intel_free_memory)" : "") +
+              "; the DRM client usage stats for this process hold " + std::to_string(own_b >> 20) + " MiB" +
+              (own_b < tb ? ", leaving " + std::to_string((tb - own_b) >> 20) + " MiB to allocate against"
+                          : " - past the pool: kernel and runtime count different ledgers, no room figure from these") +
+              "; this engine has taken " + std::to_string(o.used >> 20) + " MiB and the failing buffer wanted " +
+              std::to_string(o.failed_bytes >> 20) + " MiB";
         return false;
     }
 #ifdef STRATA_SYCL_TLA_ATTN
@@ -2065,10 +2081,22 @@ bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
         You need to rewrite this code.
         */
         (void)0;
-        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit (" +
-              std::to_string(fb >> 20) + " of " + std::to_string(tb >> 20) + " MiB free at the failure; " +
-              std::to_string(o.used >> 20) + " MiB taken, the failing buffer wanted " +
-              std::to_string(o.failed_bytes >> 20) + " MiB)";
+        // The same labelled readings as in Prefill::init's refusal.
+        const size_t own_b = core::device_held_drm_bytes();
+        // Every figure names its source and its meaning: the runtime's pool (the device-memory total the
+        // compute runtime reports), the runtime's free answer (its free query, with the reason when it reads 0),
+        // the DRM client usage stats for this process (the kernel's per-client figures, from fdinfo), and
+        // `leaving` - the room the engine sizes from,
+        // the pool less that hold, which is what `device_free_bytes()` answers with.  When the hold passes the
+        // pool there is no room figure to give: the two are different ledgers, and the message says so.
+        err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit: " +
+              "the runtime's pool is " + std::to_string(tb >> 20) + " MiB, its free answer " + std::to_string(fb >> 20) + " MiB" +
+              (fb == 0 ? " (what xe answers without ext_intel_free_memory)" : "") +
+              "; the DRM client usage stats for this process hold " + std::to_string(own_b >> 20) + " MiB" +
+              (own_b < tb ? ", leaving " + std::to_string((tb - own_b) >> 20) + " MiB to allocate against"
+                          : " - past the pool: kernel and runtime count different ledgers, no room figure from these") +
+              "; this engine has taken " + std::to_string(o.used >> 20) + " MiB and the failing buffer wanted " +
+              std::to_string(o.failed_bytes >> 20) + " MiB";
         return false;
     }
     return true;

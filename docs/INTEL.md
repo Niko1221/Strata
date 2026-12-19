@@ -142,6 +142,18 @@ with Coder IQ1_M 1,024 MiB fits all 12,288 experts with 2 GB of VRAM free.
 - **Do not ask for more VRAM than the card has.** On the `xe` driver an allocation past VRAM does not fail: the driver evicts
   buffers into host RAM, the kernel runs out of memory, and the machine can livelock until its hardware watchdog resets it.
   Compute the KV size first and leave about 1.5 GB free.
+- **On `xe` the runtime's free-memory figure is 0, so refusals name the reading they measured.**
+  `get_memory_info` on an Arc without `ext_intel_free_memory` answers "0 free" whatever the card holds
+  (Arc A770 16 GB, `xe`: the runtime's pool is 15,473 MiB and its free answer 0, while the kernel's
+  DRM fdinfo for the same process says what it holds - the figure the sizing already uses, #1545 for
+  the sizing half). A refusal that quotes the 0 is a lie: "0 of 15473 MiB free at the failure" has been
+  read as a full card when the card had room. Every refusal now prints each figure under a fixed name -
+  the runtime's pool, its free answer (with the reason it reads 0), what the DRM client usage stats -
+  the kernel's per-client figures in fdinfo - say this process holds, and the room that leaves to
+  allocate against - and `engine/sycl/tools/test_vram_ledger.sh` pins that the naked form never
+  returns. When the DRM client usage stats put this process past the runtime's pool, no room
+  figure is knowable from the two at all (they are different ledgers: the pool excludes what the driver
+  keeps), and the engine says so instead of sizing from an unknowable zero.
 - **Thinking.** The model reasons before it answers. Put `{"reasoning_effort": "none"}` in
   `strata-<model>.shared-settings.json` next to the config, or send `chat_template_kwargs: {"enable_thinking": false}` per
   request. Otherwise a short `max_tokens` is spent inside the think block and the answer looks empty.

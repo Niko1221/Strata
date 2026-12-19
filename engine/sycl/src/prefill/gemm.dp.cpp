@@ -4,8 +4,9 @@
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
-#include "strata/sycl_queue.hpp"
+#include "strata/sycl_queue.hpp"      // device_offset_end, the device allocation map
 #include "strata/core/geometry.hpp"
+#include "strata/core/expert_cache.hpp"   // device_free_bytes, for the refusal report below
 #include "strata/prefill/gemm.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -97,6 +98,37 @@ void ck(int s, const char *what) {
         std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d\n", what, (int) s);
         std::exit(1);
     }
+}
+
+// A GEMM the library refused (0.1.43: a 2,228-slot expert cache on an Arc A770 ran fine for 40 chunks and then
+// returned 999).  "status 999" says nothing about why.  The reason lives in numbers this port already knows - which
+// allocation each operand sits in and how deep its range ends, because oneMKL reads an operand past 4 GiB from the
+// wrong place; how much this process has on the card; and what the driver says is left - so this prints those.  It
+// runs on the way out only: the working path pays nothing, no operand is walked, no sync is added.  It stands in
+// for `ck` at the three prompt-GEMM call sites whose operand byte counts are in hand (direct f16, staged, bf16);
+// `Gemm::native` keeps the bare `ck` because its weights are ggml-type blocks and their byte size is not a
+// parameter there.
+void gemm_refused(int s, const char* what, const void* W, size_t w_bytes, const void* X, size_t x_bytes,
+                  const void* Y, size_t y_bytes) {
+    constexpr size_t k4G = 4ull << 30;
+    const char* n[3] = {"the weights", "the activations", "the output"};
+    const void* p[3] = {W, X, Y};
+    const size_t b[3] = {w_bytes, x_bytes, y_bytes};
+    std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d\n", what, s);
+    for (int i = 0; i < 3; ++i) {
+        const size_t off = strata::device_offset_end(p[i], b[i]);
+        std::fprintf(stderr, "  %s: a %zu MiB operand ending %zu MiB into the allocation that holds it%s\n",
+                     n[i], b[i] >> 20, off >> 20, off > k4G ? " - past where oneMKL reads the last tile wrong" : "");
+    }
+    size_t held = 0, n_alloc = 0, big = 0;
+    {   std::lock_guard<std::mutex> lk(strata::device_alloc_mutex());
+        for (const auto& kv : strata::device_alloc_map()) { held += kv.second; ++n_alloc; if (kv.second > big) big = kv.second; }
+    }
+    std::fprintf(stderr, "  this process: %zu registered device allocations totalling %zu MiB, the largest %zu MiB\n",
+                 n_alloc, held >> 20, big >> 20);
+    const size_t free_b = strata::core::device_free_bytes();
+    if (free_b != 0) std::fprintf(stderr, "  the driver says the card has %zu MiB free\n", free_b >> 20);
+    std::exit(1);
 }
 
 // #247/#325: on Windows (seen on gfx1201), hipBLAS can return success with the correct BF16/FP16 product for some
@@ -876,8 +908,8 @@ inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda
     if (far_x) q.memcpy(sx, X, x_bytes);
     const uint16_t* Wu = far_w ? (const uint16_t*) sw : W;
     const uint16_t* Xu = far_x ? (const uint16_t*) sx : X;
-    ck(DPCT_CHECK_ERROR(gemm_run(q, handle, dt, Wu, lda, Xu, ldb, Y, ldy, N, T, K, alpha, beta)),
-       "cublasGemmEx (staged)");
+    if (const int s = DPCT_CHECK_ERROR(gemm_run(q, handle, dt, Wu, lda, Xu, ldb, Y, ldy, N, T, K, alpha, beta)); s != 0)
+        gemm_refused(s, "cublasGemmEx (staged)", Wu, w_bytes, Xu, x_bytes, Y, (size_t) ldy * (size_t) T * 4);
     return true;
 }
 }  // namespace
@@ -979,8 +1011,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     alpha, beta, Y, ldy))
         return;
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
-    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::bf16, W, K, X, ldx ? ldx : K, Y, ldy, N, T, K, alpha, beta)),
-       "cublasGemmEx");
+    if (const int s = DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::bf16, W, K, X, ldx ? ldx : K, Y, ldy, N, T, K, alpha, beta)); s != 0)
+        gemm_refused(s, "cublasGemmEx bf16", W, (size_t) K * (size_t) N * 2, X,
+                     (size_t) (ldx ? ldx : K) * (size_t) T * 2, Y, (size_t) ldy * (size_t) T * 4);
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
@@ -1014,8 +1047,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) K, GemmDt::f16, N, T, K, alpha, beta, Y, ldy))
         return;
-    ck(DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, W, K, X, K, Y, ldy, N, T, K, alpha, beta)),
-       "cublasGemmEx f16");
+    if (const int s = DPCT_CHECK_ERROR(gemm_run(*strata::q_of(stream_), handle_, GemmDt::f16, W, K, X, K, Y, ldy, N, T, K, alpha, beta)); s != 0)
+        gemm_refused(s, "cublasGemmEx f16", W, (size_t) K * (size_t) N * 2, X, (size_t) K * (size_t) T * 2,
+                     Y, (size_t) ldy * (size_t) T * 4);
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 

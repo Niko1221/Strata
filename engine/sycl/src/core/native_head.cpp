@@ -3,6 +3,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -208,9 +209,11 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
         in the migrated code and was removed or replaced with 0. You may need to
         check the migrated code.
         */
-        size_t free_b = 0, total_b = 0;
+        // The room has to be the reading this port sizes from: the runtime's query answers 0 free on an
+        // Arc under xe without ext_intel_free_memory, which would send the table to host memory on a
+        // card with gigabytes free.
         const bool want_vram = strata::core::kCompiledGeometry.n_embd != 2560 &&
-            (dpct::get_current_device().get_memory_info(free_b, total_b), free_b > bytes_ + (4ULL << 30));
+            strata::core::device_free_bytes() > bytes_ + (4ULL << 30);
         if (want_vram || DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
                                  bytes_, dpct::get_in_order_queue())) != 0) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
