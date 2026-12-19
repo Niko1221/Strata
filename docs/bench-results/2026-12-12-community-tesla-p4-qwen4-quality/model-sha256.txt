@@ -1,0 +1,19 @@
+# Model identity (Qwen4-35B-A3B, ISTA-DASLab GSQ-RCO quantization family)
+
+Served model ids (GET /v1/models):
+  qwen4-35b-a3b-gsq-rco-iq3_s     (used for sanity + ladder + effort curve)
+  qwen4-35b-a3b-gsq-rco-iq3_xxs   (used for sanity + ladder + AIME multi-seed)
+
+Quantization: ISTA-DASLab GSQ-RCO repack of Qwen4-35B-A3B, tiers IQ3_XXS and IQ3_S
+(two-shard GGUF layout; the ~29 GB per-layer token-embedding table lives in shard 2
+and is served via mmap from an NVMe SSD on this rig).
+
+SHA-256 identity block PENDING: the GGUFs sit on the tested machine, which exposes no
+remote shell (only the Strata HTTP API). Recompute on the machine and paste here:
+
+  du -b /path/to/<quant-dir>/*.gguf
+  sha256sum /path/to/<quant-dir>/*.gguf
+
+Identity is otherwise pinned by: served model id + HF repo family (ISTA-DASLab
+GSQ-RCO Qwen4-35B-A3B) + exact quant tier + the engine self-reported config in
+environment.txt (expert count 10,240, spec 12, MTP drafting).

@@ -1,0 +1,8 @@
+{"seed": 1, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 346.2}
+{"seed": 2, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 276.6}
+{"seed": 3, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 153.9}
+{"seed": 4, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 267.7}
+{"seed": 5, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 305.9}
+{"seed": 6, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 284.3}
+{"seed": 7, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 343.0}
+{"seed": 8, "tier": "gpqa", "gold": "A", "src_index": "gpqa-139-4", "passed": true, "answer": "A", "parse_error": "bad_option", "finish_reason": "stop", "wall_s": 344.2}
