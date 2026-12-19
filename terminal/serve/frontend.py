@@ -2065,6 +2065,12 @@ class OutputParser:
                     aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
             elif "__" not in name:
                 aliases.setdefault("mcp__" + name, set()).add(name)
+        # #9673: Copilot's BYOK bridge declares its search as tool_search_tool; Qwen can write tool_search.
+        search_params = (self.schemas.get("tool_search_tool") or {}).get("parameters")
+        search_props = search_params.get("properties") if isinstance(search_params, dict) else None
+        search_query = search_props.get("query") if isinstance(search_props, dict) else None
+        if isinstance(search_query, dict) and search_query.get("type") == "string":
+            aliases.setdefault("tool_search", set()).add("tool_search_tool")
         self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
