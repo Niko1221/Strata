@@ -1,0 +1,213 @@
+{
+  "gpu": "modified GeForce RTX 3080, sm_86, 68 SMs",
+  "memory_mib": 20480,
+  "stock_power_limit_w": 320,
+  "driver": "615.71.09",
+  "cpu": "AMD Ryzen 9 9950X",
+  "ram_kib": 127124416,
+  "storage": "NVMe SSD, ext4",
+  "os": "Ubuntu 26.04.1 LTS, Linux 7.0.0-43-generic",
+  "build": "Ubuntu 24.04 container, CUDA 12.8.93, GCC 13.3.0, native 86-real, q4_lite, 64-row verifier",
+  "engine": "0.1.78",
+  "http_frontend": "alesha-pro/Strata a2efe26794b0c3958437702b9bce2985eb6bd00c, serial local requests, no concurrent inference",
+  "vision": "Qwen4-35B-A3B BF16 projector on CPU, 12 threads, max image tokens 1024; text-only requests",
+  "command_note": "Flags after the executable use labels for local assets. The HTTP wrapper supplies the IPC paths and starts the engine.",
+  "engine_options": [
+    "--pack",
+    "PACK",
+    "--native",
+    "NATIVE",
+    "--native-dense-gguf",
+    "NATIVE",
+    "--ple-gguf",
+    "PLE",
+    "--expert-profile",
+    "PROFILE",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--max-context",
+    "262144",
+    "--kv",
+    "int8",
+    "--vram-reserve-mib",
+    "1280",
+    "--spec",
+    "8",
+    "--prompt-cache",
+    "12",
+    "--prompt-cache-spread",
+    "--conversation-cache-slots",
+    "8",
+    "--conversation-cache-min-tokens",
+    "8192",
+    "--control-vector-scaled",
+    "CONTROL:1.0",
+    "--cvec-mode",
+    "project",
+    "--control-vector-layer-range",
+    "1",
+    "39",
+    "--draft",
+    "dflash2",
+    "--draft-model",
+    "DRAFT",
+    "--draft-tap",
+    "block-input",
+    "--draft-conf",
+    "0.35",
+    "--mtp-draft-vocab",
+    "VOCAB",
+    "--draft-cap",
+    "64",
+    "--lookup-max-t",
+    "64",
+    "--lookup-sizes",
+    "16,32,48,64"
+  ],
+  "asset_hashes": {
+    "--native": {
+      "bytes": 15051128128,
+      "sha256": "9d64929a3823271cf857eeae5e2e237c706dbbdb3fa5d976af8540be27d0a23b"
+    },
+    "--ple-gguf": {
+      "bytes": 21760487616,
+      "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    },
+    "--draft-model": {
+      "bytes": 222655488,
+      "sha256": "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
+    },
+    "--expert-profile": {
+      "bytes": 81944,
+      "sha256": "f0eef27456a0425c73ca7716305f1cd847d43d908823df699ad0badaf4f887fa"
+    },
+    "--mtp-draft-vocab": {
+      "bytes": 425196,
+      "sha256": "b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91"
+    },
+    "--control-vector-scaled": {
+      "bytes": 321376,
+      "sha256": "71a74c303acf736f3b8c04938e124d55dc50465afdefa0a04d90c9c752121c55"
+    },
+    "pack/dense.bin": {
+      "bytes": 1868714496,
+      "sha256": "91a03984bc98782ae1f8c616a865c805259c8e475168672500ab553d703fb561"
+    },
+    "pack/index.txt": {
+      "bytes": 79246,
+      "sha256": "9d516ea89d8b9881c27e9862c328c12da3cd4e51203318f0acc0e8e32cdb6ed7"
+    },
+    "pack/native_experts.txt": {
+      "bytes": 2670,
+      "sha256": "7db253020193eff6829f4e4e6447f736de93ab558f58d78b1e1729278554f134"
+    }
+  },
+  "sample_note": "One nvidia-smi sample about every second plus /proc/meminfo MemAvailable. Bounds cover load, warm-up, cooling and inference. The GPU free memory is device-wide.",
+  "arms": {
+    "base": {
+      "order": 1,
+      "source_commit": "7db50583baa0cb355bcb156cd51651260c771546",
+      "executable_sha256": "3a1c01fed404bb6b9662ce0f3ba785e3ec127f29bc297e7fecc0e7b0a7da8306",
+      "env": {
+        "STRATA_NO_ARENA_THP": "1",
+        "STRATA_DECODE_TIMING": "1"
+      },
+      "expert_slots": 10240,
+      "total_experts": 10240,
+      "resident_graph_log": true,
+      "draft_steps": 8,
+      "probe_count": 117,
+      "free_vram_mib_min_max": [
+        1290,
+        19879
+      ],
+      "available_host_ram_mib_min_max": [
+        67639,
+        91381
+      ],
+      "power_limit_w_min_max": [
+        320,
+        320
+      ],
+      "gpu_temp_c_min_max": [
+        25,
+        72
+      ],
+      "sm_mhz_min_max": [
+        1710,
+        1995
+      ]
+    },
+    "on": {
+      "order": 2,
+      "source_commit": "2779e5e5966773ce11d69b5bff27eefca5693835",
+      "executable_sha256": "9ab08a0ae0b64668ca0750c3c83541944082315364c4d0d1ebadd3b8db2e940b",
+      "env": {
+        "STRATA_NO_ARENA_THP": "1",
+        "STRATA_DECODE_TIMING": "1",
+        "STRATA_TOPK_SPLIT_AT": "65536"
+      },
+      "expert_slots": 10240,
+      "total_experts": 10240,
+      "resident_graph_log": true,
+      "draft_steps": 8,
+      "probe_count": 154,
+      "free_vram_mib_min_max": [
+        1240,
+        19879
+      ],
+      "available_host_ram_mib_min_max": [
+        67543,
+        91531
+      ],
+      "power_limit_w_min_max": [
+        320,
+        320
+      ],
+      "gpu_temp_c_min_max": [
+        53,
+        78
+      ],
+      "sm_mhz_min_max": [
+        255,
+        1950
+      ]
+    },
+    "off": {
+      "order": 3,
+      "source_commit": "2779e5e5966773ce11d69b5bff27eefca5693835",
+      "executable_sha256": "9ab08a0ae0b64668ca0750c3c83541944082315364c4d0d1ebadd3b8db2e940b",
+      "env": {
+        "STRATA_NO_ARENA_THP": "1",
+        "STRATA_DECODE_TIMING": "1"
+      },
+      "expert_slots": 10240,
+      "total_experts": 10240,
+      "resident_graph_log": true,
+      "draft_steps": 8,
+      "probe_count": 173,
+      "free_vram_mib_min_max": [
+        1290,
+        19879
+      ],
+      "available_host_ram_mib_min_max": [
+        67630,
+        91489
+      ],
+      "power_limit_w_min_max": [
+        320,
+        320
+      ],
+      "gpu_temp_c_min_max": [
+        53,
+        79
+      ],
+      "sm_mhz_min_max": [
+        210,
+        1935
+      ]
+    }
+  }
+}
