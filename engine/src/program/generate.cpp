@@ -7380,29 +7380,19 @@ int main(int argc, char** argv) {
 #endif
             const uint64_t need = ple_table.table_bytes();
             const auto available = strata::core::available_host_bytes();
-            uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
-            {
-                const auto& elay = strata::kernels::cpu::expert_layout();
+            const auto& elay = strata::kernels::cpu::expert_layout();
+            uint64_t experts_ram = elay.total;   // the same layout size the arena loader uses
 #if defined(STRATA_HAVE_Q4S)
-                if (elay.sk) {
-                    experts_ram = elay.total;
+            if (elay.sk) {
+                // Q4S (.strata) defaults to direct PLE reads unless RAM is requested or the RTX 30 mode is active.
+                const bool ram_asked = auto_ram && std::string(auto_ram) == "1";
 #ifdef STRATA_RTX30_CUDA
-                    // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked
-                    // or under STRATA_RTX30_Q4=1 (exact or fast: bit-identical, saves ~3s on 32K prefill when RAM fits).
-                    if (!(auto_ram && std::string(auto_ram) == "1") && !strata::core::rtx30_q4_active()) allowed = false;
-#else  // not STRATA_RTX30_CUDA: the base text
-                    // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked.
-                    if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
-#endif  // STRATA_RTX30_CUDA
-                } else {
-                    for (int64_t l = 0; l < elay.n_layers; ++l)
-                        experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
-                }
+                if (!ram_asked && !strata::core::rtx30_q4_active()) allowed = false;
 #else
-                for (int64_t l = 0; l < elay.n_layers; ++l)
-                    experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
+                if (!ram_asked) allowed = false;
 #endif
             }
+#endif
 #if defined(STRATA_WITH_LOOP) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
             {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card's cache holds (pin_cache_complement), so the experts the
                 // card will hold do not count against the table.  The cache is sized later: estimate it from the free VRAM now, less the reserve and 6 GiB for the trunk, the K/V, the drafter and
@@ -7418,6 +7408,7 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            const uint64_t spare = o.ram_keep > 0 ? elay.max_blob : 0;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
             // STRATA_HALO_Q4=1: on Strix Halo when all experts fit in the GPU carve-out/UMA without a duplicate host arena,
@@ -7470,7 +7461,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30, o.ram_keep, spare)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = !halo_ple_unlocked_mmap;

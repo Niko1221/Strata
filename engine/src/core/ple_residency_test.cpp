@@ -31,6 +31,19 @@ int main() {
     check(ple_resident_admit(table + arena + 8 * GiB, table, arena, 8 * GiB), "exactly table + arena + headroom is admitted");
     check(!ple_resident_admit(table + arena + 8 * GiB - 1, table, arena, 8 * GiB), "one byte below is not");
     check(ple_resident_admit(240ull * GiB, table, arena, 8 * GiB), "a 256 GB box: admitted");
+    // #7781: the table lock must leave the same requested reserve as the arena loader.
+    {
+        const uint64_t expert_bytes = 47 * GiB;
+        const uint64_t available = 84 * GiB;
+        const uint64_t keep = 28 * GiB;
+        const uint64_t spare = 2ull << 20;
+        const uint64_t arena_need = arena_need_with_keep(expert_bytes + spare, keep);
+        check(ple_resident_admit(available, table, expert_bytes, 8 * GiB, 4 * GiB, spare), "a small reserve preserves the admission floor");
+        check(!ple_resident_admit(available, table, expert_bytes, 8 * GiB, keep, spare), "the table must yield to the arena's requested reserve");
+        check(!ple_resident_admit(table + arena_need - 1, table, expert_bytes, 8 * GiB, keep, spare), "one byte below the loader's threshold");
+        check(ple_resident_admit(table + arena_need, table, expert_bytes, 8 * GiB, keep, spare), "exactly enough RAM for the table and arena");
+        check(!ple_resident_admit(UINT64_MAX, table, expert_bytes, 8 * GiB, UINT64_MAX, spare), "reserve plus spare cannot overflow");
+    }
     // a smaller model's arena on a mid PC (Q2_0: 34 GiB arena): 26.8 + 34 + 8 = 68.8
     check(ple_resident_admit(80ull * GiB, table, 34ull * GiB, 8 * GiB), "Q2_0 on 96 GB: admitted");
     check(!ple_resident_admit(60ull * GiB, table, 34ull * GiB, 8 * GiB), "Q2_0 with 60 GiB available: not admitted");
