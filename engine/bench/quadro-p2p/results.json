@@ -1,0 +1,924 @@
+{
+  "stock": {
+    "topology": [
+      {
+        "from": 0,
+        "to": 1,
+        "path": "host_staged",
+        "can_access": true,
+        "topology_safe": false,
+        "atomics": false,
+        "data_ok": false,
+        "why": "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried",
+        "gbps_p2p": 0,
+        "gbps_staged": 9.36508,
+        "lat_p2p_us": 0,
+        "lat_staged_us": 10.127,
+        "lat_doorbell_us": 0,
+        "from_pci": "0000:01:00.0",
+        "to_pci": "0000:02:00.0",
+        "peer_copy_validated": false
+      },
+      {
+        "from": 1,
+        "to": 0,
+        "path": "host_staged",
+        "can_access": true,
+        "topology_safe": false,
+        "atomics": false,
+        "data_ok": false,
+        "why": "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried",
+        "gbps_p2p": 0,
+        "gbps_staged": 9.52762,
+        "lat_p2p_us": 0,
+        "lat_staged_us": 9.804,
+        "lat_doorbell_us": 0,
+        "from_pci": "0000:02:00.0",
+        "to_pci": "0000:01:00.0",
+        "peer_copy_validated": false
+      }
+    ],
+    "retrieval": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 58.019,
+      "total_s": 60.746,
+      "prompt_tokens": 129923,
+      "reused_tokens": 0,
+      "read_tokens": 129923,
+      "generated_tokens": 102,
+      "prompt_tps": 2248.7,
+      "prompt_tps_source": "engine",
+      "decode_tps": 36.7,
+      "decode_tps_source": "engine",
+      "prompt_ms": 57777.3,
+      "decode_ms": 2780.0,
+      "drafts_offered": 71,
+      "drafts_accepted": 65,
+      "records_correct": 5
+    },
+    "short": {
+      "chat": {
+        "metric": "decode_tps",
+        "all": {
+          "n": 15,
+          "median": 32.3,
+          "min": 16.5,
+          "max": 124.8
+        },
+        "first_round": {
+          "n": 3,
+          "median": 23.3,
+          "min": 21.4,
+          "max": 33.6
+        },
+        "later_rounds": {
+          "n": 12,
+          "median": 37.05,
+          "min": 16.5,
+          "max": 124.8
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 3,
+            "median": 1.012,
+            "min": 0.738,
+            "max": 1.054
+          },
+          "later_rounds": {
+            "n": 12,
+            "median": 0.539,
+            "min": 0.413,
+            "max": 0.672
+          }
+        },
+        "read_tokens": {
+          "n": 15,
+          "median": 57,
+          "min": 54,
+          "max": 62
+        },
+        "reused_tokens": {
+          "n": 15,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "4K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1279.6,
+          "min": 196.2,
+          "max": 1292.4
+        },
+        "first_round": {
+          "n": 1,
+          "median": 196.2,
+          "min": 196.2,
+          "max": 196.2
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1283.25,
+          "min": 1272.5,
+          "max": 1292.4
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 20.51,
+            "min": 20.51,
+            "max": 20.51
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 3.157,
+            "min": 3.135,
+            "max": 3.183
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 4020,
+          "min": 4020,
+          "max": 4020
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "16K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 2054.1,
+          "min": 486.3,
+          "max": 2084.0
+        },
+        "first_round": {
+          "n": 1,
+          "median": 486.3,
+          "min": 486.3,
+          "max": 486.3
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 2054.8999999999996,
+          "min": 2040.0,
+          "max": 2084.0
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 33.058,
+            "min": 33.058,
+            "max": 33.058
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 7.8505,
+            "min": 7.743,
+            "max": 7.907
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 16058,
+          "min": 16058,
+          "max": 16058
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      }
+    }
+  },
+  "nvdriver": {
+    "topology": [
+      {
+        "from": 0,
+        "to": 1,
+        "path": "host_staged",
+        "can_access": true,
+        "topology_safe": false,
+        "atomics": false,
+        "data_ok": false,
+        "why": "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried",
+        "gbps_p2p": 0,
+        "gbps_staged": 9.12938,
+        "lat_p2p_us": 0,
+        "lat_staged_us": 8.699,
+        "lat_doorbell_us": 0,
+        "from_pci": "0000:01:00.0",
+        "to_pci": "0000:02:00.0",
+        "peer_copy_validated": false
+      },
+      {
+        "from": 1,
+        "to": 0,
+        "path": "host_staged",
+        "can_access": true,
+        "topology_safe": false,
+        "atomics": false,
+        "data_ok": false,
+        "why": "no shared PCIe bridge and no native P2P atomics (host-bridge board): peer access is not tried",
+        "gbps_p2p": 0,
+        "gbps_staged": 9.49198,
+        "lat_p2p_us": 0,
+        "lat_staged_us": 8.802,
+        "lat_doorbell_us": 0,
+        "from_pci": "0000:02:00.0",
+        "to_pci": "0000:01:00.0",
+        "peer_copy_validated": false
+      }
+    ],
+    "retrieval": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 60.678,
+      "total_s": 64.358,
+      "prompt_tokens": 129923,
+      "reused_tokens": 0,
+      "read_tokens": 129923,
+      "generated_tokens": 102,
+      "prompt_tps": 2163.2,
+      "prompt_tps_source": "engine",
+      "decode_tps": 24.6,
+      "decode_tps_source": "engine",
+      "prompt_ms": 60060.0,
+      "decode_ms": 4151.8,
+      "drafts_offered": 71,
+      "drafts_accepted": 65,
+      "records_correct": 5
+    },
+    "short": {
+      "chat": {
+        "metric": "decode_tps",
+        "all": {
+          "n": 15,
+          "median": 32.3,
+          "min": 19.4,
+          "max": 104.0
+        },
+        "first_round": {
+          "n": 3,
+          "median": 20.1,
+          "min": 19.4,
+          "max": 30.2
+        },
+        "later_rounds": {
+          "n": 12,
+          "median": 35.6,
+          "min": 25.4,
+          "max": 104.0
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 3,
+            "median": 1.043,
+            "min": 0.683,
+            "max": 1.155
+          },
+          "later_rounds": {
+            "n": 12,
+            "median": 0.576,
+            "min": 0.461,
+            "max": 0.697
+          }
+        },
+        "read_tokens": {
+          "n": 15,
+          "median": 57,
+          "min": 54,
+          "max": 62
+        },
+        "reused_tokens": {
+          "n": 15,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "4K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1246.0,
+          "min": 158.7,
+          "max": 1263.5
+        },
+        "first_round": {
+          "n": 1,
+          "median": 158.7,
+          "min": 158.7,
+          "max": 158.7
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1247.4,
+          "min": 1228.0,
+          "max": 1263.5
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 25.355,
+            "min": 25.355,
+            "max": 25.355
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 3.246,
+            "min": 3.207,
+            "max": 3.298
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 4020,
+          "min": 4020,
+          "max": 4020
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "16K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 2036.0,
+          "min": 405.9,
+          "max": 2079.0
+        },
+        "first_round": {
+          "n": 1,
+          "median": 405.9,
+          "min": 405.9,
+          "max": 405.9
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 2042.9,
+          "min": 2023.4,
+          "max": 2079.0
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 39.599,
+            "min": 39.599,
+            "max": 39.599
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 7.895,
+            "min": 7.758,
+            "max": 7.971
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 16058,
+          "min": 16058,
+          "max": 16058
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      }
+    }
+  },
+  "experimental_p2p": {
+    "short": {
+      "chat": {
+        "metric": "decode_tps",
+        "all": {
+          "n": 15,
+          "median": 56.4,
+          "min": 25.8,
+          "max": 108.6
+        },
+        "first_round": {
+          "n": 3,
+          "median": 41.0,
+          "min": 25.8,
+          "max": 56.4
+        },
+        "later_rounds": {
+          "n": 12,
+          "median": 59.7,
+          "min": 27.0,
+          "max": 108.6
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 3,
+            "median": 0.625,
+            "min": 0.596,
+            "max": 0.739
+          },
+          "later_rounds": {
+            "n": 12,
+            "median": 0.5275000000000001,
+            "min": 0.421,
+            "max": 0.645
+          }
+        },
+        "read_tokens": {
+          "n": 15,
+          "median": 57,
+          "min": 54,
+          "max": 62
+        },
+        "reused_tokens": {
+          "n": 15,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "4K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1137.1,
+          "min": 787.2,
+          "max": 1169.4
+        },
+        "first_round": {
+          "n": 1,
+          "median": 787.2,
+          "min": 787.2,
+          "max": 787.2
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1141.4,
+          "min": 1132.6,
+          "max": 1169.4
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 5.131,
+            "min": 5.131,
+            "max": 5.131
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 3.549,
+            "min": 3.465,
+            "max": 3.579
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 4020,
+          "min": 4020,
+          "max": 4020
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "16K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1853.7,
+          "min": 495.0,
+          "max": 1882.6
+        },
+        "first_round": {
+          "n": 1,
+          "median": 495.0,
+          "min": 495.0,
+          "max": 495.0
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1858.95,
+          "min": 1840.2,
+          "max": 1882.6
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 32.478,
+            "min": 32.478,
+            "max": 32.478
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 8.6785,
+            "min": 8.57,
+            "max": 8.768
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 16058,
+          "min": 16058,
+          "max": 16058
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      }
+    },
+    "retrieval": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 59.263,
+      "total_s": 61.154,
+      "prompt_tokens": 129923,
+      "reused_tokens": 0,
+      "read_tokens": 129923,
+      "generated_tokens": 102,
+      "prompt_tps": 2214.7,
+      "prompt_tps_source": "engine",
+      "decode_tps": 43.2,
+      "decode_tps_source": "engine",
+      "prompt_ms": 58664.3,
+      "decode_ms": 2360.6,
+      "drafts_offered": 71,
+      "drafts_accepted": 65
+    },
+    "verification": {
+      "retrieval": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4257153024,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        },
+        "read_tokens_minus_bulk_prefill_rows": 5.0
+      },
+      "long-code-3": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4262363136,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        },
+        "read_tokens_minus_bulk_prefill_rows": 5.0
+      },
+      "short": {
+        "prefill_transfers": 28,
+        "prefill_bytes": 3360063488,
+        "decode_buffer_bytes": 327808
+      }
+    },
+    "code_archive": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 524.459,
+      "total_s": 526.323,
+      "prompt_tokens": 130082,
+      "reused_tokens": 0,
+      "read_tokens": 130082,
+      "generated_tokens": 102,
+      "prompt_tps": 248.3,
+      "prompt_tps_source": "engine",
+      "decode_tps": 46.8,
+      "decode_tps_source": "engine",
+      "prompt_ms": 523924.7,
+      "decode_ms": 2181.7,
+      "drafts_offered": 73,
+      "drafts_accepted": 64
+    },
+    "method": "Experimental 16 MiB GPU 1 memory window mapped to both cards, with 2 MiB reserved for generation. Direct prefill logs cover all but five tokens per long prompt. Both servers reported zero reuse. Standard peer enablement failed. Two code archive starts failed before successful run. No stock code archive timing.",
+    "base_commit": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+    "binary_sha256": "79fa0a57d920afc89c5b8b60f758c0f6522ef8536b8d97107ef9166e7d02ec43"
+  },
+  "early_runs": {
+    "stock-cut26-plain": {
+      "chat": [
+        19.3,
+        12.0,
+        12.2,
+        29.5,
+        13.4,
+        23.5,
+        80.1,
+        15.7,
+        24.3,
+        70.0,
+        26.4,
+        30.5,
+        80.2,
+        25.5,
+        44.2
+      ]
+    },
+    "stock-ssd-cut28-mtp3": {
+      "chat": [
+        30.4,
+        18.7,
+        20.6,
+        83.3,
+        18.6,
+        19.6,
+        96.3,
+        25.8,
+        29.2,
+        83.9,
+        25.5,
+        38.7,
+        106.6,
+        52.6,
+        76.6
+      ],
+      "4K": [
+        173.7,
+        1410.6,
+        1400.7,
+        1395.9,
+        1401.2
+      ],
+      "16K": [
+        342.2,
+        2231.0,
+        2248.5,
+        2201.7,
+        2230.0
+      ]
+    }
+  },
+  "forced_copy": [
+    {
+      "from": 0,
+      "to": 1,
+      "path": "p2p_direct",
+      "can_access": true,
+      "topology_safe": false,
+      "atomics": false,
+      "data_ok": true,
+      "why": "P2P proven by an exact copy although the board has no shared PCIe bridge (forced past the host-bridge rule)",
+      "gbps_p2p": 10.2452,
+      "gbps_staged": 9.51108,
+      "lat_p2p_us": 4.385,
+      "lat_staged_us": 8.828,
+      "lat_doorbell_us": 0
+    },
+    {
+      "from": 1,
+      "to": 0,
+      "path": "p2p_direct",
+      "can_access": true,
+      "topology_safe": false,
+      "atomics": false,
+      "data_ok": true,
+      "why": "P2P proven by an exact copy although the board has no shared PCIe bridge (forced past the host-bridge rule)",
+      "gbps_p2p": 10.2409,
+      "gbps_staged": 9.44183,
+      "lat_p2p_us": 4.969,
+      "lat_staged_us": 8.759,
+      "lat_doorbell_us": 0
+    }
+  ],
+  "stock_p2p": {
+    "base_commit": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+    "binary_sha256": "79fa0a57d920afc89c5b8b60f758c0f6522ef8536b8d97107ef9166e7d02ec43",
+    "driver": "NVIDIA 615.78.08",
+    "short": {
+      "chat": {
+        "metric": "decode_tps",
+        "all": {
+          "n": 15,
+          "median": 41.5,
+          "min": 22.6,
+          "max": 125.8
+        },
+        "first_round": {
+          "n": 3,
+          "median": 25.4,
+          "min": 22.6,
+          "max": 41.5
+        },
+        "later_rounds": {
+          "n": 12,
+          "median": 44.0,
+          "min": 24.2,
+          "max": 125.8
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 3,
+            "median": 0.89,
+            "min": 0.647,
+            "max": 0.978
+          },
+          "later_rounds": {
+            "n": 12,
+            "median": 0.535,
+            "min": 0.417,
+            "max": 0.674
+          }
+        },
+        "read_tokens": {
+          "n": 15,
+          "median": 57,
+          "min": 54,
+          "max": 62
+        },
+        "reused_tokens": {
+          "n": 15,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "4K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 1165.1,
+          "min": 254.8,
+          "max": 1178.7
+        },
+        "first_round": {
+          "n": 1,
+          "median": 254.8,
+          "min": 254.8,
+          "max": 254.8
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 1165.8,
+          "min": 1158.8,
+          "max": 1178.7
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 15.801,
+            "min": 15.801,
+            "max": 15.801
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 3.4745,
+            "min": 3.437,
+            "max": 3.495
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 4020,
+          "min": 4020,
+          "max": 4020
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "16K": {
+        "metric": "prompt_tps",
+        "all": {
+          "n": 5,
+          "median": 2062.6,
+          "min": 627.5,
+          "max": 2086.8
+        },
+        "first_round": {
+          "n": 1,
+          "median": 627.5,
+          "min": 627.5,
+          "max": 627.5
+        },
+        "later_rounds": {
+          "n": 4,
+          "median": 2074.3,
+          "min": 2037.0,
+          "max": 2086.8
+        },
+        "ttft_s": {
+          "first_round": {
+            "n": 1,
+            "median": 25.626,
+            "min": 25.626,
+            "max": 25.626
+          },
+          "later_rounds": {
+            "n": 4,
+            "median": 7.778499999999999,
+            "min": 7.731,
+            "max": 7.92
+          }
+        },
+        "read_tokens": {
+          "n": 5,
+          "median": 16058,
+          "min": 16058,
+          "max": 16058
+        },
+        "reused_tokens": {
+          "n": 5,
+          "median": 0,
+          "min": 0,
+          "max": 0
+        }
+      }
+    },
+    "verification": {
+      "retrieval": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4257153024,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        }
+      },
+      "long-code": {
+        "prefill_transfers": 32,
+        "prefill_bytes": 4262363136,
+        "decode_buffer_bytes": 327808,
+        "checks": {
+          "KX-013": true,
+          "MR-029": true,
+          "VT-042": true,
+          "JL-057": true,
+          "QN-086": true
+        }
+      },
+      "short": {
+        "prefill_transfers": 28,
+        "prefill_bytes": 3360063488,
+        "decode_buffer_bytes": 327808
+      }
+    },
+    "retrieval": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 57.211,
+      "total_s": 59.928,
+      "prompt_tokens": 129923,
+      "reused_tokens": 0,
+      "read_tokens": 129923,
+      "generated_tokens": 102,
+      "prompt_tps": 2277.9,
+      "prompt_tps_source": "engine",
+      "decode_tps": 36.9,
+      "decode_tps_source": "engine",
+      "prompt_ms": 57036.7,
+      "decode_ms": 2767.2,
+      "drafts_offered": 71,
+      "drafts_accepted": 65
+    },
+    "code_archive": {
+      "ok": true,
+      "err": null,
+      "ttft_s": 473.708,
+      "total_s": 474.848,
+      "prompt_tokens": 130082,
+      "reused_tokens": 0,
+      "read_tokens": 130082,
+      "generated_tokens": 102,
+      "prompt_tps": 274.8,
+      "prompt_tps_source": "engine",
+      "decode_tps": 87.6,
+      "decode_tps_source": "engine",
+      "prompt_ms": 473345.5,
+      "decode_ms": 1165.0,
+      "drafts_offered": 71,
+      "drafts_accepted": 64
+    }
+  }
+}
