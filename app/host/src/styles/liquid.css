@@ -3523,6 +3523,12 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 6px, #000 calc(100% - 8px), transparent 100%);
   mask-image: linear-gradient(to bottom, transparent 0, #000 6px, #000 calc(100% - 8px), transparent 100%);
 }
+.rz[open] .rz__body[data-expanded] {
+  max-height: max(260px, 65dvh);
+}
+@media (max-height: 400px) {
+  .rz__size { display: none; }
+}
 .rz__para {
   margin: 0 0 8px;
 }
