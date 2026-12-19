@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-10: NVIDIA GeForce RTX 2080 Ti 22 GB (modded, sm_75), EPYC 7F72, 125 GiB RAM, Linux](bench-results/2026-12-10-community-rtx-2080-ti-22gb-qwen4-balanced/README.md):
+  custom source build (`v0.2.29` / `strata-q4-lite` `0.1.77`, CUDA 13.0, `-DQ4LITE_BW_Q4=ON` + #9152 + #9153, `STRATA_Q4_NO_CHUNK=1`), `Qwen4-35B-A3B-Balanced.strata` + `PLE-Q8_0` + `MTP-ptq`, `--max-ctx 131072 --kv int8 --spec 2`; greedy, 1 run per arm: stock (auto chunk 256) vs `STRATA_BW_Q4=1` (`--chunk 1024 --vram-reserve 2100`, with/without `--lookup 6 --lookup-max-t 6 --lookup-cons 4`) raises 9K / 33K fresh prefill 485.8 / 478.9 → 1,148.0 / 1,061.2 tok/s and structured JSON decode 85.0 → 96.6 tok/s while trading 33K decode 81.5 → 67.6–70.9 tok/s (85 °C thermal throttle on modded fan); checkpoint exactness `5,273 / 5,302` cached (`EXACT_MATCH=True`).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
