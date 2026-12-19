@@ -541,6 +541,23 @@ class Update(Base):
         self.assertEqual(self.folders(), ["0.1.60", "0.1.61"])
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
 
+    def test_the_pinned_package_is_not_pruned(self):
+        self.installed("0.1.59")
+        shape_root = shape_engine.root(SHAPE, self.comp)
+        pinned = next(p.name for p in ec.engine_dir(shape_root).iterdir() if p.is_dir())
+        state = shape_root / ec.UPDATE_STATE
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"engine": {"pinned": pinned}}), encoding="utf-8")
+        self.publish("0.1.59", "0.1.60", sequence=2)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch("strata_control.folder_use.in_use", return_value=False):
+            self.ensure()
+        self.publish("0.1.59", "0.1.60", "0.1.61", sequence=3)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch("strata_control.folder_use.in_use", return_value=False):
+            self.ensure()
+        self.assertEqual(self.folders(), ["0.1.59", "0.1.60", "0.1.61"], "the pin keeps the rollback engine beyond the newest two")
+        self.assertTrue((ec.engine_dir(shape_root) / pinned / ec.MANIFEST).is_file())
+        self.assertEqual(Path(ec.expand("component:strata-q4-lite", {"backend": "cuda"})), ec.engine_dir(shape_root) / pinned / EXE)
+
     def test_an_older_package_in_the_feed_changes_nothing(self):
         self.installed("0.1.60")
         self.publish("0.1.59", sequence=5)
