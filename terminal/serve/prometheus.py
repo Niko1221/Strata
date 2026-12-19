@@ -88,9 +88,9 @@ def render(m: dict, lat: dict) -> str:
            _num(totals.get("prompt_tokens")))
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens the prompt cache already held.",
            _num(totals.get("reused")))
-    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "MTP draft tokens offered.",
+    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "Speculative draft tokens offered.",
            _num(totals.get("drafts_offered")))
-    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "MTP draft tokens accepted.",
+    metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "Speculative draft tokens accepted.",
            _num(totals.get("drafts_accepted")))
     metric("vllm:num_preemptions_total", "counter", "Preempted requests (Strata does not preempt).", 0)
     for name, key, help_ in (("vllm:time_to_first_token_seconds", "ttft", "Time to the first token."),
