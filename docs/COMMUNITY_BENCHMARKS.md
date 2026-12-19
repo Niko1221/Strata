@@ -55,6 +55,11 @@ and their limits. Report what you actually measured and label estimates separate
   658.6 t/s at 3K rising to ~981 t/s at 120K, decode 80–133 t/s, first token 119.4 s at 120K, no failed
   requests. The first rep of a cold start measured 201.5 t/s against 681.9 t/s warm, so the numbers are
   storage-bound rather than engine-bound.
+- [2026-12-05: Mac Studio, Apple M5 Ultra, 96 GB unified memory (Metal)](bench-results/2026-12-05-community-mac-studio-m5-ultra-qwen4-35b-a3b-ultra/README.md):
+  Qwen4-35B-A3B Ultra (the .strata tier). A source build of main at `f60fcb314` read fresh 32,768-token prompts at 4,409 to 5,296 tok/s
+  (chunks of 1,024 to 4,096; one first request after the build 1,410) against 1,398 to 1,404 with `Q4M_PF_MM=0`. The released Mac engine
+  0.1.74.1 read 38K-token prompts at 1,101 tok/s and decoded at 142 to 161 tok/s; with Loop (2 steps) on, 275 tok/s and 84 to 110 tok/s.
+  Reports one problem: `strata launch --loop on` did not fetch the Loop file for an installed model. Private text for the 32K prompts, two requests per setting.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
