@@ -3311,6 +3311,11 @@ bool load_lora_adapters(const Options& o, const strata::core::ModelGeometry& g, 
                 }
                 const bool qsa = strata::core::is_qsa_layer(g, l);
                 const std::string w = which;
+                // ssm_out (the GDN output projection) is taken verbatim: llama.cpp's convert_lora_to_gguf runs the
+                // arch's modify_tensors, and _LinearAttentionVReorderBase permutes the GDN value heads from HF order
+                // to the tiled order the weights here already use (A columns for out_proj) — the layout doubles as
+                // the engine's (engine/metal/src/engine/loop_vhead.h).  Adapters from tools/peft_lora_to_gguf.py never
+                // carry it (linear-attention targets are refused there).
                 const std::string want = qsa ? "attn_output" : "ssm_out";
                 // the QSA layers' q / k / v projections read the mixer's output (n_embd); q's rows are the q|gate pairs
                 LoraTarget target = LoraTarget::kMixerOut;
