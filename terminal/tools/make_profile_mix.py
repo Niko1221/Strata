@@ -6,7 +6,7 @@ trace is first turned into a distribution (its counts / its total) and multiplie
 weighted sum.  Weights are per trace, so a kind of text with more traces counts more - give a group of N traces the
 weight 1/N each to make the group count once.
 
-    python tools/make_profile_mix.py TRACE[:WEIGHT] [TRACE[:WEIGHT] ...] [--out PATH] [--n-expert 512]
+    python tools/make_profile_mix.py TRACE[:WEIGHT] [TRACE[:WEIGHT] ...] [--out PATH] [--n-expert 512] [--n-layer 48]
 
 A trace is a `--dump-routing` file, or a `STRATA_USAGE_DUMP` file of the SYCL engine (same record format).  The output
 is a profile for `--expert-profile`; the pairs no trace uses are appended in make_profile.py's fill order.
@@ -29,8 +29,12 @@ def main():
     ap.add_argument("traces", nargs="+", help="TRACE or TRACE:WEIGHT")
     ap.add_argument("--out", required=True)
     ap.add_argument("--n-expert", type=int, default=mp.N_EXPERT)
+    ap.add_argument("--n-layer", type=int, default=mp.N_LAYER,
+                    help="routing layers (default 48; q4_lite is 40) — must match the model, as in make_profile.py")
     a = ap.parse_args()
-    ne = a.n_expert
+    if a.n_layer <= 0:
+        ap.error("--n-layer must be positive")
+    ne, nl = a.n_expert, a.n_layer
     score = defaultdict(float)
     for spec in a.traces:
         path, weight = spec, 1.0
@@ -40,7 +44,7 @@ def main():
                 path, weight = head, float(tail)
             except ValueError:
                 pass
-        freq = mp.read_trace(path, ne)
+        freq = mp.read_trace(path, ne, nl)
         total = float(sum(freq.values()))
         if total <= 0:
             print(f"{path}: empty trace, skipped")
@@ -50,11 +54,11 @@ def main():
     ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
     seen = set(ranked)
     for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
-        for layer in range(mp.N_LAYER):
+        for layer in range(nl):
             if (layer, e) not in seen:
                 ranked.append((layer, e))
-    mp.write_profile(a.out, ranked, ne)
-    assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
+    mp.write_profile(a.out, ranked, ne, nl)
+    assert mp.read_profile(a.out, ne, nl) == ranked, "the profile did not survive the round trip"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
 
 

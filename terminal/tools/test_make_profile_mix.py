@@ -48,6 +48,28 @@ class MixProfile(unittest.TestCase):
             run([f"{a}:3", f"{b}:1", "--out", str(out), "--n-expert", str(NE)])
             self.assertEqual(MP.read_profile(out, NE)[:2], [(1, 0), (1, 2)])
 
+    def test_n_layer_fills_only_the_model_layers(self):
+        # without --n-layer the fill ran to 48 whatever the model's trunk is; q4_lite is 40
+        nl = 6
+        with tempfile.TemporaryDirectory() as d:
+            t, out = Path(d, "t"), Path(d, "p.bin")
+            write_trace(t, [(2, [1] * 3)])
+            run([str(t), "--out", str(out), "--n-expert", str(NE), "--n-layer", str(nl)])
+            ranked = MP.read_profile(out, NE, nl)
+            self.assertEqual(len(ranked), nl * NE)           # every pair of a 6-layer model, once
+            self.assertEqual(ranked[0], (2, 1))              # the trace's pair still ranks first
+            self.assertEqual({layer for layer, _ in ranked}, set(range(nl)))
+
+    def test_n_layer_must_be_positive(self):
+        with tempfile.TemporaryDirectory() as d:
+            t, out = Path(d, "t"), Path(d, "p.bin")
+            write_trace(t, [(0, [0])])
+            r = subprocess.run([sys.executable, str(ROOT / "tools" / "make_profile_mix.py"), str(t),
+                                "--out", str(out), "--n-expert", str(NE), "--n-layer", "0"],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--n-layer must be positive", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

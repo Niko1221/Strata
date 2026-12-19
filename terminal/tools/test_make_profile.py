@@ -99,6 +99,24 @@ class Main(unittest.TestCase):
             self.run_main([str(trace), "--base", str(base), "--n-expert", str(NE), "--out", str(out)])
             self.assertEqual(MP.read_profile(str(out), NE), full_base())
 
+    def test_n_layer_writes_and_reads_that_many_layers(self):
+        # a model with fewer layers (q4_lite is 40, not 48) must get a profile of its own shape
+        nl = 5
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out.bin"
+            trace = Path(d) / "t.bin"
+            write_trace(str(trace), [(0, [1]), (nl - 1, [2])])
+            self.run_main([str(trace), "--no-base", "--n-expert", str(NE), "--n-layer", str(nl), "--out", str(out)])
+            ranked = MP.read_profile(str(out), NE, nl)
+            self.assertEqual(len(ranked), nl * NE)            # every pair of the 5-layer model, once
+            self.assertEqual(ranked[:2], [(0, 1), (nl - 1, 2)])
+            self.assertEqual({layer for layer, _ in ranked}, set(range(nl)))
+            # a 48-layer reader must refuse it: the header says 5xNE, not 48xNE
+            with self.assertRaises(SystemExit):
+                MP.read_profile(str(out), NE)
+            # a trace record on a layer the model does not have is dropped, not carried in
+            self.assertEqual(sorted(MP.read_trace(str(trace), NE, nl - 1)), [(0, 1)])
+
 
 if __name__ == "__main__":
     unittest.main()
