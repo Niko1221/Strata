@@ -403,7 +403,8 @@ public:
     }
 
     /// Reads entry `serial` back into `out` (bounded by `limits`, the identity checked) and removes the entry.  False: `out` is
-    /// unchanged and the entry is gone (or was not there).  The file is read outside the lock: the entry leaves the list first.
+    /// unchanged; a memory refusal (SessionError::memory) keeps a persistent entry listed for the next attempt, any other read
+    /// failure removes it (or it was not there).  The file is read outside the lock: the entry leaves the list first.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
                      std::string& error) {
         std::filesystem::path f;
@@ -424,12 +425,13 @@ public:
         const bool keep = persistent_now();
         SavedConversation image;
         size_t read = 0;
-        const bool ok = session_file_read(f.string(), id, image, read, error, limits);
+        SessionStatus st;
+        const bool ok = session_file_read(f.string(), id, image, read, error, limits, &st);
         if (!keep) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
-        } else if (!ok) {
-            drop_serial(serial);   // (a file that does not read back is not tried again)
+        } else if (!ok && st.error != SessionError::memory) {
+            drop_serial(serial);   // (a file that does not read back is not tried again; a memory refusal keeps it; #6658)
         }
         if (ok) out = std::move(image);
         return ok;

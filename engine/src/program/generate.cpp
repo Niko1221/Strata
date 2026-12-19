@@ -25032,23 +25032,63 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
-                            w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
-                            return false;
+                        limits.admit = [&floor, &o, &conversations, &spill_writer, &pools_budget, &spill_reclaim](uint64_t need, std::string& w) {
+                            auto mem = strata::core::sample_host_memory();
+                            auto avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                            // #6658: the park path makes room by evicting the oldest parked conversations first;
+                            // this path refused on the first reading and then dropped the SSD entry.  Same rule
+                            // here: the memory parked conversations hold may go to the SSD tier before the gate
+                            // refuses, and a victim's write is waited for so the freed RAM is real.
+                            if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                            strata::core::release_free_heap();
+                            auto check = [&] {
+                                mem = strata::core::sample_host_memory();
+                                avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                                return strata::core::conversation_memory_admit(avail, need, floor);
+                            };
+                            size_t evicted = 0;
+                            if (!check()) {
+                                const strata::core::EvictForRam r = strata::core::evict_for_ram(
+                                    check, [&] { return avail; },
+                                    [&]() -> size_t {
+                                        const size_t b = conversations.oldest_evictable_bytes();
+                                        if (b == 0 || !conversations.evict_oldest()) return 0;
+                                        if (spill_writer) {   // (the victim goes to the SSD tier: wait for its write)
+                                            spill_writer->wait_idle();
+                                            spill_reclaim();
+                                        }
+                                        if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        return b;
+                                    },
+                                    conversations.slots(),
+                                    need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
+                                    (uint64_t) conversations.evictable_bytes());
+                                evicted = r.evicted;
+                            }
+                            if (!check()) {
+                                w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                    std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
+                                return false;
+                            }
+                            if (evicted)
+                                std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to read %llu MiB back from the SSD tier\n",
+                                             evicted, evicted == 1 ? "" : "s", (unsigned long long) (need >> 20));
+                            return true;
                         };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                        const bool limits_ok = strata::core::conversation_session_read_limits(limits, ss, g,
+                                use_mtp ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
+                                (uint64_t) std::max(o.prompt_cache, 1), why);
+                        if (limits_ok && spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
-                        else
+                        else if (!limits_ok)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
+                        // #6658: take_serial itself keeps a persistent entry when session_file_read reports a memory
+                        // refusal (SessionError::memory) and drops it on any other read failure, so there is nothing
+                        // left to decide here; LRU and the cap still bound what stays.
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
+                        // (a memory failure is retryable like an admit refusal: the persistent entry stays for the next attempt)
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);

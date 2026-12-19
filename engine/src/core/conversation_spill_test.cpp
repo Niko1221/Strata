@@ -412,6 +412,36 @@ int main() {
         }
         sp.close();
     }
+    {   // #6658: a memory refusal keeps a persistent entry for the retry; a failure that is not memory still removes it
+        const fs::path rroot = fs::temp_directory_path() / ("strata-spill-refusal-" + std::to_string(std::random_device{}()));
+        fs::remove_all(rroot, ec);
+        const SessionFileIdentity A{0xc1, 5};
+        std::string e;
+        size_t cleaned = 0, adopted = 99;
+        ConversationSpill sp;
+        check(sp.open(rroot, uint64_t(5) << 20, e, &cleaned, &A, &adopted) && sp.persistent(), "refusal: a persistent store opens");
+        SavedConversation img;
+        img.live.ids = {5, 6, 7};
+        img.live.gdn.assign(1 << 18, 3);
+        img.cvec = true;
+        check(sp.put(img, A, e) && sp.size() == 1, "refusal: the entry is written");
+        const auto m = sp.best(std::vector<int32_t>{5, 6, 7, 8}, {}, true);
+        check(m.tokens == 3, "refusal: found by its prefix");
+        SessionReadLimits refusing;
+        refusing.admit = [](uint64_t, std::string& why) { why = "not enough RAM to read it (test)"; return false; };
+        SavedConversation back;
+        check(!sp.take_serial(m.serial, A, refusing, back, e), "refusal: the read fails");
+        check(e.find("not enough RAM") != std::string::npos, "refusal: the error says why");
+        check(sp.size() == 1 && sp.find(m.serial), "refusal: a memory refusal keeps the entry listed");
+        check(sp.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({5, 6, 7}) &&
+              back.live.gdn == std::vector<uint8_t>(1 << 18, 3), "refusal: the retry reads it back byte for byte");
+        check(sp.size() == 1 && sp.find(m.serial), "refusal: the read leaves the entry in place (persistent)");
+        const SessionFileIdentity B{0xc2, 5};
+        check(!sp.take_serial(m.serial, B, {}, back, e) && !sp.find(m.serial) && sp.size() == 0,
+              "refusal: a failure that is not memory still removes the entry");
+        sp.close();
+        fs::remove_all(rroot, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
