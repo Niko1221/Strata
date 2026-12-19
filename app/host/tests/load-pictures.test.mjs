@@ -52,6 +52,16 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     Object.assign(config, { exe: 'component:strata-q4-lite/strata-q4-lite', arch: 'qwen4exp_q4_lite', model_name: 'qwen4-35b-a3b-compact', backend: q4.backend ?? 'cuda',
       args: ['--model', join(q4dir, 'Qwen4-35B-A3B-Compact.strata'), '--ple-gguf', join(q4dir, 'Qwen4-35B-A3B-PLE-Q4.gguf'), '--max-ctx', '8192', '--vision', join(q4dir, 'Qwen4-35B-A3B-Vision.strata')] });
     delete config.tokenizer;
+    if (q4.metalTier) {
+      const tier = q4.metalTier;
+      const folder = join(dataFolder, 'models', 'qwen4-35b-a3b', 'metal', tier.toLowerCase());
+      mkdirSync(folder, { recursive: true });
+      const nativeFile = join(folder, tier + '.gguf');
+      writeFileSync(nativeFile, 'GGUF');
+      Object.assign(config, { exe: 'component:strata-q4-lite', arch: 'qwen4exp', backend: 'metal',
+        args: ['--pack', join(folder, 'pack'), '--native', nativeFile, '--native-dense-gguf', nativeFile, '--max-context', '8192'],
+        ...(q4.ownGgufDir ? { own_gguf_dir: modelFolder } : {}) });
+    }
   }
   writeFileSync(configPath, JSON.stringify(config));
   const settingsFile = process.env.STRATA_SETTINGS_FILE;
@@ -78,7 +88,7 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     },
   };
   const catalog = { families: [q4 ? { family: 'qwen4-35b-a3b', title: 'Qwen4-35B-A3B', about: 'x', images: q4.images !== false, experimental: false, sizes: [
-    { id: 'iq3_s', model: 'Compact', download_gb: 24, ram_needed_gb: 22, about: 'compact', on_this_pc: 'fits', installed: true, images: q4.images !== false, experimental: false, qwen4: { backend: q4.backend ?? 'cuda' } }] } : { family: 'qwen', title: 'Qwen3.8-Flash-Next', about: 'x', images: true, experimental: false, sizes: [
+    { id: 'iq3_s', model: q4.metalTier ?? 'Compact', download_gb: 24, ram_needed_gb: 22, about: 'compact', on_this_pc: 'fits', installed: true, images: q4.images !== false, experimental: false, qwen4: { backend: q4.backend ?? 'cuda' } }] } : { family: 'qwen', title: 'Qwen3.8-Flash-Next', about: 'x', images: true, experimental: false, sizes: [
     { id: 'iq3_s', model: 'IQ3_S', download_gb: 75.8, ram_needed_gb: 60, about: 'high quality', on_this_pc: 'fits', installed: true, images: true, experimental: false }] }],
     contexts: [8192, 32768], recommendation: { family: 'qwen', model: 'IQ3_S', context: 32768 }, context_note: '' };
   const hardware = { ram_gb: 63, cpu: { name: 'cpu', cores: 12 }, engine_vendor: 'nvidia', gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5070', vendor: 'nvidia', vram_gb: 11.9, arch: 120, usable: true }] };
@@ -111,6 +121,37 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const loadOp = (f, args) => f.native.operation('load', { model: 'iq3_s', ...args });
+
+test('reapplying settings to a Qwen4 Metal tier uses the managed files', async () => {
+  for (const tier of ['Compact', 'Balanced', 'Ultra']) {
+    const f = fixture({ layout: 'normal', q4: { backend: 'metal', metalTier: tier } });
+    try {
+      await f.native.refresh(true);
+      const settings = f.settings();
+      await f.native.plan({ family: 'qwen4-35b-a3b', model: tier, context: 65536 });
+      const [call] = f.installs();
+      assert.equal(call.arguments.context, 65536);
+      assert.equal(call.arguments.gguf_dir, undefined, tier);
+      assert.equal(call.arguments.data_dir, f.dataFolder, tier);
+      const job = await finish(f.native, f.native.operation('install', { family: 'qwen4-35b-a3b', model: tier, context: 65536 }).id);
+      assert.equal(job.state, 'done', job.error);
+      const confirmed = f.installs().find(call => call.arguments.confirm === true);
+      assert.equal(confirmed.arguments.gguf_dir, undefined, tier);
+      assert.equal(confirmed.arguments.data_dir, f.dataFolder, tier);
+      assert.equal(f.settings(), settings, tier);
+    } finally { await f.native.close(); f.cleanup(); }
+  }
+});
+
+test('a Qwen4 Metal tier preserves an explicit external GGUF directory', async () => {
+  const f = fixture({ q4: { backend: 'metal', metalTier: 'Compact', ownGgufDir: true } });
+  try {
+    await f.native.refresh(true);
+    await f.native.plan({ family: 'qwen4-35b-a3b', model: 'Compact', context: 65536 });
+    const [call] = f.installs();
+    assert.equal(call.arguments.gguf_dir, f.modelFolder);
+  } finally { await f.native.close(); f.cleanup(); }
+});
 
 test('own folder: the host knows the model\'s real data folder from its run config, not from the app\'s models folder', async () => {
   const f = fixture();
