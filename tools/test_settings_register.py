@@ -101,6 +101,17 @@ class SettingsRegister(unittest.TestCase):
             self.assertEqual({site["backend"] for site in reads[name]}, {"cuda"})
             self.assertEqual((entry["parse"], entry["code_default"], entry["backends"]), ("int", default, ["cuda"]))
 
+    def test_runtime_applicability_overrides_read_sites_in_docs(self):
+        rebuilt = sr.build(with_git=False)["settings"]
+        entries = {entry["name"]: entry for entry in rebuilt}
+        fast_kernels = entries["STRATA_INK_FAST_KERNELS"]
+        self.assertIn("cuda-hip", fast_kernels["backends"])
+        self.assertEqual(fast_kernels["applies_to"], "AMD Radeon AI PRO R9700 (HIP)")
+        self.assertNotIn("applies_to", entries["STRATA_INK_ELASTIC_HEAT"])
+        page = sr.render_page(rebuilt)
+        self.assertIn("| `STRATA_INK_FAST_KERNELS` | on / off | AMD Radeon AI PRO R9700 (HIP) |", page)
+        self.assertIn("| `STRATA_INK_ELASTIC_HEAT` | on / off | NVIDIA and AMD |", page)
+
     def test_scan_sees_the_known_shapes(self):
         # guards the scanner itself: a plain getenv, a helper, and an off-switch
         self.assertIn("STRATA_HIPBLASLT_TUNING", self.engine)

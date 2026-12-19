@@ -28387,6 +28387,7 @@
    "last_date": "2026-12-01",
    "status": "opt-in",
    "owner": "owner-hip",
+   "applies_to": "AMD Radeon AI PRO R9700 (HIP)",
    "note": "Opt-in fast kernel set of the card (--fast-kernels; Terminal: strata launch --fast-kernels). On a verified Radeon AI PRO R9700 it turns on the whole R9700 fast set (Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, CODA_SF4, chunk 16384); answers differ slightly. Never the default. Any other GPU: one line, nothing changes.",
    "retire_after": "",
    "retired_in": ""

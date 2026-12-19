@@ -205,7 +205,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_ELASTIC_DRAFT_HOST_PCT` | number | NVIDIA and AMD | - |
 | `STRATA_INK_ELASTIC_HEAT` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_ELASTIC_HOST_GIB` | number | AMD | - |
-| `STRATA_INK_FAST_KERNELS` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_INK_FAST_KERNELS` | on / off | AMD Radeon AI PRO R9700 (HIP) | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_GGUF_DP4A` | on / off | Intel Arc | - |
 | `STRATA_INK_INTELARC` | text | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md) |
 | `STRATA_INK_INTELARC_BF16_SCONV` | on / off | Intel Arc | - |
