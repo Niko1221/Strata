@@ -427,6 +427,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     }
     int n_acc = 0;
     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+    // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
+    // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
+    for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
     if (K > 0) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);

@@ -155,7 +155,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     };
     bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
     auto add_ckpt = [&]() {
-        if (!prefix_cache || cur_img || e.pos < 16) return;
+        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
         if ((int)cks.size() >= max_ckpts) {
             size_t v = 0;
