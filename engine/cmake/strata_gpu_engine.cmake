@@ -595,6 +595,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
+  if(STRATA_BUILD_TESTS)
+    # A missing --pack value stops after the startup diagnostic, before loading a model.
+    add_test(NAME repeatable_auto_share COMMAND strata --pack)
+    set_tests_properties(repeatable_auto_share PROPERTIES
+      ENVIRONMENT "STRATA_REPEATABLE=1;STRATA_PREFILL_CPU_SHARE=auto;STRATA_DETERMINISTIC=0"
+      PASS_REGULAR_EXPRESSION "repeatable mode ON.*STRATA_PREFILL_CPU_SHARE=auto"
+      FAIL_REGULAR_EXPRESSION "the same answer for a single chat")
+  endif()
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
     target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
