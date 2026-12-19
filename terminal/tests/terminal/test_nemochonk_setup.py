@@ -4,6 +4,7 @@ our packs on 8 GB / 24 GB / 96 GB machines (strata_control/nemochonk_fit.py), an
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import tempfile
@@ -18,6 +19,16 @@ if str(ROOT) not in sys.path:
 import setup as strata_setup
 from strata_control import nemochonk_family as F
 from strata_control import shape_engine
+
+
+@contextlib.contextmanager
+def unreleased_sources():
+    """The shipped sources file says released:true in 0.2.35; the tests about the unreleased state (no source, no menu entry) use a file that says false."""
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "nemochonk-sources-unreleased.json"
+        p.write_text(json.dumps({"released": False, "sources": []}), encoding="utf-8")
+        with mock.patch.object(F, "SOURCES_FILE", p):
+            yield
 
 
 def ns(**kw):
@@ -44,7 +55,7 @@ class Table(unittest.TestCase):
             self.assertIn(text, (ROOT / "setup.py").read_text(encoding="utf-8"))
 
     def test_the_menu_gate_follows_the_release_switch(self):
-        with mock.patch.dict("os.environ", {}, clear=False) as env:
+        with unreleased_sources(), mock.patch.dict("os.environ", {}, clear=False) as env:
             env.pop(F.SHOW_ENV, None)
             env.pop(F.SOURCE_ENV, None)
             self.assertFalse(strata_setup.nemochonk_offered(ns(gguf_dir=None, models_dir=tempfile.gettempdir() + "/nowhere-nc")))
@@ -124,7 +135,7 @@ class Install(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
             home_dir = Path(td)
             a = ns(models_dir=str(home_dir / "models"), model="Compact", context=32768)
-            with mock.patch.dict("os.environ", {}, clear=False) as env:
+            with unreleased_sources(), mock.patch.dict("os.environ", {}, clear=False) as env:
                 env.pop(F.SOURCE_ENV, None)
                 with self.assertRaises(SystemExit):
                     self.run_install(a, nv, 64.0, home_dir)
