@@ -15,7 +15,16 @@ export interface WorkLogStep {
   badge?: string;
   durationMs?: number;
   live?: boolean;
+  /** When this step began (ms epoch), for the time-of-day reading. */
+  at?: number;
+  /** Above 1 when consecutive steps of the same kind were grouped into this row. */
+  count?: number;
+  /** True when durationMs is notably long, so slow steps stand out. */
+  slow?: boolean;
 }
+
+/** A step whose duration reaches this is marked slow, so the reader sees which steps take longer. */
+export const SLOW_STEP_MS = 10_000;
 
 export interface WorkLogSummary {
   steps: WorkLogStep[];
@@ -57,9 +66,20 @@ export function isProgressiveActivityUpdate(prevText: string, nextText: string):
   return false;
 }
 
-function normalizeCounterBadge(raw: string): string {
+const PLURAL_UNIT_RE = /^(1)\s+(tokens|bytes|lines)\b/i;
+
+/**
+ * Clean a counter badge for reading: trim it, collapse repeated whitespace to one
+ * space, and singularise "1 tokens / bytes / lines". A clean badge such as
+ * "560 tokens" is left exactly as it is.
+ */
+export function formatCounterBadge(raw: string): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ');
-  return /^1 tokens$/i.test(cleaned) ? '1 token' : cleaned;
+  return cleaned.replace(PLURAL_UNIT_RE, (_m, one, unit) => `${one} ${unit.slice(0, -1)}`);
+}
+
+function normalizeCounterBadge(raw: string): string {
+  return formatCounterBadge(raw);
 }
 
 function classifyStep(
@@ -232,6 +252,8 @@ export function summarizeWorkLog(
       badge: meta.badge,
       durationMs,
       live: isLiveLast && meta.kind !== 'done' && meta.kind !== 'error',
+      at: bucket.firstAt,
+      slow: durationMs !== undefined && durationMs >= SLOW_STEP_MS,
     };
   });
 
@@ -246,6 +268,28 @@ export function summarizeWorkLog(
     totalDurationMs,
     rawCount: entries.length,
   };
+}
+
+/**
+ * Merge runs of two or more consecutive steps of the same kind into one row, so a
+ * long sequence of reads or writes reads as a single line carrying a count instead
+ * of noise. The merged row keeps the first step's title, icon and time and records
+ * the run length in `count`. Live steps are never folded, so a running tool stays
+ * visible on its own.
+ */
+export function groupConsecutiveSteps(steps: readonly WorkLogStep[] | undefined | null): WorkLogStep[] {
+  if (!steps?.length) return [];
+  const out: WorkLogStep[] = [];
+  for (const step of steps) {
+    const prev = out.at(-1);
+    if (prev && prev.kind === step.kind && !prev.live && !step.live) {
+      prev.count = (prev.count ?? 1) + 1;
+      if (step.at !== undefined && prev.at === undefined) prev.at = step.at;
+    } else {
+      out.push({ ...step });
+    }
+  }
+  return out;
 }
 
 /**
