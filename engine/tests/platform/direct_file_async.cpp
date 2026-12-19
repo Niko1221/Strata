@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -12,8 +13,8 @@ using strata::platform::DirectFile;
 using strata::platform::Completion;
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 int main() {
-    char name[] = "/tmp/strata-direct-test-XXXXXX";
-    int fd = mkstemp(name);
+    std::string name = (std::filesystem::temp_directory_path() / "strata-direct-test-XXXXXX").string();
+    int fd = mkstemp(name.data());
     if (fd < 0) return 1;
     close(fd);
     static_assert(strata::platform::round_up_sector_alignment(512, 4096) == 4096);
@@ -55,11 +56,11 @@ int main() {
         check(f.submit(0, memory, 4096, 100, error), error.c_str());
         check(f.wait(&c, 1, 5000) == 1 && c.ok && c.tag == 100, "reopened read failed");
         f.close();
-        DirectFile::free_aligned(memory); unlink(name);
+        DirectFile::free_aligned(memory); unlink(name.c_str());
         std::cout << "direct_file_async: passed queued reads, short EOF, wake, close drain, reopen\n";
         return 0;
     } catch (const std::exception& e) {
-        DirectFile::free_aligned(memory); unlink(name);
+        DirectFile::free_aligned(memory); unlink(name.c_str());
         std::cerr << e.what() << '\n'; return 1;
     }
 }

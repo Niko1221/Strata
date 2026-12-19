@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -27,8 +28,8 @@ int failed = 0;
 #if defined(__linux__)
 // a temporary file of `bytes` bytes of a pattern, written through, flushed and read back once (so its pages are clean and cached); "" on failure
 std::string make_file(size_t bytes) {
-    char path[] = "/tmp/page_cache_drop_test_XXXXXX";
-    const int fd = ::mkstemp(path);
+    std::string path = (std::filesystem::temp_directory_path() / "page_cache_drop_test_XXXXXX").string();
+    const int fd = ::mkstemp(path.data());
     if (fd < 0) return std::string();
     std::vector<unsigned char> buf(bytes);
     for (size_t i = 0; i < bytes; ++i) buf[i] = (unsigned char) (i * 131 + 7);
@@ -36,8 +37,8 @@ std::string make_file(size_t bytes) {
     std::vector<unsigned char> back(bytes);
     ok = ok && ::pread(fd, back.data(), bytes, 0) == (ssize_t) bytes;
     ::close(fd);
-    if (!ok) { ::unlink(path); return std::string(); }
-    return std::string(path);
+    if (!ok) { ::unlink(path.c_str()); return std::string(); }
+    return path;
 }
 // how many pages of the file are resident (mincore); -1 when it cannot be told
 long resident_pages(const std::string& path) {

@@ -3,6 +3,7 @@
 #include "strata/core/kfd_quiet.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,8 +99,8 @@ void topology() {
     CHECK(xfer_value(true, nullptr, nullptr, "") == nullptr);   // set, even empty: the caller's
 #if defined(__linux__)
     // the folder reader on a temporary tree: two nodes, a stray file, a node without properties
-    char tmpl[] = "/tmp/kfdqXXXXXX";
-    if (mkdtemp(tmpl) != nullptr) {
+    std::string tmpl = (std::filesystem::temp_directory_path() / "kfdqXXXXXX").string();
+    if (mkdtemp(tmpl.data()) != nullptr) {
         const std::string root = tmpl;
         auto put = [](const std::string& path, const char* text) {
             if (std::FILE* f = std::fopen(path.c_str(), "w")) { std::fputs(text, f); std::fclose(f); }

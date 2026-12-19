@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 using namespace strata::core;
@@ -15,21 +17,38 @@ int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
 std::string report_text() {
-    std::FILE* f = std::tmpfile();
-    if (!f) return "<no tmpfile>";
-    stream_watch().report(f, [](void* s, int, std::string& why) {
+#if defined(__linux__)
+    // Capture the report in memory: tmpfile() ignores TMPDIR on Linux.
+    struct ReportBuffer {
+        char* text = nullptr;
+        size_t size = 0;
+        ~ReportBuffer() { std::free(text); }
+    } buffer;
+    std::FILE* raw = ::open_memstream(&buffer.text, &buffer.size);
+#else
+    std::FILE* raw = std::tmpfile();
+#endif
+    const auto close_file = [](std::FILE* file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> f(raw, close_file);
+    if (!f) return "<no report stream>";
+    stream_watch().report(f.get(), [](void* s, int, std::string& why) {
         const auto id = (std::uintptr_t) s;
         if (id == 1) return StreamState::finished;
         if (id == 2) return StreamState::working;
         why = "invalid resource handle";
         return StreamState::failed;
     });
+#if defined(__linux__)
+    const bool ok = std::ferror(f.get()) == 0;
+    if (std::fclose(f.release()) != 0 || !ok) return "<failed to capture report>";
+    return buffer.size ? std::string(buffer.text, buffer.size) : std::string();
+#else
     std::string out;
-    std::rewind(f);
+    std::rewind(f.get());
     char buf[512];
-    while (std::fgets(buf, sizeof buf, f)) out += buf;
-    std::fclose(f);
+    while (std::fgets(buf, sizeof buf, f.get())) out += buf;
     return out;
+#endif
 }
 }  // namespace
 
