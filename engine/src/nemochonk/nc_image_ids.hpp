@@ -8,7 +8,11 @@
 // NcImageDiskCache (--image-cache-dir) keeps them on disk too, so they outlive a restart.
 #pragma once
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <process.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +28,15 @@
 #include <vector>
 
 namespace {
+
+// Process id for temp-file names: getpid() is POSIX, MSVC has _getpid().
+inline long long nc_own_pid() {
+#if defined(_WIN32)
+    return (long long)_getpid();
+#else
+    return (long long)::getpid();
+#endif
+}
 
 // 64-bit FNV-1a of a byte string (a data: URI carries the picture itself), mixed with its length.
 inline uint64_t nc_bytes_hash(const char* p, size_t n) {
@@ -235,7 +248,7 @@ struct NcImageDiskCache {
         hd.count = bf16.size();
         hd.checksum = nc_bytes_hash(reinterpret_cast<const char*>(bf16.data()), bf16.size() * 2);
         const auto dst = file_of(h);
-        const auto tmp = dir / (hex16(h) + "." + std::to_string((long long)getpid()) + ".tmp");
+        const auto tmp = dir / (hex16(h) + "." + std::to_string(nc_own_pid()) + ".tmp");
         std::error_code ec;
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);

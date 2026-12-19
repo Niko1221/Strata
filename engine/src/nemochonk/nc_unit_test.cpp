@@ -4331,7 +4331,7 @@ static bool test_strata_fused_q8_epilogues() {
 static bool test_image_disk_cache() {
     namespace fs = std::filesystem;
     bool ok = true;
-    const fs::path root = fs::temp_directory_path() / ("nc_imgcache_test_" + std::to_string((long long)getpid()));
+    const fs::path root = fs::temp_directory_path() / ("nc_imgcache_test_" + std::to_string(nc_own_pid()));
     std::error_code ec;
     fs::remove_all(root, ec);
     const int dim = 4, toks = 1000;
