@@ -178,7 +178,9 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
 
     # 3A. Async-commit UAF guard + mandatory deferred post-commit drain in batch_step.
     m_async = re.search(r"commit_slot_prefixes_async\s*\(", generate_src)
-    m_bdone = re.search(r'std::printf\("BDONE %d %lld %s %.1f%s\\n", b,', generate_src)
+    # the batch window's BDONE line carries the read time as a second text field (read=), as the pump's line has since
+    # the slot read (#5864): the anchor takes the extra field with it
+    m_bdone = re.search(r'std::printf\("BDONE %d %lld %s %.1f%s(?:%s)?\\n", b,', generate_src)
     if m_async and m_bdone and m_async.start() < m_bdone.start():
         search_from = m_async.start()
         m_guard = re.search(r"\}\s*[A-Za-z0-9_]*commit_guard\s*\{[^}]*\};", generate_src[search_from : m_bdone.start()])
