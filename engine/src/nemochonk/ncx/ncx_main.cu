@@ -217,6 +217,8 @@ struct Engine {
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
+    cudaStream_t st3 = nullptr;  // sp-mega: third stream of a decode window: the latent down projection runs beside the router gate + top-k
+    cudaEvent_t ev_da = nullptr, ev_db = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cublasHandle_t cb = nullptr;
     std::vector<Layer> L;
@@ -840,6 +842,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&st3, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_da, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_db, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_rd, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
@@ -1748,6 +1753,19 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
     }
     const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
+#if !defined(STRATA_USE_HIP)
+    // sp-mega: conv + recurrence + o-norm of a decode token in one launch (bit-identical; NCX_GDP_FUSE=0 = the three launches)
+    static const bool gdp_fuse = !std::getenv("NCX_GDP_FUSE") || std::atoi(std::getenv("NCX_GDP_FUSE")) != 0;
+    if (gdp_fuse && T == 1 && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
+        (((uintptr_t)pq | (uintptr_t)pk | (uintptr_t)pv | (uintptr_t)pg | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
+        nc_gdp_t1_fused(pq, g.q_conv, g.conv_w, pk, g.k_conv, g.conv_w + (size_t)DQ * 4, pv, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log,
+                        g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
+        pmark("g_fused");
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
+#endif
     nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st, rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr,
                            rec ? g.v_hist : nullptr);
@@ -1833,6 +1851,19 @@ void Engine::forward(const int* ids, int T) {
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
     };
+    // sp-mega: the shared expert depends on the mixer only (it reads the POST-mixer stream); the routed output joins it in the final write.
+    // With the mixer on the second stream, the shared expert chain runs there right behind it and beside the routed branch; the write
+    // (routed + shared, the same nc_wide_write call the unfused qlin_write makes) follows the join. NCX_SH_EARLY=0 turns it off.
+    static const bool sh_early_on = !std::getenv("NCX_SH_EARLY") || std::atoi(std::getenv("NCX_SH_EARLY")) != 0;
+    bool sh_early_done = false;
+    static const bool down_par_on = !std::getenv("NCX_DOWN_PAR") || std::atoi(std::getenv("NCX_DOWN_PAR")) != 0;
+    auto shared_early = [&](Layer& l) {
+        if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
+        nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
+        qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+        qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+        sh_early_done = true;
+    };
     static const bool ht_on = std::getenv("NCX_HT") != nullptr;
     static double ht_acc[8] = {};
     static long ht_cnt = 0;
@@ -1854,6 +1885,7 @@ void Engine::forward(const int* ids, int T) {
     };
     auto run_layer = [&](Layer& l) {
         hts(0);
+        sh_early_done = false;
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && (!tier.full || overlap_in_graphs);
@@ -1869,7 +1901,9 @@ void Engine::forward(const int* ids, int T) {
             const int pfb = pf_blocks;
             // pf_mode bits: 1 = this layer's shared expert (needed after the mixer + routed chains, ~100 us from now, while the DRAM is idle),
             // 2 = the next GDP layer's input matrix + scales, 4 = the first 96 MiB of the LM head from the last layer, 16 = every range of the next layer
-            if ((pfm & 1) && l.ffn == 2) {
+            // sp-mega: with the shared expert running right behind the mixer (NCX_SH_EARLY) the layer-start warm-up of its weights (bit 1) hurts: the DRAM is busy with the w_in GEMV and the routed experts (PRO 6000: all steps on 201.5 tok/s with mode 3, 233.5 with mode 2)
+            const bool sh_will_early = sh_early_on && ov && !fuse_decode_ok(T);
+            if ((pfm & 1) && l.ffn == 2 && !sh_will_early) {
                 ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
                 ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
             }
@@ -1885,7 +1919,7 @@ void Engine::forward(const int* ids, int T) {
             CK(cudaEventRecord(ev_pfj, stp));
         }
         // shortcut-MoE routed branch reads the PRE-mixer residual
-        bool fr = false;
+        bool fr = false, dpar = false;
         if (l.ffn == 2) {
             pmark("pre");
             fr = fuse_decode_ok(T) && !(dbgp & 16);
@@ -1898,7 +1932,7 @@ void Engine::forward(const int* ids, int T) {
                         std::swap(st, st2);
                         CK(cudaStreamWaitEvent(st, ev_fork, 0));
                         rd_wait = true;
-                        mixer_body(l);
+                        mixer_body(l); shared_early(l);
                         rd_wait = false;
                         CK(cudaEventRecord(ev_join, st));
                         tl(l, 1);
@@ -1908,13 +1942,22 @@ void Engine::forward(const int* ids, int T) {
                 nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             } else {
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, false, nullptr);
+            if (ov && down_par_on && !(dbgp & 16)) {  // sp-mega: the latent down projection only needs the shortcut: run it beside the router gate + top-k
+                dpar = true;
+                CK(cudaEventRecord(ev_da, st));
+                std::swap(st, st3);
+                CK(cudaStreamWaitEvent(st, ev_da, 0));
+                nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
+                CK(cudaEventRecord(ev_db, st));
+                std::swap(st, st3);
+            }
             if (ov) {
                 CK(cudaEventRecord(ev_fork, st));
                 tl(l, 0);
                 if (!spec_tail) {
                     std::swap(st, st2);
                     CK(cudaStreamWaitEvent(st, ev_fork, 0));
-                    mixer_body(l);
+                    mixer_body(l); shared_early(l);
                     CK(cudaEventRecord(ev_join, st));
                     tl(l, 1);
                     std::swap(st, st2);
@@ -1927,7 +1970,8 @@ void Engine::forward(const int* ids, int T) {
             }
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
-            if (!fr && !(dbgp & 16)) nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
+            if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
+            else if (!fr && !(dbgp & 16)) nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
@@ -1948,7 +1992,7 @@ void Engine::forward(const int* ids, int T) {
                     std::swap(st, st2);
                     CK(cudaStreamWaitEvent(st, ev_fork, 0));
                     if (fr) rd_wait = true;
-                    mixer_body(l);
+                    mixer_body(l); shared_early(l);
                     rd_wait = false;
                     CK(cudaEventRecord(ev_join, st));
                     tl(l, 1);
@@ -1976,6 +2020,9 @@ void Engine::forward(const int* ids, int T) {
             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
             qlin_write(l.d_w2, d_dense_inter, T, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+        } else if (l.ffn == 2 && sh_early_done) {
+            nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            hts(3);
         } else if (l.ffn == 2) {
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
