@@ -302,7 +302,7 @@ class Install(unittest.TestCase):
             for name in seed:
                 (root / "models" / "qwen4-35b-a3b" / name).write_bytes(BLOB)
 
-            def capture_config(path, cfg, *args, after_carry=None):
+            def capture_config(path, cfg, *args, after_carry=None, preserve_qwen4_effort=False):
                 if previous is not None:
                     setup.carry_over(previous, cfg)
                     after_carry(cfg)
@@ -479,7 +479,7 @@ class TokenizerFiles(unittest.TestCase):
 class GgufBuild(unittest.TestCase):
     """The fourth build, Unsloth's UD-Q4_K_XL GGUF: downloads with no pins yet, the two preparation tools (faked), the engine arguments of qwen4_family.gguf_engine_args."""
 
-    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, fail_steps=(), **kw):
+    def run_install(self, *, tools=("split", "mtp"), source=False, pins=None, fail_steps=(), previous_effort=None, **kw):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_root = root / "src"
@@ -535,7 +535,9 @@ class GgufBuild(unittest.TestCase):
             write_config = setup.write_setup_config
 
             def capture_config(path, cfg, *args, **kwargs):
-                if saved_vision_tokens is not None:
+                if previous_effort is not None:
+                    path.write_text(json.dumps({**cfg, **qwen4_family.effort_keys(previous_effort)}), encoding="utf-8")
+                if saved_vision_tokens is not None or previous_effort is not None:
                     write_config(path, cfg, *args, **kwargs)
                     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
                 written.update(path=path, cfg=cfg)
@@ -728,6 +730,15 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIs(written["cfg"]["vision"]["gpu"], False)
                 self.assertEqual(written["cfg"]["vision"]["max_tokens"], 300)
+
+    def test_a_reprepare_keeps_saved_effort_unless_the_command_names_one(self):
+        for options, want in (({}, "xhigh"), ({"effort": "low"}, "low"), ({"thinking": "off"}, "off")):
+            with self.subTest(options=options):
+                result, written, messages, *_ = self.run_install(previous_effort="xhigh", **options)
+                self.assertEqual(result, 0)
+                for key, value in qwen4_family.effort_keys(want).items():
+                    self.assertEqual(written["cfg"][key], value)
+                self.assertTrue(any(f"Effort:           {qwen4_family.EFFORT_WORDS[want]} by default" in line for line in messages))
 
     def test_the_install_writes_the_gguf_engine_arguments_and_the_mtp_runtime_key(self):
         rc, w, says, ran, downloaded, root = self.run_install()
