@@ -1044,8 +1044,23 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     st_pooled_ = R256(4 * (size_t) MB * G_ID); st_ple_ = R256(PLEH_B);
     // the set-0 view of a new buffer of `bytes` per set (or a plain buffer when there are no batch slots)
     auto SV = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0) {
-        if (!bigs_ok_) { bigs.push_back(mtl::Buffer()); return A(bytes); }
-        if (which == 0) bigs.push_back(A(stride * per * NSET));
+        // a discrete GPU: the GDN state and history live in the card memory (gdn_step reads and writes them in every layer; over PCIe a call
+        // takes 73 us, from the card 18 us).  The host paths that touch them copy through twin_read/twin_write.  STRATA_METAL_VRAM_STATE=0
+        // keeps host memory.
+        auto to_card = [&](mtl::Buffer& b) {
+            const char* ev = std::getenv("STRATA_METAL_VRAM_STATE");
+            if (!cx_->unified_memory() && !(ev && *ev == '0') && (&bigs == &gstBig_ || &bigs == &hbBig_)) cx_->to_vram(b);
+        };
+        if (!bigs_ok_) {
+            bigs.push_back(mtl::Buffer());
+            mtl::Buffer b1 = A(bytes);
+            to_card(b1);
+            return b1;
+        }
+        if (which == 0) {
+            bigs.push_back(A(stride * per * NSET));
+            to_card(bigs.back());
+        }
         return view_of(bigs.back(), which * stride, bytes);
     };
     if (bigs_ok_) { pleBig_ = A(st_ple_ * NSET); pleHist_ = view_of(pleBig_, 0, PLEH_B); } else pleHist_ = A(PLEH_B);
@@ -2956,7 +2971,9 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     const size_t cells = (size_t) std::max<int64_t>(0, std::min<int64_t>(upto, max_cells_));
     auto cp = [&](const mtl::Buffer& live, const mtl::Buffer& stash, size_t n) {
         n = std::min({n, live.bytes, stash.bytes});
-        if (into_slot) std::memcpy(stash.ptr, live.ptr, n); else std::memcpy(live.ptr, stash.ptr, n);
+        // (a buffer with a copy in the card memory is read back before the host reads it and written back after the host wrote it)
+        if (into_slot) { cx_->twin_read(live); std::memcpy(stash.ptr, live.ptr, n); cx_->twin_write(stash); }
+        else { cx_->twin_read(stash); std::memcpy(live.ptr, stash.ptr, n); cx_->twin_write(live); }
     };
     const int hs = into_slot ? hp_ : o.hp;   // the committed history parity of the source
     if (!kv_only) {
@@ -3034,6 +3051,8 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
     size_t sbad = 0;
     for (size_t i = 0; i < gst_.size(); ++i) {
         uint8_t* d8 = c.gdn.data() + i * (gs + hs);
+        cx_->twin_read(gst_[i]);
+        cx_->twin_read(ghist_[hp_][i]);
         std::memcpy(d8, gst_[i].ptr, gs);
         std::memcpy(d8 + gs, ghist_[hp_][i].ptr, hs);
         // Never persist a non-finite word.  The record is restored wholesale - by this session's recovery path and
@@ -3060,7 +3079,7 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 void Window::reset() {
     pend_fold_ = 0;
     last_T_ = 0;
-    auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
+    auto zero = [this](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); cx_->twin_write(b); };
     for (size_t i = 0; i < gst_.size(); ++i) {
         zero(gst_[i], GST_B);
         zero(ghist_[0][i], HIST_B);
@@ -3107,6 +3126,8 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
         for (size_t k = 0; k < hwc; ++k)
             if ((((const uint32_t*) (s8 + gs))[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++here; }
         if (here) { bad += here; ++badl; }
+        cx_->twin_write(gst_[i]);
+        cx_->twin_write(ghist_[hp_][i]);
     }
     if (bad)
         std::fprintf(stderr, "strata metal: #879 restore, %zu tokens: cleared %zu non-finite words from the state and "
@@ -4581,12 +4602,16 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     {
         size_t sbad = 0;
         for (size_t i = 0; i < gst_.size(); ++i) {
+            cx_->twin_read(gst_[i]);
+            cx_->twin_read(ghist_[hp_][i]);
+            const size_t before = sbad;
             uint32_t* st = (uint32_t*) gst_[i].ptr;
             for (size_t k = 0; k < GST_B / 4; ++k)
                 if ((st[k] & 0x7F800000u) == 0x7F800000u) { st[k] = 0u; ++sbad; }
             uint32_t* hw = (uint32_t*) ghist_[hp_][i].ptr;
             for (size_t k = 0; k < HIST_B / 4; ++k)
                 if ((hw[k] & 0x7F800000u) == 0x7F800000u) { hw[k] = 0u; ++sbad; }
+            if (sbad != before) { cx_->twin_write(gst_[i]); cx_->twin_write(ghist_[hp_][i]); }
         }
         if (sbad)
             std::fprintf(stderr, "strata metal: #879 chunk start: cleared %zu non-finite words from the running GDN state\n", sbad);
