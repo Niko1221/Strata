@@ -871,10 +871,14 @@ class EveryEngineProgramAnswersTheShapeFlags(unittest.TestCase):
                 self.assertIn('std::strcmp(argv[i], "--families") == 0', block)
                 self.assertIn('std::printf("qwen4exp\\n");', block)
 
-    def test_the_intel_program_names_no_qwen35_family(self):
+    def test_the_intel_program_reports_qwen35_only_when_built_in(self):
         block = self._early_block("sycl/src/program/generate.cpp")
-        printed = [ln for ln in block.splitlines() if "std::printf(" in ln]
-        self.assertFalse([ln for ln in printed if "qwen35moe" in ln], "the Intel engine has no qwen35moe path")
+        self.assertRegex(
+            block,
+            r'#if defined\(STRATA_HAVE_QWEN35\)\s+std::printf\("qwen4exp qwen35moe\\n"\);'
+            r'\s+#else\s+std::printf\("qwen4exp\\n"\);\s+#endif',
+        )
+        self.assertEqual(block.count("qwen35moe"), 1)
 
 
 class EnsureLockWaitAndDarwinLibPath(Base):
