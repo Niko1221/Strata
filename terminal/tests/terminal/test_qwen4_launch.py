@@ -98,6 +98,25 @@ class Which(unittest.TestCase):
             for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
                 self.assertNotIn(flag, args, plat)
 
+    def test_mac_setup_keeps_qwen4_loop_and_ple_choices(self):
+        r = runner_for(FAM, model="Compact", context=131072, vision="off", ple="q8", loop="on", kv="int8", gpus=[0])
+        r._catalog = mock.Mock()
+        r._catalog.resolve.return_value = (FAM, "Compact")
+        r._catalog.installed_config.return_value = None
+        r.feed = None
+        r.existing_data_dir = lambda: None
+        with mock.patch.object(R.sys, "platform", "darwin"), \
+             mock.patch.object(R.Runner, "intel_chosen", return_value=False):
+            args = r.setup_args()
+            r.s.ple = r.s.loop = None
+            default_args = r.setup_args()
+        self.assertEqual(value(args, "--loop"), "on")
+        self.assertEqual(value(args, "--ple"), "q8")
+        for flag in ("--gpu", "--kv"):
+            self.assertNotIn(flag, args)
+        for flag in ("--loop", "--ple"):
+            self.assertNotIn(flag, default_args)
+
     def test_the_drafting_word_is_the_mtp_question_at_a_first_install(self):
         """Docker's DRAFTING=mtp (`--drafting mtp`) with no --mtp and no run config yet: setup must hear --mtp on, or it reads auto and defers the draft layer
         of a model whose main files are already on the disk (the start then said "Drafting: MTP" and ran with no drafter). Off is the same question the other way."""
