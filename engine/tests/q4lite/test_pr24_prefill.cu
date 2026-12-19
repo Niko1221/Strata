@@ -1,5 +1,5 @@
 // engine/tests/q4lite/test_pr24_prefill.cu - Phase 2 PR 2.4 numerical parity tests:
-//   1. Unified Single-Grid Multi-Codec MoE Prefill (STRATA_Q4_MOE_UNIFIED=1 vs 0) bit-exactness across codes {1,3,4,5,6,7,8}.
+//   1. Unified Single-Grid Multi-Codec MoE Prefill (STRATA_Q4_MOE_UNIFIED=1 vs 0) bit-exactness + FP16 TC parity across codes {1..8}.
 //   2. Fused [12352, 2048] GDN Input GEMM (dense_gemm_gdn_in_fused vs separate dense_gemm + FP32 a/b).
 //   3. BF16 4-Stream HC Residual Prefill (q4_hc_bf16_prefill.cuh vs FP32 hc_inject + hc_norm + fwht128 + hc_mix).
 #include "../../src/q4lite/q4_codec.hpp"
@@ -55,14 +55,14 @@ void fill_random_sk_matrix(std::vector<uint8_t>& out, int code, int rows, int K,
 }
 
 bool test_unified_moe_prefill(int dev, cudaStream_t stream) {
-    std::printf("[PR 2.4] Test 1: Unified Single-Grid Multi-Codec MoE Prefill (codes {1,3,4,5,6,7,8})\n");
+    std::printf("[PR 2.4] Test 1: Unified Single-Grid Multi-Codec MoE Prefill (codes {1..8})\n");
     constexpr int E = 32;
     constexpr int D = 2048;
     constexpr int I = 512;
     constexpr int top_k = 8;
     constexpr int N = 64;
     constexpr int P = N * top_k;
-    const int codes[7] = {1, 3, 4, 5, 6, 7, 8};
+    const int codes[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
     std::mt19937 rng(20260204);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -72,8 +72,8 @@ bool test_unified_moe_prefill(int dev, cudaStream_t stream) {
     unsigned gu_mask = 0, dn_mask = 0;
 
     for (int e = 0; e < E; ++e) {
-        const int gc = codes[e % 7];
-        const int dc = codes[(e * 3 + 2) % 7];
+        const int gc = codes[e % 8];
+        const int dc = codes[(e * 3 + 2) % 8];
         gu_mask |= (1u << gc);
         dn_mask |= (1u << dc);
 
@@ -204,6 +204,59 @@ bool test_unified_moe_prefill(int dev, cudaStream_t stream) {
         if (n_nan != 0 || max_gu != 0.0f || max_ye != 0.0f) all_ok = false;
     }
 
+    // FP16 TC MoE parity vs scalar grouped_gu/dn across all codes {1..8} (including partial nt tiles and MODE 0 / 4 on Volta sm_70+)
+    g_pf_i8_moe = 0;
+    CK(cudaMemsetAsync(d_gu_ref, 0, static_cast<size_t>(P) * 2 * I * sizeof(float), stream));
+    CK(cudaMemsetAsync(d_ye_ref, 0, static_cast<size_t>(P) * D * sizeof(float), stream));
+    grouped_route(gw, d_idx, P, stream);
+    grouped_gu(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_x, d_gu_ref, stream);
+    grouped_dn(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_act, d_ye_ref, stream);
+    CK(cudaStreamSynchronize(stream));
+    std::vector<float> gu_sc(static_cast<size_t>(P) * 2 * I), ye_sc(static_cast<size_t>(P) * D);
+    CK(cudaMemcpy(gu_sc.data(), d_gu_ref, gu_sc.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ye_sc.data(), d_ye_ref, ye_sc.size() * 4, cudaMemcpyDeviceToHost));
+
+    for (int tc_mode : {0, 4}) {
+        CK(cudaMemsetAsync(d_gu_uni, 0, static_cast<size_t>(P) * 2 * I * sizeof(float), stream));
+        CK(cudaMemsetAsync(d_ye_uni, 0, static_cast<size_t>(P) * D * sizeof(float), stream));
+        grouped_tc_route(gw, d_idx, P, stream);
+        if (!grouped_tc_gu(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_x, d_gu_uni, tc_mode, gu_mask, stream) ||
+            !grouped_tc_dn(gw, d_sec4, d_desc, 0, nullptr, P, top_k, D, I, d_act, d_ye_uni, tc_mode, dn_mask, stream)) {
+            std::fprintf(stderr, "grouped_tc fp16 failed (mode=%d)\n", tc_mode);
+            all_ok = false;
+            break;
+        }
+        CK(cudaStreamSynchronize(stream));
+        std::vector<float> gu_tc(gu_sc.size()), ye_tc(ye_sc.size());
+        CK(cudaMemcpy(gu_tc.data(), d_gu_uni, gu_tc.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ye_tc.data(), d_ye_uni, ye_tc.size() * 4, cudaMemcpyDeviceToHost));
+        float max_gu = 0.0f, max_ye = 0.0f;
+        double sq_diff_gu = 0.0, sq_ref_gu = 0.0, sq_diff_ye = 0.0, sq_ref_ye = 0.0;
+        int n_nan = 0;
+        for (size_t i = 0; i < gu_sc.size(); ++i) {
+            if (!std::isfinite(gu_tc[i])) ++n_nan;
+            const float d = std::fabs(gu_sc[i] - gu_tc[i]);
+            max_gu = std::fmax(max_gu, d);
+            sq_diff_gu += static_cast<double>(d) * d;
+            sq_ref_gu  += static_cast<double>(gu_sc[i]) * gu_sc[i];
+        }
+        for (size_t i = 0; i < ye_sc.size(); ++i) {
+            if (!std::isfinite(ye_tc[i])) ++n_nan;
+            const float d = std::fabs(ye_sc[i] - ye_tc[i]);
+            max_ye = std::fmax(max_ye, d);
+            sq_diff_ye += static_cast<double>(d) * d;
+            sq_ref_ye  += static_cast<double>(ye_sc[i]) * ye_sc[i];
+        }
+        const float rel_gu = static_cast<float>(std::sqrt(sq_diff_gu / std::max(1e-12, sq_ref_gu)));
+        const float rel_ye = static_cast<float>(std::sqrt(sq_diff_ye / std::max(1e-12, sq_ref_ye)));
+        const float abs_tol = (tc_mode == 0) ? 2e-3f : 0.15f;
+        const float rel_tol = (tc_mode == 0) ? 1e-4f : 2e-3f;
+        const bool ok = (n_nan == 0 && max_gu < abs_tol && max_ye < abs_tol && rel_gu < rel_tol && rel_ye < rel_tol);
+        std::printf("  FP16 TC mode=%d vs scalar: GU max=%.6g (rms_rel=%.6g), DN max=%.6g (rms_rel=%.6g), NaNs=%d -> %s\n",
+                    tc_mode, max_gu, rel_gu, max_ye, rel_ye, n_nan, ok ? "PASS" : "FAIL");
+        if (!ok) all_ok = false;
+    }
+
     g_pf_i8_moe = prev_i8;
     g_moe_unified_override = prev_ov;
     grouped_free(gw);
@@ -213,8 +266,11 @@ bool test_unified_moe_prefill(int dev, cudaStream_t stream) {
     return all_ok;
 }
 
-bool test_fused_gdn_in(cudaStream_t stream) {
+bool test_fused_gdn_in(int dev, cudaStream_t stream) {
     std::printf("[PR 2.4] Test 2: Fused [12352, 2048] GDN Input GEMM (4 -> 1 launch)\n");
+    int maj = 0, mnr = 0;
+    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev));
     constexpr int rows_qkv = 8192;
     constexpr int rows_z   = 4096;
     constexpr int hv       = 32;
@@ -277,6 +333,55 @@ bool test_fused_gdn_in(cudaStream_t stream) {
         CK(cudaMemcpy(d_wq, h_wq.data(), h_wq.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_wz, h_wz.data(), h_wz.size(), cudaMemcpyHostToDevice));
 
+        if (maj < 8) {
+            const int prev_m = g_dense_tc_mode;
+            const bool fused_ret = dense_gemm_gdn_in_fused(d_wq, cq, rows_qkv, d_wz, cz, rows_z, d_wa, d_wb, hv, K,
+                                                           d_xr, d_xf, N, d_qkv_fus, d_z_fus, d_a_fus, d_b_fus, true, stream);
+            g_dense_tc_mode = 0;
+            const bool ok0 = dense_gemm(d_wq, cq, rows_qkv, K, nullptr, nullptr, d_xr, N, d_qkv_ref, rows_qkv, stream) &&
+                             dense_gemm(d_wz, cz, rows_z,   K, nullptr, nullptr, d_xr, N, d_z_ref,   rows_z,   stream);
+            g_dense_tc_mode = 4;
+            const bool ok4 = dense_gemm(d_wq, cq, rows_qkv, K, nullptr, nullptr, d_xr, N, d_qkv_fus, rows_qkv, stream) &&
+                             dense_gemm(d_wz, cz, rows_z,   K, nullptr, nullptr, d_xr, N, d_z_fus,   rows_z,   stream);
+            g_dense_tc_mode = prev_m;
+            CK(cudaStreamSynchronize(stream));
+            if (fused_ret || !ok0 || !ok4) {
+                std::fprintf(stderr, "pre-sm_80 fallback/dense_gemm check failed (fused=%d ok0=%d ok4=%d)\n", fused_ret ? 1 : 0, ok0 ? 1 : 0, ok4 ? 1 : 0);
+                all_ok = false;
+            } else {
+                std::vector<float> q0(static_cast<size_t>(N) * rows_qkv), q4(static_cast<size_t>(N) * rows_qkv);
+                std::vector<float> z0(static_cast<size_t>(N) * rows_z),   z4(static_cast<size_t>(N) * rows_z);
+                CK(cudaMemcpy(q0.data(), d_qkv_ref, q0.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(q4.data(), d_qkv_fus, q4.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(z0.data(), d_z_ref,   z0.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(z4.data(), d_z_fus,   z4.size() * 4, cudaMemcpyDeviceToHost));
+                float mq = 0.0f, mz = 0.0f;
+                double sq_dq = 0.0, sq_rq = 0.0, sq_dz = 0.0, sq_rz = 0.0;
+                int n_nan = 0;
+                for (size_t i = 0; i < q0.size(); ++i) {
+                    if (!std::isfinite(q0[i]) || !std::isfinite(q4[i])) ++n_nan;
+                    const float d = std::fabs(q0[i] - q4[i]);
+                    mq = std::fmax(mq, d);
+                    sq_dq += static_cast<double>(d) * d;
+                    sq_rq += static_cast<double>(q0[i]) * q0[i];
+                }
+                for (size_t i = 0; i < z0.size(); ++i) {
+                    if (!std::isfinite(z0[i]) || !std::isfinite(z4[i])) ++n_nan;
+                    const float d = std::fabs(z0[i] - z4[i]);
+                    mz = std::fmax(mz, d);
+                    sq_dz += static_cast<double>(d) * d;
+                    sq_rz += static_cast<double>(z0[i]) * z0[i];
+                }
+                const float rq = static_cast<float>(std::sqrt(sq_dq / std::max(1e-12, sq_rq)));
+                const float rz = static_cast<float>(std::sqrt(sq_dz / std::max(1e-12, sq_rz)));
+                const bool ok = (n_nan == 0 && mq < 0.15f && mz < 0.15f && rq < 2e-3f && rz < 2e-3f);
+                std::printf("  (S%d_K, S%d_K) sm_%d%d fallback + FP16 TC mode 0 vs 4: QKV max=%.6g (rms_rel=%.6g) Z max=%.6g (rms_rel=%.6g) NaNs=%d -> %s\n",
+                            cq, cz, maj, mnr, mq, rq, mz, rz, n_nan, ok ? "PASS" : "FAIL");
+                if (!ok) all_ok = false;
+            }
+            cudaFree(d_wq); cudaFree(d_wz);
+            continue;
+        }
         for (bool exact : {true, false}) {
             g_pf_i8_dense = exact ? 2 : 1;
             if (!dense_gemm(d_wq, cq, rows_qkv, K, nullptr, nullptr, d_xr, N, d_qkv_ref, rows_qkv, stream) ||
@@ -426,7 +531,7 @@ int main() {
 
     bool ok = true;
     ok &= test_unified_moe_prefill(dev, stream);
-    ok &= test_fused_gdn_in(stream);
+    ok &= test_fused_gdn_in(dev, stream);
     ok &= test_hc_bf16_prefill(stream);
 
     cudaStreamDestroy(stream);

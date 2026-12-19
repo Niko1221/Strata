@@ -126,12 +126,12 @@ struct MoeScratch {
     gpu::Q8Blk* q8a = nullptr;   // [q8_max * top_k][I_moe / 64]
     int q8_max = 0;
 };
-// the codes of the loaded experts: the tensor-core kernels have codes 1 and 3..8 (code 2, or no experts loaded yet: the scalar grouped kernels)
+// the codes of the loaded experts: the tensor-core kernels have codes 1..8 (no experts loaded yet: the scalar grouped kernels)
 bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     unsigned mask = 0;
     for (int code = 0; code < 16; ++code) if (m.has_code[code]) mask |= 1u << code;
     ms.tc_mask = mask;
-    return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
+    return mask != 0 && (mask & ~((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
                 const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false) {

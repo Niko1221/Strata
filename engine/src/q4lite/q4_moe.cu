@@ -1125,8 +1125,8 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
             }
             __syncthreads();   // the weight tile of the group is complete
             float cg[TN / 8][4];
-#if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh); the host passes MODE without bit 2 there
-            dk::volta_group_step<MODE & 3, NQ>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + TN + warp * 16 * dk::kVoltaCwLd, lane, cg);
+#if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh)
+            dk::volta_group_step<MODE, NQ>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + TN + warp * 16 * dk::kVoltaCwLd, lane, cg, nt);
 #else
 #pragma unroll
             for (int jj = 0; jj < TN / 8; ++jj) cg[jj][0] = cg[jj][1] = cg[jj][2] = cg[jj][3] = 0.0f;
@@ -1571,6 +1571,7 @@ void tc_run(const TcArgs& a) {
 template <bool DN, int MODE, int TN>
 void tc_codes(const TcArgs& a) {
     if (a.mask & (1u << 1)) tc_run<DN, MODE, TN, 1>(a);
+    if (a.mask & (1u << 2)) tc_run<DN, MODE, TN, 2>(a);
     if (a.mask & (1u << 3)) tc_run<DN, MODE, TN, 3>(a);
     if (a.mask & (1u << 4)) tc_run<DN, MODE, TN, 4>(a);
     if (a.mask & (1u << 5)) tc_run<DN, MODE, TN, 5>(a);
@@ -1593,18 +1594,6 @@ void tc_mode(int mode, const TcArgs& a) {
     case 4: tc_tn<DN, 4>(a); break;
     default: tc_tn<DN, 0>(a); break;
     }
-}
-
-bool tc_is_volta(int dev) {
-#if defined(STRATA_USE_HIP)
-    (void) dev;
-    return false;
-#else
-    int maj = 0, mnr = 0;
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-    return maj == 7 && mnr == 0;
-#endif
 }
 
 // x [n_rows][K] floats -> the fp16 terms and scales in w
@@ -1648,7 +1637,6 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
 #endif
         return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s);
     }
-    if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
     TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
@@ -1668,7 +1656,7 @@ bool grouped_tc_available(int device) {
     return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device < 0 ? 0 : device) == cudaSuccess && maj >= 7;
 #endif
 }
-bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8); }
+bool grouped_tc_code_ok(int code) { return code >= 1 && code <= 8; }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- dense GEMM on the tensor cores (q4_prefill.hpp)
 namespace {
@@ -1798,7 +1786,7 @@ __global__ void __launch_bounds__(128) k_tc_dense_p(const int8_t* __restrict__ q
         __syncthreads();
         float cg[TN / 8][4];
 #if defined(L32_VOLTA_PATH)
-        dk::volta_group_step<MODE & 3, NQ>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + TN + warp * 16 * dk::kVoltaCwLd, lane, cg);
+        dk::volta_group_step<MODE, NQ>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + TN + warp * 16 * dk::kVoltaCwLd, lane, cg, nt);
 #else
 #pragma unroll
         for (int jj = 0; jj < TN / 8; ++jj) cg[jj][0] = cg[jj][1] = cg[jj][2] = cg[jj][3] = 0.0f;
@@ -1966,7 +1954,6 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     int dev = 0;
     cudaGetDevice(&dev);
     int mode = g_dense_tc_mode;
-    if (tc_is_volta(dev)) mode &= ~4;
     if (mode != 1 && mode != 4) mode = 0;
     DenseWs* ws;
     {

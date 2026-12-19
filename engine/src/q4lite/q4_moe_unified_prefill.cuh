@@ -1,7 +1,7 @@
 // src/q4lite/q4_moe_unified_prefill.cuh - Phase 2 PR 2.4:
 //   1. Unified Single-Grid Multi-Codec MoE Prefill (400 -> 80 launches/chunk, bit-exact to stock k_tc8<C>!)
 //      - Sorts tile_e / tile_j by (slab_code, expert_id) in SMEM (preserving per-expert tile order).
-//      - Dispatches ONE single grid k_tc8_unified<DN, NS, TN> over all codecs {1, 3, 4, 5, 6, 7, 8},
+//      - Dispatches ONE single grid k_tc8_unified<DN, NS, TN> over all codecs {1, 2, 3, 4, 5, 6, 7, 8},
 //        eliminating empty-CTA SMEM occupancy waste and per-layer cudaFuncSetAttribute overhead.
 //   2. Fused [12352, 2048] GDN Input GEMM (4 -> 1 launch per GDN layer, 120 -> 30 launches/chunk, exact!)
 //      - Single grid combining S6_K qkv [8192, 2048], S6_K z [4096, 2048] (sharing pre-quantized xr),
@@ -71,6 +71,7 @@ inline size_t unified_tc8_smem_for_mask(unsigned mask, int ns, int tn) {
         if ((mask & (1u << code)) && b > sm) sm = b;
     };
     chk(1, tc8_smem_bytes<1>(ns, tn));
+    chk(2, tc8_smem_bytes<2>(ns, tn));
     chk(3, tc8_smem_bytes<3>(ns, tn));
     chk(4, tc8_smem_bytes<4>(ns, tn));
     chk(5, tc8_smem_bytes<5>(ns, tn));
@@ -118,6 +119,7 @@ k_tc8_unified(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ d
 
     switch (code) {
     case 1: tc8_body_ni<1, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
+    case 2: tc8_body_ni<2, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     case 3: tc8_body_ni<3, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     case 4: tc8_body_ni<4, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;
     case 5: tc8_body_ni<5, DN, NS, TN>(smem, wbase, rows, K, 0, nsb, perm + first, 0, nt, top_k, x1, x2, xs, out, rows, e8p); break;

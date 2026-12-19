@@ -79,7 +79,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
     (void) min_nt;
 #endif
 #if !defined(STRATA_USE_HIP)
-    if constexpr (C == 4 || ((C == 1 || C == 3 || C == 7) && TN == 64)) {
+    if constexpr (C == 4 || ((C == 1 || C == 2 || C == 3 || C == 7) && TN == 64)) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && bw::pf_i8_bw_on(dev)) {
             const size_t smem16 = tc8_smem_bytes<C, Q4I8_NST, true>(NS, TN);
@@ -120,6 +120,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
 template <bool DN, int NS, int TN>
 void tc8_codes(const TcArgs& a, int min_nt = 0) {
     if (a.mask & (1u << 1)) tc8_run<DN, NS, TN, 1>(a, min_nt);
+    if (a.mask & (1u << 2)) tc8_run<DN, NS, TN, 2>(a, min_nt);
     if (a.mask & (1u << 3)) tc8_run<DN, NS, TN, 3>(a, min_nt);
     if (a.mask & (1u << 4)) tc8_run<DN, NS, TN, 4>(a, min_nt);
     if (a.mask & (1u << 5)) tc8_run<DN, NS, TN, 5>(a, min_nt);

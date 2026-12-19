@@ -976,8 +976,8 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
         return false;
     }
 #if !defined(STRATA_USE_HIP)
-    if (dp.major < 7 || (dp.major == 7 && dp.minor < 5)) {
-        err = "q4_dflash2: requires NVIDIA sm_75 or newer (Turing / RTX 20 series or newer); device is sm_" +
+    if (dp.major < 7) {
+        err = "q4_dflash2: requires NVIDIA sm_70 or newer (Volta / V100 or newer); device is sm_" +
               std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
@@ -1643,6 +1643,10 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
                 if (!target_->head.p && target_->head.qp && target_->head.ep) {
                     gpu::gemv_s8_split(target_->head.qp, target_->head.ep, target_->head.rows, target_->head.cols,
                                        fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), s);
+                } else if (!bw::exact_mode(device_)) {
+                    L::quant_q8(fn_rot_, reinterpret_cast<L::Q8Blk*>(xqp_), ndraft_, N_, false, s);
+                    L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
+                               xqp_, true, ndraft_, logits_, static_cast<int>(vocab_), false, s);
                 } else {
                     L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
                                fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
