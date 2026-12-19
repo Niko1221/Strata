@@ -1531,7 +1531,7 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                self.info.update({k: out[k] for k in ("expert_slots", "expert_cache_mib", "vram_free_mib") if k in out})
                 cards = out.get("cards")                     # #533 per-GPU free, keyed by CUDA device id (a card the command did not act on is reported too).
                 if isinstance(cards, str):
                     per = {}
