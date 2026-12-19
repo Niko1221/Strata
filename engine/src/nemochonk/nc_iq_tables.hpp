@@ -567,6 +567,11 @@ static constexpr int8_t kvalues_iq4nl[16] = {
     -127, -104,  -83,  -65,  -49,  -35,  -22,  -10,    1,   13,   25,   38,   53,   69,   89,  113,
 };
 
+// MXFP4 (E2M1) code points times two, so they fit int8; a block's dot product then uses half its E8M0 scale.
+static constexpr int8_t kvalues_mxfp4x2[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 static constexpr uint8_t ksigns_iq2xs[128] = {
     0,  129,  130,    3,  132,    5,    6,  135,  136,    9,   10,  139,   12,  141,  142,   15,
      144,   17,   18,  147,   20,  149,  150,   23,   24,  153,  154,   27,  156,   29,   30,  159,
@@ -1659,6 +1664,10 @@ static __constant__ uint32_t c_iq3s_grid[512] = {
 
 static __constant__ int8_t c_kvalues_iq4nl[16] = {
     -127, -104,  -83,  -65,  -49,  -35,  -22,  -10,    1,   13,   25,   38,   53,   69,   89,  113,
+};
+
+static __constant__ int8_t c_kvalues_mxfp4x2[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 };
 
 static __constant__ uint8_t c_ksigns_iq2xs[128] = {

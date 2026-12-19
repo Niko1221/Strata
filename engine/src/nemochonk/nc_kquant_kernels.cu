@@ -784,6 +784,62 @@ __device__ __forceinline__ void warp_dot_iq4nl(const uint8_t* const (&wr)[R], in
     }
 }
 
+// Half the E8M0 scale of a GGUF MXFP4 block (2^(e-128)), for the doubled int8 code points.
+__device__ __forceinline__ float e8m0_half_dev(uint8_t e) {
+    return e < 2 ? (e ? 0x1p-127f : 0.0f) : __uint_as_float((uint32_t)(e - 1) << 23);
+}
+
+template <int NC, int R, bool Smem = false>
+__device__ __forceinline__ void warp_dot_mxfp4(const uint8_t* const (&wr)[R], int nb,
+                                               const uint8_t* xb, size_t cs, int K, size_t dsz,
+                                               int nc, int lane, float (&acc)[R][NC]) {
+    const int l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (hi_nib << 4) + (sub8 << 3);
+    for (int b = (lane >> 2); b < nb; b += 8) {
+        const size_t base = (size_t)b * 17u;
+        const size_t a_off = (size_t)(b << 5) + (size_t)q_off;
+        const size_t d_off = (size_t)K + (size_t)b * 4u;
+
+        int w_lo[R], w_hi[R];
+        float d[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            d[r] = e8m0_half_dev(__ldg(wr[r] + base));
+            const uint8_t* qp = wr[r] + base + 1u + (size_t)(sub8 * 8);
+            int wl = 0, wh = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t b0 = __ldg(qp + k);
+                const uint8_t b1 = __ldg(qp + 4 + k);
+                const int8_t v0 = iq::c_kvalues_mxfp4x2[hi_nib ? (b0 >> 4) : (b0 & 15u)];
+                const int8_t v1 = iq::c_kvalues_mxfp4x2[hi_nib ? (b1 >> 4) : (b1 & 15u)];
+                wl |= ((int)(uint8_t)v0) << (8 * k);
+                wh |= ((int)(uint8_t)v1) << (8 * k);
+            }
+            w_lo[r] = wl;
+            w_hi[r] = wh;
+        }
+
+        #pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            if (j < nc) {
+                const uint8_t* xj = xb + (size_t)j * cs;
+                const int a_lo = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off));
+                const int a_hi = (int)kq_ld_act<Smem>(reinterpret_cast<const uint32_t*>(xj + a_off + 4u));
+                const float da = kq_ld_act<Smem>(reinterpret_cast<const float*>(xj + d_off));
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int isum = STRATA_DP4A(w_lo[r], a_lo, 0);
+                    isum = STRATA_DP4A(w_hi[r], a_hi, isum);
+                    acc[r][j] = fmaf((float)isum, d[r] * da, acc[r][j]);
+                }
+            }
+        }
+    }
+}
+
 template <int NC, int R, bool Smem = false>
 __device__ __forceinline__ void warp_dot_iq4xs(const uint8_t* const (&wr)[R], int nsb,
                                                const uint8_t* xb, size_t cs, int K, size_t dsz,
@@ -1160,6 +1216,7 @@ __device__ __forceinline__ void warp_dot_dispatch(const uint8_t* const (&wr)[R],
     else if constexpr (QT == NcQuantType::IQ3_XXS) warp_dot_iq3xxs<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ3_S)   warp_dot_iq3s<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ4_NL)  warp_dot_iq4nl<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
+    else if constexpr (QT == NcQuantType::MXFP4_BLK) warp_dot_mxfp4<NC, R, Smem>(wr, K >> 5, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ4_XS)  warp_dot_iq4xs<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ1_S)   warp_dot_iq1s<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
     else if constexpr (QT == NcQuantType::IQ1_M)   warp_dot_iq1m<NC, R, Smem>(wr, K >> 8, xb, cs, K, dsz, nc, lane, acc);
@@ -1183,6 +1240,7 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
     else if constexpr (QT == NcQuantType::IQ3_XXS) return (size_t)(K >> 8) * 98u;
     else if constexpr (QT == NcQuantType::IQ3_S)   return (size_t)(K >> 8) * 110u;
     else if constexpr (QT == NcQuantType::IQ4_NL)  return (size_t)(K >> 5) * 18u;
+    else if constexpr (QT == NcQuantType::MXFP4_BLK) return (size_t)(K >> 5) * 17u;
     else if constexpr (QT == NcQuantType::IQ4_XS)  return (size_t)(K >> 8) * 136u;
     else if constexpr (QT == NcQuantType::IQ1_S)   return (size_t)(K >> 8) * 50u;
     else if constexpr (QT == NcQuantType::IQ1_M)   return (size_t)(K >> 8) * 56u;
@@ -1994,6 +2052,7 @@ void nc_kquant_linear(cublasHandle_t handle,
             case NcQuantType::IQ2_S:   launch_kquant_gemv_t<NcQuantType::IQ2_S, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ3_S:   launch_kquant_gemv_t<NcQuantType::IQ3_S, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_NL:  launch_kquant_gemv_t<NcQuantType::IQ4_NL, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::MXFP4_BLK:  launch_kquant_gemv_t<NcQuantType::MXFP4_BLK, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_XS:  launch_kquant_gemv_t<NcQuantType::IQ4_XS, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_S:   launch_kquant_gemv_t<NcQuantType::IQ1_S, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_M:   launch_kquant_gemv_t<NcQuantType::IQ1_M, __nv_bfloat16>(W.raw, img, C, M, N, K, stream); break;
@@ -2128,6 +2187,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             case NcQuantType::IQ2_S:   launch_kquant_gemv_t<NcQuantType::IQ2_S, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ3_S:   launch_kquant_gemv_t<NcQuantType::IQ3_S, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_NL:  launch_kquant_gemv_t<NcQuantType::IQ4_NL, float>(W.raw, img, C, M, N, K, stream); break;
+            case NcQuantType::MXFP4_BLK:  launch_kquant_gemv_t<NcQuantType::MXFP4_BLK, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ4_XS:  launch_kquant_gemv_t<NcQuantType::IQ4_XS, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_S:   launch_kquant_gemv_t<NcQuantType::IQ1_S, float>(W.raw, img, C, M, N, K, stream); break;
             case NcQuantType::IQ1_M:   launch_kquant_gemv_t<NcQuantType::IQ1_M, float>(W.raw, img, C, M, N, K, stream); break;
@@ -2222,6 +2282,7 @@ void nc_kquant_experts_gpu_batched(
             case NcQuantType::IQ2_S: k_kquant_moe_w1_batched_q8<NcQuantType::IQ2_S><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::IQ3_S: k_kquant_moe_w1_batched_q8<NcQuantType::IQ3_S><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::IQ4_NL: k_kquant_moe_w1_batched_q8<NcQuantType::IQ4_NL><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+            case NcQuantType::MXFP4_BLK: k_kquant_moe_w1_batched_q8<NcQuantType::MXFP4_BLK><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::IQ4_XS: k_kquant_moe_w1_batched_q8<NcQuantType::IQ4_XS><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::IQ1_S: k_kquant_moe_w1_batched_q8<NcQuantType::IQ1_S><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
             case NcQuantType::IQ1_M: k_kquant_moe_w1_batched_q8<NcQuantType::IQ1_M><<<g1, 256, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_act_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
@@ -2246,6 +2307,7 @@ void nc_kquant_experts_gpu_batched(
             case NcQuantType::IQ2_S: k_kquant_moe_w1_batched<NcQuantType::IQ2_S, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::IQ3_S: k_kquant_moe_w1_batched<NcQuantType::IQ3_S, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::IQ4_NL: k_kquant_moe_w1_batched<NcQuantType::IQ4_NL, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
+            case NcQuantType::MXFP4_BLK: k_kquant_moe_w1_batched<NcQuantType::MXFP4_BLK, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::IQ4_XS: k_kquant_moe_w1_batched<NcQuantType::IQ4_XS, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::IQ1_S: k_kquant_moe_w1_batched<NcQuantType::IQ1_S, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
             case NcQuantType::IQ1_M: k_kquant_moe_w1_batched<NcQuantType::IQ1_M, 2><<<g1, 128, 0, stream>>>(lat_img, d_w1_ptrs, d_tok_idx, inter_scratch, n_tasks, latent_dim, inter_dim, l_cs, l_dsz, clamp_scale); break;
@@ -2272,6 +2334,7 @@ void nc_kquant_experts_gpu_batched(
         case NcQuantType::IQ2_S:   k_kquant_moe_w2_batched<NcQuantType::IQ2_S, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ3_S:   k_kquant_moe_w2_batched<NcQuantType::IQ3_S, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_NL:  k_kquant_moe_w2_batched<NcQuantType::IQ4_NL, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::MXFP4_BLK:  k_kquant_moe_w2_batched<NcQuantType::MXFP4_BLK, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w2_batched<NcQuantType::IQ4_XS, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w2_batched<NcQuantType::IQ1_S, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_M:   k_kquant_moe_w2_batched<NcQuantType::IQ1_M, 2><<<g2, 128, 0, stream>>>(inter_act_scratch, d_w2_ptrs, d_tok_idx, d_weights, latent_accum, n_tasks, latent_dim, inter_dim, i_cs, i_dsz); break;
@@ -2330,6 +2393,7 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::IQ2_S: k_kquant_moe_w1_grouped<NcQuantType::IQ2_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::IQ3_S: k_kquant_moe_w1_grouped<NcQuantType::IQ3_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::IQ4_NL: k_kquant_moe_w1_grouped<NcQuantType::IQ4_NL><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
+        case NcQuantType::MXFP4_BLK: k_kquant_moe_w1_grouped<NcQuantType::MXFP4_BLK><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::IQ4_XS: k_kquant_moe_w1_grouped<NcQuantType::IQ4_XS><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::IQ1_S: k_kquant_moe_w1_grouped<NcQuantType::IQ1_S><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
         case NcQuantType::IQ1_M: k_kquant_moe_w1_grouped<NcQuantType::IQ1_M><<<g1, 256, 0, stream>>>(w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale); break;
@@ -2358,6 +2422,7 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::IQ2_S:   k_kquant_moe_w2_grouped<NcQuantType::IQ2_S><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ3_S:   k_kquant_moe_w2_grouped<NcQuantType::IQ3_S><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_NL:  k_kquant_moe_w2_grouped<NcQuantType::IQ4_NL><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        case NcQuantType::MXFP4_BLK:  k_kquant_moe_w2_grouped<NcQuantType::MXFP4_BLK><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ4_XS:  k_kquant_moe_w2_grouped<NcQuantType::IQ4_XS><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_S:   k_kquant_moe_w2_grouped<NcQuantType::IQ1_S><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::IQ1_M:   k_kquant_moe_w2_grouped<NcQuantType::IQ1_M><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;

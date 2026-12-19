@@ -680,6 +680,9 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
             }
+        } else if (qt == NcQuantType::MXFP4_BLK) {
+            std::uniform_int_distribution<int> ed(122, 128);
+            for (int b = 0; b < K / 32; ++b) row[(size_t)b * 17u] = (uint8_t)ed(rng);
         } else if (qt == NcQuantType::Q4_1 || qt == NcQuantType::Q5_1) {
             const size_t bb = nc_qtype_block_bytes(qt);
             for (int b = 0; b < K / 32; ++b) {
@@ -812,24 +815,82 @@ static bool test_kquant_cpu_avx512_parity() {
     return ok;
 }
 
+// AVX2 and AVX-512 IQ2_XXS / IQ2_XS / IQ3_XXS / MXFP4 expert rows against the scalar reference (isa 0). The kernels sum in a
+// different order, so the check is relative to the largest output.
+static bool test_kquant_cpu_avx2_iq_parity() {
+    if (!nc_cpu_has_avx2()) {
+        std::printf("[SKIP] IQ/MXFP4 CPU AVX2 parity: AVX2 not available at runtime\n");
+        return true;
+    }
+    std::mt19937 rng(20261220);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const NcQuantType qts[4] = {NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ3_XXS, NcQuantType::MXFP4_BLK};
+    bool ok = true;
+    for (NcQuantType qt : qts) {
+        double worst = 0.0;
+        for (int K : {768, 4096, 96}) {
+            if (K == 96 && qt != NcQuantType::MXFP4_BLK) continue;  // odd block count: the AVX-512 MXFP4 tail
+            const int N = 6;
+            const size_t rb = nc_qtype_row_bytes(qt, K);
+            std::vector<uint8_t> weights((size_t)N * rb);
+            fill_valid_kquant(qt, weights.data(), N, K, rng);
+            for (int cnt : {1, 2, 5, 16, NC_KQUANT_MAX_GROUP}) {
+                std::vector<float> act_f32((size_t)cnt * K);
+                std::vector<NcCpuActQ8_1> acts((size_t)cnt * (size_t)(K / 32));
+                for (float& x : act_f32) x = dist(rng);
+                const NcCpuActQ8_1* ptrs[NC_KQUANT_MAX_GROUP] = {};
+                for (int m = 0; m < cnt; ++m) {
+                    nc_quant_f32_to_q8_1_cpu(act_f32.data() + (size_t)m * K, acts.data() + (size_t)m * (size_t)(K / 32), K);
+                    ptrs[m] = acts.data() + (size_t)m * (size_t)(K / 32);
+                }
+                double amax = 0.0, dmax = 0.0;
+                for (int r = 0; r < N; ++r) {
+                    float ref[NC_KQUANT_MAX_GROUP] = {}, got[NC_KQUANT_MAX_GROUP] = {};
+                    nc_kquant_row_multi_tok_cpu_isa(0, qt, weights.data() + (size_t)r * rb, ptrs, cnt, K, ref);
+                    for (int isa : {1, 3}) {
+                        if (isa == 3 && !nc_cpu_has_avx512()) continue;
+                        nc_kquant_row_multi_tok_cpu_isa(isa, qt, weights.data() + (size_t)r * rb, ptrs, cnt, K, got);
+                        for (int m = 0; m < cnt; ++m) {
+                            amax = std::max(amax, (double)std::fabs(ref[m]));
+                            dmax = std::max(dmax, (double)std::fabs(ref[m] - got[m]));
+                        }
+                    }
+                }
+                worst = std::max(worst, dmax / (amax + 1e-30));
+            }
+        }
+        const bool pass = worst < 2e-6;
+        std::printf("[%s] IQ/MXFP4 CPU AVX2+AVX-512 vs scalar %-9s worst rel err %.2e\n", pass ? "PASS" : "FAIL", nc_qtype_name(qt), worst);
+        ok &= pass;
+    }
+    return ok;
+}
+
 static bool test_kquant_cuda_and_cpu_parity() {
     std::mt19937 rng(202607);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cublasHandle_t cublas = nullptr;
     cublasCreate(&cublas);
 
-    const NcQuantType qts[19] = {
+    const NcQuantType qts[20] = {
         NcQuantType::Q4_K, NcQuantType::Q6_K, NcQuantType::Q5_K, NcQuantType::Q3_K, NcQuantType::Q8_0,
         NcQuantType::Q4_0, NcQuantType::Q4_1, NcQuantType::Q5_0, NcQuantType::Q5_1,
         NcQuantType::Q2_K, NcQuantType::IQ2_XXS, NcQuantType::IQ2_XS, NcQuantType::IQ2_S,
         NcQuantType::IQ3_XXS, NcQuantType::IQ3_S, NcQuantType::IQ4_NL, NcQuantType::IQ4_XS,
-        NcQuantType::IQ1_S, NcQuantType::IQ1_M
+        NcQuantType::IQ1_S, NcQuantType::IQ1_M, NcQuantType::MXFP4_BLK
     };
+    // (w1, w2) expert pairs: each type with itself, then the mixed layers of the GSQ-RCO quants.
+    std::vector<std::pair<NcQuantType, NcQuantType>> cases;
+    for (NcQuantType q : qts) cases.push_back({q, q});
+    cases.push_back({NcQuantType::MXFP4_BLK, NcQuantType::IQ2_XS});
+    cases.push_back({NcQuantType::MXFP4_BLK, NcQuantType::IQ3_XXS});
+    cases.push_back({NcQuantType::IQ3_XXS, NcQuantType::MXFP4_BLK});
     const int N = 128, K = 768;
     const int M_list[4] = {1, 4, 6, 16};
     bool ok = true;
 
-    for (NcQuantType qt : qts) {
+    for (const auto& pr : cases) {
+        const NcQuantType qt = pr.first, qt2 = pr.second;
         const size_t rb = nc_qtype_row_bytes(qt, K);
         std::vector<uint8_t> h_w((size_t)N * rb);
         fill_valid_kquant(qt, h_w.data(), N, K, rng);
@@ -899,10 +960,10 @@ static bool test_kquant_cuda_and_cpu_parity() {
         // Also test Batched (T=1), Shared-Memory 8-Warp Grouped (T=5), and CPU AVX2 MoE on (qt, qt)!
         const int L = 768, I = 1024, T = 5;
         const size_t w1b = (size_t)I * nc_qtype_row_bytes(qt, L);
-        const size_t w2b = (size_t)L * nc_qtype_row_bytes(qt, I);
+        const size_t w2b = (size_t)L * nc_qtype_row_bytes(qt2, I);
         std::vector<uint8_t> hw1(w1b), hw2(w2b);
         fill_valid_kquant(qt, hw1.data(), I, L, rng);
-        fill_valid_kquant(qt, hw2.data(), L, I, rng);
+        fill_valid_kquant(qt2, hw2.data(), L, I, rng);
 
         std::vector<uint16_t> h_lat_bf16((size_t)T * L);
         std::vector<float> h_lat_f32((size_t)T * L), cpu_out((size_t)T * L, 0.0f);
@@ -912,7 +973,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         }
 
         CpuExpertGroup cg;
-        cg.fmt = ExpertFmt::KQUANT; cg.w1_qtype = qt; cg.w2_qtype = qt;
+        cg.fmt = ExpertFmt::KQUANT; cg.w1_qtype = qt; cg.w2_qtype = qt2;
         cg.w1_packed = hw1.data(); cg.w2_packed = hw2.data();
         cg.count = T;
         for (int t = 0; t < T; ++t) { cg.token_idx[t] = t; cg.weight[t] = 0.7f + 0.1f * t; }
@@ -946,7 +1007,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaMemcpy(d_grp, &hgrp, sizeof(hgrp), cudaMemcpyHostToDevice);
         cudaMemcpy(d_tok, cg.token_idx, (size_t)T * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_wt, cg.weight, (size_t)T * 4, cudaMemcpyHostToDevice);
-        nc_kquant_experts_gpu_grouped(qt, qt, d_lat, T, d_grp, 1, T, d_tok, d_wt,
+        nc_kquant_experts_gpu_grouped(qt, qt2, d_lat, T, d_grp, 1, T, d_tok, d_wt,
                                       d_inter, d_lat_q8, d_glat_q8, d_inter_q8, d_acc, L, I, 16.0f, nullptr);
         cudaDeviceSynchronize();
         std::vector<float> gpu_grp((size_t)T * L);
@@ -957,7 +1018,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         const uint8_t* p1v = dw1; const uint8_t* p2v = dw2;
         cudaMemcpy(d_p1, &p1v, sizeof(void*), cudaMemcpyHostToDevice);
         cudaMemcpy(d_p2, &p2v, sizeof(void*), cudaMemcpyHostToDevice);
-        nc_kquant_experts_gpu_batched(qt, qt, d_lat, 1, d_p1, d_p2, d_tok, d_wt,
+        nc_kquant_experts_gpu_batched(qt, qt2, d_lat, 1, d_p1, d_p2, d_tok, d_wt,
                                       d_inter, d_lat_q8, d_inter_q8, d_acc, 1, L, I, 16.0f, nullptr);
         cudaDeviceSynchronize();
         std::vector<float> gpu_bat(L);
@@ -976,8 +1037,8 @@ static bool test_kquant_cuda_and_cpu_parity() {
         }
         double cos_grp = dg / (std::sqrt(na * nb) + 1e-12);
         double cos_bat = db / (std::sqrt(na0 * nb0) + 1e-12);
-        std::printf("[PASS/CHECK] K-Quant %-4s CUDA(M=1/4/6/16) min_cos=%.7f | MoE batched=%.7f smem_grp5=%.7f\n",
-                    nc_qtype_name(qt), min_cos, cos_bat, cos_grp);
+        std::printf("[PASS/CHECK] K-Quant %-4s%s%s CUDA(M=1/4/6/16) min_cos=%.7f | MoE batched=%.7f smem_grp5=%.7f\n",
+                    nc_qtype_name(qt), qt2 == qt ? "" : "/", qt2 == qt ? "" : nc_qtype_name(qt2), min_cos, cos_bat, cos_grp);
         if (min_cos < 0.999 || cos_bat < 0.999 || cos_grp < 0.999) ok = false;
 
         cudaFree(d_w); cudaFree(d_a); cudaFree(d_c_bf16); cudaFree(d_c_f32); cudaFree(d_deq); cudaFree(d_act);
@@ -4409,6 +4470,7 @@ int main() {
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_kquant_cpu_avx512_parity();
+    ok &= test_kquant_cpu_avx2_iq_parity();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();

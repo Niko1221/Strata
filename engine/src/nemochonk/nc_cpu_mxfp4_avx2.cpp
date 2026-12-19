@@ -2,6 +2,7 @@
 // Compiled ONLY on x86_64 with -mavx2 -mfma -mf16c (/arch:AVX2 on MSVC).
 // Zero static initializers, called strictly behind runtime CPUID check (nc_cpu_has_avx2()).
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_iq_tables.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -502,6 +503,161 @@ void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* con
     (void)row; (void)act_ptrs; (void)K;
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
 #endif
+}
+
+// ---- IQ2_XXS / IQ2_XS / IQ3_XXS / MXFP4 (GGUF) experts --------------------------------------------------------
+// Each 32-weight block is decoded once per row into unsigned grid magnitudes and a +-1 sign vector; the signs move
+// onto every token's activations (sign_epi8), so maddubs sees unsigned x signed bytes. Per-block int32 lanes are
+// scaled and summed in float vectors; one horizontal sum per token and row.
+namespace {
+
+// For each 7-bit IQ sign index: 8 bytes of +-1 (-1 where ksigns_iq2xs[i] has bit j set). Built at compile time.
+struct IqSignTable {
+    uint64_t v[128] = {};
+    constexpr IqSignTable() noexcept {
+        for (int i = 0; i < 128; ++i)
+            for (int j = 0; j < 8; ++j)
+                v[i] |= (uint64_t)(((iq::ksigns_iq2xs[i] >> j) & 1u) ? 0xFFu : 0x01u) << (8 * j);
+    }
+};
+constexpr IqSignTable kIqSigns{};
+inline const uint64_t* iq_signs64() noexcept { return kIqSigns.v; }
+
+inline __m256i iq_signs4_avx2(const uint64_t* st, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3) noexcept {
+    return _mm256_setr_epi64x((long long)st[i0], (long long)st[i1], (long long)st[i2], (long long)st[i3]);
+}
+
+inline __m256i iq_dot_lanes_avx2(__m256i mag, __m256i sgn, const int8_t* aq) noexcept {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq));
+    const __m256i p16 = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(a, sgn));
+    return _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+}
+
+// Decode(sb, b, mag, sgn, sc) gives one 32-weight block: grid magnitudes, +-1 signs, and the scale per int32 lane
+// (lanes 0..3 hold weights 0..15, lanes 4..7 weights 16..31). Blocks are decoded once per row and used for every
+// token straight from registers; one token (the decode case) keeps its accumulator in a register too.
+template <class Decode>
+inline void iq_sb_accumulate_avx2(const Decode& decode, int nsb, const NcCpuActQ8_1* const* act_ptrs, int cnt,
+                                  float* out_m) noexcept {
+    if (cnt == 1) {
+        const NcCpuActQ8_1* a = act_ptrs[0];
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        for (int sb = 0; sb < nsb; ++sb) {
+            for (int b = 0; b < 8; b += 2) {
+                __m256i mag, sgn, mag1, sgn1;
+                __m256 sc, sc1;
+                decode(sb, b, mag, sgn, sc);
+                decode(sb, b + 1, mag1, sgn1, sc1);
+                const NcCpuActQ8_1& x0 = a[(sb << 3) + b];
+                const NcCpuActQ8_1& x1 = a[(sb << 3) + b + 1];
+                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iq_dot_lanes_avx2(mag, sgn, x0.qs)),
+                                       _mm256_mul_ps(sc, _mm256_set1_ps(x0.d)), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iq_dot_lanes_avx2(mag1, sgn1, x1.qs)),
+                                       _mm256_mul_ps(sc1, _mm256_set1_ps(x1.d)), acc1);
+            }
+        }
+        out_m[0] = hsum256_ps_avx2(_mm256_add_ps(acc0, acc1));
+        return;
+    }
+    __m256 acc[NC_KQUANT_MAX_GROUP];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+    for (int sb = 0; sb < nsb; ++sb) {
+        for (int b = 0; b < 8; ++b) {
+            __m256i mag, sgn;
+            __m256 sc;
+            decode(sb, b, mag, sgn, sc);
+            const int ib = (sb << 3) + b;
+            for (int m = 0; m < cnt; ++m) {
+                const NcCpuActQ8_1& x = act_ptrs[m][ib];
+                acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iq_dot_lanes_avx2(mag, sgn, x.qs)),
+                                         _mm256_mul_ps(sc, _mm256_set1_ps(x.d)), acc[m]);
+            }
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = hsum256_ps_avx2(acc[m]);
+}
+
+inline uint32_t rd_u32_avx2(const uint8_t* p) noexcept {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+}  // namespace
+
+void nc_iq2xxs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+    const uint64_t* st = iq_signs64();
+    auto decode = [row, st](int sb, int b, __m256i& mag, __m256i& sgn, __m256& sc) {
+        const uint8_t* p = row + (size_t)sb * 66u;
+        const uint8_t* q = p + 2 + b * 8;
+        const uint32_t aux1 = rd_u32_avx2(q + 4);
+        mag = _mm256_setr_epi64x((long long)iq::iq2xxs_grid[q[0]], (long long)iq::iq2xxs_grid[q[1]],
+                                 (long long)iq::iq2xxs_grid[q[2]], (long long)iq::iq2xxs_grid[q[3]]);
+        sgn = iq_signs4_avx2(st, aux1 & 127u, (aux1 >> 7) & 127u, (aux1 >> 14) & 127u, (aux1 >> 21) & 127u);
+        sc = _mm256_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * (0.5f + (float)(aux1 >> 28)) * 0.25f);
+    };
+    iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
+}
+
+void nc_iq2xs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                      int cnt, int K, float* out_m) noexcept {
+    const uint64_t* st = iq_signs64();
+    auto decode = [row, st](int sb, int b, __m256i& mag, __m256i& sgn, __m256& sc) {
+        const uint8_t* p = row + (size_t)sb * 74u;
+        uint16_t q16[4];
+        std::memcpy(q16, p + 2 + b * 8, 8);
+        mag = _mm256_setr_epi64x((long long)iq::iq2xs_grid[q16[0] & 511u], (long long)iq::iq2xs_grid[q16[1] & 511u],
+                                 (long long)iq::iq2xs_grid[q16[2] & 511u], (long long)iq::iq2xs_grid[q16[3] & 511u]);
+        sgn = iq_signs4_avx2(st, q16[0] >> 9, q16[1] >> 9, q16[2] >> 9, q16[3] >> 9);
+        const float d = fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * 0.25f;
+        const uint8_t s = p[66 + b];
+        const float lo = d * (0.5f + (float)(s & 0xFu)), hi = d * (0.5f + (float)(s >> 4));
+        sc = _mm256_setr_ps(lo, lo, lo, lo, hi, hi, hi, hi);
+    };
+    iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
+}
+
+void nc_iq3xxs_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                       int cnt, int K, float* out_m) noexcept {
+    const uint64_t* st = iq_signs64();
+    auto decode = [row, st](int sb, int b, __m256i& mag, __m256i& sgn, __m256& sc) {
+        const uint8_t* p = row + (size_t)sb * 98u;
+        const uint8_t* q = p + 2 + b * 8;
+        const __m128i lo = _mm_setr_epi32((int)iq::iq3xxs_grid[q[0]], (int)iq::iq3xxs_grid[q[1]],
+                                          (int)iq::iq3xxs_grid[q[2]], (int)iq::iq3xxs_grid[q[3]]);
+        const __m128i hi = _mm_setr_epi32((int)iq::iq3xxs_grid[q[4]], (int)iq::iq3xxs_grid[q[5]],
+                                          (int)iq::iq3xxs_grid[q[6]], (int)iq::iq3xxs_grid[q[7]]);
+        mag = _mm256_set_m128i(hi, lo);
+        const uint32_t aux1 = rd_u32_avx2(p + 66 + b * 4);
+        sgn = iq_signs4_avx2(st, aux1 & 127u, (aux1 >> 7) & 127u, (aux1 >> 14) & 127u, (aux1 >> 21) & 127u);
+        sc = _mm256_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(p)) * (0.5f + (float)(aux1 >> 28)) * 0.5f);
+    };
+    iq_sb_accumulate_avx2(decode, K >> 8, act_ptrs, cnt, out_m);
+}
+
+void nc_mxfp4blk_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                                         int cnt, int K, float* out_m) noexcept {
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 acc[NC_KQUANT_MAX_GROUP];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+    const int nb = K >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t)b * 17u;
+        const float d = e8m0_half_to_f32(p[0]);
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m4));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m4));
+        const __m256i w = _mm256_set_m128i(hi, lo);
+        const __m256i mag = _mm256_sign_epi8(w, w);
+        for (int m = 0; m < cnt; ++m) {
+            const NcCpuActQ8_1& a = act_ptrs[m][b];
+            const __m256 dot = _mm256_cvtepi32_ps(iq_dot_lanes_avx2(mag, w, a.qs));
+            acc[m] = _mm256_fmadd_ps(dot, _mm256_set1_ps(d * a.d), acc[m]);
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = hsum256_ps_avx2(acc[m]);
 }
 
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept {

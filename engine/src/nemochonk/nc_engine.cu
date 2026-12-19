@@ -2522,7 +2522,7 @@ struct NcEngine::Impl {
             m.eb = eb;
             m.eb.raw_w1 = (size_t)I * nc_qtype_row_bytes(q1, L);
             m.eb.raw_w2 = (size_t)L * nc_qtype_row_bytes(q2, I);
-        } else if (nc_qtype_is_kquant(q1) && nc_qtype_is_kquant(q2)) {
+        } else if (nc_qtype_is_kquant_expert(q1) && nc_qtype_is_kquant_expert(q2)) {
             m.is_kquant = true;
             m.w1_qtype  = q1;
             m.w2_qtype  = q2;
