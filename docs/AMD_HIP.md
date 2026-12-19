@@ -420,6 +420,15 @@ signed dot4 instruction and a 100 MHz wall clock. Switch defaults for gfx12 are 
   The engine prints the chosen step once at start. `STRATA_INK_R9700_CHUNK=N` written out always wins over this rule. On any other card the flag prints one line and changes nothing. A request
   that samples (temperature above 0) always takes the exact full-vocabulary rows, and a prefill step whose scratch cannot be
   allocated is read again in smaller pieces. The switches are in [SETTINGS.md](SETTINGS.md).
+- **Inkling-2-Mini experimental shallow prefill (`STRATA_INK_SINKLOOP`, off by default, lossy):** `STRATA_INK_SINKLOOP=1`
+  (or `align`, `copy` for raw-copy ablation, plus optional `min_prompt=N`, `cal=N`, `suffix=N`, `sinks=N`, `drift=F`, `stats=1`)
+  implements SinkLoop-inspired (Zhang et al., arXiv:2612.26528) Pass-1 → Pass-2 KV alignment on single-slot Wave32 HIP prompts of at least
+  `min_prompt` tokens (default `1024`). Chunk 0 (`<= 512` tokens, sinks `0..3` pinned) runs full depth to fit online per-head
+  Pass-1 → Pass-2 alignment (affine K + unit-RMS tangent-shift V); background chunks before the last `128`-token suffix skip
+  Pass 2 compute by projecting Pass-1 KV and copying Pass-1 ShortConv lags. Answers can differ and isolated long-context
+  retrieval can degrade (for example, spelling corruption on a single 32K mid-context needle); it stays inactive when drafting
+  (`--draft dspark` / DFlash 2), R9700/Strix Halo specialized paths, EP2, or multimodal inputs are active, and exact/ineligible
+  requests never reuse approximate prefixes or checkpoints. Unset or `0` adds zero allocations and preserves bit-exact baseline output.
 - **Build and tests:** `-DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSTRATA_BUILD_TESTS=ON`. On an R9700,
   `ple_parity` (needs the Q2_0 fixture) and `expert_multi_test` (needs AVX-512) fail for reasons outside the GPU.
 - **Architecture check:** a gfx1100-only build stops on a gfx1201 card at startup with a plain message.

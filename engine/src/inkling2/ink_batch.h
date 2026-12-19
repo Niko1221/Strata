@@ -483,6 +483,7 @@ struct StepBatch {
     // the exact full-vocabulary logits. A backend with an approximate screen (HIP R9700 FAST: Q4 unembed screen) uses the screen only
     // for greedy rows (temperature 0) and for drafting. Set by the serve loop; every other backend ignores it.
     bool sampled_rows = false;
+    int sinkloop_mode = 0;            // Opt-in STRATA_INK_SINKLOOP: 0=full depth, 1=calibrate Chunk 0, 2=skip Pass 2 bg
 
     void clear() {
         n_tokens = 0;
@@ -494,6 +495,7 @@ struct StepBatch {
         img_embeds = nullptr;
         capture_taps = false;
         sampled_rows = false;
+        sinkloop_mode = 0;
     }
 
     void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {
