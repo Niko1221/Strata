@@ -14,7 +14,7 @@
  *
  * Wording is for the person reading the row, not for a log: no session ids, no tool internals.
  */
-import { friendlyFailure, parseArguments, presentTool, resultText, toolScope } from './events.mjs';
+import { friendlyFailure, parseArguments, presentTool, resultText, toolScope, toolVerb } from './events.mjs';
 
 const clip = (value, max) => {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -25,6 +25,21 @@ const clip = (value, max) => {
 export const MAX_STEPS = 20;
 /** Structured replies kept for the helper work view (#6516). */
 export const MAX_REPLIES = 50;
+/** The newest list of to-dos a helper keeps for the row: the latest todo_write list, each item short. */
+export const MAX_TODOS = 12;
+/** Usage samples kept for the speed reading: only the last 30 seconds are read. */
+const MAX_SPEED_SAMPLES = 40;
+const SPEED_WINDOW_MS = 30_000;
+const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+const todosOf = args => {
+  if (!Array.isArray(args?.todos)) return [];
+  return args.todos.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const content = clip(String(item.content ?? item.title ?? ''), 160);
+    if (!content) return [];
+    return [{ content, status: TODO_STATUSES.has(item.status) ? item.status : 'pending' }];
+  }).slice(-MAX_TODOS);
+};
 
 /** The helper time limit the person may choose in Settings (#5996), in minutes; null is Off (the default). Anything else is not a choice. */
 export const HELPER_LIMITS = Object.freeze([30, 60, 120]);
@@ -57,15 +72,19 @@ export class ChildProjector {
     this.startedAt = now();
     this.status = 'queued';
     this.tokens = 0;
+    this.outputTokens = 0;          // generated tokens only: the speed readings use these
     this.sawUsage = false;
     this.activity = null;
     this.closing = '';              // the helper's last words, shown once it finished
     this.workStartedAt = null;      // when it first went to working: the helper time limit counts from here (not from its wait for a turn)
+    this.workStartedOutput = 0;     // outputTokens when it first went to working: the average speed starts from here
     this.limitReached = false;      // the time limit stopped it
     this.progressStop = null;
     this.steps = [];                // what it did, newest last: { verb, target } for a tool, { said } for its own words (View log)
     this.replies = [];              // structured replies from this helper, in order (#6516)
     this.replySeq = 0;
+    this.todos = [];                // the newest todo_write list: { content, status }, in order
+    this.speedSamples = [];         // { at, tokens } on each usage chunk: the speed reading of its latest work
     this.failure = null;
     this.endedAt = null;
     this.tools = new Map();         // callId -> { card, calledAt, asked }
@@ -83,12 +102,32 @@ export class ChildProjector {
     if (this.status === 'completed') description = this.closing ? clip(this.closing, 140) : 'Finished.';
     if (this.status === 'failed') description = this.failure ?? 'Stopped because something went wrong.';
     if (this.status === 'cancelled') description = this.progressStop ?? (this.limitReached ? 'Stopped: it reached the helper time limit.' : 'Stopped.');
+    const tps = this.#speed(at);
+    const runningTool = [...this.tools.values()].some(entry => entry.card?.state === 'running');
     return {
       id: this.id, name: this.name, description, status: this.status,
-      durationMs: Math.max(0, (done ? this.endedAt : at) - this.startedAt), tokens: this.tokens, updatedAt: at,
-      ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS) } : {}),
+      durationMs: Math.max(0, (done ? this.endedAt : at) - this.startedAt), tokens: this.tokens, outputTokens: this.outputTokens, updatedAt: at,
+      runningTool,
+      ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS).map(({ callId, ...step }) => step) } : {}),
       ...(this.replies.length ? { replies: this.replies.slice(-MAX_REPLIES) } : {}),
+      ...(this.todos.length ? { todos: this.todos } : {}),
+      ...(tps ? { tps } : {}),
     };
+  }
+
+  /** Tokens per second while the helper is working: from its recent usage samples, or its average since it first worked. */
+  #speed(at) {
+    if (this.status !== 'working') return undefined;
+    const recent = this.speedSamples.filter(sample => at - sample.at <= SPEED_WINDOW_MS);
+    let rate;
+    if (recent.length >= 2) {
+      const first = recent[0], last = recent.at(-1);
+      if (last.at > first.at) rate = (last.tokens - first.tokens) / ((last.at - first.at) / 1000);
+    } else if (this.workStartedAt && this.outputTokens > this.workStartedOutput && at > this.workStartedAt) {
+      rate = (this.outputTokens - this.workStartedOutput) / ((at - this.workStartedAt) / 1000);
+    }
+    const rounded = Number.isFinite(rate) ? Math.round(rate * 10) / 10 : 0;
+    return rounded > 0 ? rounded : undefined;
   }
 
   /** A finished helper that gets a new turn: the end, failure and stop of the last turn no longer apply. */
@@ -119,14 +158,21 @@ export class ChildProjector {
     let row = false;
     const set = (status) => {
       if (this.status !== status) { this.status = status; row = true; }
-      if (status === 'working' && !this.workStartedAt) this.workStartedAt = this.now();
+      if (status === 'working' && !this.workStartedAt) {
+        this.workStartedAt = this.now();
+        this.workStartedOutput = this.outputTokens;
+      }
     };
 
     if (item.type === 'assistant-stream') {
       const f = item.frame;
       if (f.type === 'chunk' && f.chunk?.type === 'usage' && f.chunk.usage) {
+        const out = Number(f.chunk.usage.outputTokens) || 0;
         this.sawUsage = true;
-        this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + (Number(f.chunk.usage.outputTokens) || 0);
+        this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + out;
+        this.outputTokens += out;
+        this.speedSamples.push({ at: this.now(), tokens: this.outputTokens });
+        if (this.speedSamples.length > MAX_SPEED_SAMPLES) this.speedSamples.splice(0, this.speedSamples.length - MAX_SPEED_SAMPLES);
         row = true;
       } else if (f.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
         // Text from a helper that had finished is its new turn: its row starts over as waiting, then working (#7456).
@@ -161,10 +207,12 @@ export class ChildProjector {
       }
       case 'tool/call': {
         const args = parseArguments(d.arguments);
+        // A todo_write replaces the helper's roadmap with the newest list it sent.
+        if (d.name === 'todo_write') { this.todos = todosOf(args); row = true; }
         const card = { ...presentTool({ callId: this.#cardId(d.callId), name: d.name, args }), state: 'running', agentName: this.name };
         this.tools.set(d.callId, { card, calledAt: e.time, asked: false });
         this.activity = activityOf(d.name, args);
-        this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160) });
+        this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160), callId: d.callId });
         set('working');
         row = true;
         break;
@@ -192,6 +240,9 @@ export class ChildProjector {
         const callId = d.message?.toolCallId;
         const entry = this.tools.get(callId);
         if (!entry) break;
+        // Readable helper log: once the result arrives, this step's verb becomes what it did, not what it was doing.
+        const finishedStep = this.steps.find(s => s.callId === callId);
+        if (finishedStep) finishedStep.verb = clip(toolVerb(entry.card.name, d.message?.isError === true ? 'error' : 'done'), 40);
         if (entry.asked) {
           const wasDenied = entry.card.state === 'denied';
           const frame = this.#card(callId, {
@@ -200,6 +251,9 @@ export class ChildProjector {
             durationMs: Math.max(0, (e.time ?? 0) - entry.calledAt),
           });
           if (frame) frames.push(frame);
+        } else {
+          // The card is only shown when it needed the person; keep its state truthful so the row knows no tool is running.
+          entry.card = { ...entry.card, state: d.message?.isError === true ? 'error' : 'done' };
         }
         this.activity = null;
         row = true;
