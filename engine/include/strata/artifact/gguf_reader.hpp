@@ -466,6 +466,14 @@ public:
         return true;
     }
 
+    /// Release mapped/cached file pages back to the OS (useful on unified-memory devices before large GPU allocations).
+    void drop_pages() const {
+#ifndef _WIN32
+        if (base_ && size_ > 0) ::madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
+        if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    }
+
 private:
     void open() {
 #ifdef _WIN32
@@ -619,6 +627,9 @@ public:
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
+    void drop_pages() const {
+        for (const auto& s : shards_) s->drop_pages();
+    }
     /// The metadata shard: general.architecture and the model's keys.
     const GgufFile& meta() const { return *shards_[0]; }
     /// The tensor named `name` (its shard index in `*shard`), or nullptr.
