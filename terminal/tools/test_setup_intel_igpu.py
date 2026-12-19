@@ -104,6 +104,18 @@ class IntegratedIntel(unittest.TestCase):
         self.assertEqual((igpus, self.asked), ([], []))
         self.assertEqual(self.m.intel_gpus(self.drm, ask=self.ask({})), cards)
 
+    def test_the_arc_a750e_is_recognized_by_both_linux_drivers(self):
+        self.gpu("card0", "0000:03:00.0", "0x56be", "i915")
+        self.gpu("card1", "0000:04:00.0", "0x56be", "xe")
+        cards, igpus = self.devices()
+        self.assertEqual(igpus, [])
+        self.assertEqual(self.asked, [])
+        self.assertEqual([card["driver"] for card in cards], ["i915", "xe"])
+        for card in cards:
+            self.assertEqual(card["name"], "Intel Arc A750E")
+            self.assertEqual(card["vram_gb"], 16.0)
+            self.assertFalse(self.m.is_b_series(card["driver"], card["devid"]))
+
     def test_an_a750_beside_an_arrow_lake_igpu_keeps_the_card(self):
         self.gpu("card0", "0000:00:02.0", "0x7d51", "xe")
         self.gpu("card1", "0000:2d:00.0", "0x56a1", "i915")
