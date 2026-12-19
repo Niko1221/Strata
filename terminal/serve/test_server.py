@@ -6737,6 +6737,29 @@ class ImageSources(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_image_url_encodes_path_and_query_once(self):
+        import http.server
+
+        class Echo(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.path.encode("ascii"))
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Echo) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                expected = b"/%E7%8C%AB.png?name=%E9%9B%AA&sig=a%2Fb+c%3D"
+                self.assertEqual(Vision.load(base + "/猫.png?name=雪&sig=a%2Fb+c%3D#preview"), expected)
+                self.assertEqual(Vision.load(base + expected.decode("ascii")), expected)
+                self.assertEqual(Vision.load(base + "/a b.png"), b"/a%20b.png")
+            finally:
+                httpd.shutdown()
+
     def test_a_url_is_downloaded_outside_the_fifo(self):
         import serve.server as server
         tok = ByteTokenizer()

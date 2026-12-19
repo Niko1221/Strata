@@ -62,7 +62,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit, unquote
+from urllib.parse import parse_qs, quote, urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -3710,6 +3710,12 @@ class Vision:
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
+        # http.client sends an ASCII request target. Keep existing escapes and query separators intact.
+        if not url.isascii() or " " in url:
+            parts = urlsplit(url)
+            safe = "/%:@!$&'()*+,;=[]"
+            url = parts._replace(path=quote(parts.path, safe=safe),
+                                 query=quote(parts.query, safe=safe + "?"), fragment="").geturl()
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
