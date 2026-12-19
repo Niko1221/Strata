@@ -217,6 +217,8 @@ struct NcMmprojConfig {
     float norm_eps = 1e-5f;
     float rope_freq_base = 10000.0f;
     bool use_silu = true;
+    bool use_gelu_tanh = false;
+    bool mistral_names = false;
     float image_mean[3] = {0.48145467f, 0.45782751f, 0.40821072f};
     float image_std[3]  = {0.26862955f, 0.26130259f, 0.27577710f};
 };
@@ -247,8 +249,15 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
     cfg.head_count         = get_i("clip.vision.attention.head_count", 16);
     cfg.spatial_merge_size = get_i("clip.vision.spatial_merge_size", 2);
     cfg.norm_eps           = get_f("clip.vision.attention.layer_norm_epsilon", 1e-5f);
-    cfg.rope_freq_base     = get_f("clip.rope.freq_base", 10000.0f);
+    if (gguf.get_meta("clip.rope.freq_base")) {
+        cfg.rope_freq_base = get_f("clip.rope.freq_base", 10000.0f);
+    } else if (gguf.get_meta("clip.vision.rope.freq_base")) {
+        cfg.rope_freq_base = get_f("clip.vision.rope.freq_base", 10000.0f);
+    } else {
+        cfg.rope_freq_base = get_f("nemochonk.vision_encoder.rope_theta", 10000.0f);
+    }
     cfg.use_silu           = get_i("clip.use_silu", 1) != 0;
+    cfg.use_gelu_tanh      = get_i("nemochonk.vision_encoder.projector_gelu_tanh_approximate", 0) != 0;
 
     if (const auto* m = gguf.get_meta("clip.vision.image_mean")) {
         if (m->arr_f64.size() == 3) {
@@ -264,10 +273,13 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
         err = "invalid mmproj hidden_size/head_count";
         return false;
     }
-    if (!gguf.has("v.patch_embd.weight") || !gguf.has("mm.patch_merger.weight")) {
+    const bool has_llama_names = gguf.has("v.patch_embd.weight") && gguf.has("mm.patch_merger.weight");
+    const bool has_mistral_names = gguf.has("vision_encoder.patch_conv.weight") && gguf.has("patch_merger.merging_layer.weight");
+    if (!has_llama_names && !has_mistral_names) {
         err = "mmproj GGUF missing Pixtral vision/merger tensors";
         return false;
     }
+    cfg.mistral_names = (!has_llama_names && has_mistral_names);
     return true;
 }
 
@@ -326,19 +338,26 @@ public:
         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
 
         // Preload small F32 vectors (norms, patch_embd, img_break); stream quantized block weights on demand
-        if (!gguf_.read_tensor_f32("v.patch_embd.weight", patch_embd_, err)) return false;
-        if (!gguf_.read_tensor_f32("v.pre_ln.weight", pre_ln_, err)) return false;
-        if (!gguf_.read_tensor_f32("mm.input_norm.weight", mm_input_norm_, err)) return false;
-        if (!gguf_.read_tensor_f32("mm.patch_merger.weight", mm_patch_merger_, err)) return false;
+        const bool mn = cfg_.mistral_names;
+        if (!gguf_.read_tensor_f32(mn ? "vision_encoder.patch_conv.weight" : "v.patch_embd.weight", patch_embd_, err)) return false;
+        if (!gguf_.read_tensor_f32(mn ? "vision_encoder.ln_pre.weight" : "v.pre_ln.weight", pre_ln_, err)) return false;
+        if (!gguf_.read_tensor_f32(mn ? "pre_mm_projector_norm.weight" : "mm.input_norm.weight", mm_input_norm_, err)) return false;
+        if (!gguf_.read_tensor_f32(mn ? "patch_merger.merging_layer.weight" : "mm.patch_merger.weight", mm_patch_merger_, err)) return false;
         if (gguf_.has("v.token_embd.img_break")) {
             if (!gguf_.read_tensor_f32("v.token_embd.img_break", img_break_, err)) return false;
         }
         ln1_.resize((size_t)cfg_.block_count);
         ln2_.resize((size_t)cfg_.block_count);
         for (int i = 0; i < cfg_.block_count; ++i) {
-            std::string p = "v.blk." + std::to_string(i);
-            if (!gguf_.read_tensor_f32(p + ".ln1.weight", ln1_[(size_t)i], err)) return false;
-            if (!gguf_.read_tensor_f32(p + ".ln2.weight", ln2_[(size_t)i], err)) return false;
+            if (mn) {
+                std::string p = "vision_encoder.transformer.layers." + std::to_string(i);
+                if (!gguf_.read_tensor_f32(p + ".attention_norm.weight", ln1_[(size_t)i], err)) return false;
+                if (!gguf_.read_tensor_f32(p + ".ffn_norm.weight", ln2_[(size_t)i], err)) return false;
+            } else {
+                std::string p = "v.blk." + std::to_string(i);
+                if (!gguf_.read_tensor_f32(p + ".ln1.weight", ln1_[(size_t)i], err)) return false;
+                if (!gguf_.read_tensor_f32(p + ".ln2.weight", ln2_[(size_t)i], err)) return false;
+            }
         }
         loaded_ = true;
         return true;
@@ -603,7 +622,7 @@ public:
         std::vector<float> wf;
         std::vector<uint16_t> wb,ab,bb;
         auto read_linear_f32 = [&](const std::string& tname, int out_d, int in_d, std::vector<float>& out_w) -> bool {
-            if (!is_strata_) return gguf_.read_tensor_f32(tname, out_w, err);
+            if (!is_strata_ && !cfg_.mistral_names) return gguf_.read_tensor_f32(tname, out_w, err);
             std::string sname = tname;
             if (tname == "mm.1.weight") sname = "vision_language_adapter.w_in.weight";
             else if (tname == "mm.2.weight") sname = "vision_language_adapter.w_out.weight";
@@ -620,6 +639,7 @@ public:
                 else if (tail == "ffn_down.weight") sname = pref + "feed_forward.w2.weight";
                 else if (tail == "ffn_up.weight") sname = pref + "feed_forward.w3.weight";
             }
+            if (!is_strata_) return gguf_.read_tensor_f32(sname, out_w, err);
             const auto* t = strata_.find_trunk(sname);
             if (!t) { err = "missing .strata vision tensor: " + sname; return false; }
             if (t->format == "S8_K") {
@@ -853,8 +873,15 @@ public:
             std::vector<float> p1, p2;
             ok = gpu_linear("mm.1.weight", merged, M, H, cfg_.projection_dim, p1);
             if (ok) {
-                for (float& v_i : p1) {
-                    v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
+                if (cfg_.use_gelu_tanh) {
+                    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                    for (float& v_i : p1) {
+                        v_i = 0.5f * v_i * (1.0f + std::tanhf(kSqrt2OverPi * (v_i + 0.044715f * v_i * v_i * v_i)));
+                    }
+                } else {
+                    for (float& v_i : p1) {
+                        v_i = 0.5f * v_i * (1.0f + std::erff(v_i * 0.7071067811865475f));
+                    }
                 }
                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
             }
