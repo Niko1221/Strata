@@ -3082,7 +3082,7 @@ struct NcEngine::Impl {
     }
 
     // NC_PROF_HOST=1: per decode token (T == 1), host time spent waiting on the router event and on the CPU experts.
-    struct HostProf { double router_us = 0, cpu_us = 0, dispatch_us = 0; long calls = 0;
+    struct HostProf { double router_us = 0, cpu_us = 0, dispatch_us = 0; long calls = 0, gpu_behind = 0;
                       std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); };
     static HostProf& host_prof() { static HostProf hp; return hp; }
     static bool host_prof_on() { static const bool on = std::getenv("NC_PROF_HOST") != nullptr; return on; }
@@ -3091,9 +3091,11 @@ struct NcEngine::Impl {
         if (++hp.calls % ((long)n_moe * 256) != 0) return;
         const auto now = std::chrono::steady_clock::now();
         const double tok = 256.0, wall = std::chrono::duration<double, std::micro>(now - hp.t0).count();
-        std::fprintf(stderr, "[nc] host prof /token: wall %.0f us | router wait %.0f | dispatch %.0f | cpu experts wait %.0f us\n",
-                     wall / tok, hp.router_us / tok, hp.dispatch_us / tok, hp.cpu_us / tok);
-        hp.router_us = hp.cpu_us = hp.dispatch_us = 0; hp.t0 = now;
+        std::fprintf(stderr, "[nc] host prof /token: wall %.0f us | router wait %.0f | dispatch %.0f | cpu experts wait %.0f us"
+                             " | gpu busy at cpu done %.0f%%\n",
+                     wall / tok, hp.router_us / tok, hp.dispatch_us / tok, hp.cpu_us / tok,
+                     100.0 * hp.gpu_behind / ((double)n_moe * tok));
+        hp.router_us = hp.cpu_us = hp.dispatch_us = 0; hp.gpu_behind = 0; hp.t0 = now;
     }
 
     // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
@@ -4132,7 +4134,11 @@ struct NcEngine::Impl {
                     const bool hprof = host_prof_on() && T == 1;
                     const auto hp0 = hprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     cpu_pool->wait_groups_async();
-                    if (hprof) host_prof().cpu_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count();
+                    if (hprof) {
+                        host_prof().cpu_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hp0).count();
+                        // GPU still running this layer's mixer / shared / hit experts when the CPU experts are done?
+                        if (cudaStreamQuery(g.stream) == cudaErrorNotReady) ++host_prof().gpu_behind;
+                    }
                     plan.cpu_async_started = false;
                 } else {
                     const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
