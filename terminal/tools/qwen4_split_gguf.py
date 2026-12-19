@@ -12,7 +12,9 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     is self-contained - Q8_0/Q5_K/Q4_K/IQ4_XS all block along ne0 - so the parts are byte-exact slices of the
     source rows, not a re-quantization.
   * `blk.<trunk>.*` (the MTP block) and `per_layer_token_embd.weight` (the 20B n-gram table) are left out: the
-    former is a separate drafter, the latter is read from the original file with `--ple-gguf`.
+    former is a separate drafter, the latter is read from the original file with `--ple-gguf` (or written to its own
+    single-tensor GGUF with `--ple-out`, useful for single-file GGUFs so the original trunk copy does not have to stay
+    on disk).
   * with `--iq1s-as-iq1m`, a routed-expert tensor (`blk.N.ffn_{gate,up,down}_exps.weight`) stored as IQ1_S is
     written as IQ1_M, which dequantizes to the same float32 values, bit for bit.  ISTA-DASLab's GSQ-RCO IQ2_S file
     keeps the gate/up experts of layers 1, 4 and 5 in IQ1_S; an engine build without IQ1_S expert kernels refuses
@@ -23,9 +25,11 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     flag every tensor is copied as before, and the tool prints a one-line note when it copied routed IQ1_S experts.
 
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
+    python tools/qwen4_split_gguf.py --gguf model-single.gguf --out model-trunk40.gguf --ple-out model-ple.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+`--ple-gguf` keeps pointing at the original shard 1 (so the PLE table is still found in shard 2), or at the
+standalone file written by `--ple-out`.
 """
 from __future__ import annotations
 import sys
@@ -35,7 +39,9 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import os
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -45,6 +51,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
+import gguf_reader as GR  # noqa: E402
 
 
 def merged_splits(meta: dict) -> dict:
@@ -126,10 +133,93 @@ def iq1s_tensor_to_iq1m(data: np.ndarray, chunk_blocks: int = 1 << 16) -> np.nda
     return out.reshape(*data.shape[:-1], data.shape[-1] // IQ1_S_BYTES * IQ1_M_BYTES)
 
 
+def _pack_gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def extract_ple_gguf(src_path: Path, out_path: Path, chunk_size: int = 64 * 1024 * 1024) -> tuple[int, str, list[int]]:
+    """Stream per_layer_token_embd.weight from src_path into a standalone single-tensor GGUF v3 file.
+
+    PleTable::open enforces t->offset == 0 and file_size - data_start == n_rows * row_bytes (no trailing padding)
+    for a single-tensor PLE GGUF. Streaming raw bytes avoids loading the full table into RAM."""
+    gf = GR.GGUFFile(src_path)
+    matches = [t for t in gf.tensors if t.name == "per_layer_token_embd.weight"]
+    if not matches:
+        raise ValueError("per_layer_token_embd.weight not found in %s" % src_path)
+    t = matches[0]
+    nbytes = t.expected_bytes()
+    if nbytes is None:
+        raise ValueError("unsupported tensor type %s (%d) for %s" % (t.type_name, t.type_id, t.name))
+
+    src_offset = gf.data_start + t.offset
+    src_size = src_path.stat().st_size
+    if src_offset + nbytes > src_size:
+        raise ValueError("source tensor truncated: need %d bytes, file is %d" % (src_offset + nbytes, src_size))
+
+    arch = str(gf.metadata.get("general.architecture", "qwen4exp"))
+    align = 32
+    kv_entries: list[bytes] = [
+        _pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str(arch),
+        _pack_gguf_str("general.alignment") + struct.pack("<II", 4, align),
+    ]
+    ple_fmt = gf.metadata.get("strata.ple.format")
+    if isinstance(ple_fmt, str):
+        kv_entries.append(_pack_gguf_str("strata.ple.format") + struct.pack("<I", 8) + _pack_gguf_str(ple_fmt))
+    ple_scale = gf.metadata.get("strata.ple.scale")
+    if isinstance(ple_scale, (int, float)) and not isinstance(ple_scale, bool):
+        kv_entries.append(_pack_gguf_str("strata.ple.scale") + struct.pack("<If", 6, float(ple_scale)))
+
+    header = bytearray()
+    header += b"GGUF"
+    header += struct.pack("<IQQ", 3, 1, len(kv_entries))
+    for kv in kv_entries:
+        header += kv
+    header += _pack_gguf_str(t.name)
+    header += struct.pack("<I", len(t.shape))
+    for dim in t.shape:
+        header += struct.pack("<Q", int(dim))
+    header += struct.pack("<IQ", int(t.type_id), 0)
+    pad = (-len(header)) % align
+    if pad:
+        header += b"\x00" * pad
+    data_start = len(header)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    try:
+        with src_path.open("rb") as fin, tmp_path.open("wb") as fout:
+            fout.write(header)
+            fin.seek(src_offset)
+            remaining = nbytes
+            while remaining > 0:
+                buf = fin.read(min(chunk_size, remaining))
+                if not buf:
+                    raise EOFError("unexpected EOF copying %s at %d/%d bytes" % (t.name, nbytes - remaining, nbytes))
+                fout.write(buf)
+                remaining -= len(buf)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    out_gf = GR.GGUFFile(out_path)
+    if len(out_gf.tensors) != 1 or out_gf.data_start != data_start:
+        raise RuntimeError("extracted PLE GGUF header verification failed for %s" % out_path)
+    ot = out_gf.tensors[0]
+    out_payload = out_path.stat().st_size - out_gf.data_start
+    if ot.offset != 0 or out_payload != nbytes:
+        raise RuntimeError("extracted PLE GGUF payload mismatch: have %d, need %d" % (out_payload, nbytes))
+    return nbytes, ot.type_name, list(ot.shape)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ple-out", default=None,
+                    help="write per_layer_token_embd.weight to a standalone single-tensor GGUF for --ple-gguf (streamed)")
     ap.add_argument("--iq1s-as-iq1m", action="store_true",
                     help="write IQ1_S routed-expert tensors as IQ1_M with the same values (for engine builds without IQ1_S expert kernels)")
     a = ap.parse_args()
@@ -140,6 +230,14 @@ def main() -> int:
     if arch != "qwen4exp":
         print("this is %r, not a qwen4exp file" % (arch,))
         return 1
+    if a.ple_out:
+        try:
+            ple_bytes, ple_type, ple_shape = extract_ple_gguf(src, Path(a.ple_out))
+        except (ValueError, EOFError, OSError, RuntimeError) as e:
+            print("ple-out failed: %s" % e)
+            return 1
+        print("wrote %s: per_layer_token_embd.weight (%s, shape=%s, %d bytes)"
+              % (a.ple_out, ple_type, ple_shape, ple_bytes), flush=True)
     p = "qwen4exp."
     block_count = int(meta[p + "block_count"])
     n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
