@@ -402,6 +402,8 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
+    static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
+    if (x_skip == 1) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
