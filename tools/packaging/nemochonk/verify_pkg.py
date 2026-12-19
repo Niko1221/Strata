@@ -18,6 +18,7 @@ What it checks (exit 0 when all pass, 1 with the reasons):
        `strata-nemochonk --doctor --json` exit 0, JSON with engine == strata-nemochonk and the manifest's version, and a backend_mode that is not the CPU simulator (`sim_gpu`) for a GPU
                                           package (--allow-sim lets the CPU-simulated build through: the packaging test on a PC without the GPU runtime)
        with --fixture MODEL: `--verify-pack --model MODEL --json` says ok.
+       the ncx runtime (`--version` says "(ncx runtime ..."): no --help; `--info` without a file must answer as the info command, and with --fixture MODEL `--info MODEL` exits 0.
      A CUDA / HIP / SYCL package needs its driver to start; a package of another platform is checked with --no-run.
 """
 from __future__ import annotations
@@ -230,9 +231,21 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
                     notes.append(f"WARN: --version said {first!r} (exit {out.returncode}); the program answers --help / no arguments, so it runs: the version is not checked")
                 else:
                     problems.append(f"--version said {first!r} (exit {out.returncode}), not '{PROGRAM} <version> ...', and --help / no arguments did not run it cleanly either")
+            ncx = "(ncx runtime" in first                                          # the .strata v3.1 pack runtime (nc-cuda): --version, --info FILE, --serve; no --help / --doctor
+            if ncx:
+                # the ncx runtime is judged by its --version line (above) and by --info: without a file it must answer that the pack is missing (the command exists), and with
+                # the fixture it must read the file (exit 0).  rc0235-lin 12-19 (release packaging of the ncx runtime; nc-control's tool, edited for the 0.2.35 release).
+                out = call("--info", timeout=60)
+                text = out.stdout + out.stderr
+                if out.returncode != 0 and "info:" in text and "no command" not in text:
+                    notes.append("--info: present (ncx runtime)")
+                else:
+                    problems.append(f"ncx runtime: --info without a file exited {out.returncode} and did not answer as the info command: {text.strip()[-200:]}")
             out = call("--help", timeout=60)
             text = out.stdout + out.stderr
-            if out.returncode == 0 and PROGRAM in text and "serve" in text:
+            if ncx:
+                notes.append("--help: not part of the ncx runtime (skipped)")
+            elif out.returncode == 0 and PROGRAM in text and "serve" in text:
                 notes.append("--help: ok")
             else:                                                                  # optional: the ncx runtime prints its usage on stderr with exit 1 and has no --help flag text
                 notes.append(f"WARN: --help exited {out.returncode} and did not name '{PROGRAM}' and the serve command (optional)")
@@ -252,8 +265,13 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
             else:
                 problems.append(f"--doctor --json exited {out.returncode} with no JSON: {(out.stderr or out.stdout).strip()[-200:]}")
             if fixture is not None:
-                out = call("--verify-pack", "--model", str(fixture), "--json", timeout=300)
-                if allow_missing_doctor(out):               # the community engine: `--info --model FILE` reads the file's header (exit 0 = it opened it)
+                out = call("--verify-pack", "--model", str(fixture), "--json", timeout=300) if not ncx else None
+                if ncx:                                     # the ncx runtime: --info FILE reads the pack's sections (exit 0 = it opened it)
+                    out = call("--info", str(fixture), timeout=300)
+                    notes.append(f"--info FILE: exit {out.returncode}")
+                    if out.returncode != 0:
+                        problems.append(f"--info {fixture.name}: exit {out.returncode}: {(out.stderr or out.stdout).strip()[-200:]}")
+                elif allow_missing_doctor(out):               # the community engine: `--info --model FILE` reads the file's header (exit 0 = it opened it)
                     out = call("--info", "--model", str(fixture), timeout=300)
                     notes.append(f"--info --model: exit {out.returncode}")
                     if out.returncode != 0:

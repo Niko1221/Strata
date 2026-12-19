@@ -214,13 +214,16 @@ class PrEngineTree(unittest.TestCase):
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89;90;120a", cfg)
         self.assertFalse([x for x in cfg if "NEMOCHONK_CUDA" in x or "VENDORED_ZSTD" in x or "EXPERIMENTAL_SM60" in x], cfg)
         self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", cfg)
+        self.assertIn("-DNCX_FLEET_RPATH=OFF", cfg)                     # the release package: RUNPATH $ORIGIN only, not the fleet DT_RPATH $ORIGIN:$ORIGIN/lib
         self.assertEqual(p["build"][3], "--target"); self.assertIn(p["build"][4], ("strata-nemochonk", "ncx"))     # the tree that has the ncx runtime (nc/cuda) builds ncx and ships it as strata-nemochonk
         self.assertEqual(p["manifest_archs"], ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "compute_120"])
         self.assertEqual(p["version"], "0.1.84")
         self.assertEqual(p["build_json"]["cmake_dialect"], "pr")
 
     def test_pascal_and_the_spark(self):
-        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61;75;80;86;89", self.plan(variant="cuda12")["configure"])
+        c12 = self.plan(variant="cuda12")
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61;70;75;80;86;89;90;120a", c12["configure"])          # the nc-final fleet list: no sm_60 (__dp4a needs sm_61)
+        self.assertEqual(c12["manifest_archs"], ["sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "compute_120"])
         s = self.plan(platform="linux-aarch64")
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121a", s["configure"])
         self.assertEqual(s["manifest_archs"], ["sm_121", "compute_121"])
@@ -326,6 +329,7 @@ class NcxRuntimeVerification(unittest.TestCase):
     NCX = {("--version",): (0, "strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n" % VERSION, ""),
            ("--help",): (1, "", "ncx: no command (use serve / --serve, --info FILE, --version)\n"),
            ("--doctor", "--json"): (1, "", "ncx: no command (use serve / --serve, --info FILE, --version)\n"),
+           ("--info",): (1, "", "info: no pack given (--info FILE)\n"),
            (): (1, "", "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n")}
 
     def run_check(self, table, **kw):
@@ -345,8 +349,29 @@ class NcxRuntimeVerification(unittest.TestCase):
     def test_the_ncx_answers_pass_with_warnings_only(self):
         problems, notes = self.run_check(self.NCX)
         self.assertEqual(problems, [], notes)
-        self.assertTrue(any(n.startswith("WARN: --help") for n in notes), notes)
+        self.assertTrue(any("--help: not part of the ncx runtime" in n for n in notes), notes)
+        self.assertTrue(any("--info: present (ncx runtime)" in n for n in notes), notes)
         self.assertTrue(any("--doctor: not in this engine" in n for n in notes), notes)
+
+    def test_an_ncx_runtime_without_the_info_command_is_refused(self):
+        table = dict(self.NCX)
+        table[("--info",)] = (1, "", "ncx: no command (use serve / --serve, --version)\n")
+        problems, _ = self.run_check(table)
+        self.assertTrue(any("--info without a file" in p for p in problems), problems)
+
+    def test_the_ncx_fixture_is_read_with_info_file(self):
+        tmp = tempfile.TemporaryDirectory(prefix="strata-ncx-fx-")
+        self.addCleanup(tmp.cleanup)
+        fx = Path(tmp.name) / "tiny.strata"
+        fx.write_bytes(b"x")
+        table = dict(self.NCX)
+        table[("--info", str(fx))] = (0, "pack: tiny\n", "")
+        problems, notes = self.run_check(table, fixture=fx)
+        self.assertEqual(problems, [], notes)
+        self.assertTrue(any(n == "--info FILE: exit 0" for n in notes), notes)
+        table[("--info", str(fx))] = (1, "", "info: cannot open\n")
+        problems, _ = self.run_check(table, fixture=fx)
+        self.assertTrue(any("--info tiny.strata" in p for p in problems), problems)
 
     def test_a_program_that_answers_nothing_is_refused(self):
         problems, _ = self.run_check({(): (1, "", ""), ("--version",): (1, "", "")})
