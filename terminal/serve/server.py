@@ -6925,7 +6925,23 @@ class Service:
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        thinking = thinking_enabled(kwargs)
+        if thinking and not continuation_of(messages):
+            # Some templates finish the reasoning block in the generation prompt.
+            # Decode only the suffix, keeping special tokens visible on HF tokenizers.
+            decode = getattr(getattr(self, "tok", None), "decode", None)
+            if ids and decode is not None:
+                try:
+                    tail = decode(ids[-8:], skip_special_tokens=False)
+                except TypeError:
+                    tail = decode(ids[-8:])
+                if tail.rstrip().endswith(THINK_END):
+                    thinking = False
+            if getattr(self, "parser_cls", None) is JsonOutputParser:
+                source = getattr(getattr(self, "template", None), "source", None)
+                if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
+                    thinking = False
+        if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -7134,7 +7150,7 @@ class Service:
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force and continuation_of(messages) != "answer", max_new
         # continue_final_message: going on with the answer, the thinking is over (the parser starts in the answer)
-        return ids, thinking_enabled(kwargs) and continuation_of(messages) != "answer", max_new
+        return ids, thinking and continuation_of(messages) != "answer", max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 

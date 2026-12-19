@@ -556,3 +556,109 @@ class BakedPreserveThinking(unittest.TestCase):
         template = ChatTemplate(Path(__file__).with_name("chat_template.jinja"))
         self.assertEqual(template.source, source)
         self.assertNotIn("preserve_thinking is defined and preserve_thinking is true", template.source)
+
+class PromptClosedThinking(unittest.TestCase):
+    def _make_service(self, prompt_text: str, *, parser_cls=None, template_source: str = "<think>\n"):
+        import threading
+        import types
+        from serve import server as srv
+        from serve.frontend import OutputParser
+
+        vocab = {}
+        rev = {}
+
+        def tok_id(piece: str) -> int:
+            if piece not in vocab:
+                i = len(vocab) + 1
+                vocab[piece] = i
+                rev[i] = piece
+            return vocab[piece]
+
+        class MiniTok:
+            def encode(self, text: str, parse_special: bool = True) -> list[int]:
+                parts = []
+                cur = text
+                while cur:
+                    for tag in ("<think>", "</think>", "\n\n", "\n"):
+                        if cur.startswith(tag):
+                            parts.append(tok_id(tag))
+                            cur = cur[len(tag):]
+                            break
+                    else:
+                        parts.append(tok_id(cur[0]))
+                        cur = cur[1:]
+                return parts
+
+            def decode(self, ids: list[int], errors: str = "replace") -> str:
+                return "".join(rev[i] for i in ids)
+
+        tok = MiniTok()
+        svc = object.__new__(srv.Service)
+        svc.hy4 = False
+        svc.inkling = False
+        svc.ling32 = False
+        svc.nemochonk = False
+        svc.offline = True
+        svc.vision = None
+        svc.fit_max_tokens = True
+        svc.inkling_cpu_pictures = False
+        svc.recent_reasoning = {}
+        svc.inkling_image_max_px = 0
+        svc.embeddings = threading.local()
+        svc.engine = types.SimpleNamespace(info={}, max_context=8192)
+        svc.tok = tok
+        svc.parser_cls = parser_cls or OutputParser
+        svc.template = types.SimpleNamespace(source=template_source)
+        svc._note_unreadable_tool_images = lambda *a, **k: {}
+        svc.encode_prompt = lambda messages, tools, kwargs: tok.encode(prompt_text, parse_special=True)
+        return svc
+
+    def test_preclosed_think_prompt_disables_thinking_and_emits_content(self):
+        from serve.frontend import OutputParser
+        svc = self._make_service("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        ids, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
+        self.assertFalse(thinking)
+        parser = OutputParser(thinking=thinking)
+        events = parser.feed("Hello world") + parser.finish()
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Hello world")
+        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "")
+
+    def test_open_think_prompt_keeps_thinking_enabled(self):
+        svc = self._make_service("<|im_start|>assistant\n<think>\n")
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
+        self.assertTrue(thinking)
+
+    def test_forced_tool_call_appends_force_tokens_when_prompt_precloses_thinking(self):
+        svc = self._make_service("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        force = "<tool_call>"
+        ids, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64, force=force)
+        self.assertFalse(thinking)
+        self.assertTrue(svc.tok.decode(ids).endswith(force))
+
+    def test_json_output_parser_template_without_think_starts_with_thinking_false(self):
+        from serve.frontend import JsonOutputParser
+        svc = self._make_service(
+            "<|im_start|>assistant\n",
+            parser_cls=JsonOutputParser,
+            template_source="{% for m in messages %}{{ m.content }}{% endfor %}<tool_call>",
+        )
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
+        self.assertFalse(thinking)
+
+    def test_preclosed_think_preserves_special_tokens_when_tokenizer_supports_skip_special_tokens(self):
+        svc = self._make_service("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        base_tok = svc.tok
+
+        class HFStyleTok:
+            def encode(self, text: str, parse_special: bool = True) -> list[int]:
+                return base_tok.encode(text, parse_special=parse_special)
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                text = base_tok.decode(ids)
+                if skip_special_tokens:
+                    return text.replace("<think>", "").replace("</think>", "")
+                return text
+
+        svc.tok = HFStyleTok()
+        _, thinking, _ = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
+        self.assertFalse(thinking)
