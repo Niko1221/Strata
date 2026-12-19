@@ -92,9 +92,12 @@ public:
                     int latent_dim, int inter_dim, float clamp_scale);
 
     // Zero-syscall async dispatch on persistent coordinator thread
+    // signal (optional, STRATA_NC_CPU_SIGNAL): host-mapped flag set to signal_val once out_accum is complete, so a GPU
+    // stream can wait on it without the host in the loop. With a signal the groups are copied (the caller may free them).
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale,
+                            volatile uint32_t* signal = nullptr, uint32_t signal_val = 0);
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -145,6 +148,9 @@ private:
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    volatile uint32_t* async_signal_ = nullptr;
+    uint32_t async_signal_val_ = 0;
+    std::vector<CpuExpertGroup> async_groups_copy_;
     std::atomic<int> async_sleeping_{0};
     std::mutex async_mu_;
     std::condition_variable async_cv_;

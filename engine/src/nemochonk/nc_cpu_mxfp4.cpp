@@ -1086,16 +1086,29 @@ void CpuMxfp4Pool::async_loop() {
                 hand_us = run_us = grp = tok = 0;
             }
         }
+        if (async_signal_) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);   // out_accum stores before the flag (TSO + fence)
+            *async_signal_ = async_signal_val_;
+        }
         async_done_.store(true, std::memory_order_release);
     }
 }
 
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
                                       const float* latent_in_all, float* out_accum, int n_tokens,
-                                      int latent_dim, int inter_dim, float clamp_scale) {
+                                      int latent_dim, int inter_dim, float clamp_scale,
+                                      volatile uint32_t* signal, uint32_t signal_val) {
+    if (signal || async_signal_) wait_groups_async();   // a signalled job may still be finishing its bookkeeping
     if (n_groups <= 0) {
+        if (signal) { std::atomic_thread_fence(std::memory_order_seq_cst); *signal = signal_val; }
         async_done_.store(true, std::memory_order_release);
         return;
+    }
+    async_signal_ = signal;
+    async_signal_val_ = signal_val;
+    if (signal) {
+        async_groups_copy_.assign(groups, groups + n_groups);
+        groups = async_groups_copy_.data();
     }
     async_groups_ = groups;
     async_n_groups_ = n_groups;
