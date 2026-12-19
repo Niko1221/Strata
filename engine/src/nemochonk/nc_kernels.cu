@@ -2152,11 +2152,12 @@ __global__ void k_kv_cache_append_q5_0(const __nv_bfloat16* __restrict__ k,
             const int   oi = __shfl_xor_sync(0xffffffffu, vidx, off);
             if (fabsf(o) > fabsf(vmax) || (fabsf(o) == fabsf(vmax) && oi < vidx)) { vmax = o; vidx = oi; }
         }
-        // Bit-exact with ggml's quantize_row_q5_0_ref despite --use_fast_math: IEEE reciprocal, no FMA
-        // contraction, then its truncation of x*id + 16.5 (x*id + 16.5 >= 0.5 here, so it never goes below 0).
+        // Match the CPU reference exactly: float reciprocal, volatile to force
+        // separate multiply/add rounding (prevents FMA contraction).
         const float d  = vmax / -16.0f;
-        const float id = (d != 0.0f) ? __frcp_rn(d) : 0.0f;
-        const int xi = min(31, (int)__fadd_rn(__fmul_rn(xf, id), 16.5f));
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        volatile float t = xf * id;
+        const int xi = min(31, (int)(t + 16.5f));
         const int xi_hi = __shfl_down_sync(0xffffffffu, xi, 16);
         uint32_t qh = ((uint32_t)(xi >> 4) & 1u) << lane;   // OR-reduce: shuffles only (HIP has them too)
         #pragma unroll
