@@ -110,6 +110,7 @@ if(_nc_is_x86)
     nc_sk_dispatch.cpp
     ${_engine_root}/src/quant/sk_codecs_base.cpp
     ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
+    ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp
   )
 else()
   list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
@@ -185,6 +186,11 @@ if(_nc_is_x86)
     endif()
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
+    else()
+      set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    endif()
   else()
     set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
@@ -193,6 +199,8 @@ if(_nc_is_x86)
                                 COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
                                 COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
+                                COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
 endif()
 
