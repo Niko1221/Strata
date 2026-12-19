@@ -40,7 +40,7 @@ import re
 TESTED = {"nvidia": {"sm_86": (2,), "sm_120": (2,)}, "amd": {"gfx1201": (2, 3, 4)}}
 # the engine package's kernels (one binary per card count with a code object for each AMD architecture): any other card is refused. AMD beyond gfx1201 is EXPERIMENTAL: only an explicit
 # `--split-engine on` starts it there (never auto), and the engine runs its kernel self-test on the card before it loads the model (src/split/src/hip/selftest_policy.hpp)
-BUILT_ARCHS = {"nvidia": ("sm_86", "sm_120"), "amd": ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")}
+BUILT_ARCHS = {"nvidia": ("sm_75", "sm_86", "sm_120"), "amd": ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201")}
 TESTED_CARD_COUNTS = (2,)          # run with the host exchange: 2 cards (boston, 2x RTX A6000; srv118, 2x RTX PRO 6000)
 TESTED_ARCHS = (86, 120)           # compute capability: sm_86 (the 61-task suite, pictures, hashes) and sm_120 (decode, prompts, parallel, hashes,
                                    # pictures; no suite there)
@@ -453,10 +453,17 @@ def wanted(cfg: dict, environ: dict | None = None) -> bool:
     return mode(cfg, environ) != "off"
 
 
+def _sm75_pair(cards: list[Card]) -> bool:
+    """The source-built SM75 split is explicit-on only; memory checks still apply."""
+    return len(cards) == 2 and all(c.vendor == "nvidia" and c.cc == 75 for c in cards)
+
+
 def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, mode_: str) -> Decision | None:
     """The rules that apply to Auto after the general rule said yes (AMD: expert types, card counts, architectures; NVIDIA: the split must beat DFlash2 on the card).
     None: they pass."""
     amd = cards[0].vendor == "amd"
+    if not amd and any(c.cc == 75 for c in cards) and (mode_ != "on" or not _sm75_pair(cards)):
+        return Decision(False, ["the SM75 all-cards split engine needs exactly two cards and --split-engine on"], d.cards)
     if amd and mode_ != "on" and not set(model.routed_types) <= AUTO_SPLIT_AMD_EXPERT_TYPES:
         return Decision(False, ["this model's experts (" + "/".join(sorted(set(model.routed_types) - AUTO_SPLIT_AMD_EXPERT_TYPES)) + ") run faster on the layer split on AMD today; the all-cards split engine starts for them only with --split-engine on"], d.cards)
     if amd and mode_ != "on" and d.cards not in AUTO_SPLIT_AMD_CARD_COUNTS:
@@ -464,7 +471,8 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
     if amd and mode_ != "on" and not all(c.arch_name in AUTO_SPLIT_AMD_ARCHS for c in cards):
         # opt-in on AMD: auto keeps the layer split (quiet), `--split-engine on` runs the split
         return Decision(False, [f"the all-cards split engine is not automatic on {cards[0].arch_name} yet; it starts only with --split-engine on"], d.cards)
-    if not amd and chosen == "auto" and not all(c.cc in AUTO_SPLIT_BEATS_DFLASH2 for c in cards):
+    if (not amd and chosen == "auto" and not all(c.cc in AUTO_SPLIT_BEATS_DFLASH2 for c in cards)
+            and not (mode_ == "on" and _sm75_pair(cards))):
         return Decision(False, ["on this card the layer split with DFlash2 has not been measured slower than the all-cards split engine"], d.cards)
     return None
 
@@ -499,7 +507,7 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
         model = ASSUMED_MODEL
         if native and os.path.isfile(native):
             model = (scan or scan_model)(native)
-        experimental_ok = m == "on" and bool(cards) and cards[0].vendor == "amd"
+        experimental_ok = m == "on" and bool(cards) and (cards[0].vendor == "amd" or _sm75_pair(cards))
         d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
                    allow_untested=allow_untested or experimental_ok)
         if not d.use_split or _auto_gates(d, cards, model, chosen, m) is not None:
@@ -599,7 +607,7 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return Decision(False, [f"the model file could not be read ({type(e).__name__})"])
     context = int(_flag(args, "--max-context") or 8192)
     # an AMD architecture nobody has run (gfx1100..1103, gfx1200) starts only on the person's explicit "on", with the engine's own self-test as the guard
-    experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
+    experimental_ok = mode_ == "on" and bool(cards) and (cards[0].vendor == "amd" or _sm75_pair(cards))
     d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
                allow_untested=allow_untested or experimental_ok)
     if not d.use_split:

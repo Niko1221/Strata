@@ -26,6 +26,9 @@
 #if FNX_HIP
 #include "hip/peer.h"
 #include "hip/rccl.h"
+#elif FNX_CUDA_PEER
+#include "cuda/peer.h"
+#include "cuda/nccl.h"
 #endif
 
 namespace fnx {
@@ -122,32 +125,75 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // FNX_PEER_PARTS: 1 the window sums, 2 the attention merge, 3 both (the default)
     bool peer_on = false;
     int peer_parts = 0;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
     {
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);
-        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON, [&](std::string& why) { return peer_enable_and_probe(devs, why); });
+        const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"),
+#if FNX_HIP
+                                              PEER_DEFAULT_ON,
+#else
+                                              false,
+#endif
+                                              [&](std::string& why) { return peer_enable_and_probe(devs, why); });
         if (!pd.line.empty()) std::fprintf(stderr, "fnx: %s\n", pd.line.c_str());
         peer_on = pd.use;
         peer_parts = (int) env_int("FNX_PEER_PARTS", 3);
+#if FNX_HIP
         if (peer_on) std::fprintf(stderr, "fnx: peer push: %s%s pushed into the peers' memory\n", peer_parts & 1 ? "the window sums " : "", peer_parts & 2 ? "and the attention merge" : "");
+#else
+        if (pd.line.empty()) std::fprintf(stderr, "fnx: CUDA peer transport is off: using the host exchange.\n");
+#endif
         {   // RCCL for the prompt sums: constant RCCL_DEFAULT_ON (off until the screens say otherwise), FNX_PF_RCCL=0/1 overrides
-            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on, RCCL_DEFAULT_ON, [&](std::string& why) {
+            const RcclDecision rd = rccl_decide(std::getenv("FNX_PF_RCCL"), peer_on,
+#if FNX_HIP
+                                              RCCL_DEFAULT_ON,
+#else
+                                              false,
+#endif
+                                              [&](std::string& why) {
+#if FNX_CUDA_PEER && !FNX_HIP
+                if (env_int("FNX_PF_RING_SM", 0)) {
+                    why = "FNX_PF_RING_SM selects the host prompt ring";
+                    return false;
+                }
+                if (env_int("FNX_PF_RCCL_F32", 0)) {
+                    why = "CUDA prompt NCCL keeps host rounding; FNX_PF_RCCL_F32 selects the host exchange";
+                    return false;
+                }
+#endif
                 std::shared_ptr<RcclState> st;
                 if (!rccl_open(devs, st, why)) return false;
                 rccl_ = st;
                 return true;
             });
+#if FNX_CUDA_PEER && !FNX_HIP
+            if (!rd.line.empty()) {
+                std::fprintf(stderr, "fnx: %s\n", cuda_nccl_line(rd.line).c_str());
+            }
+#else
             if (!rd.line.empty()) std::fprintf(stderr, "fnx: %s\n", rd.line.c_str());
+#endif
             rccl_on_ = rd.use;
         }
         // the prompt chunk sums through the peers' device memory (needs the peer push; RCCL, when it is in use, does the sums instead): FNX_PF_PEER=0 keeps the host exchange
         pf_peer_ = peer_on && !rccl_on_ && env_int("FNX_PF_PEER", 1) != 0;
+#if FNX_CUDA_PEER && !FNX_HIP
+        // A requested NCCL path that failed uses host exchange for prompts.
+        // Unrequested NCCL permits the separately controlled kernel peer path.
+        if (env_int("FNX_PF_RCCL", 0) || env_int("FNX_PF_RING_SM", 0)) pf_peer_ = false;
+#endif
+#if FNX_HIP
         if (pf_peer_) std::fprintf(stderr, "fnx: peer push: the prompt chunk sums are pushed into the peers' device memory\n");
+#endif
     }
     auto pxalloc = [&](size_t bytes) -> void* {
         void* p = nullptr;
+#if FNX_HIP
         if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) != hipSuccess) throw std::runtime_error("FNX_PEER: fine-grained device allocation of " + std::to_string(bytes >> 10) + " KiB failed");
+#else
+        ck(cudaMalloc(&p, bytes), "FNX_PEER: device mailbox allocation");
+#endif
         ck(FNX_ZERO_DEV(p, bytes), "peer mailbox clear");
         own_dev(p);
         return p;
@@ -278,13 +324,26 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->ctl = dalloc<int>(2);
         b->ring.card = c;
         // sized for fp32 words (two per pair); fp16 pairs use the first half of each slot row's room
+#if FNX_CUDA_PEER && !FNX_HIP
+        // Changing the transport must not also change the two-card sum's
+        // rounding. Keep the existing reduce/gather kernels in device memory;
+        // only an explicit FNX_ONEHOP=2 selects the different one-hop sum.
+        const bool peer_ring = peer_on && (peer_parts & 1) && (env_int("FNX_ONEHOP", 1) != 2 || ring_f32());
+        b->ring.in = peer_ring ? pxalloc(ring_in_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_in_words(MAXT));
+        b->ring.ag = peer_ring ? pxalloc(ring_ag_words(MAXT) * sizeof(unsigned long long)) : hxalloc<unsigned long long>(ring_ag_words(MAXT));
+#else
         b->ring.in = hxalloc<unsigned long long>(ring_in_words(MAXT));
         b->ring.ag = hxalloc<unsigned long long>(ring_ag_words(MAXT));
+#endif
         b->ring.f32 = ring_f32();
         b->ring.err = dalloc<unsigned>(1);
         b->att_ring.card = c;
-#if FNX_HIP
+#if FNX_HIP || FNX_CUDA_PEER
+#if FNX_CUDA_PEER && !FNX_HIP
+        if (peer_on && (peer_parts & 1) && !peer_ring) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+#else
         if (peer_on && (peer_parts & 1)) b->ring.pk = pxalloc((size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long));
+#endif
         b->att_ring.in = peer_on && (peer_parts & 2) ? (unsigned long long*) pxalloc(att_ring_words() * sizeof(unsigned long long))
                                                      : hxalloc<unsigned long long>(att_ring_words());
 #else
@@ -295,8 +354,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     // every link carries a probe's stores before the ring's (src/peer_probe.hpp): one that drops them stops the engine
     // here, named, instead of in the first window's ring; a slow one is said and the engine goes on
+#if !FNX_CUDA_PEER
     std::fprintf(stderr, "fnx: HOSTRING build: the cards exchange through page-locked host memory; peer access is never enabled, "
                          "no peer probe, IOMMU and BAR1 checks skipped\n");
+#endif
     for (int c = 0; c < NCARD; ++c) {
         cb_[c]->ring.next_in = cb_[(c + 1) % NCARD]->ring.in;
         cb_[c]->ring.next_ag = cb_[(c + 1) % NCARD]->ring.ag;
@@ -307,7 +368,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         }
         // one hop for the window sums and the attention merge on 3 or more cards (FNX_ONEHOP=0: the rings); the mailboxes live in the ring's buffers
         // FNX_ONEHOP=2 (screen): the one-hop sum on two cards too (each card adds the two fp16-rounded addends in fp32: one host round trip instead of two; the sums differ in the last bits)
+#if FNX_CUDA_PEER && !FNX_HIP
+        const bool onehop = (NCARD > 2 || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+#else
         const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
+#endif
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
@@ -467,6 +532,9 @@ void Engine::clear_rings() {
         ck(cudaMemset(b.ring.in, 0, ring_in_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.ring.ag, 0, ring_ag_words(MAXT) * sizeof(unsigned long long)), "ring clear");
         ck(cudaMemset(b.att_ring.in, 0, att_ring_words() * sizeof(unsigned long long)), "ring clear");
+#if FNX_CUDA_PEER && !FNX_HIP
+        ck(cuda_peer_clear_mailbox(b.ring.pk, (size_t) 2 * NCARD * MAXT * (N / 2) * sizeof(unsigned long long)), "peer ring clear");
+#endif
         if (!pf_.empty()) pf_clear_ring(c);
     }
     for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "ring clear sync"); }

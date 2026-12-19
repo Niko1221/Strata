@@ -714,15 +714,17 @@ class HipArchSources(unittest.TestCase):
 
 
 class NoPeerAccess(unittest.TestCase):
-    """Pictures of the rule 'no peer access in any path' for the NVIDIA split: nothing under src/split may call the CUDA peer APIs, and the HIP peer APIs
-    appear in exactly one file, src/split/src/hip/peer.h (AMD only: the owner allowed peer access on the R9700 "if faster, with fallback", 2026-11-02; it runs only
-    after a start probe of every directed pair, and FNX_PEER=0 forces the host exchange). The built NVIDIA engine is also checked with nm in
-    packaging/build_split_cuda.sh."""
+    """The default CUDA split has no peer API. The optional SM75 build confines
+    peer access to one compile-gated file and probes every directed pair before
+    use. HIP keeps its own probed file. Default CUDA binaries are also checked
+    with nm in packaging/build_split_cuda.sh.
+    """
 
     FORBIDDEN = re.compile(r"(cudaDeviceEnablePeerAccess|cudaDeviceDisablePeerAccess|cuCtxEnablePeerAccess|cudaMemcpyPeer(?:Async)?|"
                            r"cudaMemcpy3DPeer(?:Async)?|cuMemcpyPeer(?:Async)?|cuMemcpy3DPeer(?:Async)?)")
     FORBIDDEN_HIP = re.compile(r"(hipDeviceEnablePeerAccess|hipDeviceDisablePeerAccess|hipMemcpyPeer(?:Async)?|hipMemcpy3DPeer(?:Async)?|hipCtxEnablePeerAccess)")
     HIP_PEER_FILE = "src/split/src/hip/peer.h"
+    CUDA_PEER_FILE = "src/split/src/cuda/peer.h"
 
     def _code_lines(self):
         for p in sorted((ROOT.parent / "engine" / "src" / "split").rglob("*")):
@@ -731,9 +733,20 @@ class NoPeerAccess(unittest.TestCase):
             for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 yield p, n, line, line.split("//", 1)[0]
 
-    def test_no_cuda_peer_call_in_the_engine_sources(self):
-        bad = [f"{p.relative_to(ROOT)}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines() if self.FORBIDDEN.search(code)]
-        self.assertEqual(bad, [], "CUDA peer access in the split engine:\n" + "\n".join(bad))
+    def test_cuda_peer_calls_only_in_the_explicitly_gated_file(self):
+        engine_root = ROOT.parent / "engine"
+        bad = [f"{p.relative_to(engine_root).as_posix()}:{n}: {line.strip()[:100]}"
+               for p, n, line, code in self._code_lines()
+               if self.FORBIDDEN.search(code) and p.relative_to(engine_root).as_posix() != self.CUDA_PEER_FILE]
+        self.assertEqual(bad, [], "CUDA peer access outside the opt-in transport:\n" + "\n".join(bad))
+
+    def test_cuda_peer_header_refuses_default_hip_and_other_architectures(self):
+        text = (ROOT.parent / "engine" / self.CUDA_PEER_FILE).read_text(encoding="utf-8")
+        self.assertIn("#if !FNX_CUDA_PEER || FNX_HIP || FNX_ARCH != 75", text)
+        self.assertIn('#error "CUDA split peer transport requires the opt-in SM75 build"', text)
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        self.assertIn("cudaDeviceEnablePeerAccess", code)
+        self.assertNotRegex(code, r"(?:cu|cuda)Memcpy(?:3D)?Peer")
 
     def test_hip_peer_calls_only_in_the_one_probed_file(self):
         bad = [f"{p.relative_to(ROOT.parent / "engine").as_posix()}:{n}: {line.strip()[:100]}" for p, n, line, code in self._code_lines()
@@ -846,6 +859,55 @@ class LaunchManifest(unittest.TestCase):
 
     def test_an_unwritable_target_never_stops_a_start(self):
         self.assertFalse(S.record_launch_manifest(self.decided(4), "auto", environ={"STRATA_MANIFEST": "/no/such/dir/m.json"}))
+
+
+class Sm75OptIn(unittest.TestCase):
+    def run_sm75(self, mode, *, ram=24, n=2, model=None, drafting="auto", allow_untested=False, predict=False):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Apply()
+            cfg = fixture.cfg(tmp)
+            cfg["split_engine"] = mode
+            cfg["drafting"] = drafting
+            devices = cards(n, name="NVIDIA GeForce RTX 2080 Ti", vram_mib=22528, cc=75)
+            # A synthetic model isolates launch policy; this is not a hardware fit measurement.
+            facts = model or udq4(routed_bytes=8 * GIB, embd_ram_bytes=4 * GIB)
+            if predict:
+                native = Path(tmp) / "model.gguf"
+                native.write_bytes(b"synthetic fixture")
+                return S.expected(cfg, system="linux", allow_untested=allow_untested,
+                                  native=str(native), probe=lambda indexes: devices,
+                                  ram=lambda: (125.0, ram), scan=lambda path: facts)
+            return fixture.run_apply(cfg, cards_=devices, avail=ram, model=facts, allow_untested=allow_untested)
+
+    def test_sm75_runs_only_on_explicit_on(self):
+        self.assertFalse(self.run_sm75("auto").use_split)
+        self.assertFalse(self.run_sm75("off").use_split)
+        enabled = self.run_sm75("on")
+        self.assertTrue(enabled.use_split, enabled.reasons)
+
+    def test_sm75_keeps_the_ram_and_expert_fit_checks(self):
+        self.assertFalse(self.run_sm75("on", ram=12).use_split)
+        self.assertFalse(self.run_sm75("on", model=udq4()).use_split)
+
+    def test_sm75_does_not_enable_other_card_counts(self):
+        self.assertFalse(self.run_sm75("on", n=1).use_split)
+        self.assertFalse(self.run_sm75("on", n=3).use_split)
+
+    def test_tester_override_cannot_bypass_sm75_scope(self):
+        for predict in (False, True):
+            for mode, n in (("auto", 2), ("on", 1), ("on", 3), ("on", 4)):
+                with self.subTest(predict=predict, mode=mode, cards=n):
+                    result = self.run_sm75(mode, n=n, drafting="mtp", allow_untested=True, predict=predict)
+                    self.assertFalse(result if predict else result.use_split)
+
+    def test_explicit_pair_still_runs_with_a_tester_override(self):
+        for predict in (False, True):
+            for drafting in ("auto", "mtp"):
+                with self.subTest(predict=predict, drafting=drafting):
+                    result = self.run_sm75("on", drafting=drafting, allow_untested=True, predict=predict)
+                    self.assertTrue(result if predict else result.use_split)
 
 
 if __name__ == "__main__":
