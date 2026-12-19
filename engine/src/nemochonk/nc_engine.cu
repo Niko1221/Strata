@@ -859,6 +859,11 @@ struct NcEngine::Impl {
         }
         return true;
     }
+    bool check_peer_wait(std::string& err) const {
+        if (!peer.active() || peer.h_done_flag == nullptr || peer.h_done_flag[1] == 0u) return true;
+        err = "Peer GPU direct-signal wait timed out or aborted";
+        return false;
+    }
     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
@@ -4291,7 +4296,8 @@ struct NcEngine::Impl {
                 if (peer_direct_signal) {
                     nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream,
                                     nullptr, 5000000000ULL, peer.d_wait_timed_out);
-                    nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream);
+                    nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream,
+                               peer.d_wait_timed_out);
                 } else {
                     cudaEventSynchronize(peer.done_ev);
                     cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out_ring[oslot], (size_t)n_lat * sizeof(float),
@@ -6188,10 +6194,7 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         int32_t pred = 0;
         NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
-            err = "Peer GPU direct-signal wait timed out or aborted";
-            return false;
-        }
+        if (!impl_->check_peer_wait(err)) return false;
         *out_id = pred;
         return true;
     }
@@ -6202,6 +6205,7 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     int32_t cnt = 0;
     NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    if (!impl_->check_peer_wait(err)) return false;
 
     std::vector<std::pair<float, int>> cands;
     if (cnt > 0 && cnt <= MAX_CAND) {
@@ -6210,12 +6214,14 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         NC_CUDA_CHECK(cudaMemcpyAsync(vals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaMemcpyAsync(ids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->check_peer_wait(err)) return false;
         cands.reserve((size_t)cnt);
         for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
     } else {
         std::vector<float> logits((size_t)V);
         NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->check_peer_wait(err)) return false;
         float max_l = logits[0];
         for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
         float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -1e30f;
@@ -6574,6 +6580,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                               (size_t)cfg_.vocab_size * sizeof(float),
                                               cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                if (!impl_->check_peer_wait(err)) return false;
                 if (out_greedy_id) {
                     int best = 0;
                     float bv = (*out_last_logits)[0];
@@ -6586,15 +6593,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
                 NC_CUDA_CHECK(cudaMemcpyAsync(out_greedy_id, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                if (!impl_->check_peer_wait(err)) return false;
             } else if (!impl_->defer_final_sync) {
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                if (!impl_->check_peer_wait(err)) return false;
             }
         }
     }
-    if (!impl_->defer_final_sync && impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
-        err = "Peer GPU direct-signal wait timed out or aborted";
-        return false;
-    }
+    if (!impl_->defer_final_sync && !impl_->check_peer_wait(err)) return false;
     return true;
 }
 
@@ -6701,7 +6707,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-            cudaStreamSynchronize(gl.stream);
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            if (!impl_->check_peer_wait(err)) return false;
             draft_ids.push_back(pred);
             cur_tok = pred;
         }
@@ -6744,10 +6751,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
-            err = "Peer GPU direct-signal wait timed out or aborted";
-            return false;
-        }
+        if (!impl_->check_peer_wait(err)) return false;
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
             if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
@@ -6780,10 +6784,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
         }
-        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
-            err = "Peer GPU direct-signal wait timed out or aborted";
-            return false;
-        }
+        if (!impl_->check_peer_wait(err)) return false;
     }
 
     if (used_lookup) {
@@ -6887,6 +6888,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                     gl.d_mtp_x, false, 0, stats_);
             }
         }
+    }
+    if (impl_->peer.active()) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->check_peer_wait(err)) return false;
     }
     return true;
 }

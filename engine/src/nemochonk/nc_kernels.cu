@@ -13,6 +13,18 @@
 
 namespace strata::nemochonk {
 
+__device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_t* ptr) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    uint32_t v = *ptr;
+    __threadfence_system();
+    return v;
+#endif
+}
+
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
 
@@ -606,13 +618,21 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* 
     k_add_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(a, b, out, n);
 }
 
-__global__ void k_add_f32(float* dst, const float* src, int64_t n) {
+__global__ void k_add_f32(float* dst, const float* src, int64_t n,
+                          const volatile uint32_t* d_wait_timed_out) {
+    if (d_wait_timed_out) {
+        __shared__ bool skip;
+        if (threadIdx.x == 0) skip = nc_ld_acquire_sys_u32(d_wait_timed_out) != 0u;
+        __syncthreads();
+        if (skip) return;
+    }
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
 }
 
-void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream) {
-    k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n);
+void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
+                const volatile uint32_t* d_wait_timed_out) {
+    k_add_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n, d_wait_timed_out);
 }
 
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out,
@@ -4473,18 +4493,6 @@ __device__ __forceinline__ void nc_st_release_sys_u32(uint32_t* ptr, uint32_t va
 #else
     __threadfence_system();
     atomicExch_system(ptr, val);
-#endif
-}
-
-__device__ __forceinline__ uint32_t nc_ld_acquire_sys_u32(const volatile uint32_t* ptr) {
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-    uint32_t v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-#else
-    uint32_t v = *ptr;
-    __threadfence_system();
-    return v;
 #endif
 }
 

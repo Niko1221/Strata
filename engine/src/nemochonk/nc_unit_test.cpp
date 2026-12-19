@@ -1197,6 +1197,32 @@ static bool test_peer_direct_signal_mxfp4() {
                     (unsigned)to_res, (unsigned)ab_res);
         if (to_res != 1u || ab_res != 2u) ok = false;
 
+        float* d_guard_dst = nullptr;
+        float* d_guard_src = nullptr;
+        cudaMalloc(&d_guard_dst, 4 * sizeof(float));
+        cudaMalloc(&d_guard_src, 4 * sizeof(float));
+        const float h_dst[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        const float h_src[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+        cudaMemcpy(d_guard_src, h_src, sizeof(h_src), cudaMemcpyHostToDevice);
+        bool guard_ok = true;
+        for (uint32_t expected : {1u, 2u}) {
+            cudaMemcpy(d_guard_dst, h_dst, sizeof(h_dst), cudaMemcpyHostToDevice);
+            *h_flag = 0;
+            *h_abort = (expected == 2u) ? 1u : 0u;
+            *h_to = 0;
+            const uint64_t timeout = (expected == 1u) ? 5000000ULL : 5000000000ULL;
+            nc_wait_flag_ge(d_flag, 1u, s, d_abort, timeout, d_to);
+            nc_add_f32(d_guard_dst, d_guard_src, 4, s, d_to);
+            cudaStreamSynchronize(s);
+            float out[4];
+            cudaMemcpy(out, d_guard_dst, sizeof(out), cudaMemcpyDeviceToHost);
+            guard_ok &= (*h_to == expected) && std::equal(h_dst, h_dst + 4, out);
+        }
+        std::printf("[PASS/CHECK] Peer Direct Guarded Add: %s\n", guard_ok ? "OK" : "FAIL");
+        if (!guard_ok) ok = false;
+        cudaFree(d_guard_dst);
+        cudaFree(d_guard_src);
+
         cudaStreamDestroy(s);
         cudaFreeHost((void*)h_flag);
         cudaFreeHost((void*)h_abort);
@@ -1296,7 +1322,7 @@ static bool test_peer_direct_signal_mxfp4() {
         cudaHostGetDevicePointer(&d_to_main, (void*)h_to, 0);
 
         nc_wait_flag_ge(d_flag_main, 1u, main_stream, nullptr, 5000000000ULL, d_to_main);
-        nc_add_f32(d_main_accum, d_out_main, L, main_stream);
+        nc_add_f32(d_main_accum, d_out_main, L, main_stream, d_to_main);
 
         cudaSetDevice(1);
         nc_mxfp4_experts_gpu_batched(p_x, p_p1, p_ps1, p_p2, p_ps2, p_tok, p_wt, p_inter, p_accum, 1, L, I, 16.0f, peer_stream);
@@ -3959,6 +3985,42 @@ static bool test_strata_fused_q8_epilogues() {
         std::printf("[%s] .strata fused wait_add_rmsnorm_q8 (L=768): bf_diff=%d max_q_diff=%d d_rel=%.2e s_err=%.2e\n",
                     pass ? "PASS/CHECK" : "FAIL", bf_diff, mq, md, ms);
         ok &= pass;
+
+        volatile uint32_t* h_flag = nullptr;
+        volatile uint32_t* h_to = nullptr;
+        cudaHostAlloc((void**)&h_flag, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
+        cudaHostAlloc((void**)&h_to, sizeof(uint32_t), cudaHostAllocPortable | cudaHostAllocMapped);
+        uint32_t* d_flag = nullptr;
+        uint32_t* d_to = nullptr;
+        cudaHostGetDevicePointer(&d_flag, (void*)h_flag, 0);
+        cudaHostGetDevicePointer(&d_to, (void*)h_to, 0);
+        *h_flag = 1;
+        *h_to = 2;
+        std::vector<float> h_nan(h_p.size(), std::numeric_limits<float>::quiet_NaN());
+        cudaMemcpy(d_p, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sum, d_a, h_a.size() * sizeof(float), cudaMemcpyDeviceToDevice);
+        nc_rmsnorm_f32_to_bf16(d_sum, (const __nv_bfloat16*)d_nw, (__nv_bfloat16*)d_o_ref, T, L, eps, 0);
+        nc_fwht128_quant_q8_1_bf16_gpu((const __nv_bfloat16*)d_o_ref, d_q8_ref, T, L, 0, true);
+        nc_strata_wait_add_rmsnorm_q8_gpu(d_flag, 1u, d_a, d_p, (const __nv_bfloat16*)d_nw,
+                                          (__nv_bfloat16*)d_o_fus, d_q8_fus, true, T, L, eps, 0,
+                                          nullptr, 5000000000ULL, d_to);
+        cudaDeviceSynchronize();
+        cudaMemcpy(o_ref.data(), d_o_ref, o_ref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_ref.data(), d_q8_ref, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        cudaMemcpy(o_fus.data(), d_o_fus, o_fus.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(q_fus.data(), d_q8_fus, n_q8 * sizeof(NcBlockQ8_1_G64), cudaMemcpyDeviceToHost);
+        int guard_bf_diff = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) if (o_ref[i] != o_fus[i]) ++guard_bf_diff;
+        int guard_mq = 0;
+        float guard_md = 0.0f, guard_ms = 0.0f;
+        cmp_q8(q_ref, q_fus, guard_mq, guard_md, guard_ms);
+        const bool guard_pass = (*h_to == 2u) && guard_bf_diff == 0 && guard_mq == 0 &&
+                                guard_md < 1e-6f && guard_ms < 1e-5f && cudaGetLastError() == cudaSuccess;
+        std::printf("[PASS/CHECK] .strata fused wait status guard: bf_diff=%d max_q_diff=%d status=%u\n",
+                    guard_bf_diff, guard_mq, (unsigned)*h_to);
+        ok &= guard_pass;
+        cudaFreeHost((void*)h_flag);
+        cudaFreeHost((void*)h_to);
         cudaFree(d_a); cudaFree(d_p); cudaFree(d_sum); cudaFree(d_nw);
         cudaFree(d_o_ref); cudaFree(d_o_fus); cudaFree(d_q8_ref); cudaFree(d_q8_fus);
     }
