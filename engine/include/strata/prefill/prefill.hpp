@@ -380,6 +380,11 @@ public:
     /// when the layer-major walk does not apply (then nothing was read; the caller reads the prompts one by one).
     bool run_multi(const std::vector<Seg>& segs, std::string& err);
 
+    /// Single-prompt prefill directly into a batch slot's SessionState `dst_ss` (0-ULP bit-identical to `run()` at the
+    /// exact single-prompt M, zero `session_copy` D2D traffic; borrows main session's read-only PLE table/weights/scratch
+    /// while updating `dst_ss.ple_hist` and `dst_ss.ple_prev` in place). Single-GPU only.
+    bool run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
     bool layer_major_mid() const {
         const Prefill* p = this;
         while (p->next_ != nullptr) p = p->next_;

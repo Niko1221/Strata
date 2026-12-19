@@ -4,22 +4,22 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
-## 0. One engine (release 0.2.32)
+## 0. One engine (release 0.2.32; AMD release 0.2.34)
 
-Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is no longer in those packages.
+Owner decisions 2026-12-14 (NVIDIA, Intel Arc, Mac) and 2026-12-16 (AMD): every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is in no package.
 
 | Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
 |---|---|---|
 | NVIDIA (CUDA) | main `strata`, always: the dense half is converted once at install, the routed experts run in place from the `.strata` file (the ones that do not fit the card stay in host RAM and run on the CPU pool). No rule about the card, the RAM, the file (v2 or v3), pictures or several requests at once. | `strata` |
+| AMD (HIP) | main `strata`, always (0.2.34): every card class, one request or several (the main route's `--batch N`; the default stays one request, as strata-q4-lite's was). Loop on the AMD main route comes with its own gate. 0.2.33 moved only the gated classes (gfx12, gfx11 + gfx1151, gfx103) and kept strata-q4-lite for any other card, several requests and `STRATA_QWEN4_ON_MAIN=0`. | `strata` |
 | Intel Arc (SYCL) | main `strata`, always, with pictures read by the package's CPU `strata-vision` (capability word `strata_vision`; an older 0.1.79 / 0.1.80 package has no reader: pictures off until the engine is updated) and no Loop. The tiers are listed after the UD builds, which stay the recommendation. | `strata` |
 | Mac (Metal) | `strata` through the converted GGUF (unchanged) | `strata` |
-| AMD (HIP) | `strata-q4-lite`, unchanged, until the owner hands AMD over (`STRATA_QWEN4_ON_MAIN=1` still puts a tier on the main engine) | `strata` |
 
-- The switch in code is `qwen4_family.Q4LITE_BACKENDS = ("hip",)`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ("hip",)` (a q4_lite package of another backend that contains `strata-q4-lite` is refused).
-- A saved run config that still names `strata-q4-lite` keeps running as saved until it moves to the main engine by itself (first Load in the app, `strata models move-to-main`, or `strata update`); nothing is downloaded for the move.
+- The switch in code is `qwen4_family.Q4LITE_BACKENDS = ()`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ()` (a q4_lite package that contains `strata-q4-lite` is refused), and no build script builds it. A hip q4_lite package needs `MIN_RUNTIME` (0.1.84): an older Control keeps its older package.
+- A saved run config that still names `strata-q4-lite` moves to the main engine by itself (first Load in the app, `strata models move-to-main`, `strata update`, or the server start itself: serve/qwen4_kind.move_before_start); nothing is downloaded for the move, and a start never runs strata-q4-lite (a move that cannot happen ends the start with one line).
   An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
-- The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); the person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
-- `STRATA_QWEN4_ON_MAIN=0` changes nothing on NVIDIA, Intel and Mac: there is no `strata-q4-lite` to hand the tier to.
+- The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); on AMD it is one (`MAIN_PARALLEL_DEFAULT_ONE`). The person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
+- `STRATA_QWEN4_ON_MAIN` is retired (0.2.34): no code reads it.
 
 ## 1. Build
 
