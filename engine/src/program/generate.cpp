@@ -18142,6 +18142,9 @@ int main(int argc, char** argv) {
                          tc_us, rate, pcie_auto.link_gbps, nf, o.pcie_frac);
             o.pcie_frac = nf;
             req_pcie_frac = nf;
+            // the settled share reaches the Terminal's /metrics through the INFO channel (stdout):
+            // pcie_auto_step only prints here when the share actually changes, not per window.
+            std::printf("INFO pcie_frac=%.2f\n", nf);
             const auto num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
             drive.d.pcie_num = num_of(nf);
             split_drive.pcie_num[0] = drive.d.pcie_num;

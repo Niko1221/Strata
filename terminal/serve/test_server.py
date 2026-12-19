@@ -8140,3 +8140,80 @@ class OpenAIModelOutputLimit(unittest.TestCase):
             self.assertEqual((m["limit"]["context"], m["limit"]["output"]), (8192, 8192 - CTX_SLACK))
         finally:
             self.svc.engine.max_context = CTX
+
+
+class LiveInfoPcieFrac(unittest.TestCase):
+    """pcie_auto_step (engine 0.1.79) republishes the PCIe share it settles on, as an INFO line on stdout, after
+    the start-up handshake froze it: _pump must refresh the /metrics snapshot for it exactly as it does for
+    INFO expert_slots=, never pass it into a request's token stream, and ignore it from an engine process that a
+    restart has already replaced."""
+
+    FAKE = '''import pathlib, sys, time
+gate = pathlib.Path(sys.argv[sys.argv.index("--gate") + 1])
+print("INFO engine=0.0.0 pcie_frac=0.35", flush=True)
+while not gate.exists():                     # the test says when the engine is "ready"
+    time.sleep(0.01)
+print("READY 4096 stop", flush=True)
+print("INFO pcie_frac=0.25", flush=True)     # the share settles right after the handshake
+for line in sys.stdin:
+    if line.startswith("QUIT"):
+        break
+    if line.startswith("GEN "):
+        print("INFO pcie_frac=0.20", flush=True)   # ... and again while a request is in flight
+        print("T 65", flush=True)
+        print("DONE 1 3 0.0 0.0 stop", flush=True)
+'''
+
+    def start(self, d):
+        import serve.server as server
+        script, gate = Path(d) / "fake_strata.py", Path(d) / "ready"
+        script.write_text(self.FAKE, encoding="utf-8")
+        gate.touch()
+        real = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            return StrataEngine("strata", ["--gate", str(gate)])
+
+    def wait_info(self, eng, value, s=10):
+        deadline = time.time() + s
+        while eng.info.get("pcie_frac") != value and time.time() < deadline:
+            time.sleep(0.01)
+        return eng.info.get("pcie_frac")
+
+    def test_info_pcie_frac_updates_the_metrics_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = self.start(d)
+            try:
+                self.assertEqual(self.wait_info(eng, "0.25"), "0.25", "the live INFO line never reached info")
+                svc = Service(eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                self.assertEqual(svc.metrics()["engine"]["pcie_frac"], "0.25",
+                                 "GET /metrics must show the share the engine settled on, not the frozen one")
+            finally:
+                eng.proc.kill()
+                eng.proc.wait(10)
+
+    def test_info_pcie_frac_never_enters_the_token_stream(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = self.start(d)
+            try:
+                out = [t for t in eng.generate([1, 2, 3], 1, {}, threading.Event()) if t is not None]
+                self.assertEqual(out, [65], "the INFO line printed mid-request must not reach the client's tokens")
+                self.assertEqual(self.wait_info(eng, "0.20"), "0.20", "it still updates the snapshot")
+            finally:
+                eng.proc.kill()
+                eng.proc.wait(10)
+
+    def test_info_from_a_dead_engine_is_ignored(self):
+        import serve.server as server
+        eng = server.StrataEngine.__new__(server.StrataEngine)
+        eng.info, eng.lines, eng.slot_q, eng.slot_busy = {"pcie_frac": "0.25"}, __import__("queue").Queue(), [], []
+        dead = SimpleNamespace(stdout=[], poll=lambda: None, returncode=None)
+        eng.proc = dead
+
+        def last_lines():                          # the pump drains a dying process while a restart replaces it
+            eng.proc = object()
+            yield "INFO pcie_frac=0.99\n"
+        dead.stdout = last_lines()
+        eng._pump()
+        self.assertEqual(eng.info["pcie_frac"], "0.25", "the successor's snapshot belongs to the successor")
+        self.assertIsNone(eng.lines.get(timeout=10), "only EOF reaches the request queue")

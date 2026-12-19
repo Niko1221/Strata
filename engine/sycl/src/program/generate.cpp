@@ -9468,6 +9468,10 @@ int main(int argc, char **argv) try {
                          tc_us, rate, pcie_auto.link_gbps, nf, o.pcie_frac);
             o.pcie_frac = nf;
             req_pcie_frac = nf;
+            // the settled share reaches the Terminal's /metrics through the INFO channel (stdout), as the CUDA
+            // engine does: pcie_auto_step only prints here when the share actually changes, not per window.
+            // main() runs `setvbuf(stdout, _IONBF)` (above), so the line leaves with no fflush needed.
+            std::printf("INFO pcie_frac=%.2f\n", nf);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (nf * 256.0 + 0.5)));
         };
         if (sycl_mirror_adapt()) ver.set_expert_usage_counter(&drive.d.usage);
