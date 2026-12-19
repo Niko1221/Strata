@@ -34,6 +34,8 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    int32_t gdn_vmm_idx = -1;       ///< STRATA_SLOT_GDN_ELASTIC: index into elastic VMM GDN registry (-1 = static arena)
+    uint64_t gdn_vmm_bytes = 0;     ///< byte size of gdn_state when backed by elastic VMM
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;
     std::shared_ptr<void> gdn_defer_owner;
@@ -122,6 +124,24 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM elastic GDN state (0 MiB physical VRAM while idle,
+/// mapped on demand on slot activation, unmapped on release; 0-ULP bit-exact FP32 arithmetic).
+void session_set_slot_gdn_elastic(bool enabled);
+bool session_slot_gdn_elastic();
+/// True when `s` is non-elastic or its VMM GDN state is currently physically mapped.
+bool session_gdn_elastic_is_mapped(const SessionState& s);
+/// Unmapped physical 2 MiB VMM chunks needed to map `s.gdn_state` (0 if non-elastic or already mapped).
+int64_t session_gdn_elastic_need(const SessionState& s);
+/// Map and zero `s.gdn_state` on demand using optional `take()` chunks before fresh VRAM.
+bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap `s.gdn_state` back to 0 physical chunks, handing chunks to optional `give()`. Returns chunks freed.
+int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give = {});
+/// Release the elastic VMM GDN range owned by `s` (called by `session_release`).
+void session_gdn_elastic_release(SessionState& s);
+/// Physical VMM bytes currently mapped for `s.gdn_state` (0 if non-elastic or idle).
+uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s);
+/// Total physical VMM bytes currently mapped across all elastic slot GDN states.
+uint64_t session_slot_gdn_elastic_mapped_bytes();
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

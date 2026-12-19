@@ -26,6 +26,23 @@ test('previews: html and markdown as text, csv as a table, pictures and pdf as r
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('table truncation counts records, including quoted newlines and CR-only separators', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-table-'));
+  try {
+    const rows = Array(500).fill('a,"two\nlines"');
+    writeFileSync(join(root, 'full.csv'), rows.join(NL) + NL);
+    const full = previewFile(root, 'full.csv', 's');
+    assert.equal(full.rows.length, 500);
+    assert.equal(full.truncated, false);
+
+    writeFileSync(join(root, 'extra.tsv'), Array(501).fill('a\tb').join('\r'));
+    const extra = previewFile(root, 'extra.tsv', 's');
+    assert.equal(extra.truncated, true);
+    assert.equal(extra.rows.length, 500);
+    assert.deepEqual(extra.rows[499], ['a', 'b']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('attach as context: the files are named in the next message once, then forgotten', () => {
   const a = createAttachments();
   a.add('c', '/p/a.html'); a.add('c', '/p/a.html'); a.add('c', '/p/with space.md');
