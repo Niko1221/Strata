@@ -723,6 +723,7 @@ struct PeerCtx {
     volatile uint32_t* h_done_flag = nullptr;
     uint32_t* d_done_flag_peer = nullptr;
     uint32_t* d_done_flag_main = nullptr;
+    uint32_t* d_wait_timed_out = nullptr;
     uint32_t seq = 0;
 
     bool active() const { return dev_id >= 0; }
@@ -778,6 +779,7 @@ struct PeerCtx {
         free_host(h_done_flag);
         d_done_flag_peer = nullptr;
         d_done_flag_main = nullptr;
+        d_wait_timed_out = nullptr;
         seq = 0;
         dev_id = -1;
     }
@@ -3717,7 +3719,7 @@ struct NcEngine::Impl {
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
                 (nc_tc_ok(g.sm_version) || nc_hip_generic_cold_ok(m.is_kquant)) &&
-                !m.pinned_mxfp4_no_host && !m.slices.empty() &&
+                (m.host_arena != nullptr) && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
@@ -4274,7 +4276,8 @@ struct NcEngine::Impl {
                 g.d_latent_accum, peer_ptr,
                 m.latent_norm, g.d_latent_normed,
                 out_q8, m.up_proj.fwht128,
-                T, L, cfg.norm_eps, g.stream);
+                T, L, cfg.norm_eps, g.stream,
+                nullptr, 5000000000ULL, has_peer ? peer.d_wait_timed_out : nullptr);
             if (has_peer) {
                 cudaEventRecord(peer.main_read_ev[oslot], g.stream);
                 peer.out_ring_busy[oslot] = true;
@@ -4286,7 +4289,8 @@ struct NcEngine::Impl {
                 const int n_lat = T * L;
                 const int oslot = plan.peer_out_slot;
                 if (peer_direct_signal) {
-                    nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
+                    nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream,
+                                    nullptr, 5000000000ULL, peer.d_wait_timed_out);
                     nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream);
                 } else {
                     cudaEventSynchronize(peer.done_ev);
@@ -5560,6 +5564,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
                 g.cold_stage_min_t = cold_min_t;
+            } else {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert staging disabled (alloc failed)\n", g.dev_id);
             }
         }
     }
@@ -5643,9 +5649,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                         cudaHostAllocPortable | cudaHostAllocMapped));
             NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_latent_out_peer[ri], (void*)p.h_latent_out_ring[ri], 0));
         }
-        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_done_flag, sizeof(uint32_t),
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_done_flag, 2 * sizeof(uint32_t),
                                     cudaHostAllocPortable | cudaHostAllocMapped));
-        *p.h_done_flag = 0;
+        p.h_done_flag[0] = 0;
+        p.h_done_flag[1] = 0;
         p.seq = 0;
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_peer, (void*)p.h_done_flag, 0));
 
@@ -5655,6 +5662,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.main_read_ev[ri], cudaEventDisableTiming));
         }
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_main, (void*)p.h_done_flag, 0));
+        p.d_wait_timed_out = p.d_done_flag_main + 1;
 
         NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
         size_t p_free = 0, p_tot = 0;
@@ -6180,6 +6188,10 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         int32_t pred = 0;
         NC_CUDA_CHECK(cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
+            err = "Peer GPU direct-signal wait timed out or aborted";
+            return false;
+        }
         *out_id = pred;
         return true;
     }
@@ -6728,6 +6740,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (impl_->peer.active() && impl_->peer.h_done_flag && impl_->peer.h_done_flag[1] != 0u) {
+            err = "Peer GPU direct-signal wait timed out or aborted";
+            return false;
+        }
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
             if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {

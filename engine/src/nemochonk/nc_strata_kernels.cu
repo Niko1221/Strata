@@ -1714,6 +1714,8 @@ k_strata_wait_add_rmsnorm_q8(
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
+    __shared__ uint32_t s_peer_skip;
+    if (tid == 0) s_peer_skip = 0u;
     if (d_flag_dev != nullptr) {
         if (tid == 0) {
             const uint64_t t0 = strata_globaltimer_ns();
@@ -1722,12 +1724,14 @@ k_strata_wait_add_rmsnorm_q8(
             while (strata_ld_acquire_sys_u32(d_flag_dev) < want_val) {
                 if (d_abort_dev && strata_ld_acquire_sys_u32(d_abort_dev) != 0u) {
                     if (d_timed_out) strata_st_release_sys_u32(d_timed_out, 2u);
+                    s_peer_skip = 1u;
                     break;
                 }
                 if (timeout_ns > 0ULL) {
                     const uint64_t now = strata_globaltimer_ns();
                     if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
                         if (d_timed_out) strata_st_release_sys_u32(d_timed_out, 1u);
+                        s_peer_skip = 1u;
                         break;
                     }
                 }
@@ -1738,11 +1742,13 @@ k_strata_wait_add_rmsnorm_q8(
             __threadfence_system();
         }
         __syncthreads();
+    } else {
+        __syncthreads();
     }
 
     __shared__ float s_warp[8];
     const float* a_row = latent_accum + (int64_t)t * L;
-    const float* p_row = peer_out ? (peer_out + (int64_t)t * L) : nullptr;
+    const float* p_row = (peer_out && !s_peer_skip) ? (peer_out + (int64_t)t * L) : nullptr;
     __nv_bfloat16* dst = out_bf16 + (int64_t)t * L;
 
     if (L <= 1024 && (L & 127) == 0) {
