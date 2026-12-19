@@ -426,6 +426,24 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
 
+// The streaming entry (spec 2026-12-18-session-streaming-design.md §1): the same file, the same
+// validation, the same hash — but the payload's K/V is delivered one layer at a time to `kv_layer`
+// (file order, the draft row last) instead of materializing the whole image, and the one preflight
+// asks the bounded peak (session_read_streaming_peak_bytes) instead of the whole file. `small`
+// receives everything but the K/V (its kv stays empty); the callback restores each layer as it
+// lands and returning false aborts the stream — the image is then incomplete by contract and
+// `small` must not be used. limits.admit is REQUIRED: a bounded path without a bounded gate is not
+// bounded (a missing admit refuses rather than materializes). Format v3 (the append log — what
+// the fleet writes with --session-save-append) is not streamed yet: it refuses with
+// SessionError::invalid and an error naming the format, and the engine falls back to the
+// whole-image path until the v3 walker streams.
+uint64_t session_read_streaming_peak_bytes(const SessionReadLimits& limits);
+bool session_file_read_streaming(const std::string& path, const SessionFileIdentity& id,
+                                 SavedConversation& small,
+                                 const std::function<bool(const ConversationKv&, uint64_t)>& kv_layer,
+                                 size_t& bytes, std::string& error, const SessionReadLimits& limits,
+                                 SessionStatus* status = nullptr);
+
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).
