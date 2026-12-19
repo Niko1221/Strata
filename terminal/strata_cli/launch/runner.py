@@ -313,9 +313,8 @@ def files_present(cfg: dict) -> list[str]:
 
 
 def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
-    """The NemoChonk-Nano-95B-A7B part of apply_choices: its engine spells the context --max-context, takes --kv fp8|k8v4|bf16, --tier vram|hybrid|nvme|auto, --max-running 1..8 and
-    `--mtp 1 --mtp-dir FILE` (the DMTP5 shard) and `--mmproj FILE` (the Vision shard).  --kv-host and --vram-elastic follow the context
-    (strata_control/nemochonk_fit.py), the way setup writes them."""
+    """The NemoChonk-Nano-95B-A7B part of apply_choices.  One of our packs (ncx, nemochonk_fit.PACK_ENGINE_FLAGS): `--ctx N`, `--vision FILE --vision-mode cpu|gpu`, `--dmtp5 FILE` on opt-in; a tier is the config key
+    nemochonk_tier, never a flag.  A community GGUF (the PR #10138 engine, nemochonk_fit.ENGINE_FLAGS): `--ctx N`, `--kv bf16|q8_0|q4_0`, `--elastic`, `--mtp` / `--mmproj`.  The Mac engine (backend metal): `--ctx N` only."""
     from strata_control import nemochonk_family as NF, nemochonk_fit as NFIT
 
     def put(flag: str, value: str) -> None:
@@ -422,7 +421,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
-    if s.family in ("nemochonk",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --max-context, --kv fp8|k8v4|bf16, --tier, --max-running, the DMTP5 shard (--dmtp5 FILE) and the Vision shard (a config key)
+    if s.family in ("nemochonk",) or str(cfg.get("arch") or "").lower() == "nemochonk":     # NemoChonk-Nano-95B-A7B: --ctx (a pack: ncx, nemochonk_fit.PACK_ENGINE_FLAGS; a GGUF: the PR engine, --kv bf16|q8_0|q4_0), --dmtp5 FILE on opt-in, --vision FILE --vision-mode
         return apply_nemochonk_choices(cfg, args, s)
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
         if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)

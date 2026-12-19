@@ -120,7 +120,7 @@ test('a Load\'s picture word is written into nemochonk_vision_device; no takes t
   assert.equal(nemochonkPicturesCard({ gpus: [] }), null);
   const control = src('server/native-control.mjs');
   assert.match(control, /isNemochonk\(cfg\)&&\(noReader\|\|args\.vision!==undefined\)\)\{for\(const \[k,v\] of Object\.entries\(nemochonkVisionPatch\(noReader\?'no':args\.vision,nemochonkPicturesCard\(snapshot\.hardware\)\)\)\)/);
-  assert.match(control, /isNemochonk\(config\)\?'--mmproj':'--vision',got\.mmproj/, 'a fetched shard goes in as the engine\'s own --mmproj');
+  assert.match(control, /nemochonkPictureArgs\(config,got\.mmproj,device\)/, 'a fetched shard goes in as the engine\'s own flags (a pack: --vision FILE --vision-mode, a GGUF: --mmproj)');
 });
 
 test('the run-config checker knows nemochonk_vision_device: cpu or gpu, nothing else', async () => {

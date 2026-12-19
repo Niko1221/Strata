@@ -1438,7 +1438,7 @@ class Strata:
             from strata_control import models as control_models
             flags = control_models.context_flags(cfg.get("arch"))
         except Exception:                               # noqa: BLE001
-            flags = ("--context",) if cfg.get("arch") == "hy4-flash" else ("--ctx",) if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else ("--max-context",) if cfg.get("arch") == "nemochonk" else ()
+            flags = ("--context",) if cfg.get("arch") == "hy4-flash" else ("--ctx",) if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else ("--ctx", "--max-context") if cfg.get("arch") == "nemochonk" else ()
         for flag in flags:
             word = val(flag)
             if word is not None:
