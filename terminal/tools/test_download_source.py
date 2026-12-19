@@ -413,6 +413,76 @@ class PinOnBothSources(unittest.TestCase):
                         self.assertFalse((Path(d) / base.NAME).exists())
                         self.assertTrue((Path(d) / (base.NAME + ".bad")).exists())            # kept for inspection, never used
 
+    def test_recover_kept_shard_with_caller_pin_before_requesting_a_new_copy(self):
+        good = base.pin_of(base.DATA)
+        earlier = bytes([base.DATA[0] ^ 1]) + base.DATA[1:]
+        earlier_sha = hashlib.sha256(earlier).hexdigest()
+        for data, accepted, expected_digest in ((base.DATA, (), good[1]), (earlier, (earlier_sha,), earlier_sha)):
+            with self.subTest(digest=expected_digest), base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d:
+                self.assertIsNone(setup.file_pin(srv.url))
+                dst = Path(d) / base.NAME
+                bad = dst.with_name(dst.name + ".bad")
+                bad.write_bytes(data)
+                code, out = self.pinned_run(srv, d, good, also=accepted)
+                self.assertIsNone(code, out)
+                self.assertEqual((srv.heads, srv.gets), (0, []))
+                self.assertEqual(dst.read_bytes(), data)
+                self.assertFalse(bad.exists())
+                self.assertEqual(setup.mark_text(dst), f"sha256 {expected_digest}")
+                self.assertNotIn("[!]", out)
+
+    def test_a_kept_shard_that_differs_says_why_before_the_replacement(self):
+        good = base.pin_of(base.DATA)
+        wrong = bytearray(base.DATA)
+        wrong[1000] ^= 1
+        wrong_sha = hashlib.sha256(bytes(wrong)).hexdigest()
+        with base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(setup.file_pin(srv.url))
+            dst = Path(d) / base.NAME
+            bad = dst.with_name(dst.name + ".bad")
+            bad.write_bytes(bytes(wrong))
+            code, out = self.pinned_run(srv, d, good)
+            self.assertIsNone(code, out)
+            self.assertEqual(dst.read_bytes(), base.DATA)
+            self.assertFalse(bad.exists())
+            self.assertIn(bad.name, out)
+            self.assertIn(wrong_sha, out)
+            self.assertIn(good[1], out)
+            self.assertIn(f"reading {len(base.DATA):,} of {len(base.DATA):,} bytes", out)
+            self.assertNotIn(d, out)
+            self.assertNotIn(srv.url, out)
+
+    def test_a_short_read_is_never_taken_back_even_when_its_digest_matches(self):
+        good = base.pin_of(base.DATA)
+        with base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / base.NAME
+            bad = dst.with_name(dst.name + ".bad")
+            bad.write_bytes(base.DATA)
+            real_hash = setup._hash_file_count
+
+            def read_short(path, size, *args):
+                if path == bad:
+                    return good[1], size - 1
+                return real_hash(path, size, *args)
+
+            with mock.patch.object(setup, "_hash_file_count", side_effect=read_short):
+                code, out = self.pinned_run(srv, d, good)
+            self.assertIsNone(code, out)
+            self.assertEqual(dst.read_bytes(), base.DATA)
+            self.assertIn(bad.name, out)
+            self.assertIn(f"reading {len(base.DATA) - 1:,} of {len(base.DATA):,} bytes", out)
+
+    def test_the_hash_pass_reports_the_bytes_it_read_and_hash_file_still_returns_a_string(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "piece.bin"
+            data = bytes(range(256)) * 7 + b"tail"
+            p.write_bytes(data)
+            digest, read = setup._hash_file_count(p, len(data))
+            self.assertEqual((digest, read), (hashlib.sha256(data).hexdigest(), len(data)))
+            _digest, read = setup._hash_file_count(p, len(data) + 10)
+            self.assertEqual(read, len(data))
+            self.assertEqual(setup._hash_file(p, len(data)), digest)
+
     def test_a_size_that_is_not_the_pinned_one_stops_before_the_download(self):
         with base.small_pieces(), base.Server() as srv, tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
             code, out = self.pinned_run(srv, d, (len(base.DATA) + 5, hashlib.sha256(base.DATA).hexdigest()))

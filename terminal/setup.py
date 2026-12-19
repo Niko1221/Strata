@@ -4064,13 +4064,22 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             ok(f"{what or dst.name} is already here (checked)")
             return
     bad = dst.with_name(dst.name + ".bad")
-    if pin_here and not dst.exists() and bad.is_file():
-        # an earlier run kept this file as .bad (keep_bad): hash it again before anything is downloaded; if it matches the pin now it is the file
-        if bad.stat().st_size == pin_here[0] and _hash_file(bad, pin_here[0]) == pin_here[1]:
+    recovery_pin = pin_here
+    if recovery_pin is None and expect and expect[0] and expect[1] and url.startswith(("http://", "https://")):
+        recovery_pin = int(expect[0]), str(expect[1])  # Qwen4 GGUF and explicit mirror pins have no REPO_PINS entry
+    if recovery_pin and not dst.exists() and bad.is_file() and bad.stat().st_size == recovery_pin[0]:
+        # A previous run kept the file. Check its pinned digest before requesting a replacement.
+        digest, read = _hash_file_count(bad, recovery_pin[0])
+        if read == recovery_pin[0] and (digest == recovery_pin[1] or digest in also):
             os.replace(bad, dst)
-            mark(dst, f"sha256 {pin_here[1]}")
+            mark(dst, f"sha256 {digest}")
             ok(f"{what or dst.name} is already here (checked)")
             return
+        expected = recovery_pin[1]
+        if also:
+            expected += f" (also accepted: {', '.join(also)})"
+        warn(f"Could not recover {bad.name} after reading {read:,} of {recovery_pin[0]:,} bytes. "
+             f"Computed SHA-256 {digest}, expected {expected}.")
     acquisition.require(what or dst.name)
     if not url.startswith(("http://", "https://")):
         src = Path(url[7:] if url.startswith("file://") else url)
@@ -4317,7 +4326,8 @@ def verify_label(name: str) -> str:
 HASH_PROGRESS_FROM = 1 << 30    # a check of a file at least this big shows its progress (the tests lower it)
 
 
-def _hash_file(s: Path, size: int, clock=time.time) -> str:
+def _hash_file_count(s: Path, size: int, clock=time.time) -> tuple[str, int]:
+    """Hash the file and count the bytes read in the same pass."""
     h = hashlib.sha256()
     seen, last = 0, 0.0
     big = size >= HASH_PROGRESS_FROM
@@ -4336,7 +4346,11 @@ def _hash_file(s: Path, size: int, clock=time.time) -> str:
     if big:
         print(f"\r  checking {s.name}: {progress_figures(seen, size)}   ")
         progress_event(label, seen, size)                        # the last one: always sent
-    return h.hexdigest()
+    return h.hexdigest(), seen
+
+
+def _hash_file(s: Path, size: int, clock=time.time) -> str:
+    return _hash_file_count(s, size, clock)[0]
 
 
 def own_gguf_is_whole(path: Path) -> bool:
