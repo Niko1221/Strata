@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <float.h>
 
 namespace strata::nemochonk {
@@ -1897,6 +1899,112 @@ __global__ void k_gdp_wy_store(float* __restrict__ ssm_state,
     }
 }
 
+// sp-pp-trunk: the sequential part of the WY prefill for all chunks of a call in ONE kernel (it was 2 batched cuBLAS SGEMMs + k_gdp_wy_store per 32-token chunk:
+// 3 launches x 64 chunks per layer, 2.3 of 3.8 ms per GDP layer on a 4090). The value columns j of one head are independent in both products, so a block
+// owns JW of the 64 columns of one head and keeps its state slice S[JW][128] in shared memory for the whole call. Per chunk (same algebra as the GEMM pair):
+//   U[m][j] = wu[m][128 + j] + sum_i wu[m][i] * S[j][i]                (m < 128; rows >= 96 start from 0: the query rows' old-state part)
+//   y[i][j] = sum_{k<96} r[i][k] * U[k][j]                             (i < 160)
+//   out[start + i][h][j] = bf16(y[i][j] + U[96 + i][j])   (i < 32);    S[j][i - 32] = total * S[j][i - 32] + y[i][j]   (i >= 32)
+// FP32 throughout; only the order of the sums differs from the cuBLAS path.
+__device__ __forceinline__ void wy_reduce8(float (&v)[8], int lane) {
+    // 8 values per lane, summed over the 32 lanes; afterwards lane l (any l with the same bits 4..2) holds value index ((l>>4)&1)*4 + ((l>>3)&1)*2 + ((l>>2)&1)
+    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0, b2 = (lane & 4) != 0;
+    float w[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = (b4 ? v[k + 4] : v[k]) + __shfl_xor_sync(0xffffffffu, b4 ? v[k] : v[k + 4], 16);
+    float x[2];
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) x[k] = (b3 ? w[k + 2] : w[k]) + __shfl_xor_sync(0xffffffffu, b3 ? w[k] : w[k + 2], 8);
+    float y = (b2 ? x[1] : x[0]) + __shfl_xor_sync(0xffffffffu, b2 ? x[0] : x[1], 4);
+    y += __shfl_xor_sync(0xffffffffu, y, 2);
+    y += __shfl_xor_sync(0xffffffffu, y, 1);
+    v[0] = y;
+}
+
+template <int JW, int NW>
+__global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+                                                        const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
+    static_assert(JW % 8 == 0, "JW");
+    constexpr int NG = JW / 8, NT = NW * 32, RA = 128 / NW, RB = 160 / NW, BT = 2;
+    static_assert(RA % BT == 0 && RB % BT == 0, "batch");
+    __shared__ __align__(16) float S_s[JW][128];
+    __shared__ __align__(16) float U_s[JW][128];
+    const int h = blockIdx.y, jb = blockIdx.x * JW;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int jj_l = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);  // the value index this lane holds after wy_reduce8
+    const bool writer = (lane & 3) == 0;
+    for (int p = threadIdx.x; p < JW * 128; p += NT) S_s[p / 128][p % 128] = ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)];
+    __syncthreads();
+    for (int c = 0; c < nchunks; ++c) {
+        const GdpWyBlock& z = blocks[(int64_t)c * H + h];
+        // ---- U ---- (rows in batches so the row loads are in flight together)
+        #pragma unroll 1
+        for (int mb = 0; mb < RA / BT; ++mb) {
+            float4 wv[BT];
+            float base[BT][NG];
+            #pragma unroll
+            for (int u = 0; u < BT; ++u) {
+                const int m = warp + NW * (mb * BT + u);
+                wv[u] = *reinterpret_cast<const float4*>(&z.wu[m][lane * 4]);
+                #pragma unroll
+                for (int g = 0; g < NG; ++g) base[u][g] = z.wu[m][128 + jb + g * 8 + jj_l];
+            }
+            #pragma unroll
+            for (int u = 0; u < BT; ++u) {
+                const int m = warp + NW * (mb * BT + u);
+                #pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    float a[8];
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const float4 s4 = *reinterpret_cast<const float4*>(&S_s[g * 8 + q][lane * 4]);
+                        a[q] = fmaf(wv[u].w, s4.w, fmaf(wv[u].z, s4.z, fmaf(wv[u].y, s4.y, wv[u].x * s4.x)));
+                    }
+                    wy_reduce8(a, lane);
+                    if (writer) U_s[g * 8 + jj_l][m] = a[0] + base[u][g];
+                }
+            }
+        }
+        __syncthreads();
+        // ---- y, outputs, state ----
+        const float total = z.total;
+        #pragma unroll 1
+        for (int ib = 0; ib < RB / BT; ++ib) {
+            float rr[BT][3];
+            #pragma unroll
+            for (int u = 0; u < BT; ++u) {
+                const int i = warp + NW * (ib * BT + u);
+                rr[u][0] = z.r[i][lane];
+                rr[u][1] = z.r[i][lane + 32];
+                rr[u][2] = z.r[i][lane + 64];
+            }
+            #pragma unroll
+            for (int u = 0; u < BT; ++u) {
+                const int i = warp + NW * (ib * BT + u);
+                #pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    float a[8];
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        a[q] = fmaf(rr[u][2], U_s[g * 8 + q][lane + 64], fmaf(rr[u][1], U_s[g * 8 + q][lane + 32], rr[u][0] * U_s[g * 8 + q][lane]));
+                    wy_reduce8(a, lane);
+                    if (writer) {
+                        const int jl = g * 8 + jj_l;
+                        if (i < 32) {
+                            const int t = c * 32 + i;
+                            if (t < T) out[((int64_t)t * H + h) * 64 + jb + jl] = nc_f32_to_bf16_dev(a[0] + U_s[jl][96 + i]);
+                        } else {
+                            S_s[jl][i - 32] = fmaf(total, S_s[jl][i - 32], a[0]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int p = threadIdx.x; p < JW * 128; p += NT) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
+}
+
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
     const int chunks = (max_sub_T + 31) / 32;
     return (size_t)chunks * (size_t)n_heads * sizeof(GdpWyBlock);
@@ -1940,23 +2048,94 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         const __nv_bfloat16* b_sub = beta_raw + (int64_t)t_off * 3 * n_heads;
         __nv_bfloat16* o_sub = out + (int64_t)t_off * n_heads * 64;
 
+        static const bool wyprof = std::getenv("NCX_WY_PROF") != nullptr;
+        static cudaEvent_t pe[6];
+        static double pacc[5] = {0, 0, 0, 0, 0};
+        static int pcalls = 0;
+        if (wyprof) { if (!pe[0]) for (auto& e : pe) cudaEventCreate(&e); cudaEventRecord(pe[0], stream); }
         k_gdp_wy_prepare<<<dim3(32, count), 128, 0, stream>>>(
             q_sub, k_sub, v_sub, d_sub, b_sub, A_log, dt_bias, blocks,
             sub_T, n_heads, decay_lower_bound, neg_exp_a_prebaked, hh_outer);
+        if (wyprof) cudaEventRecord(pe[1], stream);
 
         GdpWyBlock* z = blocks;
         if (mm(128, 96, 128, &z->qk[0][0], 128, &z->qk[0][0], 128, &z->gram[0][0], 96, count, true, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
+        if (wyprof) cudaEventRecord(pe[2], stream);
         k_gdp_wy_factor<<<count, 256, 0, stream>>>(z);
+        if (wyprof) cudaEventRecord(pe[3], stream);
         if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
 
+        if (wyprof) cudaEventRecord(pe[4], stream);
+        // sp-pp-trunk: NCX_WY_SEQ=0 = the per-chunk cuBLAS pair + store; default = one persistent kernel (k_gdp_wy_seq). NCX_WY_CHECK=1 runs both and prints the difference.
+        static const int seq_mode = std::getenv("NCX_WY_SEQ") ? std::atoi(std::getenv("NCX_WY_SEQ")) : 1;
+        static const int seq_jw = std::getenv("NCX_WY_JW") ? std::atoi(std::getenv("NCX_WY_JW")) : 8;
+        static const int seq_nw = std::getenv("NCX_WY_NW") ? std::atoi(std::getenv("NCX_WY_NW")) : 16;
+        static const bool seq_check = std::getenv("NCX_WY_CHECK") != nullptr;
+        const int nch = (sub_T + 31) / 32;
+        auto launch_seq = [&](float* st_ptr, __nv_bfloat16* o_ptr) {
+            if (seq_jw == 16) {
+                if (seq_nw == 16) k_gdp_wy_seq<16, 16><<<dim3(4, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+                else k_gdp_wy_seq<16, 8><<<dim3(4, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+            } else {
+                if (seq_nw == 16) k_gdp_wy_seq<8, 16><<<dim3(8, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+                else k_gdp_wy_seq<8, 8><<<dim3(8, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
+            }
+        };
+        float* chk_state = nullptr;
+        __nv_bfloat16* chk_out = nullptr;
+        const size_t st_elems = (size_t)n_heads * 64 * 128, out_elems = (size_t)sub_T * n_heads * 64;
+        if (seq_check) {
+            cudaMalloc(&chk_state, st_elems * 4);
+            cudaMalloc(&chk_out, out_elems * 2);
+            cudaMemcpyAsync(chk_state, ssm_state, st_elems * 4, cudaMemcpyDeviceToDevice, stream);
+            launch_seq(chk_state, chk_out);
+        }
+        if (seq_mode && !seq_check) {
+            launch_seq(ssm_state, o_sub);
+        } else
         for (int start = 0; start < sub_T; start += 32, z += n_heads) {
             if (mm(128, 64, 128, &z->wu[0][0], 192, ssm_state, 128, &z->wu[0][0] + 128, 192, n_heads, true, true, true) != CUBLAS_STATUS_SUCCESS)
                 return false;
             if (mm(160, 64, 96, &z->r[0][0], 96, &z->wu[0][0] + 128, 192, &z->y[0][0], 64, n_heads, false, false, false) != CUBLAS_STATUS_SUCCESS)
                 return false;
             k_gdp_wy_store<<<dim3(40, n_heads), 256, 0, stream>>>(ssm_state, o_sub, z, sub_T, n_heads, start);
+        }
+        if (seq_check) {
+            cudaStreamSynchronize(stream);
+            std::vector<float> a(st_elems), b(st_elems);
+            std::vector<__nv_bfloat16> oa(out_elems), ob(out_elems);
+            cudaMemcpy(a.data(), chk_state, st_elems * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), ssm_state, st_elems * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(oa.data(), chk_out, out_elems * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ob.data(), o_sub, out_elems * 2, cudaMemcpyDeviceToHost);
+            double ds = 0, ss = 0, d_o = 0, so = 0;
+            for (size_t i = 0; i < st_elems; ++i) { ds = std::max(ds, (double)std::fabs(a[i] - b[i])); ss = std::max(ss, (double)std::fabs(b[i])); }
+            for (size_t i = 0; i < out_elems; ++i) {
+                const float x = __bfloat162float(oa[i]), y2 = __bfloat162float(ob[i]);
+                d_o = std::max(d_o, (double)std::fabs(x - y2));
+                so = std::max(so, (double)std::fabs(y2));
+            }
+            static int ncheck = 0;
+            if (ncheck++ < 40) std::fprintf(stderr, "[wycheck] T=%d state maxdiff %.3e (max|S| %.3e) out maxdiff %.3e (max|o| %.3e)\n", sub_T, ds, ss, d_o, so);
+            cudaFree(chk_state);
+            cudaFree(chk_out);
+        }
+        if (wyprof) {
+            cudaEventRecord(pe[5], stream);
+            cudaEventSynchronize(pe[5]);
+            float t[5];
+            cudaEventElapsedTime(&t[0], pe[0], pe[1]);   // prepare
+            cudaEventElapsedTime(&t[1], pe[1], pe[2]);   // gram gemm
+            cudaEventElapsedTime(&t[2], pe[2], pe[3]);   // factor
+            cudaEventElapsedTime(&t[3], pe[3], pe[4]);   // wu gemm
+            cudaEventElapsedTime(&t[4], pe[4], pe[5]);   // sequential loop
+            for (int i = 0; i < 5; ++i) pacc[i] += t[i];
+            if (++pcalls % 28 == 0) {
+                std::fprintf(stderr, "[wyprof] T=%d calls=%d ms/call: prepare %.3f gram %.3f factor %.3f wu %.3f loop %.3f\n", sub_T, pcalls, pacc[0] / 28, pacc[1] / 28, pacc[2] / 28, pacc[3] / 28, pacc[4] / 28);
+                for (double& x : pacc) x = 0;
+            }
         }
     }
     return true;

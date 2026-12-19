@@ -299,6 +299,13 @@ struct Engine {
     bf16 *d_gdp_fused = nullptr, *d_gdp_q = nullptr, *d_gdp_k = nullptr, *d_gdp_v = nullptr, *d_gdp_qc = nullptr, *d_gdp_kc = nullptr,
          *d_gdp_vc = nullptr, *d_gdp_gate = nullptr, *d_gdp_decay = nullptr, *d_gdp_beta = nullptr, *d_gdp_o = nullptr, *d_gdp_onorm = nullptr;
     void* d_gdp_wy = nullptr;
+    // sp-pp-trunk: tokens per WY-prefill call. The call costs ~0.15 ms of mostly launch / latency per 32-token chunk batch, so a 64-token workspace made a
+    // 2048-token chunk 32 calls per GDP layer (20% of the 4090 prefill); a bigger workspace (9.3 MB per 32 tokens) cuts the calls. NCX_WY_SUB=<tokens> overrides.
+    int wy_sub() const {
+        static const int cap = std::getenv("NCX_WY_SUB") ? std::atoi(std::getenv("NCX_WY_SUB")) : 512;
+        const int t = ((std::max(Tmax, 1) + 31) / 32) * 32;
+        return std::max(64, std::min(t, ((cap + 31) / 32) * 32));
+    }
     size_t gdp_wy_bytes = 0;
     bf16 *d_dsa_q = nullptr, *d_dsa_k = nullptr, *d_dsa_v = nullptr, *d_dsa_o = nullptr, *d_idx_qin = nullptr, *d_idx_q = nullptr,
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
@@ -704,7 +711,7 @@ struct Engine {
         sc += T * H * 2 * 8;                         // emb, normed, shortcut, mixer, ffn_in, ffn_out, shared_out, routed_out
         sc += T * (IDIM + 12288) * 2;                // shared_inter, dense_inter
         sc += T * (GDP_FUSED + DQ + DK + DV + DQ + DK + DV + DG + DD + DB + DG + DG) * 2;
-        sc += (double)nc_gdp_wy_workspace_bytes(64, GDP_HEADS);
+        sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
         sc += T * (ATT_HEADS * ATT_HD + ATT_HD + ATT_HD + ATT_HEADS * ATT_HD) * 2;
         sc += T * (H + IDX_HEADS * IDX_HD + IDX_HD + IDX_HD + IDX_HEADS) * 2;
         sc += (double)std::min(Tmax, IDX_TILE) * max_ctx * 4 + (2052.0 + max_ctx) * 4 + T * DSA_TOPK * 4;
@@ -1007,7 +1014,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_gdp_beta = dalloc<bf16>(T * DB);
     d_gdp_o = dalloc<bf16>(T * DG);
     d_gdp_onorm = dalloc<bf16>(T * DG);
-    gdp_wy_bytes = nc_gdp_wy_workspace_bytes(64, GDP_HEADS);
+    gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
     CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
     d_dsa_q = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
     d_dsa_k = dalloc<bf16>(T * ATT_HD);
