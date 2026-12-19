@@ -32,6 +32,7 @@ import time
 import uuid
 
 from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.server_parts.base import _json_dumps_bytes, _json_dumps_str, _json_loads, _orjson_enabled
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -101,7 +102,8 @@ def _reasoning_text(item, param) -> str:
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            raw_b = base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True)
+            return _json_loads(raw_b if _orjson_enabled() else raw_b.decode("utf-8"))["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
@@ -120,7 +122,7 @@ def _arguments(raw, param, declared=None) -> dict:
     if not isinstance(raw, str):
         raise ResponsesError("function_call arguments must be a JSON string", param)
     try:
-        value = json.loads(raw)
+        value = _json_loads(raw)
     except ValueError:
         if declared is None or "arguments" not in declared:
             cut = cut_arguments(raw)
@@ -133,7 +135,7 @@ def _arguments(raw, param, declared=None) -> dict:
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):                        # some clients send a JSON result as an object
-        return json.dumps(out, ensure_ascii=False)
+        return _json_dumps_str(out)
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
@@ -150,7 +152,8 @@ def _agent_payload(enc) -> str:
         return _UNREADABLE_PAYLOAD
     if enc.startswith(ENCRYPTED_PREFIX):
         try:
-            text = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            raw_b = base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True)
+            text = _json_loads(raw_b if _orjson_enabled() else raw_b.decode("utf-8"))["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
             return _UNREADABLE_PAYLOAD
         return text if isinstance(text, str) else _UNREADABLE_PAYLOAD
@@ -482,7 +485,7 @@ def _turn_body(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         return None
     return turn if isinstance(turn, dict) else None
@@ -524,7 +527,7 @@ def thread_title_events(req: dict, model: str):
     if (_turn_body(req) or {}).get("thread_source") != "thread_title":
         return None
     check_request(req)
-    text = json.dumps({"title": _title_text(req)}, ensure_ascii=False)
+    text = _json_dumps_str({"title": _title_text(req)})
     asm = Assembler(req, model, 0, {}, False, json_mode=False)
     events = asm.start()
     events += asm._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
@@ -563,7 +566,7 @@ def _codex_turn(req: dict):
     meta = req.get("client_metadata")
     raw = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
     try:
-        turn = json.loads(raw) if isinstance(raw, str) else None
+        turn = _json_loads(raw) if isinstance(raw, str) else None
     except ValueError:
         turn = None
     if not isinstance(turn, dict):
@@ -579,7 +582,7 @@ def prompt_tools(req: dict, tools):
     owner, kept = _kept_prompt_tools
     if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
         return tools
-    return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
+    return _json_loads(kept)                          # a fresh copy: the kept one is nobody's to change
 
 
 def prompt_made(req: dict, tools):
@@ -731,7 +734,7 @@ class Assembler:
                                   content_index=0, text=text))
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
-                    json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
+                    _json_dumps_bytes({"text": text})).decode("ascii")
         elif item["type"] == "function_call":
             out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
                                   name=item["name"], arguments=item["arguments"]))
@@ -788,12 +791,12 @@ class Assembler:
                 out += self._open(self._call_item(ev))
                 item = self.item
                 if item["type"] == "function_call":
-                    item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    item["arguments"] = _json_dumps_str(ev.call.arguments)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
-                item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
+                item["input"] = value if isinstance(value, str) else _json_dumps_str(ev.call.arguments)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas
