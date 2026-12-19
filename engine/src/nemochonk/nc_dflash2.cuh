@@ -290,6 +290,35 @@ __global__ void k_df2_ring_attn(const __nv_bfloat16* __restrict__ q,
     out[((size_t)t * n_heads + h) * head_dim + i] = __float2bfloat16_rn(res);
 }
 
+// Probability of the argmax token of each logits row: 1 / sum(exp(x - max)). One block per row.
+__global__ void k_df2_row_top_prob(const float* __restrict__ logits, int V, float* __restrict__ out) {
+    const float* row = logits + (size_t)blockIdx.x * V;
+    __shared__ float sm[32];
+    float m = -1e30f;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) m = fmaxf(m, row[i]);
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, off));
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x >> 5)) ? sm[threadIdx.x] : -1e30f;
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffff, v, off));
+        if (threadIdx.x == 0) sm[0] = v;
+    }
+    __syncthreads();
+    const float gm = sm[0];
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) s += expf(row[i] - gm);
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffff, s, off);
+    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int w = 0; w < (int)(blockDim.x >> 5); ++w) t += sm[w];
+        out[blockIdx.x] = 1.0f / t;
+    }
+}
+
 __global__ void k_df2_swiglu(const __nv_bfloat16* __restrict__ g,
                              const __nv_bfloat16* __restrict__ u,
                              __nv_bfloat16* __restrict__ out, int n) {
@@ -398,6 +427,7 @@ struct NcDFlash2 {
     __nv_bfloat16* d_mg = nullptr;         // [16, I]
     __nv_bfloat16* d_mu = nullptr;         // [16, I]
     __nv_bfloat16* d_h_out = nullptr;      // [16, H]
+    float* d_prob = nullptr;               // [16] top-token probability per draft slot
 
     size_t wscratch_elems = 0;
     int kv_len = 0; // number of valid context positions ingested [0..kv_len-1]
@@ -417,6 +447,7 @@ struct NcDFlash2 {
         fc_weight = hidden_norm = norm = nullptr;
         d_taps_chunk = d_ctx_tmp = d_ctx = d_k_ing = d_v_ing = nullptr;
         d_x = d_xn = d_dyn = d_c = d_q = d_k = d_v = d_attn = d_proj = d_mg = d_mu = d_h_out = nullptr;
+        d_prob = nullptr;
         kv_len = 0;
         vram_bytes = 0;
         qmap.clear();
@@ -553,7 +584,8 @@ struct NcDFlash2 {
         d_mg    = dev_alloc<__nv_bfloat16>((size_t)block_size * I, err);
         d_mu    = dev_alloc<__nv_bfloat16>((size_t)block_size * I, err);
         d_h_out = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
-        if (!d_h_out) return false;
+        d_prob = dev_alloc<float>(16, err);
+        if (!d_h_out || !d_prob) return false;
 
         loaded = true;
         std::fprintf(stderr, "[nc] Loaded DFlash2 drafter from %s (%.2f GiB VRAM, %d layers, block_size=%d, win=%d)\n",

@@ -812,7 +812,31 @@ struct NcEngine::Impl {
     std::vector<DsaCache> dsa_caches;
     MtpWeights mtp;
     NcDFlash2 dflash2;
-
+    // DFlash2 adaptive depth: measured wall-clock cost (ms, EMA) of one verify pass of n tokens, and of one draft pass.
+    double df2_vcost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double df2_draft_ms = 0.0;
+    int df2_cooldown = 0;
+    double df2_vcost_at(int n) const {
+        const double c1 = df2_vcost[1] > 0 ? df2_vcost[1] : 25.0;
+        if (df2_vcost[n] > 0) return df2_vcost[n];
+        int m = 0;
+        for (int i = 7; i >= 2; --i) if (df2_vcost[i] > 0) { m = i; break; }
+        if (m > 0) return c1 + (df2_vcost[m] - c1) / (double)(m - 1) * (double)(n - 1);
+        return c1 * (1.0 + 0.5 * (double)(n - 1));   // prior until measured
+    }
+    // k in [0..kmax] maximizing expected tokens/ms; probs[i] = P(draft i accepted | previous accepted)
+    int df2_pick_k(const float* probs, int kmax) const {
+        int best_k = 0;
+        double best = 1.0 / df2_vcost_at(1);
+        double reach = 1.0, ev = 0.0;
+        for (int k = 1; k <= kmax; ++k) {
+            reach *= (double)probs[k - 1];
+            ev += reach;
+            const double tps = (1.0 + ev) / (df2_draft_ms + df2_vcost_at(k + 1));
+            if (tps > best) { best = tps; best_k = k; }
+        }
+        return best_k;
+    }
     std::unique_ptr<uint8_t[]> tok_emb_raw;
     NcQuantType tok_emb_qtype = NcQuantType::BF16;
     size_t tok_emb_row_bytes = 0;
@@ -6995,6 +7019,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if (!used_lookup) {
         if (impl_->dflash2.loaded && req_depth > 0) {
             // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
+            const auto df2_t0 = std::chrono::steady_clock::now();
             const int T = impl_->dflash2.block_size;
             int blk_ids[16];
             blk_ids[0] = last_token;
@@ -7033,7 +7058,33 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
             NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
                                           cudaMemcpyDeviceToHost, gl.stream));
+            float df2_probs[16];
+            for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
+            static const bool df2_adapt = []() {
+                const char* e = std::getenv("STRATA_NC_DF2_ADAPT");
+                return !e || std::atoi(e) != 0;
+            }();
+            const bool use_prob = df2_adapt && !(use_draft32k_df2 && gl.draft32k_n > 0);
+            if (use_prob) {
+                k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
+                NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
+                                              cudaMemcpyDeviceToHost, gl.stream));
+            }
             NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            {
+                const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count();
+                impl_->df2_draft_ms = impl_->df2_draft_ms > 0 ? 0.8 * impl_->df2_draft_ms + 0.2 * dms : dms;
+            }
+            if (use_prob) {
+                int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
+                if (k_eff == 0) {
+                    // predicted loss: plain step, re-probe the drafter every 16 steps
+                    if (++impl_->df2_cooldown >= 16) { impl_->df2_cooldown = 0; k_eff = 1; }
+                } else {
+                    impl_->df2_cooldown = 0;
+                }
+                draft_ids.resize((size_t)k_eff);
+            }
         } else if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
@@ -7093,6 +7144,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const int Vlen = (int)verify_in.size();
 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
+    const auto df2_v0 = std::chrono::steady_clock::now();
     impl_->defer_final_sync = true;   // the lm_head + argmax below go on the same stream and end in one sync
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
     impl_->defer_final_sync = false;
@@ -7117,6 +7169,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (impl_->dflash2.loaded && Vlen <= 7) {
+            const double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_v0).count();
+            double& c = impl_->df2_vcost[Vlen];
+            c = c > 0 ? 0.8 * c + 0.2 * vms : vms;
+        }
         if (!impl_->check_peer_wait(err)) return false;
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
