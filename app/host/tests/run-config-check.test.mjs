@@ -197,3 +197,11 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });
+
+test('think_eos_ban (#5839/#9245: opt-in EOS ban inside thinking) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('think_eos_ban'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'think_eos_ban').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: 'yes' }));
+  assert.ok(bad.issues.some(i => i.key === 'think_eos_ban'), 'a string is reported');
+});
