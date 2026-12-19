@@ -9,6 +9,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -196,6 +197,8 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     const size_t max_in = std::max<size_t>(taps_.size() * (size_t) N_, (size_t) std::max(I_, NH_ * HD_));
     const size_t cstride = (size_t) conv_stride();
     const size_t n_hgroups = (size_t) (NH_ / 4);
+    ring_bf16_ = kernels::df2_bf16_ring_supported();
+    const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
     auto carve = [&]() {
         bool ok = dev(&d_meta_, (size_t) kMetaInts + kTableFloats) && dev(&d_out_, 64) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) &&
               dev(&xqp_, max_in * 8 + 4096) && dev(&xdp_, (max_in / 32) * 8 + 64) && dev(&xqc_, max_in * 8 + 4096) && dev(&xdc_, (max_in / 32) * 8 + 64) &&
@@ -204,7 +207,7 @@ bool Dflash2Drafter::alloc(std::string& err) try {
               dev(&kblk_, B * NKV_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, (size_t) kernels::kDf2PartChunks * n_hgroups * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2) && dev(&tag_, (size_t) kRing);
-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], ring_bytes) && dev(&vring_[l], ring_bytes);
         ok = ok && dev(&rb_q_, rb_cap * (size_t) N_) && dev(&rb_d_, rb_cap * (size_t) (N_ / 32)) && dev(&rb_pos_, rb_cap);
         return ok;
     };
@@ -244,7 +247,8 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     cs_->memset(xdp_, 0, ((max_in / 32) * 8 + 64) * 4);
     cs_->memset(xqc_, 0, max_in * 8 + 4096);
     cs_->memset(xdc_, 0, ((max_in / 32) * 8 + 64) * 4);
-    for (int l = 0; l < L_; ++l) { cs_->memset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cs_->memset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
+    for (int l = 0; l < L_; ++l) { cs_->memset(kring_[l], 0, ring_bytes); cs_->memset(vring_[l], 0, ring_bytes); }
+    if (ring_bf16_) std::fprintf(stderr, "strata dflash2: BF16 KV ring (%.1f MiB)\n", (double) ((size_t) L_ * 2 * ring_bytes) / 1048576.0);
     cs_->wait();
     return true;
 } catch (const std::exception& e) {
@@ -404,7 +408,10 @@ bool Dflash2Drafter::record_kv(int n, const uint8_t* xq, const float* xd, const 
             const std::string p = "layers." + std::to_string(l) + ".";
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, xq, xd);
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+            if (ring_bf16_)
+                df2_kv_ring_bf16(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, reinterpret_cast<uint16_t*>(kring_[l]), reinterpret_cast<uint16_t*>(vring_[l]), kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+            else
+                df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, reinterpret_cast<float*>(kring_[l]), reinterpret_cast<float*>(vring_[l]), kRing, n, NKV_, eps_, cs_, tag_, d_meta_ + 18);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -434,7 +441,10 @@ bool Dflash2Drafter::record_block(std::string& err) {
             df2_conv_quant(xn_, dyn_, cstride, base_a, B, N_, group_, xqp_, xdp_, cs_);
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, xqp_, xdp_);
             df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs_);
-            df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
+            if (ring_bf16_)
+                df2_attention_bf16(qn_, reinterpret_cast<const uint16_t*>(kring_[l]), reinterpret_cast<const uint16_t*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
+            else
+                df2_attention(qn_, reinterpret_cast<const float*>(kring_[l]), reinterpret_cast<const float*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs_, tag_, d_meta_ + 18);
             gemm({op.c_str()}, {o_}, B, xqp_, xdp_);
             df2_conv_rms_quant(o_, dyn_ + chalf, cstride, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
             gemm({mkp.c_str()}, {dyn_}, B, xqp_, xdp_);
@@ -741,9 +751,21 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
     kv.resize((size_t) L_ * 2 * per);
     tags.resize((size_t) kRing);
     cs_->wait();
-    for (int l = 0; l < L_; ++l) {
-        cs_->memcpy(kv.data() + ((size_t) l * 2) * per, kring_[l], per * 4);
-        cs_->memcpy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4);
+    if (ring_bf16_) {
+        std::vector<uint16_t> tmp(per);
+        for (int l = 0; l < L_; ++l) {
+            cs_->memcpy(tmp.data(), kring_[l], per * 2).wait();
+            float* kd = kv.data() + ((size_t) l * 2) * per;
+            for (size_t i = 0; i < per; ++i) kd[i] = kernels::f32_from_bf16(tmp[i]);
+            cs_->memcpy(tmp.data(), vring_[l], per * 2).wait();
+            float* vd = kv.data() + ((size_t) l * 2 + 1) * per;
+            for (size_t i = 0; i < per; ++i) vd[i] = kernels::f32_from_bf16(tmp[i]);
+        }
+    } else {
+        for (int l = 0; l < L_; ++l) {
+            cs_->memcpy(kv.data() + ((size_t) l * 2) * per, kring_[l], per * 4);
+            cs_->memcpy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4);
+        }
     }
     cs_->memcpy(tags.data(), tag_, (size_t) kRing * 8);
     cs_->wait();

@@ -138,7 +138,8 @@ private:
     float* rt_blk_ = nullptr;
     int32_t* d_out_ = nullptr;      ///< the select kernel's 7 picks, then 9 pad, then 7 probabilities
     int32_t* h_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    uint8_t *kring_[8] = {}, *vring_[8] = {};
+    bool ring_bf16_ = false;
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
     uint8_t* xqp_ = nullptr;        ///< planar activations of the drafter's own GEMMs (kernels/dflash2.hpp)
     float* xdp_ = nullptr;
