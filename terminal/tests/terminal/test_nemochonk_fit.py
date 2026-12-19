@@ -195,100 +195,144 @@ class PrApi(unittest.TestCase):
         self.assertLessEqual({a for a in gg["args"] if str(a).startswith("--")}, parsed)
         self.assertEqual(gg["args"][gg["args"].index("--vram-reserve-gb") + 1], "2")
         # one of our packs: ncx's flags only
-        out = N.launch_plan("Ultra", [card(0, 16)], 64.0, tier="C", dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", cpu_threads=8, vram_budget_gib=14)
+        out = N.launch_plan("Ultra", [{**card(0, 16, "12.0"), "name": "NVIDIA GeForce RTX 5090"}], 64.0, tier="C", dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata", cpu_threads=8, vram_budget_gib=14)
         flags = {a for a in out["args"] if str(a).startswith("--")}
         self.assertLessEqual(flags, set(N.PACK_ENGINE_FLAGS.values()))
         self.assertEqual(flags, {"--ctx", "--vision", "--vision-mode", "--dmtp5", "--vram-gib", "--cpu-experts"})
         self.assertEqual(out["args"][out["args"].index("--vram-gib") + 1], "14")
 
 
+RTX5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}
+PRO6000 = {"index": 0, "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "arch": "120", "vram_gb": 95.0}
+RTX5080 = {"index": 0, "name": "NVIDIA GeForce RTX 5080", "arch": "120", "vram_gb": 15.5}
+RTX3090 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}
+RTX4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "arch": "89", "vram_gb": 23.5}
+R9700 = {"index": 0, "name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}
+RX9070_16 = {"index": 0, "name": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "vram_gb": 15.9}
+RX7900 = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100", "vram_gb": 23.9}
+B70 = {"index": 0, "name": "Intel Arc Pro B70", "arch": "", "vram_gb": 31.0}
+
+
 class DraftingDefault(unittest.TestCase):
-    """0.2.35.1 (owner, 12-19): DMTP5 drafting is ON by default on cuda / hip cards of DRAFT_DEFAULT_MIN_GIB or more and on Strix Halo (unified hip), OFF for sycl, smaller cards, no card and a
-    unified NVIDIA PC (DGX Spark: not measured); the Mac is unchanged (on); `on` / `off` always win."""
+    """0.2.35.1 (owner, 12-19; rule from live-qa-lin's runs on the live engines): DMTP-5 drafting is ON by default only where the engine's arch table drafts with the DMTP-5 chain (ncx_arch.hpp
+    spec_mtp: BW_BIG = RTX 5090 / RTX PRO 6000 Blackwell, RDNA4 = R9700 / RX 9070) on a discrete card that keeps 40 % of the experts in video memory; OFF elsewhere (Ampere, Ada, BW_SMALL, RDNA3,
+    Strix Halo, DGX Spark, Intel Arc); an explicit `--mtp on` on a card that does not draft is said and not loaded; `off` always wins; the Mac is unchanged."""
 
-    def test_the_rule_per_backend_and_card(self):
-        self.assertFalse(F.DEFAULT_DMTP5)                                   # the unknown-backend answer and the app's mirror stay off
-        self.assertEqual(F.DRAFT_DEFAULT_BACKENDS, ("cuda", "hip"))
-        t = F.DRAFT_DEFAULT_MIN_GIB
-        for backend in ("cuda", "hip", "rocm"):
-            self.assertTrue(F.default_dmtp5(backend, 96.0), backend)
-            self.assertTrue(F.default_dmtp5(backend, t), backend)
-            self.assertTrue(F.default_dmtp5(backend, t - 0.4), backend)    # a 24 GB card reports 23.5-23.99 GiB: the 1 GiB slack keeps it in
-            self.assertFalse(F.default_dmtp5(backend, t - 1.5), backend)
-            self.assertFalse(F.default_dmtp5(backend, None), backend)      # no card
-        for gib in (8.0, 11.9, 12.0, 96.0):
-            self.assertFalse(F.default_dmtp5("sycl", gib))                 # the ncsy engine has no drafter: never on, never downloaded
-            self.assertFalse(F.default_dmtp5("sycl", gib, True))
-            self.assertFalse(F.default_dmtp5(None, gib))
-            self.assertTrue(F.default_dmtp5("metal", gib))
-        self.assertTrue(F.default_dmtp5("hip", None, True))                 # Strix Halo: +4 %, identical tokens
-        self.assertFalse(F.default_dmtp5("cuda", None, True))               # DGX Spark (GB10, unified NVIDIA): no drafting measurement yet, off until measured
-        self.assertTrue(F.default_dmtp5("metal"))
+    def test_the_engine_class_of_a_card(self):
+        self.assertEqual(F.draft_arch(RTX5090, "cuda"), "bw_big")
+        self.assertEqual(F.draft_arch(PRO6000, "cuda"), "bw_big")
+        self.assertEqual(F.draft_arch({"name": "NVIDIA GeForce RTX 5090"}, "cuda"), "bw_big")            # serve reads only the name (nvidia-smi)
+        self.assertEqual(F.draft_arch({**RTX5080, "sm_count": 84}, "cuda"), None)
+        self.assertEqual(F.draft_arch({"name": "x", "arch": "120", "sm_count": 170}, "cuda"), "bw_big")     # the SM count decides when it is known (ncx_arch.hpp: >= 160)
+        self.assertEqual(F.draft_arch({"name": "NVIDIA GeForce RTX 5090 Laptop GPU", "arch": "120"}, "cuda"), None)   # a GB203: BW_SMALL
+        for c in (RTX5080, RTX3090, RTX4090, {"name": "NVIDIA GB10", "arch": "121"}, {"name": "NVIDIA B200", "arch": "100"}, {"name": "NVIDIA RTX 6000 Ada Generation", "arch": "89"}):
+            self.assertIsNone(F.draft_arch(c, "cuda"), c["name"])
+        self.assertEqual(F.draft_arch(R9700, "hip"), "rdna4")
+        self.assertEqual(F.draft_arch(RX9070_16, "hip"), "rdna4")
+        self.assertEqual(F.draft_arch({"name": "AMD Radeon AI PRO R9700"}, "hip"), "rdna4")
+        for c in (RX7900, {"name": "AMD Radeon 8060S", "arch": "gfx1151"}, {"name": "AMD Radeon RX 6700 XT", "arch": "gfx1031"}, {"name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}):
+            self.assertIsNone(F.draft_arch(c, "hip"), c["name"])
+        self.assertIsNone(F.draft_arch(B70, "sycl"))
+        self.assertIsNone(F.draft_arch(None, "cuda"))
 
-    def test_dgx_spark_stays_off(self):
-        p = N.plan("Ultra", [], 128, unified=True, backend="cuda")
+    def test_the_family_default(self):
+        self.assertFalse(F.DEFAULT_DMTP5)                                   # the unknown-card answer and the app's mirror stay off
+        self.assertTrue(F.default_dmtp5("cuda", RTX5090))
+        self.assertTrue(F.default_dmtp5("hip", R9700))
+        self.assertTrue(F.default_dmtp5("rocm", R9700))
+        self.assertFalse(F.default_dmtp5("cuda", RTX5090, resident=0.39))   # the engine drafts from 40 % of the experts in VRAM
+        self.assertTrue(F.default_dmtp5("cuda", RTX5090, resident=0.40))
+        for backend, c in (("cuda", RTX3090), ("cuda", RTX4090), ("cuda", RTX5080), ("hip", RX7900), ("sycl", B70), ("sycl", RTX5090), ("cuda", None)):
+            self.assertFalse(F.default_dmtp5(backend, c), (backend, c and c["name"]))
+        self.assertFalse(F.default_dmtp5("hip", None, unified=True))        # Strix Halo: RDNA3.5, spec_mtp false (+4 % measured): off
+        self.assertFalse(F.default_dmtp5("cuda", None, unified=True))       # DGX Spark (GB10): off until measured
+        self.assertTrue(F.default_dmtp5("metal"))                           # the Mac: unchanged
+
+    def test_the_plan_default_per_card(self):
+        for c, build, want in ((RTX5090, "Compact", True), (RTX5090, "Ultra", True), (PRO6000, "Ultra", True), (R9700, "Compact", True), (R9700, "Ultra", True),
+                               (RX9070_16, "Compact", False), (RTX5080, "Compact", False), (RTX3090, "Compact", False), (RTX4090, "Compact", False), (RX7900, "Compact", False)):
+            p = N.plan(build, [c["vram_gb"]], 128, card=c, backend="hip" if "gfx" in c["arch"] else "cuda")
+            self.assertEqual(p["dmtp5"], want, (c["name"], build))
+            if want:
+                self.assertGreaterEqual(p["resident_pct"], 40.0, (c["name"], build))
+        self.assertFalse(N.plan("Ultra", [96], 128)["dmtp5"])                 # no card dict: not known, off
+        self.assertFalse(N.plan("Ultra", [], 128, unified=True, backend="cuda")["dmtp5"])     # DGX Spark
+        self.assertFalse(N.plan("Ultra", [], 128, unified=True, backend="hip")["dmtp5"])      # Strix Halo
+        self.assertFalse(N.plan("Ultra", [31.0], 128, card=B70, backend="sycl")["dmtp5"])
+
+    def test_a_16gb_rdna4_card_needs_40_percent_resident(self):
+        p = N.plan("Compact", [15.9], 128, card=RX9070_16, backend="hip")
         self.assertFalse(p["dmtp5"])
-        self.assertFalse(N.launch_plan("Ultra", [], 128.0, backend="cuda", unified=True, dmtp5_path="/m/D.strata")["dmtp5_planned"])
-        self.assertTrue(N.plan("Ultra", [], 128, unified=True, backend="cuda", dmtp5="on")["dmtp5"])      # asked for: on
+        self.assertLess(N.plan("Compact", [15.9], 128, card=RX9070_16, backend="hip", dmtp5="on")["resident_pct"], 40.0)
 
-    def test_nothing_said_follows_the_rule_in_the_plan(self):
-        for cards, kw, want in (([8], {}, False), ([12], {}, False), ([16], {}, False), ([23.6], {}, True), ([24], {}, True), ([96], {}, True),
-                                ([24], {"backend": "hip"}, True), ([16], {"backend": "hip"}, False), ([24], {"backend": "sycl"}, False), ([96], {"backend": "sycl"}, False),
-                                ([], {"unified": True, "backend": "hip"}, True), ([], {"unified": True}, False), ([], {}, False)):
-            self.assertEqual(N.plan("Ultra", cards, 128, **kw)["dmtp5"], want, (cards, kw))
-        self.assertTrue(N.dmtp5_wanted(None, 96.0))
-        self.assertTrue(N.dmtp5_wanted("auto", 96.0))
-        self.assertFalse(N.dmtp5_wanted(None, 96.0, backend="sycl"))
-        self.assertFalse(N.dmtp5_wanted(None, 8.0, backend="cuda"))
+    def test_on_where_it_drafts_off_always_wins(self):
+        self.assertTrue(N.plan("Compact", [15.9], 128, card=RX9070_16, backend="hip", dmtp5="on")["dmtp5"])     # asked for on a drafting card: on
+        self.assertTrue(N.plan("Ultra", [96], 128, dmtp5="on")["dmtp5"])                                      # no card known: the person's word
+        for c in (RTX5090, PRO6000, R9700):
+            self.assertFalse(N.plan("Compact", [c["vram_gb"]], 128, card=c, backend="hip" if "gfx" in c["arch"] else "cuda", dmtp5="off")["dmtp5"])
+        self.assertFalse(N.dmtp5_wanted("off", 96.0, card=RTX5090))
+        self.assertTrue(N.dmtp5_wanted("on", 23.6, card=RTX5090))
 
-    def test_on_and_off_always_win(self):
-        for backend in ("cuda", "hip", "sycl"):
-            for gib in (8.0, 16.0, 96.0):
-                self.assertTrue(N.dmtp5_wanted("on", gib, backend=backend))
-                self.assertFalse(N.dmtp5_wanted("off", gib, backend=backend))
-        self.assertFalse(N.plan("Ultra", [96], 128, dmtp5="off")["dmtp5"])
-        self.assertTrue(N.plan("Ultra", [8], 32, dmtp5="on", backend="sycl")["dmtp5"])
+    def test_on_is_refused_where_the_card_does_not_draft(self):
+        for c, backend in ((RTX3090, "cuda"), (RTX4090, "cuda"), (RTX5080, "cuda"), (RX7900, "hip"), (B70, "sycl")):
+            p = N.plan("Compact", [c["vram_gb"]], 128, card=c, backend=backend, dmtp5="on")
+            self.assertFalse(p["dmtp5"], c["name"])
+            self.assertTrue(p["dmtp5_refused"], c["name"])
+            self.assertTrue(any("does not draft" in w or "no DMTP-5 drafter" in w for w in p["warnings"]), p["warnings"])
+            out = N.launch_plan("Compact", [c], 128.0, backend=backend, dmtp5="on", dmtp5_path="/m/D.strata")
+            self.assertNotIn("--dmtp5", out["args"])
+            self.assertFalse(out["dmtp5_planned"])                          # setup downloads nothing
+        self.assertFalse(N.plan("Compact", [23.6], 128, card=RTX3090, dmtp5="off")["dmtp5_refused"])
+        gb10 = {"name": "NVIDIA GB10", "arch": "121", "uma": True}
+        strix = {"name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}
+        for c, backend in ((gb10, "cuda"), (strix, "hip")):              # a unified pool: no DMTP-5 chain either (spec_mtp false), the card is passed beside the empty card list
+            out = N.launch_plan("Compact", [], 128.0, backend=backend, unified=True, dmtp5="on", dmtp5_path="/m/D.strata", card=c)
+            self.assertFalse(out["dmtp5_planned"], c["name"])
+            self.assertTrue(out["dmtp5_refused"], c["name"])
+            self.assertFalse(N.launch_plan("Compact", [], 128.0, backend=backend, unified=True, card=c)["dmtp5_planned"])
 
-    def test_a_big_card_gets_the_shard_and_the_flag(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")       # nothing said on a 24 GB NVIDIA card: on
+    def test_a_drafting_card_gets_the_shard_the_flag_and_a_lower_budget(self):
+        out = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
-        self.assertTrue(out["dmtp5"])
-        self.assertTrue(out["dmtp5_planned"])                               # setup downloads the shard
-        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("cuda", 24.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE, F.DMTP5_FILE])
-        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("hip", 32.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE, F.DMTP5_FILE])
+        self.assertTrue(out["dmtp5"] and out["dmtp5_planned"])
+        self.assertEqual(out["vision_device"], "gpu")
+        self.assertAlmostEqual(out["vram_hold_gib"], 1.25 + 1.9, places=2)          # DMTP-5's room and the GPU picture reader's (the engine's mtp_gib_plan / vision_gib_plan)
+        m = out["memory_args"]
+        self.assertAlmostEqual(float(m[m.index("--vram-gib") + 1]), round(31.4 - 3.15, 2), places=2)
+        plain = N.launch_plan("Compact", [RTX5090], 128.0, dmtp5="off", vision_path="/m/V.strata")
+        self.assertNotIn("--vram-gib", plain["memory_args"])                 # no drafter: ALL the card, as 0.2.35
+        self.assertEqual(plain["vram_hold_gib"], 0.0)
+        novis = N.launch_plan("Compact", [RTX5090], 128.0, vision=False, dmtp5_path="/m/D.strata")
+        self.assertAlmostEqual(novis["vram_hold_gib"], 1.25, places=2)
+        self.assertEqual(F.files_of("Compact", dmtp5=out["dmtp5_planned"]), [F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE])
+        self.assertEqual(F.files_of("Compact", dmtp5=N.launch_plan("Compact", [RTX3090], 128.0)["dmtp5_planned"]), [F.MODEL_FILES["Compact"], F.VISION_FILE])
 
-    def test_a_small_card_or_intel_gets_no_shard_and_no_flag(self):
-        for gb, backend in ((12, "cuda"), (16, "cuda"), (16, "hip"), (32, "sycl")):
-            out = N.launch_plan("Ultra", [card(0, gb)], 64.0, backend=backend, dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
-            for flag in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--dmtp5"):
-                self.assertNotIn(flag, out["args"], (gb, backend))
-            self.assertFalse(out["dmtp5"])
-            self.assertFalse(out["dmtp5_planned"], (gb, backend))
-        self.assertEqual(F.files_of("Ultra"), [F.MODEL_FILES["Ultra"], F.VISION_FILE])
-        self.assertEqual(F.files_of("Ultra", dmtp5=F.default_dmtp5("sycl", 32.0)), [F.MODEL_FILES["Ultra"], F.VISION_FILE])
-
-    def test_the_memory_plan_counts_the_shard_only_when_on(self):
-        off = N.plan("Ultra", [24], 64, dmtp5="off")
-        on = N.plan("Ultra", [24], 64)
+    def test_the_memory_plan_counts_the_drafter_only_when_on(self):
+        off = N.plan("Compact", [31.4], 128, card=RTX5090, dmtp5="off")
+        on = N.plan("Compact", [31.4], 128, card=RTX5090)
         self.assertTrue(on["dmtp5"])
-        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"])          # the drafter's 1.25 GiB (the engine's mtp_gib_plan) and its KV layer take the experts' room only when it is on
-        self.assertAlmostEqual(on["vram_use_gib"] - off["vram_use_gib"], 0.0, places=0)  # the card is full either way: the experts give the room
+        self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"] + 3.0)     # 1.25 + 1.9 held back, plus DMTP-5's own 1.25 and its KV layer
         self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)
 
-    def test_opting_in_writes_the_flags(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata")
-        a = out["args"]
-        self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
-        for flag in ("--mtp", "--mtp-depth", "--mtp-dir"):
-            self.assertNotIn(flag, a)                                   # ncx's own word is --dmtp5; the PR engine's --mtp* belongs to a GGUF
-        self.assertTrue(out["dmtp5"])
-        self.assertEqual(N.plan("Ultra", [8], 32, dmtp5="on")["dmtp5"], True)         # a person who asks gets it even on a small card
+    def test_vram_cap_with_a_hold(self):
+        self.assertIsNone(F.vram_cap_gib(31.4, None, 0.0))
+        self.assertEqual(F.vram_cap_gib(31.4, None, 3.15), 28.25)
+        self.assertEqual(F.vram_cap_gib(31.4, 1024, 1.25), 29.15)
+        self.assertEqual(F.vram_cap_gib(31.4, 2048), 29.4)
+
+    def test_default_drafting_helper(self):
+        self.assertTrue(N.default_drafting("Compact", [RTX5090], 128.0))
+        self.assertTrue(N.default_drafting("Ultra", [R9700], 128.0, backend="hip"))
+        self.assertFalse(N.default_drafting("Compact", [RTX3090], 128.0))
+        self.assertFalse(N.default_drafting("Compact", [RX9070_16], 128.0, backend="hip"))
+        self.assertFalse(N.default_drafting("Compact", [], 128.0, backend="hip", unified=True))
+        self.assertTrue(N.default_drafting("Compact", [], 64.0, backend="metal"))
 
 
 class LaunchPlan(unittest.TestCase):
     def test_a_start_on_a_24gb_card(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
+        out = N.launch_plan("Ultra", [{**card(0, 24, "12.0"), "name": "NVIDIA GeForce RTX 5090"}], 64.0, dmtp5="on", dmtp5_path="/m/D.strata", vision_path="/m/V.strata")
         a = out["args"]
         self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--vision", "/m/V.strata", "--vision-mode", "gpu", "--dmtp5", "/m/D.strata"])
         self.assertEqual(out["mode"], "single_gpu")
@@ -296,7 +340,7 @@ class LaunchPlan(unittest.TestCase):
         self.assertEqual(out["engine"], "ncx")
 
     def test_q8_kv_and_a_96gb_card(self):
-        out = N.launch_plan("Compact", [card(0, 96)], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
+        out = N.launch_plan("Compact", [{**card(0, 96, "12.0"), "name": "NVIDIA RTX PRO 6000 Blackwell"}], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
         self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata"])
         self.assertNotIn("--kv", a)                                     # ncx has no KV flag: it plans the KV itself

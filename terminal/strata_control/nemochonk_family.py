@@ -244,42 +244,97 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
     return NOT_SHIPPED_WORDS.format(backend=names.get(str(backend or "cuda"), str(backend)), platform=platform_key(platform, machine))
 #: DMTP-5 drafting (the 1.00 GiB DMTP5 shard) is OFF by default: the release decision of 2026-12-18 21:15 (coordinator): drafting is net slower on every measured device (RTX PRO 6000 131.6 -> 109.6 tok/s,
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
-#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the per-backend rule below (default_dmtp5: DRAFT_DEFAULT_BACKENDS, DRAFT_DEFAULT_MIN_GIB) turns it on where it helps.
+#: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  Since 0.2.35.1 the rule below (default_dmtp5: the drafting cards, draft_arch) turns it on where it helps.
 DEFAULT_DMTP5 = False
 #: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
 #: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
 DEFAULT_DMTP5_METAL = True
-#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish): drafting is ON by default on NVIDIA (cuda13 / cuda12, Windows and Linux) and AMD (hip) cards of DRAFT_DEFAULT_MIN_GIB or more.  Measured on
-#: the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %, RTX 5080 16 GB +10 % at default memory (the engine counts
-#: the drafter, ncx_main.cu mtp_gib_plan, so it no longer takes room from the experts after READY).  A unified-memory AMD PC (Strix Halo) is ON too: its gain is small (+4 %) but positive and the
-#: tokens are identical.  Intel Arc (sycl) is OFF: the ncsy engine has no drafter, so its 1 GiB shard is never downloaded.  A card under the threshold and a PC with no card start without it.
-#: `--mtp on|off` and the person's saved choice always win (nemochonk_fit.dmtp5_wanted).  DEFAULT_DMTP5 above stays False: it is the answer when the backend or the card is not known, and the
+#: 0.2.35.1 (owner, 12-19 after the 0.2.35 publish; rule narrowed by the coordinator 15:3x from live-qa-lin's runs on the live engines): drafting is ON by default only on the cards whose engine
+#: arch table drafts with the DMTP-5 chain (ncx_arch.hpp `spec_mtp = true`): BW_BIG (sm_120 with 160 SMs or more: RTX 5090, RTX PRO 6000 Blackwell) and RDNA4 (gfx1200 / gfx1201: R9700, RX 9070 /
+#: 9060), discrete, and only when the plan keeps DRAFT_MIN_RESIDENT (40 %) of the experts in video memory (ncx serve turns speculative decoding off below that, ncx_main.cu g_serve_spec).  Measured
+#: there on the final 0.2.35 engines, greedy and lossless (the same tokens at temperature 0): RTX PRO 6000 +16 %, RTX 5090 +11-18 %, R9700 +15-20 %.  Everywhere else a loaded DMTP-5 never drafts
+#: (Ampere / Ada / BW_SMALL / GB10 / RDNA3 / RDNA3.5 / RDNA2: spec_mtp false; the 3090 OOMed with it) - so OFF, and an explicit `--mtp on` there is said plainly and the shard is not loaded
+#: (DRAFT_NOT_ON_THIS_CARD_WORDS): no download, no video memory, no crash.  Strix Halo (RDNA3.5, measured +4 %) and DGX Spark (GB10) are off; Intel Arc (sycl, no drafter) is off and never
+#: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
 #: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
 DRAFT_DEFAULT_BACKENDS = ("cuda", "hip")
-DRAFT_DEFAULT_MIN_GIB = 24.0
-#: a 24 GB card reports 23.5 to 23.99 GiB (and a 16 GB card about 15.9): the threshold is read with the same 1 GiB slack as the picture rule (nemochonk_fit.VISION_SLACK_GIB)
-DRAFT_DEFAULT_SLACK_GIB = 1.0
+DRAFT_ARCHES = ("bw_big", "rdna4")
+DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
+DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
+DRAFT_MIN_RESIDENT = 0.40                        # ncx_main.cu: serve drafts when at least 40 % of the experts are in the VRAM pool
+#: the video memory a drafting start keeps free beside the engine's own plan (live-qa-lin 12-19: on a 3090 the engine's pool filled the card and DMTP-5 or the GPU picture reader then failed to
+#: allocate): the engine's own DMTP-5 figure (ncx_main.cu mtp_gib_plan 1.25) and, when pictures are read on the card, its picture figure (vision_gib_plan 1.9).  serve passes `--vram-gib` = the card
+#: less this (and less the person's "GPU memory for other apps") whenever the drafter is in the start.
+DRAFT_HOLD_DMTP5_GIB = 1.25
+DRAFT_HOLD_VISION_GIB = 1.9
 #: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
 DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - the DMTP5 drafter file (1.00 GiB) is not downloaded yet; "
                               "`strata launch --mtp on` or installing the model again downloads it once, and drafting is on from then on.")
+#: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
+DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (the engine drafts on an RTX 5090, an RTX PRO 6000 Blackwell and an AMD Radeon RX 9000 / "
+                                "R9700 card), so the 1 GiB drafter file is not loaded.")
 
 
-def default_dmtp5(backend: str | None = None, vram_gib: float | None = None, unified: bool = False) -> bool:
-    """The drafting default of a start on `backend` (nothing said, or `auto`): ON for the Mac (metal); ON for cuda / hip on a card of DRAFT_DEFAULT_MIN_GIB or more (`vram_gib`, the card's size)
-    and on a unified-memory AMD PC (hip, Strix Halo); OFF for sycl (no drafter), a smaller card, no card, and an unknown backend (DEFAULT_DMTP5)."""
+def _arch_number(card: dict) -> int:
+    raw = str(card.get("arch") or card.get("compute_cap") or card.get("cc") or "").strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    try:
+        return int(round(float(raw) * 10)) if "." in raw else int(raw)
+    except ValueError:
+        return 0
+
+
+def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
+    """The engine's drafting class of one card (ncx_arch.hpp classify_arch / detect_arch), "bw_big" or "rdna4", or None for a card whose engine does not draft with DMTP-5 (or that is not known).
+    NVIDIA: compute capability 12.0 with 160 SMs or more (the SM count when the card dict has one, else the name: RTX 5090, RTX PRO 6000 Blackwell).  AMD: gfx1200 / gfx1201 (the arch, or the name of
+    an RX 9070 / 9060 / R9700)."""
+    if not isinstance(card, dict):
+        return None
+    b = str(backend or "").strip().lower()
+    vendor = str(card.get("vendor") or "").lower()
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    if card.get("uma") or card.get("unified_gb") or card.get("integrated"):
+        return None                                  # an APU / unified pool (Strix Halo, DGX Spark): not a drafting class
+    if b in ("hip", "rocm") or vendor == "amd" or "gfx" in text or "radeon" in name:
+        if "gfx1200" in text or "gfx1201" in text or any(n in name for n in ("rx 9070", "rx 9060", "r9700", "ai pro r9700")):
+            return "rdna4"
+        return None
+    if b not in ("", "cuda") or vendor not in ("", "nvidia"):
+        return None
+    if _arch_number(card) not in (0, 120):          # 0: not given (the name decides below)
+        return None                                  # sm_100 (B200: 148 SMs) and sm_121 (GB10) are not BW_BIG; Ada / Ampere and older have no DMTP-5 chain
+    sms = card.get("sm_count") or card.get("multiprocessors") or card.get("sms")
+    try:
+        if sms:
+            return "bw_big" if int(sms) >= DRAFT_BW_BIG_MIN_SMS else None
+    except (TypeError, ValueError):
+        pass
+    if "laptop" in name or "mobile" in name or "max-q" in name and "pro 6000" not in name:
+        return None                                  # an RTX 5090 Laptop GPU is a GB203 (BW_SMALL)
+    return "bw_big" if any(n in name for n in DRAFT_BW_BIG_NAMES) else None
+
+
+def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None) -> bool:
+    """The drafting default of a start (nothing said, or `auto`): ON for the Mac (metal); ON for a discrete card of a drafting class (draft_arch: BW_BIG, RDNA4) when the plan keeps at least
+    DRAFT_MIN_RESIDENT of the experts in video memory (`resident`, 0..1; None = not planned yet, the class alone); OFF for everything else (sycl, other cards, a unified pool, no card)."""
     b = str(backend or "").strip().lower()
     if b == "metal":
         return DEFAULT_DMTP5_METAL
     if b == "rocm":
         b = "hip"
-    if b not in DRAFT_DEFAULT_BACKENDS:
+    if b not in DRAFT_DEFAULT_BACKENDS or unified or draft_arch(card, b) is None:
         return DEFAULT_DMTP5
-    if unified:
-        return b == "hip"                              # Strix Halo: measured +4 %; a unified NVIDIA PC (DGX Spark) is not measured with drafting: off
     try:
-        return vram_gib is not None and float(vram_gib) + DRAFT_DEFAULT_SLACK_GIB >= DRAFT_DEFAULT_MIN_GIB
+        return resident is None or float(resident) >= DRAFT_MIN_RESIDENT
     except (TypeError, ValueError):
         return DEFAULT_DMTP5
+
+
+def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
+    """The video memory a drafting start keeps free beside the engine's plan (DRAFT_HOLD_*): DMTP-5's, and the picture reader's when pictures are read on the card."""
+    return DRAFT_HOLD_DMTP5_GIB + (DRAFT_HOLD_VISION_GIB if vision_on_gpu else 0.0)
 
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
@@ -349,17 +404,18 @@ def pinned_ram_gib(experts_gib, total_gib, available_gib=None, *, profile=None, 
     return round(max(0.0, min(float(experts_gib or 0.0), free - keep - float(extra_gib or 0.0))), 2)
 
 
-def vram_cap_gib(card_gib, reserve_mib=None):
-    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB): the card less that number.  None (pass no flag: ALL the card) for no number,
-    0, or a number that would leave less than VRAM_CAP_MIN_GIB."""
+def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
+    """ncx's `--vram-gib` for a card of `card_gib` GiB when the person typed "GPU memory for other apps" (`reserve_mib`, MiB) or a drafting start keeps room (`hold_gib`, drafting_hold_gib): the card
+    less both.  None (pass no flag: ALL the card) for neither, or a number that would leave less than VRAM_CAP_MIN_GIB."""
     try:
         card = float(card_gib or 0.0)
         mib = float(reserve_mib) if reserve_mib not in (None, "") else 0.0
+        hold = float(hold_gib or 0.0)
     except (TypeError, ValueError):
         return None
-    if card <= 0 or mib <= 0:
+    if card <= 0 or (mib <= 0 and hold <= 0):
         return None
-    cap = card - mib / 1024.0
+    cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
 #: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.

@@ -163,12 +163,8 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                if vram >= 24.0:                                                    # 0.2.35.1: on by default on a 24 GB+ NVIDIA card (F.default_dmtp5): the shard in the folder is used
-                    self.assertEqual(args[args.index("--dmtp5") + 1], str(folder / F.DMTP5_FILE), vram)
-                    self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE), vram)
-                else:
-                    self.assertNotIn("--dmtp5", args)                               # an 8 GB card stays plain
-                    self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+                self.assertNotIn("--dmtp5", args)                                   # an Ampere card (sm_86) has no DMTP-5 chain: no drafter even with the shard in the folder
+                self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
                 self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
@@ -182,9 +178,9 @@ class Install(unittest.TestCase):
 
 
     def test_drafting_is_fetched_and_written_only_when_on(self):
-        big = {"index": 0, "name": "24 GB card", "vram_gb": 23.6, "arch": "86"}          # what a 24 GB card reports
-        small = {"index": 0, "name": "16 GB card", "vram_gb": 15.9, "arch": "89"}
-        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True), (small, None, False), (small, "off", False), (small, "on", True)):
+        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}       # BW_BIG: the engine drafts with DMTP-5
+        other = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vram_gb": 23.6, "arch": "86"}     # Ampere: it does not
+        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True), (other, None, False), (other, "off", False), (other, "on", False)):
             with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
@@ -203,7 +199,7 @@ class Install(unittest.TestCase):
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, (nv["name"], mtp))
 
     def test_the_default_downloads_the_shard_on_a_big_card(self):
-        nv = {"index": 0, "name": "RTX 4090", "vram_gb": 23.6, "arch": "89"}
+        nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
             home_dir = Path(td)
             folder = home_dir / "models" / F.FAMILY

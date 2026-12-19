@@ -232,6 +232,24 @@ def _amd_apu(cfg: dict) -> bool:
     return bool(found) and all(a in AMD_APU_ARCHS for a in found)
 
 
+def _flag_value(args: list[str], flag: str) -> str | None:
+    return next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == flag), None)
+
+
+def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
+    """The lead card of this start as {vendor, name} (strata_control.tune_machine.gpus: nvidia-smi, or the amdgpu files on Linux), for its engine class (nemochonk_family.draft_arch); None when it
+    cannot be read (an AMD card on Windows, no driver tool): then the run config's drafting key is taken as it is."""
+    try:
+        from strata_control import tune_machine
+        want = _gpu_indices(cfg)[0]
+        for g in tune_machine.gpus():
+            if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
+                return {"vendor": g.get("vendor"), "name": g.get("name")}
+    except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
+        return None
+    return None
+
+
 def _gpu_indices(cfg: dict) -> list[int]:
     raw = cfg.get("gpu")
     raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
@@ -299,10 +317,19 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
-    if reserve_mib and "--vram-gib" not in args and not apu:
+    amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
+    drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
+    if drafting and "--dmtp5" not in mine:
+        card = _lead_card(cfg, amd)
+        if card is not None and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
+            args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
+            drafting = False
+            print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+    vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and str(cfg.get("nemochonk_vision_device") or "gpu").lower() != "cpu"
+    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else 0.0      # DMTP-5's room (and the GPU picture reader's) beside the engine's own plan (live-qa-lin 12-19: 3090 OOM)
+    if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
-        amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
-        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib)
+        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib, hold)
         if lead:
             args = [*args, "--vram-gib", f"{lead:g}"]
             if len(cards) > 1 and "--vram-gib1" not in args:
@@ -359,8 +386,8 @@ def drafting_default_note(cfg: dict, args: list[str]) -> str:
         if not model.lower().endswith(".strata"):
             return ""
         unified = _amd_apu(cfg)
-        gib = None if unified else _card_gib(0, amd=backend in ("hip", "rocm"))
-        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, gib, unified) else ""
+        card = None if unified else _lead_card(cfg, amd=backend in ("hip", "rocm"))
+        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified) else ""
     except Exception:  # noqa: BLE001 - a line, never a reason not to start
         return ""
 

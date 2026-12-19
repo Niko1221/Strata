@@ -929,6 +929,11 @@ def _pairs(argv: list[str]) -> dict[str, str]:
     return out
 
 
+def nemochonk_family_words():
+    from strata_control import nemochonk_family
+    return nemochonk_family
+
+
 def dmtp5_default_note(base: dict, cfg: dict, s: S.LaunchSettings, dmtp5_default: bool) -> str:
     """The one line of a NemoChonk pack start that would draft by default (0.2.35.1, nemochonk_family.default_dmtp5) but has no DMTP5 shard on the disk (a model installed by 0.2.35):
     it starts plain and says so (nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS); "" otherwise (drafting on, asked off, the app's Off, a Mac, a community GGUF)."""
@@ -945,7 +950,7 @@ def dmtp5_default_note(base: dict, cfg: dict, s: S.LaunchSettings, dmtp5_default
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False, dmtp5_default: bool = False) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False, dmtp5_default: bool = False, dmtp5_allowed: bool = True) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -1133,7 +1138,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if is_pack and str(cfg.get("backend") or "").lower() != "metal":     # one of our packs: the ncx flags (nemochonk_fit.PACK_ENGINE_FLAGS): --dmtp5 FILE only on `--mtp on`, --vision FILE --vision-mode cpu|gpu
             _pf = _NFIT.PACK_ENGINE_FLAGS
             by_default = bool(dmtp5_default) and s.mtp not in ("on", "off") and base.get("mtp") is not False      # 0.2.35.1: on by default on this card (nemochonk_family.default_dmtp5); the app's Off wins
-            if (s.mtp == "on" or (by_default and not cfg.get(_NF.DMTP5_CONFIG_KEY))) and _pf["dmtp5"] not in cargs_n:
+            if s.mtp == "on" and not dmtp5_allowed:      # a card whose engine does not draft with DMTP-5: not loaded (Runner says so, nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS)
+                while _pf["dmtp5"] in cargs_n:
+                    at = cargs_n.index(_pf["dmtp5"])
+                    del cargs_n[at:at + 2]
+                cfg.pop(_NF.DMTP5_CONFIG_KEY, None)
+            elif (s.mtp == "on" or (by_default and not cfg.get(_NF.DMTP5_CONFIG_KEY))) and _pf["dmtp5"] not in cargs_n:
                 shard = _NF.companion_of(model_n, _NF.DMTP5_FILE)
                 if shard is not None:                    # the shard beside the pack (a 0.2.35 install has none: the start goes plain and says so, Runner.dmtp5_default_note)
                     cargs_n += [_pf["dmtp5"], str(shard)]
@@ -1797,22 +1807,45 @@ class Runner:
         except Exception:                                                   # noqa: BLE001
             return False
 
+    def _nemochonk_here(self, base: dict | None) -> tuple[str, list, bool, float]:
+        """(backend, the usable cards as dicts, unified, RAM GiB) of this start: the installed engine's backend (the run config's "backend", cuda when it names none; the card's make before an install)."""
+        comp = self.catalog.computer()
+        vendor = str(getattr(comp, "engine_vendor", None) or "").lower()
+        backend = str((base or {}).get("backend") or ("cuda" if base else {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda"))).lower()
+        gpus = [g for g in (comp.usable_gpus or comp.gpus or []) if isinstance(g, dict)]
+        unified = any((g.get("unified_gb") or g.get("uma")) for g in gpus)
+        return backend, gpus, unified, float(getattr(comp, "ram_gb", None) or 0.0)
+
     def nemochonk_dmtp5_default(self, base: dict | None = None) -> bool:
-        """Is DMTP5 drafting on by default for this start (nothing said): nemochonk_family.default_dmtp5 of the installed engine's backend (the run config's "backend", cuda when it names none)
-        and this computer's card (a unified-memory PC: the AMD rule).  The Mac keeps its own path (DEFAULT_DMTP5_METAL); not knowing the card is off."""
-        from strata_control import nemochonk_family
+        """Is DMTP5 drafting on by default for this start (nothing said): nemochonk_fit.default_drafting (a discrete BW_BIG / RDNA4 card that keeps 40 % of the experts in video memory).  The Mac keeps
+        its own path (DEFAULT_DMTP5_METAL, derive_config's metal branch); not knowing the card is off."""
+        from strata_control import nemochonk_family, nemochonk_fit
         try:
             if self.nemochonk_on_mac():
-                return False                                                # the Mac's own default is applied in derive_config's metal branch
-            comp = self.catalog.computer()
-            vendor = str(getattr(comp, "engine_vendor", None) or "").lower()
-            backend = str((base or {}).get("backend") or ("cuda" if base else {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda"))).lower()
+                return False
+            backend, gpus, unified, ram = self._nemochonk_here(base)
             if backend == "metal":
                 return False
-            unified = any((g.get("unified_gb") or g.get("uma")) for g in (comp.usable_gpus or comp.gpus or []))
-            return nemochonk_family.default_dmtp5(backend, None if unified else (comp.main_vram_gb or None), unified)
+            bargs = [str(a) for a in (base or {}).get("args") or []]
+            build = nemochonk_family.build_of_file(bargs[bargs.index("--model") + 1]) if "--model" in bargs[:-1] else None
+            build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            gpus = [{**g, "vram_gb": g.get("vram_gb") or (float(g.get("vram_total_mib") or 0) / 1024.0)} for g in gpus]
+            return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no"),
+                                                  ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT))
         except Exception:                                                   # noqa: BLE001 - not knowing the card: the plain start
             return False
+
+    def nemochonk_drafts_here(self, base: dict | None = None) -> bool:
+        """Can this card draft with DMTP-5 at all (nemochonk_fit.drafts_here): `--mtp on` on a card whose engine class has no DMTP-5 chain is said and the shard is not loaded."""
+        from strata_control import nemochonk_fit
+        try:
+            if self.nemochonk_on_mac():
+                return True
+            backend, gpus, unified, _ram = self._nemochonk_here(base)
+            lead = max(gpus, key=lambda g: float(g.get("vram_gb") or 0.0), default=None)
+            return nemochonk_fit.drafts_here(backend, lead, unified)
+        except Exception:                                                   # noqa: BLE001 - not knowing the card: the person's word
+            return True
 
     def nemochonk_vision_device(self) -> str:
         """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""
@@ -3030,8 +3063,12 @@ class Runner:
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
                             prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()),
-                            dmtp5_default=self.is_nemochonk() and self.nemochonk_dmtp5_default(base))
+                            dmtp5_default=self.is_nemochonk() and self.nemochonk_dmtp5_default(base),
+                            dmtp5_allowed=(not self.is_nemochonk()) or self.s.mtp != "on" or self.nemochonk_drafts_here(base))
         if self.is_nemochonk():
+            if self.s.mtp == "on" and not self.nemochonk_drafts_here(base):
+                from strata_control import nemochonk_family as _NF2
+                self.emit("config", _NF2.DRAFT_NOT_ON_THIS_CARD_WORDS, None, level="warn")
             note = dmtp5_default_note(base, cfg, self.s, self.nemochonk_dmtp5_default(base))
             if note:                                         # a model installed by 0.2.35 (no DMTP5 shard): it starts plain, one line says why and how to turn it on
                 self.emit("config", note, None)
@@ -4333,14 +4370,11 @@ class Runner:
             if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out
                 return "Drafting: off (--mtp on turns it on)" if self.s.mtp == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"
             if self.s.mtp == "on":
-                return "Drafting: DMTP5 (on; downloads a 1 GiB file)"
-            if self.s.mtp != "off":
-                try:
-                    base = self.catalog.installed_config(self.name) if hasattr(self.catalog, "installed_config") else None
-                except Exception:                            # noqa: BLE001
-                    base = None
-                if self.nemochonk_dmtp5_default(base if isinstance(base, dict) else None):
-                    return "Drafting: DMTP5 (on by default on this card; downloads a 1 GiB file; --mtp off turns it off)"
+                return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.nemochonk_drafts_here(None) else nemochonk_family_words().DRAFT_NOT_ON_THIS_CARD_WORDS
+            if self.s.mtp != "off" and self.nemochonk_dmtp5_default(None):
+                return "Drafting: DMTP5 (on by default on this card; downloads a 1 GiB file; --mtp off turns it off)"
+            if self.s.mtp != "off" and not self.nemochonk_drafts_here(None):
+                return "Drafting: off (this card does not draft with DMTP-5)"
             return "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

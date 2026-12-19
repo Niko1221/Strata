@@ -71,11 +71,11 @@ class Plan(unittest.TestCase):
         self.assertEqual(off["args"], ["--ctx", "65536"])
         self.assertEqual((off["dmtp5"], off["dmtp5_planned"]), (False, False))
         self.assertEqual(N.launch_plan("Compact", [], 64.0, backend="metal")["dmtp5_planned"], True)   # wanted: setup fetches the shard
-        cuda = N.launch_plan("Compact", [{"index": 0, "vram_gb": 32.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
-        self.assertIn("--dmtp5", cuda["args"])                                       # 0.2.35.1: a 32 GB NVIDIA card drafts by default (ncx's --dmtp5, not --spec-pack)
+        cuda = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertIn("--dmtp5", cuda["args"])                                       # 0.2.35.1: an RTX 5090 (BW_BIG) drafts by default with ncx's --dmtp5, not --spec-pack
         self.assertNotIn("--spec-pack", cuda["args"])
-        small = N.launch_plan("Compact", [{"index": 0, "vram_gb": 12.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
-        self.assertNotIn("--dmtp5", small["args"])                                   # a 12 GB card stays plain
+        other = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertNotIn("--dmtp5", other["args"])                                   # an Ampere card has no DMTP-5 chain: plain
 
     def test_the_flags_are_the_metal_programs(self):
         for flag in N.METAL_ENGINE_FLAGS.values():
