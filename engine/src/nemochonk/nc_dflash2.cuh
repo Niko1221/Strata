@@ -1,0 +1,582 @@
+#pragma once
+// engine/src/nemochonk/nc_dflash2.cuh - DFlash2 block-diffusion drafter for NemoChonk (CUDA)
+// Implements exact DFlash2DraftModel (5L BF16, 4-tap group-16 dynamic causal conv,
+// sliding-window ring KV cache for 5 block_readout taps, target lm_head scoring).
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "../image/vae/safetensors_lite.hpp"
+
+namespace strata::nemochonk {
+
+// ---- CUDA Kernels for DFlash2 ----
+
+// Exact block_readout tap matching nc_wide_read_rmsnorm (prebaked ? p : sigmoid(p), no RMSNorm).
+// Writes n_cap tokens starting at tok_start into taps_out[(t * 5 + tap_idx) * H + i].
+__global__ void k_df2_capture_taps(const float* __restrict__ streams,
+                                   const float* __restrict__ read_param,
+                                   __nv_bfloat16* __restrict__ taps_out,
+                                   int tok_start, int n_cap, int tap_idx, int H, int R, bool prebaked) {
+    int t = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_cap || i >= H) return;
+    __shared__ float sf[8];
+    if (threadIdx.x < R) {
+        float p = read_param[threadIdx.x];
+        sf[threadIdx.x] = prebaked ? p : (1.0f / (1.0f + expf(-p)));
+    }
+    __syncthreads();
+    const float* st = streams + ((size_t)(tok_start + t) * R) * H;
+    float mix = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        if (r < R) mix = fmaf(st[(size_t)r * H + i], sf[r], mix);
+    }
+    taps_out[((size_t)t * 5 + tap_idx) * H + i] = __float2bfloat16_rn(mix);
+}
+
+__global__ void k_df2_rmsnorm_bf16(const __nv_bfloat16* __restrict__ x,
+                                   const __nv_bfloat16* __restrict__ w,
+                                   __nv_bfloat16* __restrict__ y,
+                                   int T, int H, float eps) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const __nv_bfloat16* xr = x + (size_t)t * H;
+    __nv_bfloat16* yr = y + (size_t)t * H;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v = __bfloat162float(xr[i]);
+        ss += v * v;
+    }
+    __shared__ float smem[32];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffff, ss, off);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+        if (lane == 0) smem[0] = rsqrtf(v / (float)H + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        float v = __bfloat162float(xr[i]) * inv * __bfloat162float(w[i]);
+        yr[i] = __float2bfloat16_rn(v);
+    }
+}
+
+// 4-tap group-16 dynamic causal pre-conv:
+// base shape [2, 4, H], dyn shape [T, 2, 4, groups] where groups = H / 16 (192).
+__global__ void k_df2_conv4_pre(const __nv_bfloat16* __restrict__ z,
+                                const __nv_bfloat16* __restrict__ dyn,
+                                const __nv_bfloat16* __restrict__ base,
+                                __nv_bfloat16* __restrict__ out,
+                                int T, int H, int group_size) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const int groups = H / group_size;
+    const int dyn_stride = 2 * 4 * groups;
+    const __nv_bfloat16* dr = dyn + (size_t)t * dyn_stride; // phase 0: offset 0
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        int g = c / group_size;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (t >= k) {
+                float bw = __bfloat162float(base[(size_t)k * H + c]);
+                float dw = __bfloat162float(dr[(size_t)k * groups + g]);
+                float zv = __bfloat162float(z[(size_t)(t - k) * H + c]);
+                acc = fmaf(bw + dw, zv, acc);
+            }
+        }
+        out[(size_t)t * H + c] = __float2bfloat16_rn(acc);
+    }
+}
+
+// 4-tap group-16 dynamic causal post-conv + residual add:
+// base[1, k, c] + dyn[t, 1, k, g]
+__global__ void k_df2_conv4_post_add(const __nv_bfloat16* __restrict__ z,
+                                     const __nv_bfloat16* __restrict__ dyn,
+                                     const __nv_bfloat16* __restrict__ base,
+                                     __nv_bfloat16* __restrict__ x,
+                                     int T, int H, int group_size) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const int groups = H / group_size;
+    const int dyn_stride = 2 * 4 * groups;
+    const __nv_bfloat16* dr = dyn + (size_t)t * dyn_stride + 4 * groups; // phase 1
+    const __nv_bfloat16* b1 = base + (size_t)4 * H;                     // phase 1
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        int g = c / group_size;
+        float acc = __bfloat162float(x[(size_t)t * H + c]);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (t >= k) {
+                float bw = __bfloat162float(b1[(size_t)k * H + c]);
+                float dw = __bfloat162float(dr[(size_t)k * groups + g]);
+                float zv = __bfloat162float(z[(size_t)(t - k) * H + c]);
+                acc = fmaf(bw + dw, zv, acc);
+            }
+        }
+        x[(size_t)t * H + c] = __float2bfloat16_rn(acc);
+    }
+}
+
+// RMSNorm per head + optional RoPE for Q/K (in-place)
+__global__ void k_df2_qk_norm_rope(__nv_bfloat16* __restrict__ q,
+                                   __nv_bfloat16* __restrict__ k,
+                                   const __nv_bfloat16* __restrict__ q_norm,
+                                   const __nv_bfloat16* __restrict__ k_norm,
+                                   int T, int n_heads, int n_kv_heads, int head_dim,
+                                   int pos_offset, float theta, float eps, bool apply_rope) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    bool is_q = (h < n_heads);
+    int head_idx = is_q ? h : (h - n_heads);
+    if (!is_q && head_idx >= n_kv_heads) return;
+
+    __nv_bfloat16* vec = is_q
+        ? (q + ((size_t)t * n_heads + head_idx) * head_dim)
+        : (k + ((size_t)t * n_kv_heads + head_idx) * head_dim);
+    const __nv_bfloat16* nw = is_q ? q_norm : k_norm;
+
+    int i = threadIdx.x; // head_dim == 128
+    float v = __bfloat162float(vec[i]);
+    float ss = v * v;
+    __shared__ float smem[4];
+    int lane = i & 31, wid = i >> 5;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffff, ss, off);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 4) ? smem[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffff, s, off);
+        if (lane == 0) smem[0] = rsqrtf(s / (float)head_dim + eps);
+    }
+    __syncthreads();
+    v = v * smem[0] * __bfloat162float(nw[i]);
+
+    if (apply_rope) {
+        int half = head_dim >> 1;
+        int pair = (i < half) ? i : (i - half);
+        float freq = 1.0f / powf(theta, (2.0f * (float)pair) / (float)head_dim);
+        float ang = (float)(pos_offset + t) * freq;
+        float c = cosf(ang), s = sinf(ang);
+        __shared__ float tmp[128];
+        tmp[i] = v;
+        __syncthreads();
+        if (i < half) {
+            v = tmp[i] * c - tmp[i + half] * s;
+        } else {
+            v = tmp[i - half] * s + tmp[i] * c;
+        }
+    }
+    vec[i] = __float2bfloat16_rn(v);
+}
+
+// K RMSNorm + optional RoPE + write K and V into ring KV cache at (pos0 + t) % window
+__global__ void k_df2_kv_ingest_write(const __nv_bfloat16* __restrict__ k_in,
+                                      const __nv_bfloat16* __restrict__ v_in,
+                                      const __nv_bfloat16* __restrict__ k_norm,
+                                      __nv_bfloat16* __restrict__ k_ring,
+                                      __nv_bfloat16* __restrict__ v_ring,
+                                      int n, int n_kv_heads, int head_dim,
+                                      int pos0, int window, float theta, float eps, bool apply_rope) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int i = threadIdx.x; // 0..127
+    if (t >= n || h >= n_kv_heads) return;
+
+    const __nv_bfloat16* kv = k_in + ((size_t)t * n_kv_heads + h) * head_dim;
+    float v = __bfloat162float(kv[i]);
+    float ss = v * v;
+    __shared__ float smem[4];
+    int lane = i & 31, wid = i >> 5;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffff, ss, off);
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 4) ? smem[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffff, s, off);
+        if (lane == 0) smem[0] = rsqrtf(s / (float)head_dim + eps);
+    }
+    __syncthreads();
+    v = v * smem[0] * __bfloat162float(k_norm[i]);
+
+    if (apply_rope) {
+        int half = head_dim >> 1;
+        int pair = (i < half) ? i : (i - half);
+        float freq = 1.0f / powf(theta, (2.0f * (float)pair) / (float)head_dim);
+        float ang = (float)(pos0 + t) * freq;
+        float c = cosf(ang), s = sinf(ang);
+        __shared__ float tmp[128];
+        tmp[i] = v;
+        __syncthreads();
+        if (i < half) {
+            v = tmp[i] * c - tmp[i + half] * s;
+        } else {
+            v = tmp[i - half] * s + tmp[i] * c;
+        }
+    }
+    int slot = (pos0 + t) % window;
+    size_t dst_off = ((size_t)slot * n_kv_heads + h) * head_dim + i;
+    k_ring[dst_off] = __float2bfloat16_rn(v);
+    v_ring[dst_off] = v_in[((size_t)t * n_kv_heads + h) * head_dim + i];
+}
+
+// Online-softmax non-causal attention over [k_ring[ctx_start..ctx_end-1], k_blk[0..T-1]].
+// Grid: (T, n_heads), Block: 128 threads (1 thread per head_dim element).
+__global__ void k_df2_ring_attn(const __nv_bfloat16* __restrict__ q,
+                                const __nv_bfloat16* __restrict__ k_ring,
+                                const __nv_bfloat16* __restrict__ v_ring,
+                                const __nv_bfloat16* __restrict__ k_blk,
+                                const __nv_bfloat16* __restrict__ v_blk,
+                                __nv_bfloat16* __restrict__ out,
+                                int T, int ctx_start, int ctx_end, int window,
+                                int n_heads, int n_kv_heads, int head_dim) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int kv_h = h / (n_heads / n_kv_heads);
+    int i = threadIdx.x;
+    float scale = rsqrtf((float)head_dim);
+
+    float q_val = __bfloat162float(q[((size_t)t * n_heads + h) * head_dim + i]);
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+
+    __shared__ float wsum[4];
+    __shared__ float s_score;
+    int lane = i & 31, wid = i >> 5;
+
+    auto attend_one = [&](const __nv_bfloat16* k_vec, const __nv_bfloat16* v_vec) {
+        float prod = q_val * __bfloat162float(k_vec[i]);
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xffffffff, prod, off);
+        if (lane == 0) wsum[wid] = prod;
+        __syncthreads();
+        if (i == 0) s_score = (wsum[0] + wsum[1] + wsum[2] + wsum[3]) * scale;
+        __syncthreads();
+        float sc = s_score;
+        float m_new = fmaxf(m_max, sc);
+        float alpha = expf(m_max - m_new);
+        float beta = expf(sc - m_new);
+        l_sum = l_sum * alpha + beta;
+        acc = acc * alpha + beta * __bfloat162float(v_vec[i]);
+        m_max = m_new;
+    };
+
+    for (int p = ctx_start; p < ctx_end; ++p) {
+        int slot = p % window;
+        size_t off = ((size_t)slot * n_kv_heads + kv_h) * head_dim;
+        attend_one(k_ring + off, v_ring + off);
+    }
+    for (int j = 0; j < T; ++j) {
+        size_t off = ((size_t)j * n_kv_heads + kv_h) * head_dim;
+        attend_one(k_blk + off, v_blk + off);
+    }
+
+    float res = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
+    out[((size_t)t * n_heads + h) * head_dim + i] = __float2bfloat16_rn(res);
+}
+
+__global__ void k_df2_swiglu(const __nv_bfloat16* __restrict__ g,
+                             const __nv_bfloat16* __restrict__ u,
+                             __nv_bfloat16* __restrict__ out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = __bfloat162float(g[i]);
+    float uv = __bfloat162float(u[i]);
+    float s = gv / (1.0f + expf(-gv));
+    out[i] = __float2bfloat16_rn(s * uv);
+}
+
+struct NcDFlash2 {
+    bool loaded = false;
+    int dev_id = 0;
+    cublasHandle_t cublas = nullptr;
+
+    int H = 3072;
+    int I = 12288;
+    int n_layers = 5;
+    int n_heads = 24;
+    int n_kv_heads = 8;
+    int head_dim = 128;
+    int q_dim = 3072;
+    int kv_dim = 1024;
+    int block_size = 16;
+    int conv_group_size = 16;
+    int conv_dyn_dim = 1536; // 2 * 4 * (3072 / 16)
+    int mask_token_id = 999;
+    int sliding_window = 4096;
+    int max_ingest_chunk = 512;
+    float rms_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    int target_layers[5] = {0, 10, 19, 29, 39};
+    int no_rope_layer = 4;
+
+    struct Layer {
+        __nv_bfloat16* wq = nullptr;
+        __nv_bfloat16* wk = nullptr;
+        __nv_bfloat16* wv = nullptr;
+        __nv_bfloat16* wo = nullptr;
+        __nv_bfloat16* wg = nullptr;
+        __nv_bfloat16* wu = nullptr;
+        __nv_bfloat16* wd = nullptr;
+        __nv_bfloat16* attn_norm = nullptr;
+        __nv_bfloat16* post_norm = nullptr;
+        __nv_bfloat16* q_norm = nullptr;
+        __nv_bfloat16* k_norm = nullptr;
+        __nv_bfloat16* conv_a_proj = nullptr; // [1536, 3072]
+        __nv_bfloat16* conv_a_base = nullptr; // [2, 4, 3072]
+        __nv_bfloat16* conv_f_proj = nullptr; // [1536, 3072]
+        __nv_bfloat16* conv_f_base = nullptr; // [2, 4, 3072]
+        __nv_bfloat16* k_ring = nullptr;      // [sliding_window, kv_dim]
+        __nv_bfloat16* v_ring = nullptr;      // [sliding_window, kv_dim]
+    };
+
+    __nv_bfloat16* fc_weight = nullptr;
+    __nv_bfloat16* hidden_norm = nullptr;
+    __nv_bfloat16* norm = nullptr;
+    std::vector<Layer> layers;
+
+    // Runtime buffers
+    __nv_bfloat16* d_taps_chunk = nullptr; // [max_ingest_chunk, 5 * H]
+    __nv_bfloat16* d_ctx_tmp = nullptr;    // [max_ingest_chunk, H]
+    __nv_bfloat16* d_ctx = nullptr;        // [max_ingest_chunk, H]
+    __nv_bfloat16* d_k_ing = nullptr;      // [max_ingest_chunk, kv_dim]
+    __nv_bfloat16* d_v_ing = nullptr;      // [max_ingest_chunk, kv_dim]
+
+    __nv_bfloat16* d_x = nullptr;          // [16, H]
+    __nv_bfloat16* d_xn = nullptr;         // [16, H]
+    __nv_bfloat16* d_dyn = nullptr;        // [16, 1536]
+    __nv_bfloat16* d_c = nullptr;          // [16, H]
+    __nv_bfloat16* d_q = nullptr;          // [16, q_dim]
+    __nv_bfloat16* d_k = nullptr;          // [16, kv_dim]
+    __nv_bfloat16* d_v = nullptr;          // [16, kv_dim]
+    __nv_bfloat16* d_attn = nullptr;       // [16, q_dim]
+    __nv_bfloat16* d_proj = nullptr;       // [16, H]
+    __nv_bfloat16* d_mg = nullptr;         // [16, I]
+    __nv_bfloat16* d_mu = nullptr;         // [16, I]
+    __nv_bfloat16* d_h_out = nullptr;      // [16, H]
+
+    int kv_len = 0; // number of valid context positions ingested [0..kv_len-1]
+
+    std::vector<void*> allocs;
+    size_t vram_bytes = 0;
+
+    ~NcDFlash2() { free_all(); }
+
+    void free_all() {
+        if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        for (void* p : allocs) {
+            if (p) cudaFree(p);
+        }
+        allocs.clear();
+        layers.clear();
+        fc_weight = hidden_norm = norm = nullptr;
+        d_taps_chunk = d_ctx_tmp = d_ctx = d_k_ing = d_v_ing = nullptr;
+        d_x = d_xn = d_dyn = d_c = d_q = d_k = d_v = d_attn = d_proj = d_mg = d_mu = d_h_out = nullptr;
+        kv_len = 0;
+        vram_bytes = 0;
+        loaded = false;
+    }
+
+    void reset() { kv_len = 0; }
+
+    template <typename T>
+    T* dev_alloc(size_t count, std::string& err) {
+        T* ptr = nullptr;
+        const size_t bytes = count * sizeof(T);
+        cudaError_t ce = cudaMalloc(&ptr, bytes);
+        if (ce != cudaSuccess) {
+            err = std::string("NcDFlash2 cudaMalloc failed: ") + cudaGetErrorString(ce);
+            return nullptr;
+        }
+        allocs.push_back(ptr);
+        vram_bytes += bytes;
+        return ptr;
+    }
+
+    bool load_tensor_bf16(const std::string& path, const strata::image::StFile& st, const char* name,
+                          __nv_bfloat16*& dst, size_t expected_elems, std::string& err) {
+        auto it = st.tensors.find(name);
+        if (it == st.tensors.end()) {
+            err = std::string("NcDFlash2: missing tensor ") + name;
+            return false;
+        }
+        const auto& info = it->second;
+        size_t n = 1;
+        for (int64_t d : info.shape) n *= static_cast<size_t>(d);
+        if (expected_elems > 0 && n != expected_elems) {
+            err = std::string("NcDFlash2: shape mismatch for ") + name;
+            return false;
+        }
+        dst = dev_alloc<__nv_bfloat16>(n, err);
+        if (!dst) return false;
+        std::vector<unsigned char> host_buf;
+        std::string rerr = strata::image::st_read_tensor(path, st, info, host_buf);
+        if (!rerr.empty()) { err = rerr; return false; }
+        cudaError_t ce = cudaMemcpy(dst, host_buf.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            err = std::string("NcDFlash2 cudaMemcpy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+
+    bool load(const std::string& dir, int gpu_dev_id, std::string& err) {
+        free_all();
+        dev_id = gpu_dev_id;
+        cudaSetDevice(dev_id);
+        cublasCreate(&cublas);
+
+        const std::string st_path = dir + "/model.safetensors";
+        strata::image::StFile st;
+        std::string oerr = strata::image::st_read_header(st_path, st);
+        if (!oerr.empty()) { err = oerr; return false; }
+
+        if (!load_tensor_bf16(st_path, st, "fc.weight", fc_weight, (size_t)H * (5 * H), err)) return false;
+        if (!load_tensor_bf16(st_path, st, "hidden_norm.weight", hidden_norm, (size_t)H, err)) return false;
+        if (!load_tensor_bf16(st_path, st, "norm.weight", norm, (size_t)H, err)) return false;
+
+        layers.resize((size_t)n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            auto& L = layers[(size_t)l];
+            char buf[128];
+            auto ld = [&](const char* suffix, __nv_bfloat16*& ptr, size_t n) -> bool {
+                std::snprintf(buf, sizeof(buf), "layers.%d.%s", l, suffix);
+                return load_tensor_bf16(st_path, st, buf, ptr, n, err);
+            };
+            if (!ld("self_attn.q_proj.weight", L.wq, (size_t)q_dim * H)) return false;
+            if (!ld("self_attn.k_proj.weight", L.wk, (size_t)kv_dim * H)) return false;
+            if (!ld("self_attn.v_proj.weight", L.wv, (size_t)kv_dim * H)) return false;
+            if (!ld("self_attn.o_proj.weight", L.wo, (size_t)H * q_dim)) return false;
+            if (!ld("mlp.gate_proj.weight", L.wg, (size_t)I * H)) return false;
+            if (!ld("mlp.up_proj.weight", L.wu, (size_t)I * H)) return false;
+            if (!ld("mlp.down_proj.weight", L.wd, (size_t)H * I)) return false;
+            if (!ld("input_layernorm.weight", L.attn_norm, (size_t)H)) return false;
+            if (!ld("post_attention_layernorm.weight", L.post_norm, (size_t)H)) return false;
+            if (!ld("self_attn.q_norm.weight", L.q_norm, (size_t)head_dim)) return false;
+            if (!ld("self_attn.k_norm.weight", L.k_norm, (size_t)head_dim)) return false;
+            if (!ld("attention_conv.kernel_projection.weight", L.conv_a_proj, (size_t)conv_dyn_dim * H)) return false;
+            if (!ld("attention_conv.base_kernel", L.conv_a_base, (size_t)2 * 4 * H)) return false;
+            if (!ld("mlp_conv.kernel_projection.weight", L.conv_f_proj, (size_t)conv_dyn_dim * H)) return false;
+            if (!ld("mlp_conv.base_kernel", L.conv_f_base, (size_t)2 * 4 * H)) return false;
+            if (!(L.k_ring = dev_alloc<__nv_bfloat16>((size_t)sliding_window * kv_dim, err))) return false;
+            if (!(L.v_ring = dev_alloc<__nv_bfloat16>((size_t)sliding_window * kv_dim, err))) return false;
+        }
+
+        d_taps_chunk = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * 5 * H, err);
+        d_ctx_tmp    = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * H, err);
+        d_ctx        = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * H, err);
+        d_k_ing      = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * kv_dim, err);
+        d_v_ing      = dev_alloc<__nv_bfloat16>((size_t)max_ingest_chunk * kv_dim, err);
+
+        d_x     = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
+        d_xn    = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
+        d_dyn   = dev_alloc<__nv_bfloat16>((size_t)block_size * conv_dyn_dim, err);
+        d_c     = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
+        d_q     = dev_alloc<__nv_bfloat16>((size_t)block_size * q_dim, err);
+        d_k     = dev_alloc<__nv_bfloat16>((size_t)block_size * kv_dim, err);
+        d_v     = dev_alloc<__nv_bfloat16>((size_t)block_size * kv_dim, err);
+        d_attn  = dev_alloc<__nv_bfloat16>((size_t)block_size * q_dim, err);
+        d_proj  = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
+        d_mg    = dev_alloc<__nv_bfloat16>((size_t)block_size * I, err);
+        d_mu    = dev_alloc<__nv_bfloat16>((size_t)block_size * I, err);
+        d_h_out = dev_alloc<__nv_bfloat16>((size_t)block_size * H, err);
+        if (!d_h_out) return false;
+
+        loaded = true;
+        std::fprintf(stderr, "[nc] Loaded DFlash2 drafter from %s (%.2f GiB VRAM, %d layers, block_size=%d, win=%d)\n",
+                     dir.c_str(), (double)vram_bytes / (1024.0 * 1024.0 * 1024.0), n_layers, block_size, sliding_window);
+        return true;
+    }
+
+    void gemm_bf16(const __nv_bfloat16* W, const __nv_bfloat16* X, __nv_bfloat16* Y,
+                   int M_out, int N_tok, int K_in, cudaStream_t stream) {
+        cublasSetStream(cublas, stream);
+        float alpha = 1.0f, beta = 0.0f;
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     M_out, N_tok, K_in,
+                     &alpha,
+                     W, CUDA_R_16BF, K_in,
+                     X, CUDA_R_16BF, K_in,
+                     &beta,
+                     Y, CUDA_R_16BF, M_out,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+
+    // Ingest n_cap captured taps (positions pos0 .. pos0 + n_cap - 1) into the 5-layer KV rings.
+    void ingest(int n_cap, int pos0, cudaStream_t stream) {
+        if (n_cap <= 0) return;
+        gemm_bf16(fc_weight, d_taps_chunk, d_ctx_tmp, H, n_cap, 5 * H, stream);
+        k_df2_rmsnorm_bf16<<<n_cap, 256, 0, stream>>>(d_ctx_tmp, hidden_norm, d_ctx, n_cap, H, rms_eps);
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& L = layers[(size_t)l];
+            gemm_bf16(L.wk, d_ctx, d_k_ing, kv_dim, n_cap, H, stream);
+            gemm_bf16(L.wv, d_ctx, d_v_ing, kv_dim, n_cap, H, stream);
+            bool rope = (l != no_rope_layer);
+            k_df2_kv_ingest_write<<<dim3(n_cap, n_kv_heads), head_dim, 0, stream>>>(
+                d_k_ing, d_v_ing, L.k_norm, L.k_ring, L.v_ring,
+                n_cap, n_kv_heads, head_dim, pos0, sliding_window, rope_theta, rms_eps, rope);
+        }
+        kv_len = pos0 + n_cap;
+    }
+
+    // Run 5-layer DFlash2 forward on d_x[0..block_size-1] (already filled with [embed(anchor), embed(mask)...]).
+    // Output hidden states written to d_h_out[0..block_size-1] (ready for target lm_head).
+    void draft_hidden(int anchor_pos, cudaStream_t stream) {
+        const int T = block_size;
+        const int ctx_end = std::min(kv_len, anchor_pos);
+        const int ctx_start = std::max(0, ctx_end - sliding_window);
+
+        for (int l = 0; l < n_layers; ++l) {
+            const auto& L = layers[(size_t)l];
+            // Attention sublayer with 4-tap dynamic causal conv
+            k_df2_rmsnorm_bf16<<<T, 256, 0, stream>>>(d_x, L.attn_norm, d_xn, T, H, rms_eps);
+            gemm_bf16(L.conv_a_proj, d_xn, d_dyn, conv_dyn_dim, T, H, stream);
+            k_df2_conv4_pre<<<T, 256, 0, stream>>>(d_xn, d_dyn, L.conv_a_base, d_c, T, H, conv_group_size);
+
+            gemm_bf16(L.wq, d_c, d_q, q_dim, T, H, stream);
+            gemm_bf16(L.wk, d_c, d_k, kv_dim, T, H, stream);
+            gemm_bf16(L.wv, d_c, d_v, kv_dim, T, H, stream);
+
+            bool rope = (l != no_rope_layer);
+            k_df2_qk_norm_rope<<<dim3(T, n_heads + n_kv_heads), head_dim, 0, stream>>>(
+                d_q, d_k, L.q_norm, L.k_norm, T, n_heads, n_kv_heads, head_dim, anchor_pos, rope_theta, rms_eps, rope);
+
+            k_df2_ring_attn<<<dim3(T, n_heads), head_dim, 0, stream>>>(
+                d_q, L.k_ring, L.v_ring, d_k, d_v, d_attn,
+                T, ctx_start, ctx_end, sliding_window, n_heads, n_kv_heads, head_dim);
+
+            gemm_bf16(L.wo, d_attn, d_proj, H, T, q_dim, stream);
+            k_df2_conv4_post_add<<<T, 256, 0, stream>>>(d_proj, d_dyn, L.conv_a_base, d_x, T, H, conv_group_size);
+
+            // MLP sublayer with 4-tap dynamic causal conv
+            k_df2_rmsnorm_bf16<<<T, 256, 0, stream>>>(d_x, L.post_norm, d_xn, T, H, rms_eps);
+            gemm_bf16(L.conv_f_proj, d_xn, d_dyn, conv_dyn_dim, T, H, stream);
+            k_df2_conv4_pre<<<T, 256, 0, stream>>>(d_xn, d_dyn, L.conv_f_base, d_c, T, H, conv_group_size);
+
+            gemm_bf16(L.wg, d_c, d_mg, I, T, H, stream);
+            gemm_bf16(L.wu, d_c, d_mu, I, T, H, stream);
+            k_df2_swiglu<<<(T * I + 255) / 256, 256, 0, stream>>>(d_mg, d_mu, d_mg, T * I);
+            gemm_bf16(L.wd, d_mg, d_proj, H, T, I, stream);
+            k_df2_conv4_post_add<<<T, 256, 0, stream>>>(d_proj, d_dyn, L.conv_f_base, d_x, T, H, conv_group_size);
+        }
+
+        // Final norm -> d_h_out[0..T-1]
+        k_df2_rmsnorm_bf16<<<T, 256, 0, stream>>>(d_x, norm, d_h_out, T, H, rms_eps);
+    }
+};
+
+} // namespace strata::nemochonk

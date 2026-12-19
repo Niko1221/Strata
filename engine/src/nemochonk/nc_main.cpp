@@ -859,6 +859,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") { uint64_t uv = seed; if (parse_u64_safe(nx(), uv)) seed = uv; }
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
+        else if (a == "--dflash2") { opts.dflash2_dir = nx(); }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
@@ -1058,7 +1059,7 @@ int main(int argc, char** argv) {
                 int generated = 0;
                 while (generated < bench_tg) {
                     if (next_id == TekkenTokenizer::ID_EOS) next_id = 1500 + (generated % 5000);
-                    if (opts.load_mtp || opts.lookup_min_match > 0) {
+                    if (opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) {
                         std::vector<int> step_toks;
                         if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                             std::fprintf(stderr, "BENCH ERROR (mtp): %s\n", err.c_str());
@@ -1084,14 +1085,16 @@ int main(int argc, char** argv) {
                 const auto& st = eng.stats();
                 double hit_pct = st.total_expert_lookups > 0
                     ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
-                const char* mode_lbl = (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
+                const char* mode_lbl = !opts.dflash2_dir.empty() ? "DFlash2"
+                                     : (opts.load_mtp && opts.lookup_min_match > 0) ? "MTP+Lookup"
                                      : (opts.load_mtp ? "MTP" : (opts.lookup_min_match > 0 ? "Lookup" : "Base"));
                 std::printf("| %s | %d | %d | %d | %.2f | %.2f | %.1f%% | %llu |\n",
                             mode_lbl,
                             eng.placement().num_gpus, pp_n, generated, pp_tps, tg_tps, hit_pct,
                             (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] %s: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     !opts.dflash2_dir.empty() ? "DFlash2" : "MTP",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
@@ -1211,7 +1214,7 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+        if ((opts.load_mtp || !opts.dflash2_dir.empty() || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
                 ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -1252,7 +1255,8 @@ int main(int argc, char** argv) {
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
     if (st.mtp_steps > 0) {
-        std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+        std::fprintf(stderr, "[nc] %s: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
+                     !opts.dflash2_dir.empty() ? "DFlash2" : "MTP",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
                      100.0 * (double)st.mtp_accepted / std::max<double>(1.0, (double)st.mtp_drafted),
                      (double)(st.mtp_accepted + st.mtp_steps) / (double)st.mtp_steps);
