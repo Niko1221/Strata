@@ -5809,8 +5809,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const char* pin_env = std::getenv("STRATA_NC_PIN_COLD");
         bool any_cold = false;
         for (const auto& g : impl_->gpus) any_cold = any_cold || g.cold_stage_slots > 0;
-        (void)any_cold;   // promotions use the pinned arena too, so pin even when cold prefill stays on the CPU
-        if (pin_env && std::atoi(pin_env) > 0) {
+        const bool do_pin = pin_env ? (std::atoi(pin_env) > 0) : any_cold;
+        if (do_pin) {
             const auto t0 = std::chrono::steady_clock::now();
             size_t pinned_b = 0;
             for (auto& bw : impl_->blocks) {
