@@ -196,7 +196,7 @@ def common_prefix(a, b) -> int:
 class SplitEngine:
     """Stands in for one engine (the interface Service uses), over a prefill engine and a decode engine."""
 
-    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
+    NOT_HERE = {"vram", "ctl", "slot_cv"}       # not offered: VRAM resize / control line
     PROPAGATE = {"silence_s", "gpu_busy"}
 
     def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
@@ -254,6 +254,26 @@ class SplitEngine:
     @property
     def batch(self) -> int:
         return 0
+
+    def session_file(self, action: str, path: str) -> dict:
+        """One conversation file over the pair: save/restore under --split-serve.
+
+        Service.slot_action calls this under its FIFO, so no request is in
+        flight.  Each member is a single-GPU engine and already supports
+        session files (the hand-over uses them), so delegate:
+          save    -> whichever engine holds the live session now (cur);
+          restore -> the decode engine, which then becomes cur.  held is
+                     cleared so the next request re-runs the prefill hand-over
+                     rather than trusting a stale estimate.
+        """
+        d = self.__dict__
+        if action == "save":
+            eng = d["cur"] if d["cur"].alive() else d["decode"]
+            return eng.session_file("save", path)
+        r = d["decode"].session_file("restore", path)
+        d["cur"] = d["decode"]
+        d["held"] = []
+        return r
 
     @property
     def max_context(self) -> int:
