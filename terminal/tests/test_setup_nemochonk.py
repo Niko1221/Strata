@@ -835,6 +835,54 @@ class TestNemochonkTui(unittest.TestCase):
             "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
         )
 
+    def test_native_tekken_safetensors_tokenizer_generation(self):
+        import base64
+        import strata_tokenizer as ST
+        from serve import server as strata_server
+
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-tekken-") as td:
+            root = Path(td)
+            model_dir = root / "NemoChonk-Nano-95B"
+            model_dir.mkdir()
+            tekken = {
+                "config": {"default_num_special_tokens": 4, "default_vocab_size": 10},
+                "special_tokens": [
+                    {"rank": 0, "token_str": "<unk>", "is_control": True},
+                    {"rank": 1, "token_str": "<s>", "is_control": True},
+                    {"rank": 2, "token_str": "</s>", "is_control": True},
+                    {"rank": 3, "token_str": "[INST]", "is_control": True},
+                ],
+                "vocab": [
+                    {"rank": 0, "token_bytes": base64.b64encode(b"h").decode("ascii")},
+                    {"rank": 1, "token_bytes": base64.b64encode(b"i").decode("ascii")},
+                    {"rank": 2, "token_bytes": base64.b64encode(b"hi").decode("ascii")},
+                    {"rank": 3, "token_bytes": base64.b64encode(b" ").decode("ascii")},
+                    {"rank": 4, "token_bytes": base64.b64encode(b"!").decode("ascii")},
+                    {"rank": 5, "token_bytes": base64.b64encode(b"\n").decode("ascii")},
+                ],
+            }
+            (model_dir / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
+            tok_out = root / "tokenizers" / "nemochonk-bf16-mxfp4"
+            cfg = {"arch": "nemochonk", "family": "nemochonk", "args": ["--model", str(model_dir)]}
+
+            self.assertTrue(strata_server._ensure_shape_tokenizer(cfg, tok_out))
+            self.assertTrue((tok_out / "vocab.json").is_file())
+            self.assertTrue((tok_out / "tokenizer.json").is_file())
+            tcfg = json.loads((tok_out / "tokenizer.json").read_text(encoding="utf-8"))
+            self.assertEqual(tcfg["pre"], "tekken-num3")
+            self.assertEqual(tcfg["special_ids"], {"unknown": 0, "bos": 1, "eos": 2})
+
+            vocab = json.loads((tok_out / "vocab.json").read_text(encoding="utf-8"))
+            tokens = [None] * len(vocab)
+            for t, i in vocab.items():
+                tokens[i] = t
+            merges = [m for m in (tok_out / "merges.txt").read_text(encoding="utf-8").split("\n") if m]
+            types = json.loads((tok_out / "token_type.json").read_text(encoding="utf-8"))
+            tk = ST.Tokenizer(tokens, merges, types, tcfg["pre"], tcfg["special_ids"])
+            ids = tk.encode("<s>[INST]hi!", parse_special=True)
+            self.assertEqual(ids[:2], [1, 3])
+            self.assertEqual(tk.decode(ids), "<s>[INST]hi!")
+
 
 if __name__ == "__main__":
     unittest.main()
