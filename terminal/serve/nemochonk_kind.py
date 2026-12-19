@@ -1,0 +1,436 @@
+"""The NemoChonk-Nano-95B-A7B engine as serve sees it: `strata-nemochonk` behind the same `--serve` line protocol as the other engine programs, with its own short list of arguments.
+
+The program is the native CUDA engine of PR #10138 (engine/src/nemochonk/nc_main.cpp, `run_serve`); this module and tools/nemochonk_mock_engine.py follow what that code really prints and takes.
+The program takes token ids and gives token ids (the chat template, the Tekken v15 tokenizer, reasoning effort and the tool-call spelling are all on this side: tools/nemochonk_tokenizer.py and
+serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, the saved tuning).  So
+`engine_args` returns the config's own arguments (the launcher wrote the model, context, memory and drafting flags) and every step that would rewrite them is skipped by one test,
+`is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
+
+The protocol (what nc_main.cpp --serve does today, checked against its source):
+    start    strata-nemochonk --serve --model PATH [--ctx N] [--chunk N] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
+             [--peer-device ID] [--peer-direct 0|1] [--vram-experts-gb F] [--vram-reserve-gb F] [--expert-profile P] [--overlap 0|1] [--mtp 0|1] [--mtp-dir PATH | --mtp-gguf PATH] [--mtp-depth K]
+             [--mtp-adaptive 0|1] [--mtp-sample 0|1] [--mmproj PATH] [--cuda-graph 0|1]       (serve puts `--serve` first; --model is a safetensors folder or a GGUF file today)
+    stdout   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1
+             READY <max_ctx> stop
+             per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <mtp_accepted> <mtp_drafted> <reused>      ERR <code or text>
+             finish = stop | length | stopped (a STOP; the other engines say cancel: serve reads both)
+    stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
+             Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
+             Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
+             Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; GREEDY requests only, a sampled request decodes plain) and, in DONE,
+             two more fields after the expert hits and lookups: `... <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>` (the engine has no INFO flag for it: an engine that does not
+             know the key ignores it, and prints a shorter DONE, so nothing is reported).
+    ids      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35, [MODEL_SETTINGS] 36/37
+             (the model's own tekken.json; the engine's nc_tekken.hpp has the same).
+
+Where it differs from Ling's engine protocol (the gaps, for the engine lane): no `--info FILE --kv` facts line (`--info --model DIR` prints a human summary), so serve cannot ask the program what it
+takes: the INFO line is all it knows; no `images=` / `vision=` in INFO and no `image=<path>` GEN key (the PR reads pictures only on its HTTP route, `--mmproj` + a `data:` URL), so serve answers a
+picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO (only `vram_experts=A/B`); no STAT line; no expert hit/lookup counts in DONE (8 fields, not 11); finish `stopped`;
+`--serve` and `--port` are separate modes (the line protocol on stdin/stdout, or the HTTP server).
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from strata_control import nemochonk_family
+
+ARCH = "nemochonk"
+EXE_PREFIX = "strata-nemochonk"
+REFERENCE = "component:strata-nemochonk"
+#: the id that ends a reply: </s> 2
+END_TEXTS = ("</s>",)
+#: the model ids a client may ask for (the run config's model_name is the build's: nemochonk-ultra / nemochonk-compact; the long spellings are the model card's)
+MODEL_IDS = ("nemochonk", "nemochonk-ultra", "nemochonk-compact", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
+             "nemochonk-nano-95b-a7b-preview")
+#: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent).  min_p is NOT here: the card's own sampling uses it.
+REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B engine",
+           "logit_bias": "logit_bias: not supported by the NemoChonk-Nano-95B-A7B engine",
+           "repetition_penalty": "repetition_penalty: not supported by the NemoChonk-Nano-95B-A7B engine (the model card: never use one, it crushes the structural tokens)",
+           "frequency_penalty": "frequency_penalty: not supported by the NemoChonk-Nano-95B-A7B engine",
+           "presence_penalty": "presence_penalty: not supported by the NemoChonk-Nano-95B-A7B engine"}
+#: the START wait: the expert store fills (the card's hot experts, the pinned RAM) before READY, and a 47 GiB pack is read from the disk.  Serve's READY deadline moves with every sign of life
+#: (the engine's log, bytes read); this is the window (seconds) used when the config says none ("engine_ready_s").
+READY_WINDOW_S = 1800.0
+STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate")
+NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read pictures over its serve line protocol yet; send the text of the picture, or update Strata "
+                   "(an engine that reads images says images=1 at its start)")
+
+
+def _base(exe) -> str:
+    """The program's file name, whichever separator the config was written with (a Windows path read on Linux, or the other way round)."""
+    return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def is_nemochonk(cfg: dict | None) -> bool:
+    """A run config for the NemoChonk engine: its arch, or its program."""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("arch") == ARCH:
+        return True
+    exe = str(cfg.get("exe") or "")
+    return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+
+
+def is_nemochonk_exe(exe) -> bool:
+    return _base(exe).startswith(EXE_PREFIX)
+
+
+def is_nemochonk_model_path(path) -> bool:
+    """True when a model path names a NemoChonk model: one of our `.strata` packs (a build, not the DMTP5 / Vision shards), a NemoChonk GGUF (not an `mtp-` or `mmproj-` companion), or a folder
+    with `nemochonk` in its name."""
+    name = _base(path)
+    if "nemochonk" not in name or name.startswith(("mtp-", "mmproj-")):
+        return False
+    from strata_control import nemochonk_family as fam
+    return not fam.is_companion_path(name)
+
+
+def default_effort(cfg: dict | None) -> str:
+    """The reasoning level of requests that name none, in the words of the template: the config's `reasoning_effort` (low / high / max / none), else the family's high."""
+    from strata_control import nemochonk_family as fam
+    word = (cfg or {}).get("reasoning_effort")
+    level = fam.reasoning_level(word if word not in (None, "") else fam.DEFAULT_REASONING)
+    return level or "none"
+
+
+def config_effort(cfg: dict | None) -> str | None:
+    """`Service.config_effort`: None (the generic path reads the config's own `reasoning_effort`) when the config names one, else the family's default."""
+    if isinstance(cfg, dict) and cfg.get("reasoning_effort") not in (None, ""):
+        return None
+    return default_effort(cfg)
+
+
+#: Predicted outputs (OpenAI `prediction`, Mistral's too).  The request carries the text the client expects the reply to (most of) contain: a file with a small edit, a JSON with one field changed.
+#: Serve tokenises it with the model's tokenizer (plain text: a control token's spelling in it stays text) and sends it as the GEN key `predict=<id,id,...>` when the request is greedy (no
+#: temperature key: the engine's speculative decoding is greedy only).  The engine uses it as a draft source verified in one window, the output is what plain decoding gives, and DONE ends with
+#: `<pred_drafted> <pred_accepted>`: serve reports usage.completion_tokens_details.accepted_prediction_tokens = pred_accepted and rejected_prediction_tokens = pred_drafted - pred_accepted.
+#: An engine that does not take the key ignores it (unknown GEN keys are ignored) and prints no such fields: nothing is reported then, never an invented number.
+MAX_DRAFT = 16384
+
+
+def prediction_text(req) -> str | None:
+    """The text of a request's `prediction` (`{"type": "content", "content": "text" | [{"type": "text", "text": "..."}]}`), None when there is none; a ValueError (a 400) when it is malformed."""
+    p = req.get("prediction") if isinstance(req, dict) else None
+    if p is None:
+        return None
+    if not isinstance(p, dict) or p.get("type") != "content":
+        raise ValueError('prediction: must be {"type": "content", "content": "..."}')
+    c = p.get("content")
+    if isinstance(c, list):
+        if not all(isinstance(x, dict) and x.get("type") in (None, "text") and isinstance(x.get("text"), str) for x in c):
+            raise ValueError("prediction: content parts must be text parts")
+        c = "".join(x["text"] for x in c)
+    if not isinstance(c, str):
+        raise ValueError("prediction: content must be a string or a list of text parts")
+    return c or None
+
+
+def predict_ids(tokenizer, req) -> list[int] | None:
+    """The prediction as token ids for the GEN key `predict=` (plain text: a control token's spelling in it stays text), None when there is none or it is too long for one key."""
+    text = prediction_text(req)
+    if not text:
+        return None
+    ids = tokenizer.encode(text, parse_special=False)
+    return ids if 0 < len(ids) <= MAX_DRAFT else None
+
+
+def encode_path(path) -> str:
+    """A file path as a GEN `image=` value (it ends at the next space: a space is %20, a percent sign %25).  The engine ignores the key today (see the module's note)."""
+    return str(path).replace("%", "%25").replace(" ", "%20")
+
+
+def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
+    """The picture files of one request, in prompt order (serve/hy4_kind.write_images, with a folder of its own); used once the engine takes `image=` keys."""
+    import tempfile
+    from serve import hy4_kind
+    return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
+
+
+def _drop(args: list[str], flag: str) -> list[str]:
+    """`args` without `flag` and its value."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == flag:
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
+    """For one of our `.strata` packs (the ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
+    and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` = cpu | gpu) and a key that is
+    gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A community GGUF
+    (the PR engine) is untouched.  `nemochonk_tier` is not a flag: ncx plans the tiers by itself (nemochonk_fit.PACK_ENGINE_FLAGS), the key is the plan's word for the app and the status."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not model.lower().endswith(".strata"):
+        return args
+    drafter = cfg.get("nemochonk_dmtp5")
+    if str(cfg.get("backend") or "").lower() == "metal":          # the Mac engine: the drafter is `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); no pictures
+        if "--spec-pack" not in mine and "--dmtp5" not in mine:
+            args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
+            if isinstance(drafter, str) and drafter:
+                args = [*args, "--spec-pack", drafter]
+        return _drop(_drop(args, "--vision"), "--vision-mode")
+    if "--dmtp5" not in mine:
+        args = _drop(args, "--dmtp5")
+        if isinstance(drafter, str) and drafter:
+            args = [*args, "--dmtp5", drafter]
+    shard = cfg.get("nemochonk_vision")
+    if "--vision" not in mine and "--vision-mode" not in mine:
+        args = _drop(_drop(args, "--vision"), "--vision-mode")
+        if isinstance(shard, str) and shard:
+            device = str(cfg.get("nemochonk_vision_device") or "").lower()
+            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+    return args
+
+
+def _ram_now() -> tuple[float, float]:
+    """(total, available) GiB of this PC's RAM at this moment (a container's limit inside one); (0, 0) when it cannot be read."""
+    try:
+        from strata_control import split_engine
+        total, avail = split_engine.ram_gib()
+        return float(total or 0.0), float(avail or 0.0)
+    except Exception:  # noqa: BLE001 - an unreadable figure leaves the engine's own sizing
+        return 0.0, 0.0
+
+
+def _card_gib(index: int, amd: bool = False) -> float | None:
+    """The video memory (GiB) of card `index` (NVML; the amdgpu files / the driver's ADL2 for an AMD card), None when it cannot be read."""
+    try:
+        from serve.telemetry import gpu_reader, monitor_reader
+        for make in ((gpu_reader, monitor_reader) if amd else (gpu_reader,)):
+            g = make(index, amd=amd)
+            total = g.read().get("mem_total") if g.ok() else None
+            if total:
+                return float(total) / (1 << 30)
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+AMD_APU_ARCHS = ("gfx1150", "gfx1151")      # Phoenix / Hawk Point-class APUs and Strix Halo: no video memory of their own, the engine's pool lives in system RAM
+
+
+def _amd_apu(cfg: dict) -> bool:
+    """True on a HIP PC whose AMD GPU is an APU (gfx1150 / gfx1151, or a run config that says unified memory): the engine's pool and the system share one memory, so a video-memory cap
+    (`--vram-gib`) means nothing there and crashed the gfx1151 pool path in rc0235 (ncx_main.cu:1335): the person's "GPU memory for other apps" is kept free of RAM instead (`--ram-gib`)."""
+    if str(cfg.get("backend") or "").lower() not in ("hip", "rocm"):
+        return False
+    if cfg.get("unified_gb") or cfg.get("uma") or cfg.get("unified"):
+        return True
+    text = " ".join(str(cfg.get(k) or "") for k in ("gfx", "gpu_arch", "arch_name", "gpu_name"))
+    if any(a in text.lower() for a in AMD_APU_ARCHS) or "strix halo" in text.lower():
+        return True
+    try:
+        from strata_control import qwen4_family
+        found = qwen4_family._hip_archs_detected(None)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(found) and all(a in AMD_APU_ARCHS for a in found)
+
+
+def _gpu_indices(cfg: dict) -> list[int]:
+    raw = cfg.get("gpu")
+    raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
+    out = []
+    for v in raw:
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            pass
+    return out or [0]
+
+
+def person_vram_reserve_mib(cfg: dict, mine: list[str]) -> float | None:
+    """The "GPU memory for other apps" the person typed (MiB), None when they typed none: `--vram-reserve-mib N` among their own options, else the run config's `vram_reserve_mib` unless it is the
+    number the app itself wrote (`ui_reserve_applied`).  The Computer use choice adds none (nemochonk_family.VRAM_RESERVE_WORK_MIB = 0)."""
+    val = next((str(mine[i + 1]) for i, a in enumerate(mine[:-1]) if a == "--vram-reserve-mib"), None)
+    if val is None:
+        key = cfg.get("vram_reserve_mib")
+        applied = cfg.get("ui_reserve_applied")
+        if key is not None and str(key) != "" and (applied is None or str(key) != str(applied)):
+            val = str(key)
+    try:
+        n = float(val) if val is not None else 0.0
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def person_ram_reserve_gib(cfg: dict, environ=None) -> float | None:
+    """The person's own RAM reserve (STRATA_RAM_KEEP_GIB in the run config's env, then the environment), None when they set none."""
+    own = (cfg.get("env") or {}).get(nemochonk_family.RAM_KEEP_ENV, (environ if environ is not None else os.environ).get(nemochonk_family.RAM_KEEP_ENV))
+    try:
+        n = float(own) if own is not None and str(own).strip() != "" else 0.0
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
+def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) -> list[str]:
+    """The memory flags of a start of one of our packs, the Computer use rule exactly as Qwen4 has it (nemochonk_family.RAM_RESERVE_*):
+    * `--ram-gib X`: the experts the card cannot hold are pinned in the RAM that is free NOW less the profile's reserve ("performance", the default: 2 GiB; "work": a fifth of the RAM, 5 to 8 GiB; the
+      person's own STRATA_RAM_KEEP_GIB wins over both), at most the experts' size.  Made at every start from the live figure; ncx's own default (the free RAM less 20 GiB) is the conservative rule.
+    * `--vram-gib N` (and `--vram-gib1` for the second card): only when the person typed "GPU memory for other apps": the card less that number.  Neither profile holds video memory back.
+    A `--ram-gib` / `--vram-gib` the person wrote by hand stays as it is; the launcher's own is replaced.  A community GGUF (the PR engine) and the Mac engine are untouched here: the PR engine's
+    `--vram-reserve-gb` is the person's number in GiB, nothing else."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    reserve_mib = person_vram_reserve_mib(cfg, mine)
+    if not model.lower().endswith(".strata"):
+        if str(cfg.get("backend") or "").lower() != "metal" and reserve_mib and "--vram-reserve-gb" not in args:
+            return [*args, ENGINE_FLAGS_GGUF_RESERVE, f"{reserve_mib / 1024.0:g}"]
+        return args
+    if str(cfg.get("backend") or "").lower() == "metal":
+        return args
+    profile = nemochonk_family.resource_profile(cfg.get(nemochonk_family.RESOURCE_PROFILE_KEY))
+    for flag in ("--ram-gib", "--vram-gib", "--vram-gib1"):
+        if flag not in mine:
+            args = _drop(args, flag)
+    apu = bool(reserve_mib) and _amd_apu(cfg)                     # an AMD APU (Strix Halo, gfx1150 / gfx1151): the card IS the RAM: the person's number is kept free of RAM, no --vram-gib cap
+    if "--ram-gib" not in args:
+        total, avail = _ram_now()
+        if total > 0:
+            build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
+            from strata_control import nemochonk_fit
+            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if str(cfg.get("nemochonk_vision_device") or "").lower() == "cpu" else 0.0
+            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
+                                                  extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
+            args = [*args, "--ram-gib", f"{gib:g}"]
+    if reserve_mib and "--vram-gib" not in args and not apu:
+        cards = _gpu_indices(cfg)
+        amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
+        lead = nemochonk_family.vram_cap_gib(_card_gib(cards[0], amd), reserve_mib)
+        if lead:
+            args = [*args, "--vram-gib", f"{lead:g}"]
+            if len(cards) > 1 and "--vram-gib1" not in args:
+                second = nemochonk_family.vram_cap_gib(_card_gib(cards[1], amd), reserve_mib)
+                if second:
+                    args = [*args, "--vram-gib1", f"{second:g}"]
+    return args
+
+
+ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
+
+
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
+    `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
+    from strata_control import user_args
+    args = [str(a) for a in cfg["args"] if str(a) != "--serve"]
+    mine = user_args.capture(cfg)
+    if mine:
+        args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    if "--pool-workers" in args:
+        pw_val = None
+        out_args: list[str] = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--pool-workers":
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                    pw_val = str(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            else:
+                out_args.append(args[i])
+                i += 1
+        args = out_args
+        if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
+            args += ["--cpu-threads", pw_val]
+    return memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+
+
+def ready_window(cfg: dict | None) -> float | None:
+    """The READY window of a start when the config names none ("engine_ready_s" wins): 1800 s."""
+    return None if isinstance(cfg, dict) and cfg.get("engine_ready_s") is not None else READY_WINDOW_S
+
+
+def model_path(cfg: dict) -> Path | None:
+    args = cfg.get("args") or []
+    for key in ("--model", "--native"):
+        if key in args and args.index(key) + 1 < len(args):
+            return Path(args[args.index(key) + 1])
+    return None
+
+
+def parse_stat(line: str) -> dict:
+    """`STAT k=v ...` -> {k: float} for the keys it knows (the engine prints no STAT line today; a later one may)."""
+    out: dict = {}
+    for tok in str(line).split()[1:]:
+        key, eq, value = tok.partition("=")
+        if eq and key in STAT_KEYS:
+            try:
+                out[key] = float(value)
+            except ValueError:
+                pass
+    return out
+
+
+def refuse(engine, req: dict) -> None:
+    """A request for something this engine cannot do is a 400 with the reason, never a silent difference in the answer.  min_p is supported."""
+    if getattr(engine, "nemochonk_engine", False) is not True:
+        return
+    from serve.server_parts.core import top_logprobs
+    if top_logprobs(req) is not None:
+        raise ValueError(REFUSED["logprobs"])
+    if not isinstance(req, dict):
+        return
+    if req.get("logit_bias"):
+        raise ValueError(REFUSED["logit_bias"])
+    v = req.get("repetition_penalty")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != 1.0:
+        raise ValueError(REFUSED["repetition_penalty"])
+    for key in ("frequency_penalty", "presence_penalty"):
+        v = req.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != 0.0:
+            raise ValueError(REFUSED[key])
+
+
+def literal_tags(tokenizer) -> list[str]:
+    """The texts of this family's tagged tokens that are not special: none (every tag is a control token; the placeholders are plain text)."""
+    types = getattr(tokenizer, "token_types", None) or []
+    toks = getattr(tokenizer, "tokens", None) or []
+    return [toks[i] for i, ty in enumerate(types) if ty == 4 and i < len(toks)]
+
+
+def end_ids(tokenizer) -> set[int]:
+    ids = set()
+    for text in END_TEXTS:
+        got = tokenizer.encode(text, parse_special=True)
+        if len(got) == 1:
+            ids.add(int(got[0]))
+    return ids
+
+
+def _experts(info: dict) -> tuple[int | None, int | None]:
+    """`vram_experts=A/B` of the INFO line -> (A, B)."""
+    got = str(info.get("vram_experts") or "")
+    a, _, b = got.partition("/")
+    try:
+        return int(a), int(b)
+    except ValueError:
+        return None, None
+
+
+def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals: dict | None = None, args=None) -> dict:
+    """The facts for `/metrics` and `/v1/status`: what the engine said at its start (INFO) and what its last request measured (DONE).  Empty-safe."""
+    info, last, stat, totals = info or {}, last or {}, stat or {}, totals or {}
+    in_vram, total = _experts(info)
+    offered, accepted = totals.get("drafts_offered") or 0, totals.get("drafts_accepted") or 0
+    hits, lookups = last.get("hits"), last.get("lookups")
+    return {
+        "gpus": info.get("gpus"),
+        "experts": {"vram": in_vram, "total": total, "vram_share": round(in_vram / total, 3) if in_vram is not None and total else None},
+        "drafting": {"on": str(info.get("mtp")) == "1", "acceptance": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"),
+                     "drafts_accepted_total": accepted, "drafts_offered_total": offered, "acceptance_total": round(accepted / offered, 3) if offered else None},
+        "images": None if info.get("images") is None else str(info.get("images")) == "1",
+        "last_request": {
+            "expert_hits": hits, "expert_lookups": lookups,
+            "expert_hit_rate": stat.get("expert_hit_rate") if stat.get("expert_hit_rate") is not None else (round(hits / lookups, 3) if lookups else None),
+            "decode_tok_s": stat.get("decode_tps"), "prefill_tok_s": stat.get("prefill_tps"),
+            "spec_accept": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"),
+        },
+    }

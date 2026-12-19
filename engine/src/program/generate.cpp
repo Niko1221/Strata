@@ -5568,6 +5568,12 @@ int main(int argc, char** argv) {
             };
             for (const auto& kv : kRdna2Perf)
                 if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
+#if defined(STRATA_Q4_OPT)
+            // FX-AMD-PERF (#10214, #10187): the cost-aware MTP window in the HIP Qwen4 (q4_lite) build, as on discrete RDNA3 (gfx11_extra.hpp): it only changes
+            // which drafts are tried, every draft is verified.  RX 6700 XT, Compact, same prompts, decode 64 / 4K / 16K: 41.1 / 42.3 / 39.6 -> 44.1 / 47.0 / 44.5 tok/s,
+            // the same text in 10 of 10 runs.  STRATA_SPEC_COST=0 or STRATA_RDNA2_PERF=0 turns it off.
+            set_rdna2_default("STRATA_SPEC_COST", "1");
+#endif
             if (rdna2_full)
                 std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
             else
@@ -9387,6 +9393,34 @@ int main(int argc, char** argv) {
             if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
                 std::fprintf(stderr, "strata trace: the session carve is %.1f MiB (context %lld, window %d)\n",
                              (double) strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr) / 1048576.0, (long long) o.max_context, (int) K);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            // FX-AMD-PERF (#10217): a long context on a HIP card whose K/V cannot grow (--kv-grow is off on RDNA2 and on every Linux card but discrete RDNA3: the
+            // elastic K/V's HIP virtual memory faults there) took the WHOLE K/V up front, and the expert cache got what was left: 59 slots at 655K on a 12 GB RX 6700 XT,
+            // then "prefill: device buffers ... do not fit" at the first prompt, or "session state allocation failed" at 1M.  When the whole K/V would take more than a
+            // quarter of the card's free memory, only the newest pages stay on the card and the older ones live in pinned RAM (--kv-resident, the streamed K/V; the same
+            // values, read back over PCIe).  A --kv-resident or an elastic K/V of the person's is kept; STRATA_KV_AUTO_RESIDENT=0 keeps the old behavior.
+            if (o.kv_resident <= 0 && !strata::core::qsa_kv_elastic() && !multi_gpu && o.batch == 0 && main_skv_ptr == nullptr && o.max_context >= 65536) {
+                const char* auto_kv = ::strata::program::RuntimeConfig::value("STRATA_KV_AUTO_RESIDENT");
+                if (!(auto_kv != nullptr && auto_kv[0] == '0')) {
+                    const uint64_t sess_full = strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr);
+                    const uint64_t free_now = (uint64_t) strata::core::device_free_bytes();
+                    if (free_now > 0 && sess_full > free_now / 4) {
+                        const int64_t win = free_now >= (14ull << 30) ? 32768 : 16384;
+                        strata::core::qsa_set_kv_resident(win);
+                        const uint64_t sess_res = strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr);
+                        if (sess_res < sess_full) {
+                            o.kv_resident = win;
+                            std::fprintf(stderr, "strata generate: the K/V of %lld tokens would take %.2f GiB of the %.2f GiB free on the card: only the newest %lld cells stay "
+                                                 "there (%.2f GiB), the older pages live in pinned RAM (--kv-resident; STRATA_KV_AUTO_RESIDENT=0 keeps all of it on the card)\n",
+                                         (long long) o.max_context, (double) sess_full / 1073741824.0, (double) free_now / 1073741824.0, (long long) win,
+                                         (double) sess_res / 1073741824.0);
+                        } else {
+                            strata::core::qsa_set_kv_resident(0);
+                        }
+                    }
+                }
+            }
+#endif
             if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr)) != cudaSuccess) {
                 std::fprintf(stderr, "strata generate: session state allocation failed\n");
                 return false;
@@ -12538,8 +12572,10 @@ int main(int argc, char** argv) {
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
-#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
-        // ONE-ENG (NVIDIA only; the AMD main route is unchanged): the .strata experts that did not get a slot go to a page-locked host tier (as strata-q4-lite keeps its spilled
+#if defined(STRATA_HAVE_Q4S)
+        // ONE-ENG (CUDA first; HIP too since FX-AMD-PERF, #10187: strata-q4-lite kept the spilled experts in page-locked RAM on
+        // AMD as well, and the main route's AMD start left every miss to the CPU pool on the mapped file, 3-7 tok/s on a 16 GB RX 6800 XT
+        // with 32 GB of RAM): the .strata experts that did not get a slot go to a page-locked host tier (as strata-q4-lite keeps its spilled
         // experts), hottest first, so the decode window's PCIe share reads them over the link instead of every miss waiting for the
         // CPU pool.  Only within the RAM this PC can spare (see `keep` below); short of that (or STRATA_Q4S_PCIE_TIER=0) the misses stay on the CPU pool as before.
         if (srcp == &q4s_src && !per_layer && !multi_gpu && stages.empty() && o.serve) {
@@ -12594,7 +12630,16 @@ int main(int argc, char** argv) {
                 }
                 const auto t0 = std::chrono::steady_clock::now();
                 std::string terr;
-                const uint64_t got = budget > 0 ? q4s_src.pin_tier(rest, budget, terr) : 0;
+                // A page-locked allocation the OS refuses (Windows locks only part of the RAM for the card; a Linux memlock limit) is tried again with
+                // three quarters of the budget, up to three times, so a part of the tier still stands instead of none (the failed call changes nothing).
+                uint64_t got = 0;
+                for (int attempt = 0; budget > 0; ++attempt) {
+                    terr.clear();
+                    got = q4s_src.pin_tier(rest, budget, terr);
+                    if (got > 0 || attempt >= 3 || terr.find("cudaHostAlloc") == std::string::npos) break;
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %s; trying %.2f GiB\n", terr.c_str(), (double) (budget / 4 * 3) / 1073741824.0);
+                    budget = budget / 4 * 3;
+                }
                 if (got > 0) {
                     // RAM pressure: what the tier does not hold (and every VRAM-held expert, whose pages were handed back) must stay in the
                     // page cache beside ~2 GiB the engine allocates later, or an evicted expert comes back from the drive: then the adaptive
