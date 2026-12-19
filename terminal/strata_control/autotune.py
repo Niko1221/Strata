@@ -335,16 +335,20 @@ class Tuner:
                 raise StartFailed("SKIPPED", why)
             entered.append(self.clock())
 
+        points_s = 0.0
         try:
             with self.session.engine(args, env, pre_start=pre_start) as eng:
                 res = eng.measure(spec)
                 if points is not None and res.status == "PASS":
+                    start = self.clock()
                     points(eng)
+                    points_s = self.clock() - start
         except StartFailed as e:
             res = RunResult(status=e.status, reason=e.reason)
         dt = self.clock() - (entered[0] if entered else t0)          # the run itself, not the waiting before it
         if res.status != "SKIPPED":
-            self.run_times.append(dt)
+            # The per-request probes spend budget here, but ordinary restarts do not repeat them.
+            self.run_times.append(dt - points_s)
             self.done_runs += 1
             self.result.runs += 1
         res.wall_s = round(dt, 1)
@@ -397,7 +401,6 @@ class Tuner:
     def _run_stages(self) -> None:
         r, o = self.result, self.o
         spec = self._spec()
-        self.planned_runs = 6                              # corrected once the candidates are known
         self._say("start", "Checking your PC before the first measurement")
 
         # ---- stage 1: the base run (the user's configuration, untouched), with the per-request guard in the same engine
@@ -441,8 +444,13 @@ class Tuner:
         arms = [ArmReport(p.arm.id, p.arm.label, dict(p.args), dict(p.env), p.arm.answer) for p in planned]
         by_id = {a.id: a for a in arms}
         by_use = {p.arm.id: ("prompt" if p.arm.metric == "prompt" else o.use) for p in planned}
-        self.planned_runs = self.done_runs + per_arm * (len(planned) + 1) - 1 + 1 + (o.confirm_pairs or 0) * 2
-        if not planned:
+        self.planned_runs = self.done_runs
+        time_limit = next((s["reason"] for s in skipped if s.get("reason_code") == "time"), None)
+        if planned:
+            self.planned_runs += per_arm * (len(planned) + 1) + (o.confirm_pairs or 0) * 2
+        elif time_limit:
+            self._say("plan", f"No restart comparison fits. {time_limit}")
+        else:
             self._say("plan", "No other setting is worth trying on this PC")
 
         # ---- stage 3: interleaved rounds. Every round runs the base and each live candidate once, in a rotating order.
@@ -451,7 +459,7 @@ class Tuner:
         alive = list(planned)
         stop = False
         for rnd in range(per_arm):
-            if stop or self.storm or (rnd > 0 and not alive):
+            if stop or self.storm or not alive:
                 break
             for item in rotate(["base"] + alive, rnd):
                 self._check_cancel()
@@ -620,6 +628,7 @@ class Tuner:
         per_request_chosen = {row["key"]: row["value"] for row in r.per_request if row.get("won")}
         if per_request_chosen and not self.storm and not self.cancel.is_set() and not self._over_budget(reserve_s=self._avg_run()):
             # a per-request win from one engine's quick points is only a candidate: confirm it in a fresh engine, 5 interleaved rounds
+            self.planned_runs = self.done_runs + 1
             self._say("confirm", "Confirming the settings that need no restart")
             r.per_request_confirm = self._confirm_per_request(per_request_chosen, spec, threshold)
             if not r.per_request_confirm["ok"]:
@@ -658,6 +667,9 @@ class Tuner:
                 if r.not_tried:                  # "already the fastest" would claim a comparison that never happened (#5122)
                     r.reason_code = r.reason_code or "some_not_tried"
                     r.message = f"{r.not_tried} setting{'s' if r.not_tried != 1 else ''} could not be tried: not enough free memory"
+                elif not planned and time_limit:
+                    r.reason_code = "time"
+                    r.message = "There was too little time to compare settings that need a restart. Nothing was changed."
                 else:
                     r.message = "Your current settings are already the fastest we found. Nothing was changed."
                 if r.noise.get("noisy") and not r.not_tried:
@@ -845,11 +857,18 @@ def plan_candidates(ctx: tune_knobs.Context, o: Options, *, history_bad: set[str
     if o.mode == "thorough":
         n_arms = len(planned)
     else:
-        left = int(((o.budget_s or 1200.0) if left_s is None else left_s) / max(1.0, avg_run_s))
+        budget_s = o.budget_s or 1200.0
+        left_s = budget_s if left_s is None else left_s
+        run_s = max(1.0, avg_run_s)
+        left = int(left_s / run_s)
         fixed = (per_arm - 1) + 1                          # extra base rounds, the final base
         n_arms = min(len(planned), max(0, (left - fixed) // per_arm))
-    for p in planned[n_arms:]:
-        skipped.append({"id": p.arm.id, "label": p.arm.label, "reason": "left out to stay inside the time you chose"})
+        if n_arms < len(planned):
+            runs = fixed + (n_arms + 1) * per_arm
+            reason = (f"The {runs} runs including checks of your current settings would take about {runs * run_s / 60:.4g} min, "
+                      f"with {max(0, left_s) / 60:.4g} min left of {budget_s / 60:.4g} min")
+            for p in planned[n_arms:]:
+                skipped.append({"id": p.arm.id, "label": p.arm.label, "reason_code": "time", "reason": reason})
     return planned[:n_arms], skipped
 
 

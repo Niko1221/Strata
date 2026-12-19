@@ -47,6 +47,8 @@ def _next_step(r: dict[str, Any], name: str | None) -> str:
         return (f"'{name}' is applied at every start. See it with 'strata presets show', or go back with 'strata presets undo'." if name
                 else "The faster settings were not saved.")
     if outcome == "default_confirmed":
+        if r.get("reason_code") == "time" and r.get("message"):
+            return r["message"]
         return "Nothing was changed. Your settings are already the fastest of what was tried."
     if outcome == "inconclusive":
         return "Nothing was changed. Close other programs and tune again."

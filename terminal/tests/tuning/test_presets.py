@@ -48,6 +48,11 @@ class StoreTest(unittest.TestCase):
         full = dict(self.choices, goal="speed")
         self.assertEqual(presets.default_name(full), "IQ3_S 128K – Full speed")
 
+    def test_preset_keeps_why_settings_were_left_out(self):
+        skipped = [{"id": "kv_resident_64k", "label": "Larger cache", "reason": "not enough time"}]
+        saved = self.make(result=dict(RESULT, arms=[], skipped=skipped))
+        self.assertEqual(presets.find(saved["id"])["evidence"]["skipped"], skipped)
+
     def test_create_list_rename_delete(self):
         p = self.make()
         self.assertTrue(p["name"].startswith("IQ3_S 128K"))

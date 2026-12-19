@@ -10,7 +10,8 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli import tune_commands as TC
-from strata_control import autotune, profiles, tune_knobs
+from strata_control import autotune, profiles, tune_knobs, tune_report
+from tests.tuning.stub_session import FakeClock
 from tests.tuning.test_autotune import make_ctx, run_tuner, speed_with
 
 
@@ -45,7 +46,53 @@ class OnePlanner(unittest.TestCase):
         planned, _ = tune_knobs.plan_arms(make_ctx(), mode="thorough")
         self.assertEqual(len(thorough["try"]), len(planned))
         if len(planned) > len(quick["try"]):
-            self.assertTrue(any(s["reason"] == "left out to stay inside the time you chose" for s in quick["left_out"]))
+            self.assertTrue(any(s.get("reason_code") == "time" for s in quick["left_out"]))
+            self.assertIn("too little time", TC._plan_words(dict(quick, model="stub")))
+
+    def test_one_off_probes_spend_time_once_not_on_every_restart(self):
+        ctx = make_ctx()
+        ctx.vram_mib = 24564
+        clock = FakeClock()
+
+        def progress(p):
+            if p["stage"] == "per_request":
+                clock.sleep(150)
+
+        # 7 runs at 150 s plus 150 s in the first engine fit exactly. One second less only fits one candidate.
+        for budget, expected in ((1200, 2), (1199, 1)):
+            with self.subTest(budget=budget):
+                _, session, result = run_tuner(speed_with({}), ctx=ctx, clock=clock, progress=progress,
+                                               opts=autotune.Options(budget_s=budget), session_kw={"run_s": 150, "noise": 0})
+                self.assertEqual(len(result.arms), expected)
+                self.assertEqual(len(session.runs), 3 + 2 * expected)
+                self.assertEqual(result.seconds, 150 * (len(session.runs) + 1))
+                self.assertEqual(result.base["wall_s"], 300)
+
+    def test_too_little_time_for_one_comparison(self):
+        ctx = make_ctx()
+        ctx.vram_mib = 24564
+        opts = autotune.Options(budget_s=45 * 60)
+        preview = autotune.preview(ctx, opts)
+        self.assertEqual(len(preview["try"]), 2)
+        seen = []
+        _, session, result = run_tuner(speed_with({}), ctx=ctx, opts=opts, session_kw={"run_s": 600}, progress=seen.append)
+        self.assertEqual(len(session.runs), 1)
+        self.assertEqual(result.arms, [])
+        report = tune_report.build(result.to_dict())
+        for item in preview["try"]:
+            line = next(line for line in report.splitlines() if item["label"] in line)
+            self.assertIn("4 runs", line)
+            self.assertIn("40 min", line)
+            self.assertIn("35 min left of 45 min", line)
+        self.assertNotIn("fastest", report)
+        self.assertIn(result.message, report)
+        self.assertIn("too little time", TC._human_result(result.to_dict(), None))
+        self.assertIsNone(seen[0]["eta_s"])
+        for p in seen:
+            if p["stage"] in ("plan", "done"):
+                self.assertNotIn("worth trying", p["message"])
+                self.assertEqual(p["runs_planned"], p["runs_done"])
+                self.assertFalse(p["eta_s"])
 
     def test_the_words(self):
         plan = {"mode": "quick", "budget_minutes": 20, "model": "IQ3_S", "config": "/c.json", "engine_runs": 9, "run_minutes": 2.5, "minutes": 22,
