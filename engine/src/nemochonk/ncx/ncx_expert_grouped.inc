@@ -267,19 +267,19 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             k_bw_tabs_init<<<16, 256, 0, st>>>(e8p);
             s_e8_src[bwdev] = e8p;
         }
-        k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8);
-        k_bw_mm<DC_MX, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h);
-        k_bw_mm<DC_S3, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h);
-        k_bw_mm<DC_E8P, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h);
+        k_bw_prep_w1<<<np, 192, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, aq8, as8, g_bw_x2);
+        k_bw_mm<DC_MX, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
+        k_bw_mm<DC_S3, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
+        k_bw_mm<DC_E8P, false><<<dim3(4096 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.h, g_bw_x2);
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
     if (g_probe) g_probe("x_w1");
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0);
     if (bw) {
-        k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8);
-        k_bw_mm<DC_MX, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y);
-        k_bw_mm<DC_S3, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y);
-        k_bw_mm<DC_E8P, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y);
+        k_bw_act<<<dim3(32 / 4, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, aq8, as8, g_bw_x2);
+        k_bw_mm<DC_MX, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
+        k_bw_mm<DC_S3, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
+        k_bw_mm<DC_E8P, true><<<dim3(768 / NCX_BW_ROWS_PER_BLOCK, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, aq8, as8, sc.y, g_bw_x2);
     }
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
     if (g_probe) g_probe("x_w2");

@@ -403,6 +403,7 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
+static int g_bw_x2 = 1;       // sp-pp-bw: 1 = activations as two fp8 planes (value + residual), 2x the MMAs, ~5 more bits (default; NCX_BW_X2=0 = one plane, per-pair relL2 0.034 instead of 0.0009)
 #if !defined(STRATA_USE_HIP)  // TF32 mma.sync PTX: NVIDIA only (the RDNA WMMA version of the grouped prefill experts is not written yet)
 #include "ncx_expert_grouped.inc"
 #else
@@ -432,6 +433,7 @@ void set_bw_experts(bool on) {
     std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
     if (flag != 1) return;
     g_bw_on = 1;
+    g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
 void set_expert_rows(int t) { g_cur_T = t; }
