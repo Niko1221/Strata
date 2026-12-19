@@ -2010,8 +2010,8 @@ template <int JW, int NW>
 __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
                                                         const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
     static_assert(JW % 8 == 0, "JW");
-    constexpr int NG = JW / 8, NT = NW * 32, RA = 128 / NW, RB = 160 / NW, BT = 2;
-    static_assert(RA % BT == 0 && RB % BT == 0, "batch");
+    constexpr int NG = JW / 8, NT = NW * 32, RA = 128 / NW, RB = 160 / NW, BTA = RA < 8 ? RA : 8, BTB = 5;
+    static_assert(RA % BTA == 0 && RB % BTB == 0, "batch");
     __shared__ __align__(16) float S_s[JW][128];
     __shared__ __align__(16) float U_s[JW][128];
     const int h = blockIdx.y, jb = blockIdx.x * JW;
@@ -2024,19 +2024,19 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
         const GdpWyBlock& z = blocks[(int64_t)c * H + h];
         // ---- U ---- (rows in batches so the row loads are in flight together)
         #pragma unroll 1
-        for (int mb = 0; mb < RA / BT; ++mb) {
-            float4 wv[BT];
-            float base[BT][NG];
+        for (int mb = 0; mb < RA / BTA; ++mb) {
+            float4 wv[BTA];
+            float base[BTA][NG];
             #pragma unroll
-            for (int u = 0; u < BT; ++u) {
-                const int m = warp + NW * (mb * BT + u);
+            for (int u = 0; u < BTA; ++u) {
+                const int m = warp + NW * (mb * BTA + u);
                 wv[u] = *reinterpret_cast<const float4*>(&z.wu[m][lane * 4]);
                 #pragma unroll
                 for (int g = 0; g < NG; ++g) base[u][g] = z.wu[m][128 + jb + g * 8 + jj_l];
             }
             #pragma unroll
-            for (int u = 0; u < BT; ++u) {
-                const int m = warp + NW * (mb * BT + u);
+            for (int u = 0; u < BTA; ++u) {
+                const int m = warp + NW * (mb * BTA + u);
                 #pragma unroll
                 for (int g = 0; g < NG; ++g) {
                     float a[8];
@@ -2054,18 +2054,18 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
         // ---- y, outputs, state ----
         const float total = z.total;
         #pragma unroll 1
-        for (int ib = 0; ib < RB / BT; ++ib) {
-            float rr[BT][3];
+        for (int ib = 0; ib < RB / BTB; ++ib) {
+            float rr[BTB][3];
             #pragma unroll
-            for (int u = 0; u < BT; ++u) {
-                const int i = warp + NW * (ib * BT + u);
+            for (int u = 0; u < BTB; ++u) {
+                const int i = warp + NW * (ib * BTB + u);
                 rr[u][0] = z.r[i][lane];
                 rr[u][1] = z.r[i][lane + 32];
                 rr[u][2] = z.r[i][lane + 64];
             }
             #pragma unroll
-            for (int u = 0; u < BT; ++u) {
-                const int i = warp + NW * (ib * BT + u);
+            for (int u = 0; u < BTB; ++u) {
+                const int i = warp + NW * (ib * BTB + u);
                 #pragma unroll
                 for (int g = 0; g < NG; ++g) {
                     float a[8];
@@ -2088,6 +2088,74 @@ __global__ void __launch_bounds__(NW * 32) k_gdp_wy_seq(float* __restrict__ ssm_
         __syncthreads();
     }
     for (int p = threadIdx.x; p < JW * 128; p += NT) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
+}
+
+// v2 of the above: no cross-lane reductions. A thread owns (row, 4 columns j) and walks the K dimension with float4 loads of the row (the 4 state / U
+// vectors come from shared memory): 16 FMA per 1 global + 4 shared float4 loads, no shuffles. 8 columns per block, 320 threads.
+__global__ void __launch_bounds__(320) k_gdp_wy_seq2(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+                                                     const GdpWyBlock* __restrict__ blocks, int nchunks, int T, int H) {
+    constexpr int JW = 8, LD = 132;
+    __shared__ __align__(16) float S_s[JW][LD];
+    __shared__ __align__(16) float U_s[JW][LD];
+    const int h = blockIdx.y, jb = blockIdx.x * JW;
+    const int tid = threadIdx.x;
+    const int row = tid >> 1, jg = tid & 1;
+    for (int p = tid; p < JW * 128; p += 320) S_s[p / 128][p % 128] = ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)];
+    __syncthreads();
+    for (int c = 0; c < nchunks; ++c) {
+        const GdpWyBlock& z = blocks[(int64_t)c * H + h];
+        if (tid < 256) {  // U[m][4jg..4jg+3], m = row
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            const float4* wr = reinterpret_cast<const float4*>(&z.wu[row][0]);
+            #pragma unroll 8
+            for (int i4 = 0; i4 < 32; ++i4) {
+                const float4 w = wr[i4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 s4 = *reinterpret_cast<const float4*>(&S_s[4 * jg + q][i4 * 4]);
+                    acc[q] = fmaf(w.w, s4.w, fmaf(w.z, s4.z, fmaf(w.y, s4.y, fmaf(w.x, s4.x, acc[q]))));
+                }
+            }
+            const float4 bs = *reinterpret_cast<const float4*>(&z.wu[row][128 + jb + 4 * jg]);
+            U_s[4 * jg + 0][row] = acc[0] + bs.x;
+            U_s[4 * jg + 1][row] = acc[1] + bs.y;
+            U_s[4 * jg + 2][row] = acc[2] + bs.z;
+            U_s[4 * jg + 3][row] = acc[3] + bs.w;
+        }
+        __syncthreads();
+        {  // y[row][4jg..4jg+3], row < 160
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            const float4* rr = reinterpret_cast<const float4*>(&z.r[row][0]);
+            #pragma unroll 8
+            for (int k4 = 0; k4 < 24; ++k4) {
+                const float4 r = rr[k4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 u4 = *reinterpret_cast<const float4*>(&U_s[4 * jg + q][k4 * 4]);
+                    acc[q] = fmaf(r.w, u4.w, fmaf(r.z, u4.z, fmaf(r.y, u4.y, fmaf(r.x, u4.x, acc[q]))));
+                }
+            }
+            if (row < 32) {
+                const int t = c * 32 + row;
+                if (t < T) {
+                    __nv_bfloat16* op = out + ((int64_t)t * H + h) * 64 + jb + 4 * jg;
+                    __nv_bfloat162 o0, o1;
+                    o0.x = nc_f32_to_bf16_dev(acc[0] + U_s[4 * jg + 0][96 + row]);
+                    o0.y = nc_f32_to_bf16_dev(acc[1] + U_s[4 * jg + 1][96 + row]);
+                    o1.x = nc_f32_to_bf16_dev(acc[2] + U_s[4 * jg + 2][96 + row]);
+                    o1.y = nc_f32_to_bf16_dev(acc[3] + U_s[4 * jg + 3][96 + row]);
+                    reinterpret_cast<__nv_bfloat162*>(op)[0] = o0;
+                    reinterpret_cast<__nv_bfloat162*>(op)[1] = o1;
+                }
+            } else {
+                const float total = z.total;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) S_s[4 * jg + q][row - 32] = fmaf(total, S_s[4 * jg + q][row - 32], acc[q]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int p = tid; p < JW * 128; p += 320) ssm_state[((int64_t)h * 64 + jb + p / 128) * 128 + (p % 128)] = S_s[p / 128][p % 128];
 }
 
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
@@ -2157,9 +2225,11 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         static const int seq_mode = std::getenv("NCX_WY_SEQ") ? std::atoi(std::getenv("NCX_WY_SEQ")) : 1;
         static const int seq_jw = std::getenv("NCX_WY_JW") ? std::atoi(std::getenv("NCX_WY_JW")) : 8;
         static const int seq_nw = std::getenv("NCX_WY_NW") ? std::atoi(std::getenv("NCX_WY_NW")) : 16;
+        static const int seq_v2 = std::getenv("NCX_WY_V2") ? std::atoi(std::getenv("NCX_WY_V2")) : 1;
         static const bool seq_check = std::getenv("NCX_WY_CHECK") != nullptr;
         const int nch = (sub_T + 31) / 32;
         auto launch_seq = [&](float* st_ptr, __nv_bfloat16* o_ptr) {
+            if (seq_v2) { k_gdp_wy_seq2<<<dim3(8, n_heads), 320, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads); return; }
             if (seq_jw == 16) {
                 if (seq_nw == 16) k_gdp_wy_seq<16, 16><<<dim3(4, n_heads), 512, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
                 else k_gdp_wy_seq<16, 8><<<dim3(4, n_heads), 256, 0, stream>>>(st_ptr, o_ptr, blocks, nch, sub_T, n_heads);
