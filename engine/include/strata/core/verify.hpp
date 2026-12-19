@@ -535,6 +535,8 @@ public:
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
+    void set_fetch_admit_active(bool on) { fetch_admit_active_ = on; }
+    void init_res_check();
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -725,6 +727,7 @@ private:
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+    bool fetch_admit_active_ = false;     ///< STRATA_ADAPT_FETCH active: repeated loop passes cannot trust hits_.d_res
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane

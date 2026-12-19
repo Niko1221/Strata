@@ -822,6 +822,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(peer_autonomous_policy_test tests/core/peer_autonomous_policy_test.cpp)
   target_include_directories(peer_autonomous_policy_test PRIVATE include)
   add_test(NAME peer_autonomous_policy_test COMMAND peer_autonomous_policy_test)
+  # Repeated loop passes under STRATA_ADAPT_FETCH publish activations unconditionally (header-only, no GPU)
+  add_executable(doorbell_res_test tests/core/doorbell_res_test.cpp)
+  target_include_directories(doorbell_res_test PRIVATE include)
+  add_test(NAME doorbell_res_test COMMAND doorbell_res_test)
   # #4733: an engine started at Low I/O priority goes back to Normal (Windows; else skips)
   add_executable(io_priority_test tests/platform/io_priority_test.cpp src/platform/io_priority.cpp)
   target_include_directories(io_priority_test PRIVATE include)
@@ -846,6 +850,11 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+
+if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND TARGET strata_engine)
+  add_executable(t2_stale_x_fixture EXCLUDE_FROM_ALL tests/core/t2_stale_x_fixture.cpp)
+  target_link_libraries(t2_stale_x_fixture PRIVATE strata_engine)
+endif()
 
 strata_cpu_kernels()
 
