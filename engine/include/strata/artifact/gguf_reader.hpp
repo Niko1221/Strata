@@ -1214,6 +1214,68 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
     return "inkling2: missing required inkling2.*/inkling2_loop.* geometry keys";
 }
 
+/// Muse-Glimmer 1.5 30B's guard (`muse-glimmer`, AtomicChat's dense GQA decoder): every key its geometry and layout
+/// are read from, and the sliding-window pattern the forward's mask depends on - one entry per block, [sliding, sliding,
+/// sliding, full] repeating (iRoPE-style), which is also what core::is_qsa_layer's interval rule reads (qsa_interval = 4,
+/// full attention on layers 3, 7, ...).  The pattern may be stored as booleans (the published file) or integers.
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    const std::string p = "muse-glimmer.";
+    static const char* const nums[] = {
+        "block_count", "embedding_length", "feed_forward_length", "attention.head_count",
+        "attention.head_count_kv", "attention.key_length", "attention.value_length",
+        "attention.sliding_window", "rope.freq_base",
+    };
+    for (const char* k : nums) {
+        const MetaValue* v = g.get(p + k);
+        if (!v) return std::string("missing ") + p + k;
+        if (!v->is_num()) return p + k + " is not a number";
+    }
+    const MetaValue* eps = g.get(p + "attention.layer_norm_rms_epsilon");
+    if (!eps || !eps->is_num() || !(eps->num() > 0))
+        return p + "attention.layer_norm_rms_epsilon must be a positive number";
+    if (const MetaValue* ctx = g.get(p + "context_length"))
+        if (!ctx->is_num() || ctx->u == 0) return p + "context_length must be positive";
+    if (const MetaValue* sc = g.get(p + "final_logit_softcapping"))
+        if (!sc->is_num() || sc->num() < 0) return p + "final_logit_softcapping must be a non-negative number";
+    if (const MetaValue* ls = g.get(p + "logit_scale"))
+        if (!ls->is_num() || !(ls->num() > 0)) return p + "logit_scale must be a positive number";
+    const int64_t blocks = (int64_t) g.get(p + "block_count")->u;
+    if (blocks <= 0) return p + "block_count must be positive";
+    if (blocks > 1024) return p + "block_count = " + std::to_string(blocks) + " is beyond the per-layer array this reader keeps";
+    const int64_t n_head = (int64_t) g.get(p + "attention.head_count")->u;
+    const int64_t n_kv = (int64_t) g.get(p + "attention.head_count_kv")->u;
+    if (n_head <= 0 || n_kv <= 0) return p + "attention.head_count and head_count_kv must be positive";
+    if (n_head % n_kv)
+        return p + "attention.head_count = " + std::to_string(n_head) + " is not a multiple of head_count_kv = " + std::to_string(n_kv);
+    const int64_t key_len = (int64_t) g.get(p + "attention.key_length")->u;
+    const int64_t value_len = (int64_t) g.get(p + "attention.value_length")->u;
+    if (key_len != value_len)
+        return p + "attention.key_length = " + std::to_string(key_len) + " and attention.value_length = " +
+               std::to_string(value_len) + ": the attention uses one head width for both";
+    const int64_t window = (int64_t) g.get(p + "attention.sliding_window")->u;
+    if (window <= 0) return p + "attention.sliding_window must be positive";
+    if (const MetaValue* ctx = g.get(p + "context_length"))
+        if ((uint64_t) window > ctx->u) return p + "attention.sliding_window is larger than context_length";
+    if (!(g.get(p + "rope.freq_base")->num() > 0)) return p + "rope.freq_base must be positive";
+    // the layer pattern: [sliding, sliding, sliding, full] repeating, exactly what is_qsa_layer reads with interval 4
+    const MetaValue* pat = g.get(p + "attention.sliding_window_pattern");
+    if (!pat) return "missing " + p + "attention.sliding_window_pattern";
+    if (pat->type != MetaType::ARRAY) return p + "attention.sliding_window_pattern is not an array";
+    if (pat->elem != MetaType::BOOL && !meta_is_int_type(pat->elem))
+        return p + "attention.sliding_window_pattern entries are not booleans or integers";
+    if (pat->count != (uint64_t) blocks || pat->items.size() != pat->count)
+        return p + "attention.sliding_window_pattern has " + std::to_string(pat->count) + " entries, expected " +
+               std::to_string(blocks) + " (block_count)";
+    for (int64_t l = 0; l < blocks; ++l) {
+        const bool sliding = pat->items[(size_t) l].u != 0;
+        if (sliding == (l % 4 == 3))
+            return p + "attention.sliding_window_pattern[" + std::to_string(l) + "] is " + (sliding ? "true" : "false") +
+                   ", but the 3 sliding : 1 full pattern makes layer " + std::to_string(l) +
+                   (l % 4 == 3 ? " full attention" : " sliding-window attention");
+    }
+    return {};
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
@@ -1222,6 +1284,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::NemoChonk) return check_architecture_nemochonk(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

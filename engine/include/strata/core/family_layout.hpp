@@ -117,6 +117,18 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         // the SSM conv reads the q, k and v projections: q is N wide, k 3N and v 3x the value width
         g.ssm_conv_channels = g.n_embd + 3 * g.n_embd + 3 * g.ssm_value_dim;
     }
+    if (family == strata::ModelFamily::MuseGlimmer) {
+        // Dense: every block is one attention and one SwiGLU FFN; only the attention's reach changes (3 sliding-window
+        // layers, then 1 full).  check_architecture_muse_glimmer validated the explicit pattern, so the interval rule
+        // (full attention at layer 3, 7, ...) is its split.
+        g.qsa_interval = 4;
+        num("feed_forward_length", g.n_ff);
+        if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon")) g.rms_eps = v->num();
+        g.n_expert = 1;                 // no routed experts: the MoE fields are not part of this family's layout
+        g.n_expert_used = 1;
+        top_k = 1;
+        g.n_ff_shexp = g.n_ff;
+    }
     g.n_layers = block_count - g.n_mtp_layers;
     if (family != strata::ModelFamily::NemoChonk)   // its value width is not state x heads (SSM conv input)
         g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
@@ -277,6 +289,26 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         }
         return t;
     }
+    if (g.family == strata::ModelFamily::MuseGlimmer) {
+        // Muse-Glimmer (AtomicChat, `muse-glimmer`): one dense GQA block with q/k RMSNorm, an output gate and
+        // sandwich post-norms, then a SwiGLU FFN, on every layer; only the attention's reach differs (the
+        // 3 sliding : 1 full pattern).  The set is the published IQ2_XXS's tensor directory.
+        add("attn_norm.weight", {N});
+        add("attn_q.weight", {N, g.n_head * g.head_dim});
+        add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+        add("attn_gate.weight", {N, g.n_head * g.head_dim});
+        add("attn_q_norm.weight", {g.head_dim});
+        add("attn_k_norm.weight", {g.head_dim});
+        add("attn_output.weight", {g.n_head * g.head_dim, N});
+        add("post_attention_norm.weight", {N});
+        add("ffn_norm.weight", {N});
+        add("ffn_gate.weight", {N, FF});
+        add("ffn_up.weight", {N, FF});
+        add("ffn_down.weight", {FF, N});
+        add("post_ffw_norm.weight", {N});
+        return t;
+    }
     // MoE, every layer (the MTP block's too)
     add("ffn_gate_inp.weight", {N, NE});
     add("ffn_gate_inp_shexp.weight", {N});
@@ -358,6 +390,12 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
         t.push_back({"hc_head_read.weight", {g.hc}});
         return t;
     }
+    if (g.family == strata::ModelFamily::MuseGlimmer) {
+        t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
+        t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
+        t.push_back({"output_norm.weight", {g.n_embd}});
+        return t;
+    }
     t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
     t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
     if (g.has_hyper_connections()) {
@@ -372,7 +410,8 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
 inline bool layout_table_complete(const ModelGeometry& g) {
-    return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::NemoChonk;
+    return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::NemoChonk ||
+           g.family == strata::ModelFamily::MuseGlimmer;
 }
 
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
@@ -390,7 +429,7 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         }
         bool same = t->shape.size() == shape.size();
         for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
-        if (!same && g.family == strata::ModelFamily::NemoChonk) {
+        if (!same && (g.family == strata::ModelFamily::NemoChonk || g.family == strata::ModelFamily::MuseGlimmer)) {
             // AtomicChat's converter pads every tensor to four dimensions ([N, M, 1, 1]); the table names the
             // dimensions that carry data, so compare with trailing 1s filled in on either side.
             same = true;
