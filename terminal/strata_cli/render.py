@@ -244,6 +244,15 @@ def shares_memory(name: object) -> bool:
     return any(k in low for k in ("apple", "gb10", "strix halo", "8060s", "8050s", "8040s", "gfx1151"))
 
 
+def temperature(row: Any) -> str:
+    """The card's temperature and, when the server reports one, its own limit ("33 C/110 C")."""
+    if not isinstance(row, dict):
+        return "--"
+    if row.get("temp_limit") is None:
+        return number(row.get("temp"), " C")
+    return f"{number(row.get('temp'), '')}/{number(row.get('temp_limit'), ' C')}"
+
+
 def _device(row: dict, width: int) -> str:
     idx = row.get("index")
     label = f"GPU {idx if idx is not None else '?'}"
@@ -254,7 +263,9 @@ def _device(row: dict, width: int) -> str:
         return _line(f"{label:<7} {mem:<17} util {number(row.get('util'), '%')}", width)
     name = short_gpu(row.get("name")) if row.get("name") else None
     link = "" if shares_memory(row.get("name")) else card_link(row)      # each card trains its own PCIe link: show that card's, not one card's for the run (a shared-memory chip has none: "Gen1 x1 of x16" was its idle internal link)
-    base = (f"{label:<7} {field(name, 20)} {mem:<17} {number(row.get('util'), '%'):>5}  {number(row.get('temp'), ' C'):>6}"
+    temp = temperature(row)
+    temp_width = 8 if row.get("temp_limit") is not None else 6
+    base = (f"{label:<7} {field(name, 20)} {mem:<17} {number(row.get('util'), '%'):>5}  {temp:>{temp_width}}"
             f"  {number(row.get('power'), ' W'):>7}")
     # an 80-column terminal has no room for a capped card's second number: the width the card runs at is the one that
     # matters there, and dropping "of x16" beats the line's own crop cutting it mid-word (the detail pane below keeps both)
@@ -347,7 +358,9 @@ def _device_detail(row: dict, topology: dict, width: int) -> list[str]:
             _line(f"GPU {number(row.get('index'))}   {safe(row.get('name'), 30)}", width),
             _line((f"Memory shared with the computer   Util {number(row.get('util'), '%')}" if unified and used_gib is None and total_gib is None else
                    f"VRAM {number(used_gib, ' GiB', 1)} / {number(total_gib, ' GiB', 1)}   Util {number(row.get('util'), '%')}"), width),
-            _line(f"Temperature {number(row.get('temp'), ' C')}   Power {number(row.get('power'), ' W')}" +
+            _line(f"Temperature {number(row.get('temp'), ' C')}" +
+                  (f" (limit {number(row.get('temp_limit'), ' C')})" if row.get("temp_limit") is not None else "") +
+                  f"   Power {number(row.get('power'), ' W')}" +
                   # this card's own ceiling (NVML's enforced limit, sysfs power1_cap): the tile above shows the two
                   # cards' limits added together, so the card you picked needs its own
                   (f" of {number(row.get('power_limit'), ' W')}" if row.get("power_limit") is not None else "") +
@@ -414,7 +427,9 @@ def _wide_serving(lines: list[str], snapshot: dict, width: int, height: int,
             used, total = row.get("mem_used"), row.get("mem_total")
             memory = ("shared" if shares_memory(row.get("name")) and used is None and total is None else           # S8
                       f"{number(used / 2**30 if isinstance(used, (int, float)) else None, '', 1)}/{number(total / 2**30 if isinstance(total, (int, float)) else None, '', 1)}G")
-            right.append(_line(f"{'>' if i == selected else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {number(row.get('temp'), 'C'):>4} {number(row.get('power'), 'W'):>5}", width-left_width-2))
+            temp = temperature(row).replace(" ", "")
+            temp_width = 8 if row.get("temp_limit") is not None else 4
+            right.append(_line(f"{'>' if i == selected else ' '} GPU {number(row.get('index')):<2} {field(row.get('name'), 8)} {memory:<11} {number(row.get('util'), '%'):>4} {temp:>{temp_width}} {number(row.get('power'), 'W'):>5}", width-left_width-2))
     else:
         right.append("Per-device sensors unavailable")
     lines += [f"{field(left[i] if i < len(left) else '', left_width)}  {_line(right[i] if i < len(right) else '', width-left_width-2)}".rstrip()
@@ -570,7 +585,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                     lines.append(_device(row, width))
                     if detail:
                         lines += [f"VRAM {number(row.get('mem_used') / 2**30 if isinstance(row.get('mem_used'), (int, float)) else None, ' GiB', 1)}",
-                                  f"Util {number(row.get('util'), '%')}  Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
+                                  f"Util {number(row.get('util'), '%')}  Temp {temperature(row)}  Power {number(row.get('power'), ' W')}",
                                   _device_stage(topology, row.get("index"), width)]
                 else:
                     lines += [f"{safe(row.get('id') or row.get('request_id'), 12)} {safe(row.get('state'), 10)}",
@@ -591,7 +606,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                 row = devices[index]
                 lines += [f"Device {index + 1}/{len(devices)}", _device(row, width)]
                 if detail:
-                    lines += [f"Temp {number(row.get('temp'), ' C')}  Power {number(row.get('power'), ' W')}",
+                    lines += [f"Temp {temperature(row)}  Power {number(row.get('power'), ' W')}",
                               _device_stage(topology, row.get("index"), width)]
             else:
                 lines.append("Per-device sensors unavailable")

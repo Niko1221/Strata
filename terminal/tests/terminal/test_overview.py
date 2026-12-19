@@ -227,5 +227,13 @@ class InTheMonitor(unittest.TestCase):
         asyncio.run(go())
 
 
+class GpuLimit(unittest.TestCase):
+    def test_the_gpu_temp_tile_names_the_reported_limit(self):
+        m = metrics("reading")
+        m["hardware"]["gpu_temp_limit"] = 110
+        text = draw(overview.build(m), glyphs="unicode")
+        self.assertIn("limit 110 °C", text)
+
+
 if __name__ == "__main__":
     unittest.main()

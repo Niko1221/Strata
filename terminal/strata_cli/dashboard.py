@@ -21,7 +21,7 @@ from rich.text import Text
 from strata_cli import nav
 from strata_cli.client import complete_slots
 from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, display_width,
-                               field, group_occupancy, number, safe)
+                               field, group_occupancy, number, safe, temperature)
 
 
 WORK_SAMPLE_MAX_AGE_S = 5.0
@@ -395,8 +395,10 @@ def _hardware(snapshot: dict, history: MonitorHistory, glyphs: str, compact: boo
         if compact:
             lines.append(f"{label:<5} {stage:<5} {memory:<11} {number(row.get('util'), '%'):>4} {graph}")
         else:
+            temp = temperature(row)
+            temp_width = 8 if row.get("temp_limit") is not None else 4
             lines.append(f"{label:<5} {stage:<5} {field(row.get('name'), 18)} {memory}  vram {vram_graph}")
-            lines.append(f"      load {number(row.get('util'), '%'):>4}  temp {number(row.get('temp'), 'C'):>4}  "
+            lines.append(f"      load {number(row.get('util'), '%'):>4}  temp {temp:>{temp_width}}  "
                          f"power {number(row.get('power'), 'W'):>5}  {graph}")
     if len(rows) > 4:
         lines.append(f"+{len(rows) - 4} {'selected ' if selected else ''}devices; press 5 for all")
@@ -575,10 +577,12 @@ def _visual_overview(snapshot: dict, history: MonitorHistory, *, width: int, hei
         util = row.get("util") if live else None
         used = row.get("mem_used") if live else None
         total = row.get("mem_total") if live else None
+        temp = temperature(row) if live else "--"
+        temp_width = 8 if live and row.get("temp_limit") is not None else 4
         gpu_lines.append(Text(f"GPU {index} {stage:<5} {field(row.get('name'), 19)} "
                               f"load {number(util, '%'):>4}  "
                               f"{number(row.get('power') if live else None, 'W'):>5}  "
-                              f"{number(row.get('temp') if live else None, 'C'):>4}", no_wrap=True))
+                              f"{temp:>{temp_width}}", no_wrap=True))
         gpu_lines.append(Text(f"   {_meter(util, 100, 16, glyphs)}  "
                               f"VRAM {_meter(used, total, 12, glyphs)} "
                               f"{_gib(used)}/{_gib(total)}G  "

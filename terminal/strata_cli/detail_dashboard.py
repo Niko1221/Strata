@@ -20,7 +20,7 @@ from strata_cli.dashboard import (set_ascii_boxes, _rounded, _age, _current_batc
 from strata_cli.render import (VIEWS, _device_stage, _queue_wait, _recent_detail,
                                _request_detail, _slot_detail, activity_continuity_notice,
                                activity_label, activity_rows, field, number,
-                               request_rows, safe)
+                               request_rows, safe, temperature)
 
 
 def _palette(color: bool, theme: str) -> dict[str, str]:
@@ -84,11 +84,12 @@ def _device_lines(row: dict, *, selected: bool, topology: dict,
     used = row.get("mem_used") if live else None
     total = row.get("mem_total") if live else None
     power = row.get("power") if live else None
-    temp = row.get("temp") if live else None
+    temp = temperature(row) if live else "--"
+    temp_width = 8 if live and row.get("temp_limit") is not None else 4
     marker = "▸" if selected else " "
     name = field(row.get("name"), 20)
     header = _txt(f"{marker} GPU {number(index):<2}  {name}  {_device_role(index, topology):<4} "
-                  f"{number(util, '%'):>4}   {number(temp, 'C'):>4}   {number(power, 'W'):>5}",
+                  f"{number(util, '%'):>4}   {temp:>{temp_width}}   {number(power, 'W'):>5}",
                   palette["green"] if color else "")
     bars = _txt(f"  LOAD {_meter(util, 100, 14, glyphs)}   "
                 f"VRAM {_meter(used, total, 12, glyphs)}  {_gib(used)}/{_gib(total)}G",
@@ -107,7 +108,7 @@ def _detail_lines(kind: str, row: dict, snapshot: dict, width: int,
                  f"Load {number(row.get('util') if live else None, '%')}  "
                  f"VRAM {_gib(row.get('mem_used') if live else None)}/"
                  f"{_gib(row.get('mem_total') if live else None)} GiB",
-                 f"Temp {number(row.get('temp') if live else None, 'C')}  "
+                 f"Temp {temperature(row) if live else '--'}  "
                  f"Power {number(row.get('power') if live else None, 'W')}"
                  # the card's own ceiling (NVML's enforced limit, sysfs power1_cap); the tile adds the cards together,
                  # so the card you selected needs its own

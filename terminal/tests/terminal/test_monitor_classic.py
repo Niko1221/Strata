@@ -349,6 +349,13 @@ class FooterAndViews(unittest.TestCase):
         self.assertNotIn("of x16", narrow)
         self.assertLessEqual(len(narrow), 80)
 
+    def test_view_5_shows_the_card_temperature_limit(self):
+        from strata_cli.render import _device, _device_detail
+        row = {"index": 1, "name": "AMD Radeon RX 9070 XT", "mem_used": 16 * GIB, "mem_total": 16 * GIB,
+               "util": 71, "temp": 58, "temp_limit": 110, "power": 201}
+        self.assertIn("58/110 C", _device(row, 100))
+        self.assertIn("limit 110 C", "\n".join(_device_detail(row, {}, 100)))
+
 
 if __name__ == "__main__":
     unittest.main()
