@@ -611,17 +611,41 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         // the LRU order = the rank order (best at the front)
         for (size_t i = done; i-- > 0;) lru_front(where_[(size_t) (fill[i].first * NE + fill[i].second)]);
     }
-    if (stopped)
+    uint64_t trimmed = 0;
+    if (stopped) {
+        // Release unused tail pages of each chunk's MTLBuffer so retired slots do not occupy Metal working-set budget.
+        std::vector<uint64_t> active_end(chunks_.size(), 0);
+        for (int s = 0; s < base; ++s) {
+            if (retired_[(size_t) s]) continue;
+            const int ci = at[(size_t) s].first;
+            const uint64_t end_b = (at[(size_t) s].second + cls_[(size_t) cls_of(s)].pages) * PAGE;
+            if (end_b > active_end[(size_t) ci]) active_end[(size_t) ci] = end_b;
+        }
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            const uint64_t keep_b = std::max<uint64_t>(PAGE, active_end[ci]);
+            if (keep_b < chunks_[ci].bytes) {
+                uint8_t* ptr = chunks_[ci].as<uint8_t>();
+                const uint64_t old_b = chunks_[ci].bytes;
+                cx.free(chunks_[ci]);
+                (void) munmap(ptr + keep_b, (size_t) (old_b - keep_b));
+                chunks_[ci] = cx.wrap(ptr, (size_t) keep_b);
+                arena_bytes_ -= (old_b - keep_b);
+                trimmed += (old_b - keep_b);
+            }
+        }
         std::fprintf(stderr, "strata metal stream: the arena's fill stopped after %.2f GB: macOS's free memory reached what it "
-                             "keeps; %.2f GB of the arena (%zu slots) stay unused\n", filled / 1e9, retired_bytes / 1e9, nretired);
-    arena_live_ = arena_bytes_ - retired_bytes;
+                             "keeps; %.2f GB of the arena (%zu slots) stay unused (%.2f GB tail MTLBuffer pages released)\n",
+                     filled / 1e9, retired_bytes / 1e9, nretired, trimmed / 1e9);
+    }
+    const uint64_t untrimmed_retired = retired_bytes > trimmed ? retired_bytes - trimmed : 0;
+    arena_live_ = arena_bytes_ > untrimmed_retired ? arena_bytes_ - untrimmed_retired : 0;
     fill_s_ = (now_ms() - t0) / 1e3;
     fill_bytes_ = bytes_read_.load();
     uint64_t pairs = 0;
     for (const auto& k : cls_) pairs += (uint64_t) k.n;
     std::fprintf(stderr, "strata metal stream: expert arena %.2f GB, %llu slots in %zu size classes, %zu experts read from the "
                          "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads, read-ahead top %d; %zu buffers\n",
-                 (arena_bytes_ - retired_bytes) / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
+                 arena_live_ / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
                  fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, prefetch_ ? pre_k_ : 0, chunks_.size());
     // Wire the filled arena (mlock).  Unwired, the arena is ordinary anonymous memory whenever the GPU is not running a command buffer
     // (the GPU's own wiring ends a few seconds after the last one, and a Metal residency set does not hold it either), and macOS
