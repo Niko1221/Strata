@@ -426,6 +426,18 @@ class Odd(Base):
         self.assertEqual(r["files"][0]["role"], "other")
         self.assertTrue(any("cannot be read" in p for p in r["problems"]))
 
+    def test_qwen4_f16_reader_is_matched_by_size(self):
+        reg = model_scan.Registry()
+        sha = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+        pin, _ = reg.match("mmproj-F16.gguf", 899_283_200, "mmproj")
+        self.assertEqual((pin["family"], pin["role"], pin["sha"]), (q4.FAMILY, "mmproj", sha))
+        self.assertEqual(reg.match("mmproj-F16.gguf", 899_283_584, "mmproj")[0]["family"], "qwen36")
+        self.assertNotEqual(reg.match("mmproj-F16.gguf", 123, "mmproj")[0]["family"], q4.FAMILY)
+        ud_set = next(s for s in reg.sets if s["family"] == q4.FAMILY and s["model"] == "UD-IQ4_XS")
+        pins = next(slot["pins"] for slot in ud_set["slots"] if slot["role"] == "mmproj")
+        self.assertEqual(pins[0]["name"], "mmproj-BF16.gguf")
+        self.assertIn("mmproj-F16.gguf", [p["name"] for p in pins])
+
     def test_the_real_tables_know_the_files(self):
         reg = model_scan.Registry()
         names = {p["name"] for p in reg.pins}
