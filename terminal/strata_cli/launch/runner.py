@@ -2127,9 +2127,38 @@ class Runner:
                 # the copy that is installed is not what this launch uses (another --data-dir): the start runs setup with the given folder, so
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
+        drafting = self.resolved_drafting(s.family)
+        auto_ple = self.qwen4_download_ple(drafting) if path is None and not s.model_path and self.is_qwen4() else None
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
-                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
-                                 backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
+                                 config=path, desc=desc, mtp=s.mtp, drafting=drafting, use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
+                                 backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None, auto_ple=auto_ple)
+
+    def qwen4_download_ple(self, drafting: str | None) -> str | None:
+        """The PLE table a fresh .strata install would pick for this hardware before checking local files."""
+        from strata_control import qwen4_family, qwen4_fit
+
+        s = self.s
+        if s.model not in qwen4_family.BUILDS or str(s.ple or "").upper() in qwen4_family.PLE_KINDS:
+            return None
+        try:
+            computer = self.catalog.computer()
+            cards = used_cards(computer, s)
+            roles = s.gpu_roles or {}
+            preferred = next((int(index) for index, role in roles.items() if role == "main"), s.gpus[0] if s.gpus else None)
+            picked = next((card for card in cards if card.get("index") == preferred), cards[0] if cards else {})
+            setup = self.catalog.strata.setup_module()
+            vram, ram, unified = setup.hy4_pc(picked, computer.ram_gb or 0)
+            backend = "metal" if sys.platform == "darwin" else {"amd": "hip", "intel": "sycl"}.get(computer.engine_vendor, "cuda")
+            mtp = modelstate.mtp_choice(s.mtp, drafting)
+            mtp_on = mtp == "on" or (mtp == "auto" and qwen4_fit.mtp_auto_on(vram, unified, s.model, picked.get("name"), backend))
+            ctx = min(s.context or qwen4_family.DEFAULT_CONTEXT, qwen4_fit.max_context_for(s.model))
+            return qwen4_fit.advise(vram, ram, unified=unified, ctx=ctx, build=s.model, mtp=mtp_on,
+                                   vision=s.vision not in ("off", "no"),
+                                   loop=s.loop == "on" and qwen4_family.loop_ready(s.model, backend),
+                                   backend=backend, kv=qwen4_family.kv_word(s.kv, s.model, backend)[0], kv_auto=not s.kv,
+                                   on_main=qwen4_family.uses_main_converter(s.model, backend))["ple"]
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
 
     def loop_backend(self) -> str | None:
         """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -203,6 +204,48 @@ class InstalledGguf(unittest.TestCase):
                 args = self.r.setup_args()
                 self.assertNotIn("--gguf-dir", args)
                 self.assertNotIn("--gguf-file", args)
+
+
+class DownloadPlePlan(unittest.TestCase):
+    def plan(self, directory, hardware, ple=None):
+        from tests.terminal.launch_support import catalog
+
+        settings = S.LaunchSettings(family=FAM, model="Compact", vision="off", mtp="off", drafting="off",
+                                    context=32768, data_dir=str(directory), ple=ple)
+        return R.Runner(settings, catalog=catalog(hardware)).download_plan()["gb"]
+
+    def test_auto_counts_the_word_table_that_fits_the_launch(self):
+        from tests.terminal.launch_support import HW_24, Home
+
+        q4 = round(sum(F.size_of(name) for name in F.files_of("Compact", vision=False, mtp=False, ple="Q4")) / 1e9, 1)
+        q8 = round(sum(F.size_of(name) for name in F.files_of("Compact", vision=False, mtp=False, ple="Q8")) / 1e9, 1)
+        low_ram = {**HW_24, "ram_gb": 24.0}
+        with Home() as home:
+            if sys.platform == "darwin":
+                self.assertEqual(self.plan(home.base, HW_24), q4)
+            else:
+                self.assertEqual(self.plan(home.base, HW_24), q8)
+                self.assertEqual(self.plan(home.base, HW_24, "default"), q8)
+            self.assertEqual(self.plan(home.base, low_ram), q4)
+            self.assertEqual(self.plan(home.base, HW_24, "q4"), q4)
+            self.assertEqual(self.plan(home.base, low_ram, "q8"), q8)
+
+    def test_auto_keeps_a_complete_alternate_table_but_not_a_partial_one(self):
+        from tests.terminal.launch_support import HW_24, Home
+
+        q8 = round(sum(F.size_of(name) for name in F.files_of("Compact", vision=False, mtp=False, ple="Q8")) / 1e9, 1)
+        weights_only = round(F.size_of(F.build_file("Compact")) / 1e9, 1)
+        name = F.ple_file("Q4")
+        with Home() as home, mock.patch.dict(F.FILES, {name: (8, F.FILES[name][1])}):
+            folder = home.base / "models" / FAM
+            folder.mkdir(parents=True)
+            table = folder / name
+            table.write_bytes(b"fixture!")
+            self.assertEqual(self.plan(home.base, HW_24), weights_only)
+            self.assertEqual(self.plan(home.base, HW_24, "q8"), q8)
+            (folder / (name + ".part")).touch()
+            q4 = round(sum(F.size_of(file) for file in F.files_of("Compact", vision=False, mtp=False, ple="Q4")) / 1e9, 1)
+            self.assertEqual(self.plan(home.base, HW_24), q4 if sys.platform == "darwin" else q8)
 
 
 class Config(unittest.TestCase):

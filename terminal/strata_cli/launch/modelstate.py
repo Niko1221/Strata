@@ -8,6 +8,7 @@ is downloaded again. Nothing here reads more than a run config and file existenc
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -160,7 +161,7 @@ def mmproj_name(catalog, family: str | None) -> str:
 
 def assess(catalog, family: str | None, model: str | None, *, vision: str = "off", model_path: str | None = None,
            data_dir: str | Path | None = None, config: Path | None = None, desc: dict | None = None, rows: list | None = None,
-           mtp: str | None = None, drafting: str | None = None, use_installed: bool = True, custom_id: str | None = None, loop: str | None = None, ple: str | None = None, backend: str | None = None) -> ModelState:
+           mtp: str | None = None, drafting: str | None = None, use_installed: bool = True, custom_id: str | None = None, loop: str | None = None, ple: str | None = None, backend: str | None = None, auto_ple: str | None = None) -> ModelState:
     """The state of `family model` for these choices. `config` / `desc` are the installed run config and its description (looked up when
     not given)."""
     st = ModelState()
@@ -287,8 +288,27 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 if loop == "on" and fam_mod.loop_ready(model, backend) and not (folder / fam_mod.LOOP_FILE).is_file():
                     st.parts.append(Part("loop", "the Loop file", round(fam_mod.size_of(fam_mod.LOOP_FILE) / 1e9, 2)))
                 return st
-            weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.loop_ready(model, backend)) if family == "qwen4-35b-a3b"
-                            else fam_mod.files_of(model, False))
+            if family == "qwen4-35b-a3b":
+                asked = str(ple or "").upper()
+                asked = asked if asked in fam_mod.PLE_KINDS else None
+
+                def table_is_complete(name: str) -> bool:
+                    path = folder / name
+                    try:
+                        return (path.is_file() and fam_mod.size_matches(name, path.stat().st_size)
+                                and not path.with_name(path.name + ".part").exists())
+                    except OSError:
+                        return False
+
+                wanted = auto_ple or fam_mod.DEFAULT_PLE
+                if sys.platform == "darwin" or backend == "metal":
+                    table = asked or wanted            # Metal setup uses the selected PLE without trying an alternate
+                else:
+                    table, _ = fam_mod.ple_on_disk(wanted, asked, table_is_complete)
+                weight_names = fam_mod.files_of(model, False, mtp=mtp != "off", ple=table,
+                                                loop=loop == "on" and fam_mod.loop_ready(model, backend))
+            else:
+                weight_names = fam_mod.files_of(model, False)
             got_weights = 0
             missing_weights = 0
             for n in weight_names:
