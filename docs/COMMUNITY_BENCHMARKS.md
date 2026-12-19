@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75), Xeon W-2145, 63 GB RAM, WSL2 Ubuntu 24.04](bench-results/2026-12-08-standard-rtx-2080-ti-1bf490fc/README.md):
+  `strata bench run` standard results on `Qwen4-35B-A3B` `DASLab GSQ-RCO IQ2_S` (engine `0.1.77`, Strata `0.2.29`, 131,072-token context, KV int8, MTP on, one slot); 117.3 tok/s short decode, 111.7 / 116.0 tok/s decode and 1,374.8 / 1,875.6 tok/s prompt at 4K / 16K, 10/12 sanity.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
