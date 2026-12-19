@@ -1,4 +1,4 @@
-// 0.2.16 languages check (LANG-0216): every catalog of the app and of the engine's web page is complete in all nine languages.
+// 0.2.16 languages check (LANG-0216): every catalog of the app and of the engine's web page is complete in all supported languages.
 // locale-reviewed.test.mjs checks [DRAFT] markers and the {0} / <b> slots of plain values; this file adds what it leaves out:
 // the key set of every catalog family, English sentences left in a translation, printf markers (%s, %d), and the plural forms of the
 // web page (each form the language uses for whole numbers is there and keeps the {n} of its English text).
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const APP = join(here, '..', 'src', 'locales');
 const WEB = join(here, '..', '..', '..', 'terminal', 'serve', 'web', 'locales');
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const load = file => JSON.parse(readFileSync(file, 'utf8'));
 
 /** family -> { lang -> parsed catalog }: app:main (en.json ...), app:<fam> (<fam>-en.json ...), web (serve/web/locales). */

@@ -1,0 +1,21 @@
+{
+  "upd01": "För att uppdatera motorn måste Strata stoppa modellen som laddas: {0}.",
+  "upd02": "Den nya motorn laddas ner först medan modellen fortsätter att svara. Sedan stannar modellen (svar pågår avslutas först), motorn uppdateras och du kan starta modellen igen med samma inställningar. Dina modeller och inställningar behålls.",
+  "upd03": "Stoppa och uppdatera",
+  "upd04": "Förbereder den nya motorn. {0} fortsätter att fungera tills den är klar.",
+  "upd05": "Stoppa {0}. Pågående svar avslutas först.",
+  "upd06": "{0} har stoppats. Uppdaterar motorn...",
+  "upd07": "Uppdatering av motorn",
+  "upd08": "Motorn är uppdaterad",
+  "upd09": "Motorn uppdaterades inte",
+  "upd10": "Motorn är uppdaterad. Starta {0} igen med samma inställningar?",
+  "upd11": "Uppdateringen slutfördes inte. Din gamla motor är oförändrad och fungerar fortfarande. Starta {0} igen på den?",
+  "upd12": "Inte nu",
+  "upd13": "Startar {0}. Inläsningen kan ta några minuter.",
+  "upd14": "Startar {0} igen",
+  "upd15": "Modellen startade inte igen",
+  "upd16": "Du kan ladda den igen från modeller.",
+  "upd17": "En modell som inte startades från den här appen körs, så inget ändrades. Stoppa den och uppdatera sedan motorn igen.",
+  "upd18": "Strata laddar ner uppdateringen, stoppar den laddade modellen om det finns en, installerar uppdateringen och startar om. Dina modeller, chattar och inställningar behålls, och modellen laddas igen efteråt.",
+  "upd19": "En annan uppdatering körs fortfarande. Vänta tills det är klart."
+}

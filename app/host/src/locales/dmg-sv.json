@@ -1,0 +1,13 @@
+{
+  "dmg01": "Oläsbara chattar",
+  "dmg02": "Strata kunde inte läsa dessa chattfiler. Du kan ta bort dem här.",
+  "dmg03": "Strata kunde inte läsa denna chattfil, så dess meddelanden visas inte.",
+  "dmg04": "Ta bort chattfil",
+  "dmg05": "Ta bort {0}.json",
+  "dmg06": "Ta bort den här chattfilen?",
+  "dmg07": "Behåll fil",
+  "dmg08": "Ta bort fil",
+  "dmg09": "{0} raderades. Dina andra chattar påverkas inte.",
+  "dmg10": "Chattfilen kunde inte raderas",
+  "dmg11": "Den här chatten sparades av en nyare version av Strata. Uppdatera Strata för att öppna den."
+}
