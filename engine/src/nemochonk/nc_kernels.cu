@@ -237,6 +237,15 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
     const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
     const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    // sp-micro: the norm weight does not depend on an earlier kernel, so it is requested before the PDL wait (it used to be a third
+    // dependent global round trip after the block reduction)
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    uint2 wreg[6];
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        wreg[k] = (i < H4) ? nw4[i] : make_uint2(0u, 0u);
+    }
     ncpdl::trigger();
     ncpdl::wait();  // PDL: the streams are written by earlier kernels
 
@@ -274,13 +283,12 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
     __syncthreads();
     const float inv_rms = s_warp[0];
 
-    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
     uint2* out4 = reinterpret_cast<uint2*>(out + (int64_t)t * H);
     #pragma unroll
     for (int k = 0; k < 6; ++k) {
         int i = tid + k * 256;
         if (i < H4) {
-            uint2 wbits = nw4[i];
+            uint2 wbits = wreg[k];
             float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
             float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
             float4 m = xr[k];
@@ -3134,16 +3142,21 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       int E, int K, float routed_scale,
                                       bool bias_in_score_space) {
     // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
-    ncpdl::trigger();
-    ncpdl::wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid  = tid >> 5;
-
-    const float* l_row = logits + (int64_t)t * E;
     const int e0 = tid;
     const int e1 = tid + 256;
+    // sp-micro: the router bias is a weight, requested before the PDL wait
+    float b0 = (biases && e0 < E) ? biases[e0] : 0.0f;
+    float b1 = (biases && e1 < E) ? biases[e1] : 0.0f;
+    if (nc_f32_isnan_bits(b0)) b0 = 0.0f;
+    if (nc_f32_isnan_bits(b1)) b1 = 0.0f;
+    ncpdl::trigger();
+    ncpdl::wait();
+
+    const float* l_row = logits + (int64_t)t * E;
 
     int32_t id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
     int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
@@ -3152,22 +3165,20 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
     if (e0 < E) {
         float lg = l_row[e0];
         sc0 = nc_safe_sigmoid(lg);
-        float b = biases ? biases[e0] : 0.0f;
-        if (nc_f32_isnan_bits(b)) b = 0.0f;
-        ky0 = nc_sanitize_router_key(bias_in_score_space ? (sc0 + b) : (lg + b));
+        ky0 = nc_sanitize_router_key(bias_in_score_space ? (sc0 + b0) : (lg + b0));
     }
     if (e1 < E) {
         float lg = l_row[e1];
         sc1 = nc_safe_sigmoid(lg);
-        float b = biases ? biases[e1] : 0.0f;
-        if (nc_f32_isnan_bits(b)) b = 0.0f;
-        ky1 = nc_sanitize_router_key(bias_in_score_space ? (sc1 + b) : (lg + b));
+        ky1 = nc_sanitize_router_key(bias_in_score_space ? (sc1 + b1) : (lg + b1));
     }
 
-    __shared__ float   s_val[8];
-    __shared__ int32_t s_idx[8];
-    __shared__ float   s_sc[8];
-    __shared__ int32_t s_win;
+    // sp-micro: one barrier per round. Every thread reduces the 8 warp winners itself (better_pair is a total order on valid pairs, so the
+    // winner is the same as in the tree reduction), and the warp winners alternate between two smem buffers so the next round's writes cannot
+    // overtake a slow reader of this round.
+    __shared__ float   s_val[2][8];
+    __shared__ int32_t s_idx[2][8];
+    __shared__ float   s_sc[2][8];
     __shared__ float   s_out_w[16];
 
     float sum_w = 0.0f;
@@ -3187,32 +3198,28 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
             float   os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
             if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
         }
-        if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; s_sc[wid] = bs; }
+        const int buf = k & 1;
+        if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
         __syncthreads();
 
-        if (wid == 0) {
-            float   wv = (lane < 8) ? s_val[lane] : -FLT_MAX;
-            int32_t wi = (lane < 8) ? s_idx[lane] : 0x7FFFFFFF;
-            float   ws = (lane < 8) ? s_sc[lane]  : 0.0f;
-            #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                float   ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-                int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-                float   os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
-                if (better_pair(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = os; }
-            }
-            if (lane == 0) {
-                s_win = wi;
-                const bool valid_win = (wi >= 0 && wi < E);
-                ids[k] = valid_win ? wi : 0;
-                const float safe_ws = valid_win ? ws : 0.0f;
-                s_out_w[k] = safe_ws;
-                sum_w += safe_ws;
-            }
+        float   wv = s_val[buf][0];
+        int32_t wi = s_idx[buf][0];
+        float   ws = s_sc[buf][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float   ov = s_val[buf][w];
+            const int32_t oi = s_idx[buf][w];
+            if (better_pair(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = s_sc[buf][w]; }
         }
-        __syncthreads();
+        if (tid == 0) {
+            const bool valid_win = (wi >= 0 && wi < E);
+            ids[k] = valid_win ? wi : 0;
+            const float safe_ws = valid_win ? ws : 0.0f;
+            s_out_w[k] = safe_ws;
+            sum_w += safe_ws;
+        }
 
-        int32_t win = s_win;
+        int32_t win = wi;
         if (id0 == win) { id0 = 0x7FFFFFFF; ky0 = -FLT_MAX; sc0 = 0.0f; }
         if (id1 == win) { id1 = 0x7FFFFFFF; ky1 = -FLT_MAX; sc1 = 0.0f; }
     }
