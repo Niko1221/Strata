@@ -63,7 +63,7 @@ test('the page: the row notes a helper that worked over 30 minutes, Settings has
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.match(index, /helperLimitMs: \(\) => \(helperLimitMin\(store\.get\(\)\.agentChat\?\.helperLimitMin\) \?\? 0\) \* 60_000,/);
   assert.match(index, /path === '\/api\/agent\/helper-limit' && method === 'POST'/);
-  assert.match(readFileSync(new URL('../server/store.mjs', import.meta.url), 'utf8'), /agentChat: \{ thresholdRatio: null, headroomFraction: null, helperLimitMin: null \}/);
+  assert.match(readFileSync(new URL('../server/store.mjs', import.meta.url), 'utf8'), /agentChat: \{ thresholdRatio: null, headroomFraction: null, helperLimitMin: null, maxHelpers: null \}/);
 });
 
 test('the texts are in the catalog in all ten languages ("Off" is the existing string)', () => {

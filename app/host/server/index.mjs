@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
-import { helperLimitMin } from './agent/children.mjs';
+import { helperLimitMin, maxHelpersCap } from './agent/children.mjs';
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
@@ -313,6 +313,8 @@ const agent = createAgentBridge({
   engineProgress: instanceId => engineProgressMark(native.readyInstances().find(i => i.id === instanceId)),
   // #5996: the person's helper time limit (Settings), read when the watchdog looks, so a change applies to helpers already running.
   helperLimitMs: () => (helperLimitMin(store.get().agentChat?.helperLimitMin) ?? 0) * 60_000,
+  // The person's choice of how many helpers one chat may have at once (Settings > Helpers & subagents). Read when the profile is made, so a change applies on the next message.
+  maxHelpers: () => maxHelpersCap(store.get().agentChat?.maxHelpers),
   onPlan: (chatId, event, plan) => hub.send('plan', { chatId, event, plan }),
   onQueue: (chatId, queue) => hub.send('queue', { chatId, queue }),
   onWake: (chatId, requestId) => hub.send('chat-wake', { chatId, requestId }),
@@ -2387,6 +2389,14 @@ async function api(req, res, path, method, url) {
     if (value !== null && helperLimitMin(value) === null) return error(res, 400, 'helperLimitMin is 30, 60 or 120 (minutes), or null for Off.');
     store.update({ agentChat: { ...(store.get().agentChat ?? {}), helperLimitMin: helperLimitMin(value) } });
     return json(res, 200, { helperLimitMin: helperLimitMin(value) });
+  }
+  if (path === '/api/agent/max-helpers' && method === 'GET') return json(res, 200, { maxHelpers: maxHelpersCap(store.get().agentChat?.maxHelpers) });
+  if (path === '/api/agent/max-helpers' && method === 'POST') {
+    const body = await readBody(req);
+    const value = body?.maxHelpers ?? null;
+    if (value !== null && maxHelpersCap(value) === null) return error(res, 400, 'maxHelpers is 2, 4, 8 or 16 (helpers at once), or null for Automatic.');
+    store.update({ agentChat: { ...(store.get().agentChat ?? {}), maxHelpers: maxHelpersCap(value) } });
+    return json(res, 200, { maxHelpers: maxHelpersCap(value) });
   }
   if (path === '/api/agent/compaction' && method === 'POST') {
     const body = await readBody(req);

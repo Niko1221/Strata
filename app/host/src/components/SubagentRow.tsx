@@ -64,7 +64,7 @@ const states: Record<Agent['status'], { label: string; icon: IconName }> = {
   cancelled: { label: 'Cancelled', icon: 'x' },
 };
 
-export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onRemove, onOpenWork, panel = false }: {
+export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onRemove, onOpenWork, panel = false, showProgress = true, showSpeed = true, showHealth = true }: {
   agent: Agent;
   now?: number;
   /** The chat the helper belongs to: with it the row can take a message for the helper (#4749). */
@@ -74,6 +74,12 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   /** Opens this helper's standalone work view surface (#6516). */
   onOpenWork?: () => void;
   panel?: boolean;
+  /** Settings > Helpers & subagents: the helper's to-do list, progress bar and percentage. */
+  showProgress?: boolean;
+  /** Settings > Helpers & subagents: the helper's tokens per second. */
+  showSpeed?: boolean;
+  /** Settings > Helpers & subagents: notes a stalled helper and a very large token count. */
+  showHealth?: boolean;
 }) {
   const [log, setLog] = useState(false);
   const [writing, setWriting] = useState(false);
@@ -147,6 +153,23 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   const state = states[a.status] ?? states.queued;
   const canStop = a.status === 'working' || a.status === 'queued';
   useEffect(() => { if (!canStop) setStopping(false); }, [canStop]);
+  const todos = showProgress ? a.todos ?? [] : [];
+  const todosDone = todos.filter(todo => todo.status === 'completed').length;
+  const todosPct = todos.length ? Math.round((todosDone / todos.length) * 100) : 0;
+  const todoList = todos.length ? <div className="subagent-row__todos">
+    <div className="subagent-row__progress" role="progressbar" aria-label={tr('Helper progress')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={todosPct}>
+      <span className="subagent-row__progress-fill" style={{ width: `${todosPct}%` }}/>
+    </div>
+    <p className="small subagent-row__progress-line">{tr('{0} of {1} done · {2}% · {3} remaining', [todosDone, todos.length, todosPct, todos.length - todosDone])}</p>
+    <ul className="subagent-row__todos-list">
+      {todos.map((todo, i) => <li key={i} className={`subagent-row__todo subagent-row__todo--${todo.status}`}>
+        <span className="subagent-row__todo-mark" aria-hidden="true">{todo.status === 'completed' ? '✓' : todo.status === 'in_progress' ? '●' : '○'}</span>
+        <span>{tr(todo.content)}</span>
+      </li>)}
+    </ul>
+  </div> : null;
+  const speed = a.tps ?? (duration > 0 && (a.outputTokens ?? a.tokens) > 0 ? (a.outputTokens ?? a.tokens) / (duration / 1000) : undefined);
+  const speedText = showSpeed && typeof speed === 'number' && Number.isFinite(speed) && speed > 0 ? speed.toFixed(1) : '';
   const archived = !canStop && record?.archived;
   const canMessage = !!sessionId && !archived && a.status !== 'cancelled';
   const savedMessages = record?.messages ?? [];
@@ -216,6 +239,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
         <span className="subagent-row__status">{tr(state.label)}{archived && <> · {tr('Archived')}</>}</span>
       </div>
       <p title={a.description}>{tr(a.description)}</p>
+      {todoList}
       <div className="subagent-row__actions">
         {!panel && (a.status === 'failed' || a.steps?.length || messages.length) ? <Btn size="sm" onClick={showLog}>{tr('View log')}</Btn> : null}
         {canMessage && !panel && <Btn size="sm" aria-expanded={writing} onClick={() => setWriting(v => !v)}>{tr('Message this helper')}</Btn>}
@@ -227,11 +251,13 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       </div>
       {!panel && writing && replyForm}
       {tr(helperRanLong(a.status, duration) ? <p className="small subagent-row__note" role="status">{tr("This helper has been working for over 30 minutes.")}</p> : null)}
+      {tr(showHealth && a.status === 'working' && !a.runningTool && now - (a.updatedAt ?? observedAt.current) > 5 * 60_000 ? <p className="small subagent-row__note" role="status">{tr('No activity for 5 minutes — this helper may be stuck.')}</p> : null)}
+      {tr(showHealth && a.tokens >= 1_000_000 ? <p className="small subagent-row__note" role="status">{tr('This helper has used over 1M tokens.')}</p> : null)}
       {tr(sent ? <p className="small subagent-row__note" role="status">{tr('Sent to {0}.', [a.name])}</p> : null)}
       {tr(notice ? <p className="small muted subagent-row__note" role="status">{notice}</p> : null)}
       {tr(problem ? <p className="small inline-error subagent-row__note" role="alert">{problem}</p> : null)}
     </div>
-    <div className="subagent-row__metrics"><span>{tr(compactTokens(a.tokens))}{tr(' tok')}</span><span>{tr(elapsed(duration))}</span></div>
+    <div className="subagent-row__metrics"><span>{tr(compactTokens(a.tokens))}{tr(' tok')}</span><span>{tr(elapsed(duration))}</span>{speedText ? <span title={tr('Tokens per second')}>{speedText}{tr(' tok/s')}</span> : null}</div>
     {panel ? <>{threadHistory}{logEntries}<div className="subagent-work__composer">{replyForm}</div></> : !onOpenWork && <Dialog open={log} title={tr('{0} · log', [a.name])} wide onClose={() => setLog(false)} actions={<>{sessionId && canStop && <Btn size="sm" variant="danger" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop helper')}</Btn>}<Btn onClick={() => setLog(false)}>{tr('Done')}</Btn></>}>
       <p>{tr(a.description)}</p>
       <p className="small muted">{tr('Status: ')}{tr(state.label)} · {tr(elapsed(duration))} · {tr(compactTokens(a.tokens))}{tr(' tokens')}</p>
