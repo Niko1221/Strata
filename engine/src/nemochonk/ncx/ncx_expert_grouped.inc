@@ -15,6 +15,7 @@
 // Selected by the arch table (grouped_prefill; GB10 on); NCX_NO_GROUPED=1 / NCX_GROUPED=1 override.
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 
+#if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -31,6 +32,7 @@ __device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], uint32_t a0, uin
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
+#endif  // !STRATA_USE_HIP
 // the 8 weights of one chunk (lane's share of a superblock), scaled
 __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {
     if (code == DC_MX) {
@@ -92,6 +94,7 @@ __global__ void k_group_pairs(const int* __restrict__ ids, const int* __restrict
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 constexpr int NCX_XST1 = 768 + 4;    // smem row stride of the w1 activations (floats)
 constexpr int NCX_XST2 = 1024 + 4;   // smem row stride of one w2 activation tile
 
@@ -212,6 +215,10 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     }
 }
 
+#else
+#include "ncx_expert_grouped_hip.inc"
+#endif  // !STRATA_USE_HIP
+
 struct GroupedScratch {
     int* order = nullptr;
     int* wl = nullptr;  // wl_e | wl_s | wl_c, each cap2 ints
@@ -240,21 +247,33 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_gs.cap = cap;
         g_gs.cap2 = cap2;
     }
+#if defined(STRATA_USE_HIP)
+    const size_t smem1 = 0, smem2 = 0;  // the WMMA kernels keep their half-precision activation tiles in static shared memory
+#else
     const size_t smem1 = (size_t)NCX_GPC * NCX_XST1 * sizeof(float), smem2 = (size_t)NCX_GPC * NCX_XST2 * sizeof(float);
     if (!g_grouped_attr) {
         cudaFuncSetAttribute(k_expert_w1_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_expert_w2_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
         g_grouped_attr = true;
     }
+#endif
     const int* wl_e = g_gs.wl;
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
     if (g_probe) g_probe("x_prep");
     k_group_pairs<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+    #if defined(STRATA_USE_HIP)
+    k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+#else
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+#endif
     if (g_probe) g_probe("x_w1");
     k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+#if defined(STRATA_USE_HIP)
+    k_expert_w2_w<<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+#else
     k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+#endif
     if (g_probe) g_probe("x_w2");
     return true;
 }
