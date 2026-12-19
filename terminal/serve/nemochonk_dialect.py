@@ -194,6 +194,7 @@ class NemochonkDialect:
         self._call_tag = ""
         self._emitted_think = False
         self.max_args_chars = max_args_chars
+        self.parsed_calls: list[dict] = []
 
     def _hold_start(self, tags: tuple[str, ...]) -> int:
         start = max(0, len(self.buf) - max(len(t) for t in tags) + 1)
@@ -210,10 +211,14 @@ class NemochonkDialect:
         try:
             obj = json.loads(raw_json)
             if isinstance(obj, dict):
+                self.parsed_calls.append(obj)
                 for k, v in obj.items():
                     vs = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
                     parts.append(f"<parameter={k}>\n{vs}\n</parameter>\n")
+            else:
+                self.parsed_calls.append(None)
         except Exception:
+            self.parsed_calls.append(None)
             if raw_json.strip():
                 parts.append(f"<parameter=raw>\n{raw_json}\n</parameter>\n")
         parts.append("</function>\n</tool_call>")

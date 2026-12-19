@@ -835,6 +835,41 @@ class TestNemochonkTui(unittest.TestCase):
             "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
         )
 
+    def test_nemochonk_json_types_min_p_zero_and_mcp_sizes(self):
+        from serve.frontend import NemochonkOutputParser
+        from serve.server import StrataEngine
+
+        tools = [{
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": ["string", "null"]}},
+            },
+        }]
+        for payload in ('[TOOL_CALLS]lookup[ARGS]{"id":"123"}', '[TOOL_CALLS]lookup[ARGS]{"id":"null"}'):
+            expected = "123" if '"123"' in payload else "null"
+            for stream_mode in (False, True):
+                p = NemochonkOutputParser(tools=tools, stream_tools=stream_mode)
+                evts = []
+                for ch in payload:
+                    evts.extend(p.feed(ch))
+                evts.extend(p.finish("stop"))
+                tcalls = [e.call for e in evts if e.kind == "tool_call"]
+                self.assertEqual(len(tcalls), 1)
+                self.assertIsInstance(tcalls[0].arguments["id"], str)
+                self.assertEqual(tcalls[0].arguments["id"], expected)
+
+        keys = StrataEngine.sampling_keys({"min_p": 0}, nemochonk=True)
+        self.assertIn("min_p=0.0", keys)
+
+        tools_dir = str(TERMINAL_DIR / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import strata_mcp
+        srv = strata_mcp.Strata()
+        self.assertIn("Q4_K_M", srv.own_size_names())
+        self.assertIn("BF16-MXFP4", srv.sizes_of({}, nemochonk_family.FAMILY))
+
 
 if __name__ == "__main__":
     unittest.main()
