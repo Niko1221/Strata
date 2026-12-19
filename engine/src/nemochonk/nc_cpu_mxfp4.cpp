@@ -1006,11 +1006,35 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     } else {
         num_threads_ = std::max(1, num_threads);
     }
+    prof_thr_ = std::getenv("NC_PROF_THREADS") != nullptr;
+    thr_in_us_.assign((size_t)num_threads_, 0.0); thr_out_us_.assign((size_t)num_threads_, 0.0);
     workers_.reserve(static_cast<size_t>(num_threads_ - 1));
     for (int t = 1; t < num_threads_; ++t) {
         workers_.emplace_back([this, t]() { worker_loop(t); });
     }
     async_thread_ = std::thread([this]() { async_loop(); });
+}
+
+CpuMxfp4Pool::CpuMxfp4Pool(const std::vector<int>& cpus) : pin_cpus_(cpus) {
+    use_avx2_ = nc_cpu_has_avx2();
+    num_threads_ = std::max(1, (int)cpus.size());
+    prof_thr_ = std::getenv("NC_PROF_THREADS") != nullptr;
+    thr_in_us_.assign((size_t)num_threads_, 0.0); thr_out_us_.assign((size_t)num_threads_, 0.0);
+    workers_.reserve(static_cast<size_t>(num_threads_ - 1));
+    for (int t = 1; t < num_threads_; ++t) {
+        workers_.emplace_back([this, t]() { pin_self(t); worker_loop(t); });
+    }
+    async_thread_ = std::thread([this]() { pin_self(0); async_loop(); });
+}
+
+void CpuMxfp4Pool::pin_self(int tid) {
+#if defined(__linux__)
+    if (pin_cpus_.empty()) return;
+    cpu_set_t set; CPU_ZERO(&set); CPU_SET(pin_cpus_[(size_t)tid % pin_cpus_.size()], &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) std::fprintf(stderr, "[nc] pool thread %d: pin to CPU %d failed\n", tid, pin_cpus_[(size_t)tid % pin_cpus_.size()]);
+#else
+    (void)tid;
+#endif
 }
 
 CpuMxfp4Pool::~CpuMxfp4Pool() {
@@ -1072,8 +1096,14 @@ void CpuMxfp4Pool::async_loop() {
         // NC_PROF_HOST: handoff latency (start_groups_async -> here) and run_groups time, averaged per job.
         static const bool prof = std::getenv("NC_PROF_HOST") != nullptr;
         const auto t_run = std::chrono::steady_clock::now();
-        run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
-                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        if (async_n_groups_ > 0)
+            run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
+                       async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        if (async_partner_) {   // STRATA_NC_NUMA_SPLIT: merge the other node's experts
+            async_partner_->wait_groups_async();
+            const size_t n = (size_t)async_n_tokens_ * (size_t)async_latent_dim_;
+            for (size_t i = 0; i < n; ++i) async_out_[i] += async_partner_out_[i];
+        }
         if (prof) {
             static double hand_us = 0, run_us = 0, grp = 0, tok = 0; static long n = 0;
             const auto t_end = std::chrono::steady_clock::now();
@@ -1097,16 +1127,19 @@ void CpuMxfp4Pool::async_loop() {
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
                                       const float* latent_in_all, float* out_accum, int n_tokens,
                                       int latent_dim, int inter_dim, float clamp_scale,
-                                      volatile uint32_t* signal, uint32_t signal_val) {
-    if (signal || async_signal_) wait_groups_async();   // a signalled job may still be finishing its bookkeeping
-    if (n_groups <= 0) {
+                                      volatile uint32_t* signal, uint32_t signal_val,
+                                      CpuMxfp4Pool* partner, const float* partner_out) {
+    if (signal || async_signal_ || async_partner_) wait_groups_async();   // a signalled / merging job may still be finishing
+    async_partner_ = partner;
+    async_partner_out_ = partner_out;
+    if (n_groups <= 0 && !partner) {
         if (signal) { std::atomic_thread_fence(std::memory_order_seq_cst); *signal = signal_val; }
         async_done_.store(true, std::memory_order_release);
         return;
     }
     async_signal_ = signal;
     async_signal_val_ = signal_val;
-    if (signal) {
+    if (signal && n_groups > 0) {
         async_groups_copy_.assign(groups, groups + n_groups);
         groups = async_groups_copy_.data();
     }
@@ -1176,7 +1209,15 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
-        run_single_range(tid);
+        if (prof_thr_) {
+            const auto ti = std::chrono::steady_clock::now();
+            run_single_range(tid);
+            const auto to = std::chrono::steady_clock::now();
+            thr_in_us_[(size_t)tid] = std::chrono::duration<double, std::micro>(ti - phase_t0_).count();
+            thr_out_us_[(size_t)tid] = std::chrono::duration<double, std::micro>(to - phase_t0_).count();
+        } else {
+            run_single_range(tid);
+        }
         done_count_.fetch_add(1, std::memory_order_release);
     }
 }
@@ -1700,6 +1741,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     auto run_phase = [&](int ph) {
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
+        if (prof_thr_) phase_t0_ = std::chrono::steady_clock::now();
         done_count_.store(0, std::memory_order_release);
         if (num_threads_ > 1) {
             epoch_.fetch_add(1, std::memory_order_seq_cst);
@@ -1708,9 +1750,31 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
                 worker_cv_.notify_all();
             }
         }
+        const auto ti0 = prof_thr_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         run_single_range(0);
+        if (prof_thr_) {
+            thr_in_us_[0] = std::chrono::duration<double, std::micro>(ti0 - phase_t0_).count();
+            thr_out_us_[0] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - phase_t0_).count();
+        }
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
             cpu_relax();
+        }
+        if (prof_thr_ && n_tokens == 1 && ph < 2) {
+            double si = 0, mi = 0, so = 0, no = 1e30, mo = 0;
+            for (int t = 0; t < num_threads_; ++t) {
+                si += thr_in_us_[(size_t)t]; mi = std::max(mi, thr_in_us_[(size_t)t]);
+                so += thr_out_us_[(size_t)t]; no = std::min(no, thr_out_us_[(size_t)t]); mo = std::max(mo, thr_out_us_[(size_t)t]);
+            }
+            double* a = thr_acc_[ph];
+            a[0] += si / num_threads_; a[1] += mi; a[2] += so / num_threads_; a[3] += no; a[4] += mo;
+            if (ph == 1 && ++thr_jobs_ % 7168 == 0) {
+                for (int q = 0; q < 2; ++q) {
+                    double* b = thr_acc_[q];
+                    std::fprintf(stderr, "[nc] pool threads phase %d /job: start mean %.1f max %.1f | end mean %.1f min %.1f max %.1f us (%d threads)\n",
+                                 q, b[0] / 7168, b[1] / 7168, b[2] / 7168, b[3] / 7168, b[4] / 7168, num_threads_);
+                    for (int k = 0; k < 5; ++k) b[k] = 0;
+                }
+            }
         }
     };
 

@@ -20,6 +20,11 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#include <cerrno>
 
 namespace strata::nemochonk {
 
@@ -202,6 +207,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    size_t numa_off = SIZE_MAX;         // STRATA_NC_NUMA_SPLIT: host slices at or past this offset live on node 1
     bool host_arena_pinned = false;     // STRATA_NC_PIN_COLD=1: cudaHostRegister'ed, cold PCIe prefill DMAs straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
@@ -1139,6 +1145,40 @@ struct NcEngine::Impl {
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
+    // STRATA_NC_NUMA_SPLIT="<node0 cpus>:<node1 cpus>" (e.g. 0-22:24-46): the upper half of each layer's host experts
+    // is bound to node 1 and computed there by cpu_pool1, so only the latent and the partial output cross UPI.
+    std::unique_ptr<CpuMxfp4Pool> cpu_pool1;
+    std::vector<CpuExpertGroup> numa_groups0, numa_groups1;
+    std::vector<float> numa_out1;
+    struct NumaSplit { bool on = false; std::vector<int> c0, c1; };
+    static const NumaSplit& numa_split() {
+        static const NumaSplit ns = []() {
+            NumaSplit r; const char* v = std::getenv("STRATA_NC_NUMA_SPLIT");
+            if (!v || !std::strchr(v, ':')) return r;
+            auto parse = [](const std::string& s) { std::vector<int> c; size_t i = 0;
+                while (i < s.size()) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size();
+                    const std::string t = s.substr(i, j - i); const size_t d = t.find('-');
+                    const int a = std::atoi(t.c_str()), b = d == std::string::npos ? a : std::atoi(t.c_str() + d + 1);
+                    for (int x = a; x <= b; ++x) c.push_back(x);
+                    i = j + 1; }
+                return c; };
+            const std::string s(v); const size_t k = s.find(':');
+            r.c0 = parse(s.substr(0, k)); r.c1 = parse(s.substr(k + 1)); r.on = !r.c0.empty() && !r.c1.empty();
+            return r; }();
+        return ns;
+    }
+    // Bind [lo, hi) of an untouched arena to one node (page-aligned inward). Best effort: a failure only costs locality.
+    static void numa_bind(uint8_t* lo, uint8_t* hi, int node) {
+#if defined(__linux__)
+        const uintptr_t pg = 4096, a = ((uintptr_t)lo + pg - 1) & ~(pg - 1), b = (uintptr_t)hi & ~(pg - 1);
+        if (b <= a) return;
+        unsigned long mask = 1UL << node;
+        if (syscall(SYS_mbind, (void*)a, (size_t)(b - a), 2 /*MPOL_BIND*/, &mask, 64UL, 2 /*MPOL_MF_MOVE*/) != 0)
+            std::fprintf(stderr, "[nc] STRATA_NC_NUMA_SPLIT: mbind to node %d failed (errno %d)\n", node, errno);
+#else
+        (void)lo; (void)hi; (void)node;
+#endif
+    }
 
     ~Impl() {
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
@@ -1668,6 +1708,17 @@ struct NcEngine::Impl {
         }
         m.host_arena_bytes = cur_off;
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0 && numa_split().on) {   // before the loaders first-touch it
+            size_t split = cur_off;
+            for (int e = E / 2; e < E; ++e) {
+                const auto& sl = m.slices[(size_t)e];
+                if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                split = sl.w1_off; break;
+            }
+            m.numa_off = split;
+            numa_bind(m.host_arena.get(), m.host_arena.get() + split, 0);
+            numa_bind(m.host_arena.get() + split, m.host_arena.get() + cur_off, 1);
+        }
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -3866,6 +3917,25 @@ struct NcEngine::Impl {
             if (overlap_cpu) {
                 const bool sig = g.h_cpu_flag != nullptr && T <= 6;
                 plan.cpu_signal_seq = sig ? ++g.cpu_flag_seq : 0u;
+                if (cpu_pool1 && m.numa_off != SIZE_MAX) {   // STRATA_NC_NUMA_SPLIT
+                    numa_groups0.clear(); numa_groups1.clear();
+                    const uint8_t* cut = m.host_arena.get() + m.numa_off;
+                    for (const auto& cg : plan.cpu_groups) (cg.w1_packed >= cut ? numa_groups1 : numa_groups0).push_back(cg);
+                    const size_t n_out = (size_t)T * (size_t)L;
+                    if (numa_out1.size() < n_out) numa_out1.resize(n_out);
+                    std::memset(numa_out1.data(), 0, n_out * sizeof(float));
+                    CpuMxfp4Pool* partner = nullptr;
+                    if (!numa_groups1.empty()) {
+                        cpu_pool1->wait_groups_async();
+                        cpu_pool1->start_groups_async(numa_groups1.data(), (int)numa_groups1.size(), h_latf, numa_out1.data(),
+                                                      T, L, cfg.expert_hidden_dim, cfg.clamp_scale);
+                        partner = cpu_pool1.get();
+                    }
+                    cpu_pool->start_groups_async(numa_groups0.data(), (int)numa_groups0.size(), h_latf, h_cpu, T, L,
+                                                 cfg.expert_hidden_dim, cfg.clamp_scale,
+                                                 sig ? g.h_cpu_flag : nullptr, plan.cpu_signal_seq,
+                                                 partner, partner ? numa_out1.data() : nullptr);
+                } else
                 cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                              h_latf, h_cpu, T, L,
                                              cfg.expert_hidden_dim, cfg.clamp_scale,
@@ -5687,7 +5757,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
-    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+    if (Impl::numa_split().on) {
+        impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(Impl::numa_split().c0);
+        impl_->cpu_pool1 = std::make_unique<CpuMxfp4Pool>(Impl::numa_split().c1);
+        std::fprintf(stderr, "[nc] STRATA_NC_NUMA_SPLIT: CPU experts split over two pools (%zu + %zu threads), upper half of each arena on node 1\n",
+                     Impl::numa_split().c0.size(), Impl::numa_split().c1.size());
+    } else {
+        impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+    }
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
