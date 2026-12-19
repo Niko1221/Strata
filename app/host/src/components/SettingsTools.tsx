@@ -32,6 +32,8 @@ export interface CustomTool {
   command?: string;
   address?: string;
   args?: string[];
+  /** A tool server's environment variables (name -> value), as the person entered them. */
+  env?: Record<string, string>;
 }
 export interface ToolsState {
   groups: ToolGroup[];
@@ -73,8 +75,10 @@ interface Draft {
   command: string;
   address: string;
   args: string;
+  /** A tool server's environment variables as rows the person can add and remove. */
+  env: { name: string; value: string }[];
 }
-const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '' });
+const blank = (): Draft => ({ name: '', about: '', kind: 'instructions', instructions: '', command: '', address: '', args: '', env: [] });
 
 export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const [state, setState] = useState<ToolsState | null>(preview ?? null);
@@ -114,7 +118,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     if (draft.kind === 'server' && !draft.address.trim()) { setFormError('Enter the tool server’s web address, or the program that starts it.'); return; }
     setBusy(true);
     try {
-      const body = { name: draft.name.trim(), about: draft.about.trim(), kind: draft.kind, instructions: draft.instructions, command: draft.command.trim(), address: draft.address.trim(), args: draft.args.split('\n').map(a => a.trim()).filter(Boolean) };
+      const body = { name: draft.name.trim(), about: draft.about.trim(), kind: draft.kind, instructions: draft.instructions, command: draft.command.trim(), address: draft.address.trim(), args: draft.args.split('\n').map(a => a.trim()).filter(Boolean), ...(draft.kind === 'server' ? { env: Object.fromEntries(draft.env.filter(r => r.name.trim()).map(r => [r.name.trim(), r.value])) } : {}) };
       setState(draft.id ? await api.patch<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(draft.id)}`, body) : await api.post<ToolsState>('/api/agent/tools/custom', body));
       setDraft(null); setFormError('');
     } catch (e) { setFormError(e instanceof Error ? e.message : 'The tool could not be saved.'); }
@@ -201,7 +205,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       {state.custom.length ? <div className="st-card st-card--flush">
         {state.custom.map(t => <Field key={t.id} label={tr(t.name)} hint={<>{tr(t.about)} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span></>}>
           <div className="row">
-            <Btn size="sm" disabled={busy} onClick={() => { setFormError(''); setDraft({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n') }); }}>{tr('Edit')}</Btn>
+            <Btn size="sm" disabled={busy} onClick={() => { setFormError(''); setDraft({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n'), env: Object.entries(t.env ?? {}).map(([name, value]) => ({ name, value })) }); }}>{tr('Edit')}</Btn>
             <Btn size="sm" disabled={busy} onClick={() => setRemove(t)}>{tr('Remove')}</Btn>
             <button className="st-toggle" role="switch" aria-checked={t.enabled} aria-label={tr(t.name)} disabled={busy} onClick={() => void save({ custom: { [t.id]: !t.enabled } })} />
           </div>
@@ -223,6 +227,17 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
         {draft.kind === 'server' ? <>
           <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => setDraft({ ...draft, address: e.target.value })} /></label>
           <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => setDraft({ ...draft, args: e.target.value })} /></label>
+          <div className="input-field"><span>{tr('Environment variables')} <span className="muted">{tr('(optional)')}</span></span>
+            {draft.env.map((row, i) => <div className="row" key={i} style={{ marginBottom: 6 }}>
+              <input className="st-input" style={{ flex: 1 }} aria-label={tr('Variable name')} placeholder="NAME" spellCheck={false} value={row.name} onChange={e => setDraft({ ...draft, env: draft.env.map((r, j) => j === i ? { ...r, name: e.target.value } : r) })} />
+              <input className="st-input" style={{ flex: 2 }} aria-label={tr('Value')} placeholder="value" spellCheck={false} value={row.value} onChange={e => setDraft({ ...draft, env: draft.env.map((r, j) => j === i ? { ...r, value: e.target.value } : r) })} />
+              <Btn size="sm" onClick={() => setDraft({ ...draft, env: draft.env.filter((_, j) => j !== i) })}>{tr('Remove')}</Btn>
+            </div>)}
+            <div className="row" style={{ marginTop: 8 }}>
+              <Btn size="sm" icon="plus" onClick={() => setDraft({ ...draft, env: [...draft.env, { name: '', value: '' }] })}>{tr('Add variable')}</Btn>
+            </div>
+            <p className="small muted">{tr('These settings are passed to the server as environment variables when it starts. They stay on this computer.')}</p>
+          </div>
         </> : null}
         {formError ? <p className="small inline-error" role="alert">{tr(formError)}</p> : null}
       </div> : null}
