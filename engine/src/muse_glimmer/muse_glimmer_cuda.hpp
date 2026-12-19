@@ -29,9 +29,28 @@ struct CudaDevice {
 /// The CUDA devices this build can see (empty when none is usable).
 std::vector<CudaDevice> cuda_devices();
 
+/// The tiered placement's budgets (opt-in: without it every weight stays resident, the default path).
+/// A matrix that does not fit VRAM is streamed to the card per use from pinned RAM, pageable RAM, or an
+/// NVMe spill file with a 64-bit seek index; the plan is ms/GiB-priced (placement.hpp).
+struct PlacementOptions {
+    int64_t vram_budget_mib = -1;   ///< the weights' VRAM; < 0: the card's free memory
+    int64_t reserve_mib = -1;       ///< kept free beside the weights; < 0: 1024 when a budget is given
+    int64_t ram_budget_mib = -1;    ///< host RAM for streamed weights (a quarter pinned, the rest pageable); < 0: none
+    std::string nvme_dir;          ///< where the overflow spill file goes; empty: no spill
+    bool print_placement = false;
+};
+
+/// The decision table for `cfg`'s matrices on `device` under `placement`'s budgets - the form
+/// --print-placement prints.  It reads the tensors' sizes through `weights` and uploads nothing.
+/// Empty (with err) when the device is not there.
+std::string placement_table_for(const Config& cfg, const WeightSource& weights, int device,
+                                const PlacementOptions& placement, std::string& err);
+
 /// The CUDA forward of `cfg` with `weights` on `device` (0-based, CUDA's order), or nullptr with `err` when the
-/// device is not there or its memory cannot hold the model.  The weights are read through `weights` once, as F32.
-std::unique_ptr<Runner> make_cuda_model(const Config& cfg, const WeightSource& weights, int device, std::string& err);
+/// device is not there or its memory cannot hold the model.  `placement` (nullptr: the default path) spreads
+/// the weights over VRAM, host RAM and an NVMe spill file; it is also what --print-placement prices.
+std::unique_ptr<Runner> make_cuda_model(const Config& cfg, const WeightSource& weights, int device, std::string& err,
+                                       const PlacementOptions* placement = nullptr);
 
 }  // namespace strata::muse_glimmer
 

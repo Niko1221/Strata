@@ -167,3 +167,94 @@ Validation, configured with `CMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Com
 
 Not verified: the real 21 GB model (a card-path weight is materialized as F32, so this CUDA path is for
 smaller models until quantized kernels exist); no real-model logits were compared.
+
+
+## Follow-up 2 (same day): quantized GEMV on the Muse-Glimmer CUDA path
+
+Owner follow-up: a real quantized model must not be widened to F32 on the card.  The CUDA path now keeps a
+weight matrix as its GGUF blocks when the file has a raw view and the engine's `iq_mmvq` takes the type:
+
+- `engine/src/muse_glimmer/muse_glimmer_gpu.cu`: `GpuMat` (line 58, F32 values or raw blocks); `gemv`
+  (364: the F32 `k_gemv` for F32 weights, else `quantize_q8_1_rows` at 369 then
+  `strata::kernels::iq_mmvq` at 370); `upload_mat` (382) keeps the blocks and refuses an unsupported type by
+  name; `upload_embedding` (412) keeps the table quantized for `iq_embed_rows` (271) when the type and width
+  fit it.  The activation q8_1 buffer is the widest quantized row.
+- `engine/src/muse_glimmer/forward.hpp`: `Mat` gained the optional raw view (`raw`, `raw_type`,
+  `raw_row_bytes`); `engine/src/muse_glimmer/muse_glimmer_main.cpp` fills it from the GGUF.
+- `engine/tests/muse_glimmer/muse_glimmer_test.cpp`: hand-written Q8_0 and Q5_K encoders, a 256-wide tiny
+  fixture (Q8_0 attn_q / ffn_down / embedding, Q5_K ffn_gate / ffn_up / output, the rest F32), the file's
+  layout check, and per-card parity of the GPU blocks against the CPU's dequantized reference;
+  `--emit-model-q` writes it for the runner.
+- `engine/CMakeLists.txt` (the family's own block): `strata_muse_glimmer_cuda` links `strata_kernels` and
+  the GPU runtime; `muse_glimmer_test` links `strata_quant` (the CPU view of the blocks).
+
+What `iq_mmvq` covers (STRATA_MMVQ_FMTS in iq_kernels.cu): IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M, IQ4_NL/XS,
+Q2_0, Q2_K, Q3_K, Q4_K, **Q5_K**, Q5_1, Q5_0, Q4_0, Q4_1, **Q8_0**, MXFP4, NVFP4, the trellis types.  **BF16
+(30), F16 (1) and Q6_K (14) are not covered** (embedding only in the engine): a matrix of those is refused
+with a clear message and the CPU reference runs it.
+
+Validation (same pinned build):
+
+- `muse_glimmer_test`: **36 checks, ALL PASSED** (27 CPU, 5 CUDA F32, 4 quantized); 33 with
+  STRATA_MUSE_GLIMMER_DEVICE=0.
+- Quantized parity (Q8_0 / Q5_K, 5 tokens, against the CPU's dequantized reference): RTX 5060 Ti
+  (device 0, sm_120) and RTX 3080 (device 1, sm_86) both **worst relative logit difference 0.00303**
+  (tolerance 5e-2: the q8_1 activation is 8-bit; the F32 path stays at 2.7e-9).
+- The runner on the quantized tiny file (`--emit-model-q`): `gen: 250 147` from the CPU and from
+  `--device 0` and `--device 1`.
+
+Not verified: the real Muse-Glimmer Q5_K_M (H:\Strata\models\muse-glimmer-q5km holds only a .cache, no
+complete .gguf): no real-model run.  The blocks are materialized whole on the card, so a ~20 GB file still
+does not fit a 16 GB card's weights alone; the quantized path removes the 4x F32 widening, not the size.
+
+
+## Follow-up 3 (same day): tiered placement for the Muse-Glimmer runner
+
+Owner follow-up: the real Q5_K_M (~20 GB) does not fit the 16 GB card even quantized, so the runner
+needs tiered placement.  Opt-in; the default path is unchanged.
+
+- `engine/src/muse_glimmer/placement.hpp` (new): the planner.  `Tier` (VRAM / RAM pinned / RAM / NVMe),
+  `tier_ms_per_gib` (52) with the same bandwidth anchors as the NemoChonk cost model (PCIe 25 GB/s,
+  NVMe 6 GB/s, pageable 1.5x), `TierBudget` (72), `plan_matrix_placement` (100: largest first, cheapest
+  tier with room, deterministic), `placement_table` (143).
+- `engine/src/muse_glimmer/muse_glimmer_gpu.cu`: `plan` (434, a fixpoint so the two staging slots come
+  out of the weights' VRAM), `prefetch` (480), `use` (501), `done` (512), the NVMe spill file with a
+  64-bit seek index (`spill_write` 565, `spill_read` 589), `make_tiered` (604: resident, a pinned /
+  pageable host copy, or a spill range) and `gemv` (670: the F32 kernel or `iq_mmvq`).  Two staging
+  slots, the copies on their own non-blocking stream one tensor ahead of the compute, double-buffered
+  with events.  The embedding streams too (`iq_embed_rows`).
+- `engine/src/muse_glimmer/muse_glimmer_main.cpp`: `--vram-budget-mib`, `--reserve-mib`,
+  `--ram-budget-mib` (a quarter pinned, the rest pageable), `--nvme-dir`, `--print-placement` (the
+  table, then exit 0 without serving).
+- `engine/tests/muse_glimmer/muse_glimmer_test.cpp`: the planner checks (no budget = all resident,
+  the tier fill order, the totals and price, determinism, the no-room plan), the 20 GB table, and a
+  tiered parity run (VRAM 0, RAM 1 MiB, NVMe spill) per card.
+
+A race was found and fixed on the way: the pinned read buffer was shared by both staging slots, so a
+second NVMe prefetch could overwrite it under the first DMA (nondeterministic logits on the faster
+card).  Each slot has its own read buffer and a DMA-done event now.
+
+The decision table of the synthetic 20 GB model (the published geometry's matrices at Q5_K's block
+size, 12 GiB VRAM / 2 GiB pinned / 16 GiB RAM / 100 GiB NVMe), printed by the test:
+
+```
+tier        matrices       bytes   ms/GiB   ms/token
+VRAM            304   12.00 GiB     0.00       0.00
+RAM pinned      115    2.00 GiB    40.00      80.00
+RAM             312    3.83 GiB    60.00     230.10
+NVMe              0         0 B   166.67       0.00
+total                      17.83 GiB                310.10
+```
+
+Validation (same pinned build):
+
+- `muse_glimmer_test`: **48 checks, ALL PASSED** (27 CPU, 5 CUDA F32, 4 quantized, 6 planner, 6 tiered).
+- Tiered parity (VRAM 0, RAM 1 MiB, NVMe spill; Q8_0 / Q5_K fixture): RTX 5060 Ti (device 0, sm_120)
+  and RTX 3080 (device 1, sm_86) both **worst relative logit difference 0.00303**, stable over repeated
+  runs (the q8_1 activation's error, the same as the resident quantized path).
+- `strata-muse-glimmer --print-placement ...` prints the table and exits 0 without serving.
+- The runner on the quantized tiny file with the placement flags: `gen: 250 147` on the CPU and on
+  both `--device 0` and `--device 1`.
+
+Not verified: the real Muse-Glimmer Q5_K_M (H:\Strata\models\muse-glimmer-q5km holds only a .cache,
+no complete .gguf): no real-model run.  The tiered path is exactness-checked on the tiny fixture only.

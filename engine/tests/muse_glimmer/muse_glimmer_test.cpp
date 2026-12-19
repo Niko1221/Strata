@@ -15,6 +15,7 @@
 //     against a hand computation; a missing tensor is refused, naming it.
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
+#include "placement.hpp"
 
 #include "strata/quant/dequant.hpp"
 
@@ -362,7 +363,17 @@ public:
 
     Mat mat(const std::string& name) const override {
         const auto it = mats.find(name);
-        if (it == mats.end()) return {};
+        if (it == mats.end()) {
+            // a 1-D tensor (a norm) reads as one row, as the GGUF-backed source gives it
+            const auto vit = vecs.find(name);
+            if (vit == vecs.end()) return {};
+            Mat m;
+            m.rows = 1;
+            m.cols = (int64_t) vit->second.size();
+            const float* p = vit->second.data();
+            m.row = [p](int64_t) { return p; };
+            return m;
+        }
         const Tensor& t = it->second;
         Mat m;
         m.rows = (int64_t) t.shape[1];
@@ -755,6 +766,58 @@ int main(int argc, char** argv) {
         check(!ok && err.find("blk.2.ffn_down.weight") != std::string::npos,
               "a missing tensor is refused, naming it: " + err);
     }
+    {
+        // ---- the placement planner: no budget, the tier fill order, determinism, overflow ----
+        using strata::muse_glimmer::MatFootprint;
+        using strata::muse_glimmer::PlacementPlan;
+        using strata::muse_glimmer::Tier;
+        using strata::muse_glimmer::TierBudget;
+        using strata::muse_glimmer::plan_matrix_placement;
+        const std::vector<MatFootprint> feet = {{"a", 0, 3ull << 30}, {"b", 0, 2ull << 30}, {"c", 1, 1ull << 30}};
+        const PlacementPlan resident = plan_matrix_placement(feet, TierBudget{});
+        check(resident.mats[0].tier == Tier::kVram && resident.mats[1].tier == Tier::kVram &&
+                  resident.mats[2].tier == Tier::kVram && resident.ms_per_token == 0.0,
+              "no budget: every matrix is resident in VRAM (the default path)");
+        TierBudget b;
+        b.vram_bytes = 4ll << 30;
+        b.pinned_bytes = 8ll << 30;
+        const PlacementPlan p = plan_matrix_placement(feet, b);
+        check(p.mats[0].tier == Tier::kVram && p.mats[2].tier == Tier::kVram && p.mats[1].tier == Tier::kRamPinned,
+              "the tier fill order: the largest matrices claim VRAM first, the rest falls to pinned RAM");
+        check(p.tier_bytes[0] == (4ull << 30) && p.tier_bytes[1] == (2ull << 30) && p.ms_per_token > 0.0,
+              "the tier totals and the ms/token price");
+        const PlacementPlan again = plan_matrix_placement(feet, b);
+        bool same = again.mats.size() == p.mats.size();
+        for (size_t i = 0; same && i < p.mats.size(); ++i)
+            same = again.mats[i].tier == p.mats[i].tier && again.mats[i].offset == p.mats[i].offset;
+        check(same && again.ms_per_token == p.ms_per_token, "the plan is deterministic (the same table twice)");
+        TierBudget none;
+        none.vram_bytes = 1ll << 30;
+        check(!plan_matrix_placement(feet, none).fits, "a plan with no tier left says it does not fit");
+        {
+            // the synthetic 20 GB model: the published geometry's matrices at Q5_K's 176 bytes a 256 values
+            std::vector<MatFootprint> big;
+            auto add = [&](const std::string& name, int64_t layer, const std::vector<int64_t>& shape) {
+                uint64_t n = 1;
+                for (int64_t d : shape) n *= (uint64_t) d;
+                big.push_back({name, layer, n * 176 / 256});
+            };
+            for (const auto& w : strata::core::global_tensors(g)) add(w.name, -1, w.shape);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (const auto& w : strata::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, l, w.shape);
+            TierBudget pc;
+            pc.vram_bytes = 12ll << 30;
+            pc.pinned_bytes = 2ll << 30;
+            pc.ram_bytes = 16ll << 30;
+            pc.nvme_bytes = 100ll << 30;
+            const PlacementPlan twenty = plan_matrix_placement(big, pc);
+            std::printf("  the synthetic 20 GB model (Q5_K-sized blocks, 12 GiB VRAM / 2 GiB pinned / 16 GiB RAM / 100 GiB NVMe):\n%s",
+                        strata::muse_glimmer::placement_table(twenty).c_str());
+            check(twenty.fits && twenty.tier_count[0] > 0 && twenty.tier_count[1] > 0 && twenty.tier_count[2] > 0 &&
+                      twenty.tier_bytes[0] <= (12ull << 30) && twenty.tier_bytes[1] <= (8ull << 30) && twenty.tier_bytes[2] <= (16ull << 30),
+                  "the 20 GB model fills VRAM, pinned RAM and RAM within their budgets");
+        }
+    }
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
     {
         // ---- GPU parity: the same tiny model on every visible CUDA device against the CPU reference ----
@@ -851,6 +914,59 @@ int main(int argc, char** argv) {
                   label + " quantized (Q8_0 / Q5_K): worst relative logit difference against the CPU reference " + num +
                       " (tolerance 5e-2: the q8_1 activation)" + (same_size ? std::string() : ": " + err));
         }
+    }
+    {
+        // ---- the tiered path: budgets far under the model force matrices into pinned RAM, pageable
+        // RAM and the NVMe spill; the logits still match the CPU reference, per card ----
+        MapWeights W;
+        std::string err;
+        Config cfg = quantized_tiny(d.path, W);
+        Model cpu(cfg, W);
+        std::vector<float> want;
+        const std::vector<int64_t> toks = {3, 1, 4, 2, 5};
+        const bool ran_cpu = run_tokens(cpu, toks, want, err);
+        check(ran_cpu, "the tiered fixture runs on the CPU reference" + (ran_cpu ? std::string() : ": " + err));
+        strata::muse_glimmer::PlacementOptions po;
+        po.vram_budget_mib = 0;      // no weight resident
+        po.reserve_mib = 0;
+        po.ram_budget_mib = 1;       // a quarter pinned (256 KiB), the rest pageable
+        po.nvme_dir = d.path.string();
+        bool spill_seen = false;
+        const std::vector<strata::muse_glimmer::CudaDevice> devices = strata::muse_glimmer::cuda_devices();
+        int only = -1;
+        if (const char* e = std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) only = std::atoi(e);
+        for (const strata::muse_glimmer::CudaDevice& dev : devices) {
+            if (only >= 0 && dev.index != only) continue;
+            const std::string label = "CUDA device " + std::to_string(dev.index) + " (" + dev.name + ", sm_" +
+                                      std::to_string(dev.compute_major) + std::to_string(dev.compute_minor) + ")";
+            // the table the runner prints with --print-placement: the same function
+            const std::string table = strata::muse_glimmer::placement_table_for(cfg, W, dev.index, po, err);
+            check(!table.empty() && table.find("NVMe") != std::string::npos,
+                  label + ": --print-placement's table lists the NVMe tier" + (table.empty() ? ": " + err : std::string()));
+            std::unique_ptr<strata::muse_glimmer::Runner> gpu =
+                strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err, &po);
+            if (!gpu) {
+                check(false, label + " tiered: " + err);
+                continue;
+            }
+            for (const auto& e : fs::directory_iterator(d.path))
+                if (e.path().filename().string().rfind("muse-glimmer-spill-", 0) == 0) spill_seen = true;
+            std::vector<float> got;
+            const bool ran = run_tokens(*gpu, toks, got, err);
+            const bool same_size = ran && want.size() == got.size();
+            double worst = 0.0;
+            if (same_size)
+                for (size_t i = 0; i < want.size(); ++i) {
+                    const double scale = std::max(1.0, std::max(std::fabs((double) want[i]), std::fabs((double) got[i])));
+                    worst = std::max(worst, std::fabs((double) want[i] - (double) got[i]) / scale);
+                }
+            char num[32];
+            std::snprintf(num, sizeof num, "%.3g", worst);
+            check(same_size && worst < 5e-2,
+                  label + " tiered (VRAM 0, RAM 1 MiB, NVMe spill): worst relative logit difference against the CPU reference " +
+                      num + " (tolerance 5e-2)" + (same_size ? std::string() : ": " + err));
+        }
+        check(spill_seen, "the NVMe tier wrote its spill file");
     }
 #endif
     } catch (const std::exception& e) {
