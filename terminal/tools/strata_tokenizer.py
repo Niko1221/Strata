@@ -521,10 +521,10 @@ class Tokenizer:
 
 
 # ------------------------------------------------------------------ incremental prompts (#567)
-def common_prefix_len(a: str, b: str) -> int:
+def common_prefix_len(a: str, b: str, start: int = 0) -> int:
     """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
     n = min(len(a), len(b))
-    lo, step = 0, 4096
+    lo, step = min(max(0, start), n), 4096
     while lo < n:                                       # whole chunks first, doubling
         hi = min(n, lo + step)
         if a[lo:hi] != b[lo:hi]:
@@ -544,14 +544,39 @@ def common_prefix_len(a: str, b: str) -> int:
 def plain_agree_until(a, b, limit: int) -> int:
     """The first position below `limit` where the `plain` spans (#537) of two texts differ - a position inside a
     span in one and not in the other - or `limit`.  Spans are (start, end), sorted and disjoint."""
-    def clip(spans):
-        return [(x, min(y, limit)) for x, y in spans if x < limit and y > x]
-    ca, cb = clip(a), clip(b)
-    for (xa, ya), (xb, yb) in zip(ca, cb):
-        if (xa, ya) != (xb, yb):
-            return min(xa, xb) if xa != xb else min(ya, yb)
-    if len(ca) != len(cb):
-        return (ca if len(ca) > len(cb) else cb)[min(len(ca), len(cb))][0]
+    if (not a and not b) or a == b:
+        return limit
+    ia = ib = 0
+    na, nb = len(a), len(b)
+    while True:
+        while ia < na and a[ia][1] <= a[ia][0]:
+            ia += 1
+        while ib < nb and b[ib][1] <= b[ib][0]:
+            ib += 1
+        if ia >= na or ib >= nb:
+            break
+        xa, ya = a[ia]
+        xb, yb = b[ib]
+        if xa >= limit and xb >= limit:
+            return limit
+        if xa >= limit or xb >= limit:
+            return xa if xa < xb else xb
+        ya_c = ya if ya < limit else limit
+        yb_c = yb if yb < limit else limit
+        if xa != xb or ya_c != yb_c:
+            return (xa if xa < xb else xb) if xa != xb else (ya_c if ya_c < yb_c else yb_c)
+        ia += 1
+        ib += 1
+    while ia < na:
+        xa, ya = a[ia]
+        if ya > xa:
+            return limit if xa >= limit else xa
+        ia += 1
+    while ib < nb:
+        xb, yb = b[ib]
+        if yb > xb:
+            return limit if xb >= limit else xb
+        ib += 1
     return limit
 
 
@@ -587,37 +612,86 @@ class PromptEncoder:
         self.lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+    def encode_with_meta(self, text: str, plain=(), store: bool = True) -> tuple[list[int], list[int], list[int], int]:
+        """Encode `text`, returning `(ids, mark_ends, mark_counts, reused_chars)`."""
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
         margin = self.tok.max_special_len - 1
-        src, cut_k = None, -1
+        src, cut_k, best_c = None, -1, -1
+        tlen = len(text)
         for e in entries:
-            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+            e_text = e[0]
+            if best_c >= 0:
+                probe = best_c + margin
+                if probe >= tlen:
+                    break
+                if len(e_text) <= probe or e_text[probe] != text[probe] or e_text[best_c:probe + 1] != text[best_c:probe + 1]:
+                    continue
+                if e_text[:best_c] != text[:best_c]:
+                    continue
+                plen = common_prefix_len(e_text, text, start=probe + 1)
+            else:
+                plen = common_prefix_len(e_text, text)
+            same = plain_agree_until(e[1], plain, plen)
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+            if k >= 0 and e[3][k] > best_c:
                 src, cut_k = e, k
+                best_c = e[3][k]
         if src is None:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
-            self.last_reused = 0
+            reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
-            ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
-            counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
-            self.last_reused = c
+            ids = src[2][:n]
+            ids.extend(tail)
+            ends = src[3][:cut_k + 1]
+            ends.extend(c + m[0] for m in marks)
+            counts = src[4][:cut_k + 1]
+            counts.extend(n + m[1] for m in marks)
+            reused = c
+        self.last_reused = reused
         if not store:
-            return ids
+            return ids, ends, counts, reused
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+        return list(ids), ends, counts, reused
+
+    def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        ids, _, _, _ = self.encode_with_meta(text, plain, store)
+        return ids
+
+    def record(self, text: str, plain: tuple, ids: list[int], ends: list[int], counts: list[int],
+               reused: int = 0, copy_ids: bool = True) -> None:
+        """Register an already-encoded prompt in the kept entries without rescanning stored strings."""
+        stored_ids = list(ids) if copy_ids else ids
+        with self.lock:
+            old = None
+            if reused > 0:
+                for e in self.entries:
+                    if 2 * reused > len(e[0]) and len(e[0]) >= reused and e[0][:reused] == text[:reused]:
+                        old = e
+                        break
+            if old is None:
+                for e in self.entries:
+                    if e[0] == text and e[1] == plain:
+                        old = e
+                        if reused == 0 and e[3]:
+                            margin = self.tok.max_special_len - 1
+                            k = bisect.bisect_right(e[3], len(text) - margin) - 1
+                            if k >= 0:
+                                reused = e[3][k]
+                        break
+            self.last_reused = reused
+            self.entries = [(text, plain, stored_ids, ends, counts)] + [
+                e for e in self.entries if e is not old
+            ][:self.keep - 1]
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""

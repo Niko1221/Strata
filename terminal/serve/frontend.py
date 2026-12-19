@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import logging
@@ -25,6 +26,8 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from serve.server_parts.base import _prompt_encode_cache_enabled
 
 import jinja2
 import jinja2.ext
@@ -71,6 +74,150 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self._anchor_lock = threading.Lock()
+        self._anchor_cache: OrderedDict[bytes, tuple[str, str]] = OrderedDict()
+        self._prefix_split_ok: bool | None = None
+
+    _ANCHOR_MESSAGE = {"role": "user", "content": "__STRATA_ANCHOR__"}
+
+    def _ensure_prefix_split(self) -> bool:
+        if self._prefix_split_ok is None:
+            with self._anchor_lock:
+                if self._prefix_split_ok is None:
+                    self._prefix_split_ok = self._detect_prefix_split()
+        return self._prefix_split_ok
+
+    def _detect_prefix_split(self) -> bool:
+        """True when rendering `[anchor] + tail` matches the suffix of `render(h + tail)` bit-for-bit."""
+        if self._is_hy4 or self._is_inkling2 or self._is_ling32:
+            return False
+        probe_tools = [{
+            "name": "strata_split_probe",
+            "description": "probe",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+        }]
+        h_user = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "A1", "reasoning_content": "R1",
+             "tool_calls": [{"function": {"name": "strata_split_probe", "arguments": {"x": "1"}}}]},
+            {"role": "tool", "content": "T1"},
+            {"role": "user", "content": "U2"},
+        ]
+        h_asst = [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "A1", "reasoning_content": "R1"},
+            {"role": "user", "content": "U2"},
+            {"role": "assistant", "content": "A2", "reasoning_content": "R2"},
+        ]
+        split_cases = (
+            (h_user, (
+                [{"role": "assistant", "content": "A2", "reasoning_content": "R2"}, {"role": "user", "content": "U3"}],
+                [{"role": "user", "content": "U3"}],
+            )),
+            (h_asst, (
+                [{"role": "user", "content": "U3"}],
+                [{"role": "user", "content": "U3"}, {"role": "assistant", "content": "A3", "reasoning_content": "R3"}],
+            )),
+        )
+        vision_cases = (
+            (
+                [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "I1"}]},
+                    {"role": "assistant", "content": "A1"},
+                ],
+                [{"role": "user", "content": [{"type": "image", "image": "b"}, {"type": "text", "text": "I2"}]}],
+            ),
+            (
+                [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": [{"type": "video", "video": "a"}, {"type": "text", "text": "V1"}]},
+                    {"role": "assistant", "content": "A1"},
+                ],
+                [{"role": "user", "content": [{"type": "video", "video": "b"}, {"type": "text", "text": "V2"}]}],
+            ),
+        )
+        kw_cases = (({}, {"reasoning_effort": "low"}, {"enable_thinking": False})
+                    if self._is_qwen4 else ({}, {"enable_thinking": False}))
+        anchor = [dict(self._ANCHOR_MESSAGE)]
+        try:
+            for kw in kw_cases:
+                anchor_no_gen = self.render(anchor, tools=None, add_generation_prompt=False, **kw)
+                anchor_with_gen = self.render(anchor, tools=None, add_generation_prompt=True, **kw)
+                if not anchor_with_gen.startswith(anchor_no_gen):
+                    return False
+                gen_suffix = anchor_with_gen[len(anchor_no_gen):]
+                for h, tail_pairs in split_cases:
+                    pref_no_gen = self.render(h, tools=probe_tools, add_generation_prompt=False, **kw)
+                    pref_with_gen = self.render(h, tools=probe_tools, add_generation_prompt=True, **kw)
+                    if not pref_with_gen.startswith(pref_no_gen):
+                        return False
+                    if pref_with_gen[len(pref_no_gen):] != gen_suffix:
+                        return False
+                    for tail in tail_pairs:
+                        full = self.render(h + tail, tools=probe_tools, add_generation_prompt=True, **kw)
+                        anchor_tail = self.render(anchor + tail, tools=None, add_generation_prompt=True, **kw)
+                        if not anchor_tail.startswith(anchor_no_gen):
+                            return False
+                        if full != pref_no_gen + anchor_tail[len(anchor_no_gen):]:
+                            return False
+                for vh, vtail in vision_cases:
+                    try:
+                        vfull = self.render(vh + vtail, tools=probe_tools, add_generation_prompt=True, **kw)
+                    except Exception:
+                        continue
+                    vpref_no_gen = self.render(vh, tools=probe_tools, add_generation_prompt=False, **kw)
+                    vanchor_tail = self.render(anchor + vtail, tools=None, add_generation_prompt=True, **kw)
+                    if not vanchor_tail.startswith(anchor_no_gen):
+                        return False
+                    if vfull != vpref_no_gen + vanchor_tail[len(anchor_no_gen):]:
+                        return False
+        except Exception:
+            return False
+        return True
+
+    def anchor_parts(self, **kwargs) -> tuple[str, str] | None:
+        """Cached `(anchor_no_gen, gen_suffix)` for `kwargs` when prefix splitting is supported."""
+        if not self._ensure_prefix_split() or "add_generation_prompt" in kwargs or "tools" in kwargs:
+            return None
+        key, _ = _canonical_digest(kwargs)
+        if key is None:
+            return None
+        with self._anchor_lock:
+            hit = self._anchor_cache.get(key)
+            if hit is not None:
+                self._anchor_cache.move_to_end(key)
+                return hit
+        anchor = [dict(self._ANCHOR_MESSAGE)]
+        no_gen = self.render(anchor, tools=None, add_generation_prompt=False, **kwargs)
+        with_gen = self.render(anchor, tools=None, add_generation_prompt=True, **kwargs)
+        if not with_gen.startswith(no_gen):
+            return None
+        res = (no_gen, with_gen[len(no_gen):])
+        with self._anchor_lock:
+            self._anchor_cache[key] = res
+            while len(self._anchor_cache) > 64:
+                self._anchor_cache.popitem(last=False)
+        return res
+
+    def render_tail(self, tail_messages: list[dict], **kwargs) -> tuple[str, str] | None:
+        """Render only `tail_messages` anchored after a dummy user message, returning `(tail_str, gen_suffix)`."""
+        if "add_generation_prompt" in kwargs or "tools" in kwargs:
+            return None
+        parts = self.anchor_parts(**kwargs)
+        if parts is None:
+            return None
+        anchor_no_gen, gen_suffix = parts
+        rendered = self.render([dict(self._ANCHOR_MESSAGE), *tail_messages], tools=None,
+                               add_generation_prompt=True, **kwargs)
+        if not rendered.startswith(anchor_no_gen):
+            return None
+        tail_str = rendered[len(anchor_no_gen):]
+        if not tail_str.endswith(gen_suffix):
+            return None
+        return tail_str, gen_suffix
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -400,11 +547,146 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+def _has_nonfinite_float(obj) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _has_nonfinite_float(k) or _has_nonfinite_float(v):
+                return True
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            if _has_nonfinite_float(v):
+                return True
+    return False
+
+
+def _canonical_digest(obj) -> tuple[bytes | None, int]:
+    """Return `(sha256_digest, byte_len)` preserving key order, or `(None, 0)` on non-JSON objects."""
+    try:
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if _has_nonfinite_float(obj):
+            # Tag non-finite payloads explicitly so hashes never collide with JSON null or string literals.
+            raw = b"strata_nf_v1:" + raw
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None, 0
+    return hashlib.sha256(raw).digest(), len(raw)
+
+
+def _is_re_safe(keys: list[str], marks: dict[str, str] | None = None) -> bool:
+    """True when single-pass left-to-right regex replacement matches sequential `str.replace` for all inputs."""
+    for i, a in enumerate(keys):
+        if not a:
+            return False
+        for j, b in enumerate(keys):
+            if i != j and a in b:
+                return False
+            max_ov = min(len(a), len(b)) - 1
+            for k in range(1, max_ov + 1):
+                if a.endswith(b[:k]):
+                    return False
+    if marks:
+        mark_chars = set()
+        for k in keys:
+            v = marks.get(k, "")
+            if not v:
+                return False
+            mark_chars.update(v)
+        if not mark_chars.isdisjoint("".join(keys)):
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class _TagsPlan:
+    tags: dict[str, str]
+    own: dict[str, str]
+    tags_re: re.Pattern | None
+    own_re: re.Pattern | None
+    tags_re_safe: bool
+    own_re_safe: bool
+    marks: dict[str, str]
+    mark_re: re.Pattern | None
+    digest: bytes
+
+
+_TAGS_PLAN_LOCK = threading.Lock()
+_TAGS_PLANS: OrderedDict[tuple[tuple[str, str], ...], _TagsPlan] = OrderedDict()
+_LITERAL_TAGS_PLAN: _TagsPlan | None = None
+
+_MARK_CACHE_LOCK = threading.Lock()
+_MSG_MARK_CACHE: OrderedDict[tuple[bytes, bytes], tuple[bool, dict | None, bool, int]] = OrderedDict()
+_MSG_MARK_CACHE_BYTES = 0
+_MSG_MARK_CACHE_MAX_ENTRIES = 4096
+_MSG_MARK_CACHE_MAX_BYTES = 64 << 20
+_TOOLS_MARK_CACHE: OrderedDict[tuple[bytes, bytes], tuple[bool, object, int]] = OrderedDict()
+_TOOLS_MARK_CACHE_BYTES = 0
+_TOOLS_MARK_CACHE_MAX_ENTRIES = 64
+_TOOLS_MARK_CACHE_MAX_BYTES = 16 << 20
+
+
+def _build_tags_plan(tags: dict[str, str]) -> _TagsPlan:
+    tcopy = dict(tags)
+    own = {t: v for t, v in tcopy.items() if t not in TOOL_LITERAL_TAGS}
+    keys = list(tcopy)
+    own_keys = list(own)
+    tags_re = re.compile("|".join(map(re.escape, keys))) if keys else None
+    own_re = re.compile("|".join(map(re.escape, own_keys))) if own_keys else None
+    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tcopy.items()}
+    if tags is LITERAL_TAGS:
+        mark_re = _THINK_MARK_RE
+    elif not marks:
+        mark_re = None
+    elif all(len(m) == 1 for m in marks):
+        mark_re = re.compile("[" + re.escape("".join(marks)) + "]")
+    else:
+        mark_re = re.compile("|".join(map(re.escape, marks)))
+    digest = hashlib.sha256("\x00".join(f"{k}\x01{v}" for k, v in tcopy.items()).encode("utf-8")).digest()[:16]
+    return _TagsPlan(
+        tags=tcopy,
+        own=own,
+        tags_re=tags_re,
+        own_re=own_re,
+        tags_re_safe=_is_re_safe(keys, tcopy),
+        own_re_safe=_is_re_safe(own_keys, own),
+        marks=marks,
+        mark_re=mark_re,
+        digest=digest,
+    )
+
+
+def _tags_plan(tags: dict[str, str]) -> _TagsPlan:
+    global _LITERAL_TAGS_PLAN
+    if tags is LITERAL_TAGS:
+        if _LITERAL_TAGS_PLAN is None:
+            _LITERAL_TAGS_PLAN = _build_tags_plan(LITERAL_TAGS)
+        return _LITERAL_TAGS_PLAN
+    key = tuple(tags.items())
+    with _TAGS_PLAN_LOCK:
+        plan = _TAGS_PLANS.get(key)
+        if plan is not None:
+            _TAGS_PLANS.move_to_end(key)
+            return plan
+    plan = _build_tags_plan(tags)
+    with _TAGS_PLAN_LOCK:
+        _TAGS_PLANS[key] = plan
+        while len(_TAGS_PLANS) > 32:
+            _TAGS_PLANS.popitem(last=False)
+    return plan
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
+
+def _mark_fast(text: str, tags: dict[str, str], tag_re: re.Pattern | None, re_safe: bool) -> str:
+    if tag_re is None or not text or tag_re.search(text) is None:
+        return text
+    if re_safe:
+        return tag_re.sub(lambda m: tags[m.group(0)], text)
+    return _mark(text, tags)
 
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     if isinstance(v, str):
@@ -416,6 +698,15 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
+def _mark_deep_fast(v, tags: dict[str, str], tag_re: re.Pattern | None, re_safe: bool):
+    if isinstance(v, str):
+        return _mark_fast(v, tags, tag_re, re_safe)
+    if isinstance(v, dict):
+        return {k: _mark_deep_fast(x, tags, tag_re, re_safe) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_mark_deep_fast(x, tags, tag_re, re_safe) for x in v]
+    return v
+
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
         return any(tag in v for tag in tags)
@@ -426,21 +717,35 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     return False
 
 
+def _has_tag_re(v, tag_re: re.Pattern | None) -> bool:
+    if tag_re is None:
+        return False
+    if isinstance(v, str):
+        return tag_re.search(v) is not None
+    if isinstance(v, dict):
+        return any(_has_tag_re(x, tag_re) for x in v.values())
+    if isinstance(v, list):
+        return any(_has_tag_re(x, tag_re) for x in v)
+    return False
+
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: dict[str, str], tag_re: re.Pattern | None = None, re_safe: bool = False):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
     o, c = _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE
 
+    def mark_fn(s: str) -> str:
+        return _mark_fast(s, tags, tag_re, re_safe) if tag_re is not None else _mark(s, tags)
+
     def wrap(text: str, first: bool, last: bool) -> str:
         i = text.index(o) + len(o) if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark(text[:i - len(o)], tags) + o if first else ""
-        tail = c + _mark(text[j + len(c):], tags) if last else ""
-        return head + _mark(text[i:j], tags) + tail
+        head = mark_fn(text[:i - len(o)]) + o if first else ""
+        tail = c + mark_fn(text[j + len(c):]) if last else ""
+        return head + mark_fn(text[i:j]) + tail
 
     if isinstance(content, str):
         body = content.strip()
@@ -459,10 +764,146 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
         return None          # the pair is split across parts: mark it all, as before
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
+    deep_fn = (lambda x: _mark_deep_fast(x, tags, tag_re, re_safe)) if tag_re is not None else (lambda x: _mark_deep(x, tags))
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [deep_fn(x) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
+
+def _mark_one_message(m: dict, plan: _TagsPlan) -> tuple[bool, dict, bool]:
+    has_any = _has_tag_re(m, plan.tags_re)
+    if not has_any:
+        return False, m, False
+    role = m.get("role")
+    is_asst = role == "assistant"
+    mine = plan.own if is_asst else plan.tags
+    mine_re = plan.own_re if is_asst else plan.tags_re
+    mine_safe = plan.own_re_safe if is_asst else plan.tags_re_safe
+    nm = dict(m)
+    content = nm.get("content")
+    for k, v in nm.items():
+        if k != "role":
+            nm[k] = _mark_deep_fast(v, mine, mine_re, mine_safe)
+    if role == "user":
+        kept = _keep_tool_result_wrap(content, plan.tags, plan.tags_re, plan.tags_re_safe)
+        if kept is not None:
+            nm["content"] = kept
+    if is_asst and isinstance(content, str) and content.lstrip().startswith("<think>") and "</think>" in content:
+        i, j = content.index("<think>") + len("<think>"), content.index("</think>")
+        nm["content"] = (content[:i] + _mark_fast(content[i:j], mine, mine_re, mine_safe) + "</think>" +
+                         _mark_fast(content[j + len("</think>"):], mine, mine_re, mine_safe))
+    return True, nm, nm != m
+
+
+def _mark_think_literals_cached(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                                msg_digests: list[bytes] | None = None,
+                                tools_digest: tuple[bytes | None, int] | None = None):
+    """Cached implementation of mark_think_literals with optional precomputed per-message & tools SHA-256 digests."""
+    global _MSG_MARK_CACHE_BYTES, _TOOLS_MARK_CACHE_BYTES
+    plan = _tags_plan(tags)
+    use_cache = _prompt_encode_cache_enabled()
+    any_tag = False
+    actually_marked = False
+    marked_msgs: list[dict] = []
+
+    for idx, m in enumerate(messages):
+        if not use_cache or not isinstance(m, dict):
+            if isinstance(m, dict):
+                has_any, nm, changed_m = _mark_one_message(m, plan)
+            else:
+                has_any = _has_tag_re(m, plan.tags_re)
+                nm = _mark_deep_fast(m, plan.tags, plan.tags_re, plan.tags_re_safe) if has_any else m
+                changed_m = has_any
+            any_tag = any_tag or has_any
+            actually_marked = actually_marked or changed_m
+            marked_msgs.append(nm)
+            continue
+
+        md = msg_digests[idx] if msg_digests is not None else None
+        mlen = 0
+        if md is None:
+            md, mlen = _canonical_digest(m)
+        if md is None:
+            has_any, nm, changed_m = _mark_one_message(m, plan)
+            any_tag = any_tag or has_any
+            actually_marked = actually_marked or changed_m
+            marked_msgs.append(nm)
+            continue
+
+        ckey = (plan.digest, md)
+        with _MARK_CACHE_LOCK:
+            hit = _MSG_MARK_CACHE.get(ckey)
+            if hit is not None:
+                _MSG_MARK_CACHE.move_to_end(ckey)
+        if hit is not None:
+            has_any, cached_m, changed_m, _ = hit
+            any_tag = any_tag or has_any
+            actually_marked = actually_marked or changed_m
+            marked_msgs.append(dict(cached_m) if cached_m is not None else m)
+            continue
+
+        has_any, nm, changed_m = _mark_one_message(m, plan)
+        any_tag = any_tag or has_any
+        actually_marked = actually_marked or changed_m
+        marked_msgs.append(nm)
+        if not mlen:
+            _, mlen = _canonical_digest(nm if has_any else m)
+        ebytes = (mlen + 64) if has_any else 64
+        if ebytes <= _MSG_MARK_CACHE_MAX_BYTES // 2:
+            stored_m = nm if has_any else None
+            with _MARK_CACHE_LOCK:
+                if ckey not in _MSG_MARK_CACHE:
+                    _MSG_MARK_CACHE[ckey] = (has_any, stored_m, changed_m, ebytes)
+                    _MSG_MARK_CACHE_BYTES += ebytes
+                    while (len(_MSG_MARK_CACHE) > _MSG_MARK_CACHE_MAX_ENTRIES or
+                           _MSG_MARK_CACHE_BYTES > _MSG_MARK_CACHE_MAX_BYTES):
+                        _, evicted = _MSG_MARK_CACHE.popitem(last=False)
+                        _MSG_MARK_CACHE_BYTES -= evicted[3]
+
+    tools_has_tag = False
+    marked_tools = tools
+    if tools is not None:
+        if use_cache:
+            td, tlen = tools_digest if tools_digest is not None else _canonical_digest(tools)
+        else:
+            td, tlen = None, 0
+        if td is not None:
+            tkey = (plan.digest, td)
+            with _MARK_CACHE_LOCK:
+                thit = _TOOLS_MARK_CACHE.get(tkey)
+                if thit is not None:
+                    _TOOLS_MARK_CACHE.move_to_end(tkey)
+            if thit is not None:
+                tools_has_tag, cached_tools, _ = thit
+                marked_tools = list(cached_tools) if (tools_has_tag and isinstance(cached_tools, list)) else tools
+            else:
+                tools_has_tag = _has_tag_re(tools, plan.tags_re)
+                if tools_has_tag:
+                    marked_tools = _mark_deep_fast(tools, plan.tags, plan.tags_re, plan.tags_re_safe)
+                ebytes = (tlen + 64) if tools_has_tag else 64
+                if ebytes <= _TOOLS_MARK_CACHE_MAX_BYTES // 2:
+                    stored_t = marked_tools if tools_has_tag else None
+                    with _MARK_CACHE_LOCK:
+                        if tkey not in _TOOLS_MARK_CACHE:
+                            _TOOLS_MARK_CACHE[tkey] = (tools_has_tag, stored_t, ebytes)
+                            _TOOLS_MARK_CACHE_BYTES += ebytes
+                            while (len(_TOOLS_MARK_CACHE) > _TOOLS_MARK_CACHE_MAX_ENTRIES or
+                                   _TOOLS_MARK_CACHE_BYTES > _TOOLS_MARK_CACHE_MAX_BYTES):
+                                _, evicted = _TOOLS_MARK_CACHE.popitem(last=False)
+                                _TOOLS_MARK_CACHE_BYTES -= evicted[2]
+        else:
+            tools_has_tag = _has_tag_re(tools, plan.tags_re)
+            if tools_has_tag:
+                marked_tools = _mark_deep_fast(tools, plan.tags, plan.tags_re, plan.tags_re_safe)
+
+    any_tag = any_tag or tools_has_tag
+    actually_marked = actually_marked or tools_has_tag
+    if not any_tag:
+        return messages, tools, False
+    if not actually_marked:
+        # e.g. an assistant message contained `<tool_call>` (kept un-substituted) and no mark chars exist anywhere
+        return marked_msgs, marked_tools, True, False
+    return marked_msgs, marked_tools, True
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
@@ -470,6 +911,9 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before."""
+    if _prompt_encode_cache_enabled():
+        res = _mark_think_literals_cached(messages, tools, tags)
+        return (res[0], res[1], True) if len(res) == 4 else res
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
@@ -494,14 +938,16 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep(tools, tags), True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
+_THINK_MARK_RE = re.compile("[" + re.escape("".join(THINK_MARKS)) + "]")
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    plan = _tags_plan(tags)
+    marks, mark_re = plan.marks, plan.mark_re
+    if mark_re is None:
+        return prompt, []
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])

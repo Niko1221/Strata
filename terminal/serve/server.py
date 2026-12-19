@@ -32,6 +32,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import bisect
 import contextlib
 import collections
 import base64
@@ -117,6 +118,9 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
     VISION_START,
+    _prompt_encode_cache_enabled,
+    _prompt_encoder_keep,
+    _total_ram_gib,
     _timeout_env,
     engine_frozen,
     fit_floor,
@@ -352,6 +356,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
+                            _canonical_digest, _has_image, _mark_think_literals_cached, _tags_plan, _text_of,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
@@ -2765,18 +2770,134 @@ class StrataEngine:
     BRANCH_BOUNDARY_MIN = 8192   # the engine's message-boundary checkpoint (STRATA_CACHE_MESSAGE_BOUNDARY) starts at this many tokens
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
-    def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
-        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
-        tokens); `agreed` keeps the answers of one decision."""
-        if b not in agreed:
-            h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
+    @staticmethod
+    def _compute_stripes(tokens: list[int]) -> tuple[int, ...]:
+        n = len(tokens)
+        if n < 512:
+            return ()
+        return tuple(hash(tuple(tokens[i:i + 512])) for i in range(0, n - 511, 512))
+
+    @staticmethod
+    def _chunked_rfind(tokens: list[int], needle: int, hi: int | None = None, lo_min: int = 0) -> int:
+        pos = len(tokens) if hi is None else hi
+        while pos > lo_min:
+            lo = pos - 4096
+            if lo < lo_min:
+                lo = lo_min
+            chunk = tokens[lo:pos]
+            if needle in chunk:
+                return lo + len(chunk) - 1 - chunk[::-1].index(needle)
+            pos = lo
+        return -1
+
+    def _get_tok_meta(self, h: list[int]) -> list:
+        """Cached `[ref, len, first, last, stripes, turn_id, last_turn_pos]` for `h` (caller holds slot_cv)."""
+        cache = self.__dict__.get("_tok_meta_cache")
+        if cache is None:
+            cache = self._tok_meta_cache = collections.OrderedDict()
+        key = id(h)
+        lh = len(h)
+        h0, hl = (h[0], h[-1]) if lh else (None, None)
+        entry = cache.get(key)
+        if entry is not None and entry[0] is h and entry[1] == lh and entry[2] == h0 and entry[3] == hl:
+            cache.move_to_end(key)
+            return entry
+        stripes = self._compute_stripes(h)
+        entry = [h, lh, h0, hl, stripes, None, -1]
+        cache[key] = entry
+        while len(cache) > 128:
+            cache.popitem(last=False)
+        return entry
+
+    def _last_turn_pos(self, h: list[int], turn_id: int) -> int:
+        if not h:
+            return -1
+        entry = self._get_tok_meta(h)
+        if entry[5] == turn_id:
+            return entry[6]
+        pos = self._chunked_rfind(h, turn_id)
+        entry[5] = turn_id
+        entry[6] = pos
+        return pos
+
+    def _fast_lcp(self, h: list[int], h_stripes: tuple[int, ...], prompt: list[int],
+                  p_stripes: tuple[int, ...], limit: int, min_agree: int = 0) -> int:
+        """Exact longest common prefix length <= `limit`, returning 0 early when <= `min_agree`."""
+        if limit <= min_agree:
+            return 0
+        if min_agree > 0:
+            if h[0] != prompt[0] or h[min_agree] != prompt[min_agree]:
+                return 0
+            if h[:min_agree + 1] != prompt[:min_agree + 1]:
+                return 0
+        elif limit > 0 and h[0] != prompt[0]:
+            return 0
+        start_blk = (min_agree + 1) >> 9
+        nb = min(len(h_stripes), len(p_stripes), limit >> 9)
+        b_lo, b_hi = start_blk, nb
+        while b_lo < b_hi:
+            b_mid = (b_lo + b_hi + 1) // 2
+            if h_stripes[start_blk:b_mid] == p_stripes[start_blk:b_mid]:
+                b_lo = b_mid
+            else:
+                b_hi = b_mid - 1
+        off = b_lo << 9
+        if b_lo > start_blk and h[start_blk << 9:off] != prompt[start_blk << 9:off]:
+            lo, hi = min_agree, limit
             while lo < hi:
                 mid = (lo + hi + 1) // 2
                 if h[:mid] == prompt[:mid]:
                     lo = mid
                 else:
                     hi = mid - 1
+            return lo
+        end = off + 512
+        if end > limit:
+            end = limit
+        lo = off
+        while lo < end and h[lo] == prompt[lo]:
+            lo += 1
+        return lo
+
+
+    def _est_unread(self, plen: int, prompt: list[int] | None, p_stripes: tuple[int, ...] | None = None) -> int:
+        """Estimate unread tokens of `prompt` against live slots and recent cached prefixes (caller holds slot_cv)."""
+        if not prompt or plen <= 1:
+            return plen
+        if p_stripes is None:
+            p_stripes = self._compute_stripes(prompt)
+        best, n, p0 = 0, len(prompt), prompt[0]
+        limit = n - 1
+        for pool in (getattr(self, "slot_held", ()), getattr(self, "_recent_prompts", ())):
+            for h in pool:
+                lh = len(h)
+                if lh <= best or h[0] != p0 or h[best] != prompt[best]:
+                    continue
+                h_stripes = self._get_tok_meta(h)[4]
+                lo = self._fast_lcp(h, h_stripes, prompt, p_stripes, min(lh, limit), best)
+                if lo > best:
+                    best = lo
+                    if best >= limit:
+                        return 1
+        return max(1, n - best)
+
+    def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
+        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
+        tokens); `agreed` keeps the answers of one decision."""
+        if b not in agreed:
+            h = self.slot_held[b]
+            if _prompt_encode_cache_enabled() and len(h) >= 512 and len(prompt) >= 512:
+                h_stripes = self._get_tok_meta(h)[4]
+                p_stripes = self._compute_stripes(prompt)
+                lo = self._fast_lcp(h, h_stripes, prompt, p_stripes, min(len(h), len(prompt)))
+            else:
+                lo, hi = 0, min(len(h), len(prompt))
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if h[:mid] == prompt[:mid]:
+                        lo = mid
+                    else:
+                        hi = mid - 1
             agreed[b] = lo
         return agreed[b]
 
@@ -4782,14 +4903,16 @@ class Service:
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
+        self._encode_cache_lock = threading.Lock()
+        self._encode_cache: collections.OrderedDict = collections.OrderedDict()
+        self._encode_cache_bytes = 0
         self.prompts = None
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
             from strata_tokenizer import PromptEncoder
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
-            # encoder's own default without that setting
+            # encoder's own default without that setting (scaled when opted in or via STRATA_PROMPT_ENCODER_KEEP)
             slots = conversation_slots(engine)
-            self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
-                else PromptEncoder(tokenizer)
+            self.prompts = PromptEncoder(tokenizer, keep=_prompt_encoder_keep(slots, for_serve=False))
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -6015,21 +6138,251 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    @staticmethod
+    def _encode_cache_limits() -> tuple[int, int]:
+        try:
+            max_entries = max(1, int(os.environ.get("STRATA_ENCODE_CACHE_MAX_ENTRIES") or 256))
+        except ValueError:
+            max_entries = 256
+        raw_mib = os.environ.get("STRATA_ENCODE_CACHE_MAX_MIB")
+        if raw_mib is not None and raw_mib.strip():
+            try:
+                max_mib = max(1, int(raw_mib.strip()))
+            except ValueError:
+                max_mib = 512 if _total_ram_gib() >= 64.0 else 64
+        else:
+            max_mib = 512 if _total_ram_gib() >= 64.0 else 64
+        return max_entries, max_mib << 20
+
+    def _encode_cache_put(self, key, entry) -> None:
+        max_entries, max_bytes = self._encode_cache_limits()
+        ebytes = entry[7]
+        if ebytes > max_bytes // 2:
+            return
+        with self._encode_cache_lock:
+            prev = self._encode_cache.pop(key, None)
+            if prev is not None:
+                self._encode_cache_bytes -= prev[7]
+            self._encode_cache[key] = entry
+            self._encode_cache_bytes += ebytes
+            while (len(self._encode_cache) > max_entries or
+                   self._encode_cache_bytes > max_bytes):
+                _, evicted = self._encode_cache.popitem(last=False)
+                self._encode_cache_bytes -= evicted[7]
+
+    @staticmethod
+    def _is_empty_assistant(m) -> bool:
+        return (isinstance(m, dict) and m.get("role") == "assistant"
+                and not _text_of(m.get("content")).strip()
+                and not _has_image(m.get("content"))
+                and not m.get("tool_calls"))
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
-        plain = ()
-        if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
-        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+        if self.prompts is None or not _prompt_encode_cache_enabled():
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            plain = ()
+            if changed:
+                prompt, plain = unmark_think_literals(prompt, self.literals)
+            if self.prompts is not None:        # #567: only what follows the last special shared with a recent prompt
+                return self.prompts.encode(prompt, plain, store)
+            return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(prompt, parse_special=True)
+
+        tk = qwen4_dialect.template_kwargs(kwargs) if getattr(self, "family", None) == "qwen4" else kwargs
+        effort = kwargs.get("reasoning_effort")
+        off = not thinking_enabled(kwargs)
+        is_ling32 = getattr(self, "ling32", False)
+        effort_end_applies = (not self.hy4 and not is_ling32 and getattr(self, "family", None) != "qwen4"
+                              and not self.inkling and bool(getattr(self, "effort_end", False))
+                              and (off or effort not in (None, "", "xhigh", "high")))
+        keep_empty = os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1"
+        _p_kw = kwargs.get("preserve_thinking", True)
+        _p_tk = tk.get("preserve_thinking", True)
+        can_split = ((self.template._ensure_prefix_split() if hasattr(self.template, "_ensure_prefix_split") else getattr(self.template, "_prefix_split_ok", False))
+                     and not self.hy4 and not is_ling32 and not self.inkling
+                     and not effort_end_applies and not kwargs.get("add_vision_id")
+                     and not tk.get("add_vision_id")
+                     and "add_generation_prompt" not in kwargs
+                     and "add_generation_prompt" not in tk
+                     and "tools" not in kwargs
+                     and (_p_kw is None or bool(_p_kw))
+                     and (_p_tk is None or bool(_p_tk)))
+
+        tools_dig, tools_len = (_canonical_digest(tools) if tools is not None else (b"__NONE__", 0))
+        kwargs_dig, _ = _canonical_digest(tk)
+        if tools_dig is None or kwargs_dig is None:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            plain = ()
+            if changed:
+                prompt, plain = unmark_think_literals(prompt, self.literals)
             return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+
+        msg_digests: list[bytes] = []
+        prefix_hashes: list[bytes] = []
+        h = hashlib.sha256(b"strata_prefix_v1").digest()
+        first_non_sys = len(messages)
+        last_sys = -1
+        for i, m in enumerate(messages):
+            md, _ = _canonical_digest(m)
+            if md is None:
+                marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+                prompt = self.render_prompt(marked, marked_tools, kwargs)
+                plain = ()
+                if changed:
+                    prompt, plain = unmark_think_literals(prompt, self.literals)
+                return self.prompts.encode(prompt, plain, store)
+            msg_digests.append(md)
+            h = hashlib.sha256(h + md).digest()
+            prefix_hashes.append(h)
+            role = m.get("role") if isinstance(m, dict) else None
+            if role in ("system", "developer"):
+                last_sys = i
+            elif first_non_sys == len(messages):
+                first_non_sys = i
+
+        plan_dig = _tags_plan(self.literals).digest
+        ctx_key = (
+            getattr(self, "family", None),
+            bool(self.hy4),
+            bool(is_ling32),
+            bool(self.inkling),
+            bool(getattr(self, "effort_end", False)),
+            keep_empty,
+            id(self.template),
+            id(self.tok),
+            plan_dig,
+            tools_dig,
+            kwargs_dig,
+        )
+        exact_key = (ctx_key, prefix_hashes[-1] if prefix_hashes else b"")
+        with self._encode_cache_lock:
+            hit = self._encode_cache.get(exact_key)
+            if hit is not None:
+                self._encode_cache.move_to_end(exact_key)
+        if hit is not None:
+            ids_out = list(hit[0])
+            if store and self.prompts is not None:
+                self.prompts.record(hit[3], hit[4], hit[0], hit[1], hit[2], reused=hit[6], copy_ids=False)
+            return ids_out
+
+        if can_split and len(messages) > 1:
+            pref = None
+            pref_idx = -1
+            min_p = max(1, first_non_sys + 1, last_sys + 1)
+            with self._encode_cache_lock:
+                for p in range(len(messages) - 1, min_p - 1, -1):
+                    m_next = messages[p]
+                    if isinstance(m_next, dict) and m_next.get("role") == "tool":
+                        continue
+                    if not keep_empty and self._is_empty_assistant(messages[p - 1]):
+                        continue
+                    cand = self._encode_cache.get((ctx_key, prefix_hashes[p - 1]))
+                    if cand is not None and cand[5] >= 0:
+                        self._encode_cache.move_to_end((ctx_key, prefix_hashes[p - 1]))
+                        pref = cand
+                        pref_idx = p
+                        break
+            if pref is not None:
+                mres = _mark_think_literals_cached(messages[pref_idx:], None, self.literals,
+                                                   msg_digests=msg_digests[pref_idx:])
+                marked_tail = mres[0]
+                tail_has_marks = mres[3] if len(mres) == 4 else mres[2]
+                try:
+                    tail_res = self.template.render_tail(marked_tail, **tk)
+                except Exception:
+                    tail_res = None
+                if tail_res is not None:
+                    tail_str, gen_suffix = tail_res
+                    if tail_has_marks:
+                        tail_unmarked, tail_plain_list = unmark_think_literals(tail_str, self.literals)
+                        tail_plain = tuple(tail_plain_list)
+                    else:
+                        tail_unmarked, tail_plain = tail_str, ()
+                    if tail_unmarked.endswith(gen_suffix):
+                        pref_ids, pref_ends, pref_counts, pref_prompt, pref_plain, pref_no_gen, _, _ = pref
+                        full_unmarked = pref_prompt[:pref_no_gen] + tail_unmarked
+                        full_plain = (pref_plain + tuple((a + pref_no_gen, b + pref_no_gen) for a, b in tail_plain)
+                                      if tail_plain else pref_plain)
+                        pref_suffix = pref_prompt[pref_no_gen:]
+                        lim = min(len(pref_suffix), len(tail_unmarked))
+                        extra = 0
+                        while extra < lim and pref_suffix[extra] == tail_unmarked[extra]:
+                            extra += 1
+                        if tail_plain and tail_plain[0][0] < extra:
+                            extra = tail_plain[0][0]
+                        same = pref_no_gen + extra
+                        margin = self.tok.max_special_len - 1
+                        cut_k = bisect.bisect_right(pref_ends, same - margin) - 1
+                        if cut_k >= 0:
+                            c = pref_ends[cut_k]
+                            n = pref_counts[cut_k]
+                            if c >= pref_no_gen:
+                                rem_text = tail_unmarked[c - pref_no_gen:]
+                                shift = pref_no_gen - c
+                                rem_plain = (tuple((max(a + shift, 0), b + shift) for a, b in tail_plain if b + shift > 0)
+                                             if tail_plain else ())
+                            else:
+                                rem_text = pref_prompt[c:pref_no_gen] + tail_unmarked
+                                rem_plain = tuple((max(a - c, 0), b - c) for a, b in pref_plain if b > c)
+                                if tail_plain:
+                                    shift = pref_no_gen - c
+                                    rem_plain = rem_plain + tuple((a + shift, b + shift) for a, b in tail_plain)
+                            tail_ids, tail_marks = self.tok.encode_marked(rem_text, parse_special=True, plain=rem_plain)
+                            stored_ids = pref_ids[:n]
+                            stored_ids.extend(tail_ids)
+                            ends = pref_ends[:cut_k + 1]
+                            ends.extend(c + m[0] for m in tail_marks)
+                            counts = pref_counts[:cut_k + 1]
+                            counts.extend(n + m[1] for m in tail_marks)
+                            reused_char = c
+                        else:
+                            stored_ids, marks = self.tok.encode_marked(full_unmarked, parse_special=True, plain=full_plain)
+                            ends, counts = [m[0] for m in marks], [m[1] for m in marks]
+                            reused_char = 0
+                        new_no_gen = len(full_unmarked) - len(gen_suffix)
+                        if full_plain and full_plain[-1][1] > new_no_gen:
+                            new_no_gen = -1
+                        ebytes = len(full_unmarked) * 2 + len(stored_ids) * 8 + len(ends) * 16 + len(full_plain) * 16
+                        self._encode_cache_put(exact_key, (
+                            stored_ids, ends, counts, full_unmarked, full_plain, new_no_gen, reused_char, ebytes))
+                        if store and self.prompts is not None:
+                            self.prompts.record(full_unmarked, full_plain, stored_ids, ends, counts,
+                                                reused=reused_char, copy_ids=False)
+                        return list(stored_ids)
+
+        mres = _mark_think_literals_cached(messages, tools, self.literals,
+                                           msg_digests=msg_digests, tools_digest=(tools_dig, tools_len))
+        marked, marked_tools = mres[0], mres[1]
+        has_marks = mres[3] if len(mres) == 4 else mres[2]
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if has_marks:
+            prompt, plain_list = unmark_think_literals(prompt, self.literals)
+            plain = tuple(plain_list)
+        else:
+            plain = ()
+        ids, ends, counts, reused_char = self.prompts.encode_with_meta(prompt, plain, store)
+        no_gen_len = -1
+        if can_split and len(messages) >= 1:
+            try:
+                ap = self.template.anchor_parts(**tk)
+            except Exception:
+                ap = None
+            gen_suffix = ap[1] if ap is not None else None
+            if gen_suffix is not None and prompt.endswith(gen_suffix):
+                cand_len = len(prompt) - len(gen_suffix)
+                if not plain or plain[-1][1] <= cand_len:
+                    no_gen_len = cand_len
+        ebytes = len(prompt) * 2 + len(ids) * 8 + len(ends) * 16 + len(plain) * 16
+        self._encode_cache_put(exact_key, (
+            list(ids), ends, counts, prompt, plain, no_gen_len, reused_char, ebytes))
+        return ids
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -6091,6 +6444,11 @@ class Service:
     def forget_prompt(self, ids):
         if self.prompts is not None:
             self.prompts.forget(ids)
+        with self._encode_cache_lock:
+            dead = [k for k, v in self._encode_cache.items() if v[0] == ids]
+            for k in dead:
+                evicted = self._encode_cache.pop(k)
+                self._encode_cache_bytes -= evicted[7]
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
@@ -10310,6 +10668,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    if a.engine == "strata" and svc.prompts is not None:
+        target_keep = _prompt_encoder_keep(conversation_slots(engine), for_serve=True)
+        if target_keep > svc.prompts.keep:
+            svc.prompts.keep = target_keep
     svc.launch_attestation = launch_attestation
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
