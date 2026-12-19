@@ -208,6 +208,7 @@ struct MoeLayerWeights {
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
     size_t numa_off = SIZE_MAX;         // STRATA_NC_NUMA_SPLIT: host slices at or past this offset live on node 1
+    bool numa_rows = false;             // STRATA_NC_NUMA_ROWS: each expert's first half of rows on node 0, second on node 1
     bool host_arena_pinned = false;     // STRATA_NC_PIN_COLD=1: cudaHostRegister'ed, cold PCIe prefill DMAs straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
@@ -1150,7 +1151,8 @@ struct NcEngine::Impl {
     std::unique_ptr<CpuMxfp4Pool> cpu_pool1;
     std::vector<CpuExpertGroup> numa_groups0, numa_groups1;
     std::vector<float> numa_out1;
-    struct NumaSplit { bool on = false; std::vector<int> c0, c1; };
+    std::unique_ptr<NcRowSplit> numa_rs;   // STRATA_NC_NUMA_ROWS: shared intermediate + barrier of the two pools
+    struct NumaSplit { bool on = false, rows = false; std::vector<int> c0, c1; };
     static const NumaSplit& numa_split() {
         static const NumaSplit ns = []() {
             NumaSplit r; const char* v = std::getenv("STRATA_NC_NUMA_SPLIT");
@@ -1164,6 +1166,7 @@ struct NcEngine::Impl {
                 return c; };
             const std::string s(v); const size_t k = s.find(':');
             r.c0 = parse(s.substr(0, k)); r.c1 = parse(s.substr(k + 1)); r.on = !r.c0.empty() && !r.c1.empty();
+            r.rows = r.on && std::getenv("STRATA_NC_NUMA_ROWS") && std::atoi(std::getenv("STRATA_NC_NUMA_ROWS")) > 0;
             return r; }();
         return ns;
     }
@@ -1707,8 +1710,33 @@ struct NcEngine::Impl {
             cur_off = (cur_off + sl.nbytes + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
-        if (cur_off > 0 && numa_split().on) {   // before the loaders first-touch it
+        if (cur_off > 0 && numa_split().rows) {
+            // STRATA_NC_NUMA_ROWS: page-aligned slices (expert parts are whole pages), or every boundary leaves a
+            // page with the default policy, i.e. one more VMA, and the binds run out of vm.max_map_count.
+            m.host_arena.reset(new uint8_t[cur_off + 4096]);
+            m.host_arena_bytes = cur_off + 4096;   // the pinned registration covers the shifted slices
+            const size_t pad = (4096u - ((uintptr_t)m.host_arena.get() & 4095u)) & 4095u;
+            for (int e = 0; e < E; ++e) {
+                auto& sl = m.slices[(size_t)e];
+                if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                sl.w1_off += pad; sl.s1_off += pad; sl.w2_off += pad; sl.s2_off += pad;
+            }
+        } else if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0 && numa_split().rows) {   // STRATA_NC_NUMA_ROWS: halves of every expert's rows, before first touch
+            uint8_t* base = m.host_arena.get();
+            for (int e = 0; e < E; ++e) {
+                const auto& sl = m.slices[(size_t)e];
+                if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram) || sl.fmt != ExpertFmt::MXFP4) continue;
+                // Node 0 = lower w1 rows + upper w2 rows (pool part 0), node 1 = the rest, so an expert reads
+                // 0 | 1 (w1 hi, s1, w2 lo) | 0 (w2 hi, s2) and merges with the next expert's w1 lo: 2 VMAs per expert.
+                // A plain half/half of each part makes 8, past vm.max_map_count's default 65530 with all 14K experts
+                // in RAM. Pool 0 reads s1 and pool 1 reads s2 across UPI, ~3 % of their bytes.
+                numa_bind(base + sl.w1_off, base + sl.w1_off + eb.w1_packed / 2, 0);
+                numa_bind(base + sl.w1_off + eb.w1_packed / 2, base + sl.w2_off + eb.w2_packed / 2, 1);
+                numa_bind(base + sl.w2_off + eb.w2_packed / 2, base + sl.s2_off + eb.w2_scale, 0);
+            }
+            m.numa_rows = true;
+        } else if (cur_off > 0 && numa_split().on) {   // before the loaders first-touch it
             size_t split = cur_off;
             for (int e = E / 2; e < E; ++e) {
                 const auto& sl = m.slices[(size_t)e];
@@ -3917,7 +3945,17 @@ struct NcEngine::Impl {
             if (overlap_cpu) {
                 const bool sig = g.h_cpu_flag != nullptr && T <= 6;
                 plan.cpu_signal_seq = sig ? ++g.cpu_flag_seq : 0u;
-                if (cpu_pool1 && m.numa_off != SIZE_MAX) {   // STRATA_NC_NUMA_SPLIT
+                if (cpu_pool1 && m.numa_rows && numa_rs) {   // STRATA_NC_NUMA_ROWS: both pools, half the rows each
+                    numa_groups0.assign(plan.cpu_groups.begin(), plan.cpu_groups.end());
+                    numa_groups1.assign(plan.cpu_groups.begin(), plan.cpu_groups.end());
+                    cpu_pool1->wait_groups_async();
+                    cpu_pool1->start_groups_async(numa_groups1.data(), (int)numa_groups1.size(), h_latf, h_cpu,
+                                                  T, L, cfg.expert_hidden_dim, cfg.clamp_scale, nullptr, 0u, nullptr, nullptr, true);
+                    cpu_pool->start_groups_async(numa_groups0.data(), (int)numa_groups0.size(), h_latf, h_cpu, T, L,
+                                                 cfg.expert_hidden_dim, cfg.clamp_scale,
+                                                 sig ? g.h_cpu_flag : nullptr, plan.cpu_signal_seq,
+                                                 cpu_pool1.get(), nullptr, true);
+                } else if (cpu_pool1 && m.numa_off != SIZE_MAX) {   // STRATA_NC_NUMA_SPLIT
                     numa_groups0.clear(); numa_groups1.clear();
                     const uint8_t* cut = m.host_arena.get() + m.numa_off;
                     for (const auto& cg : plan.cpu_groups) (cg.w1_packed >= cut ? numa_groups1 : numa_groups0).push_back(cg);
@@ -5760,6 +5798,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (Impl::numa_split().on) {
         impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(Impl::numa_split().c0);
         impl_->cpu_pool1 = std::make_unique<CpuMxfp4Pool>(Impl::numa_split().c1);
+        if (Impl::numa_split().rows) {
+            impl_->numa_rs = std::make_unique<NcRowSplit>();
+            impl_->numa_rs->inter.assign((size_t)8 * (size_t)cfg_.num_experts_per_tok * (size_t)cfg_.expert_hidden_dim, 0.0f);
+            impl_->cpu_pool->set_row_split(impl_->numa_rs.get(), 0);
+            impl_->cpu_pool1->set_row_split(impl_->numa_rs.get(), 1);
+            std::fprintf(stderr, "[nc] STRATA_NC_NUMA_ROWS: decode CPU jobs split by rows across the two pools\n");
+        }
         std::fprintf(stderr, "[nc] STRATA_NC_NUMA_SPLIT: CPU experts split over two pools (%zu + %zu threads), upper half of each arena on node 1\n",
                      Impl::numa_split().c0.size(), Impl::numa_split().c1.size());
     } else {

@@ -76,6 +76,16 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
 
+// STRATA_NC_NUMA_ROWS: two pools (one per socket) share each decode job by rows: part 0 takes the lower w1 rows and the
+// upper w2 rows, part 1 the others (crossed so each expert is 2 VMAs). Pool `part` computes its half of
+// every expert's w1 rows into the shared intermediate, both meet at a barrier, then each computes its half of the w2
+// output rows straight into the common output. Each node holds the matching half of every expert's rows.
+struct NcRowSplit {
+    std::vector<float> inter;               // shared intermediate (tokens x inter_dim), sized by the owner
+    struct alignas(64) Slot { std::atomic<uint64_t> v{0}; };
+    Slot p0_done[2];                        // per part (own cache line): count of row jobs whose w1 phase is done
+};
+
 class CpuMxfp4Pool {
 public:
     explicit CpuMxfp4Pool(int num_threads = 0);
@@ -100,7 +110,9 @@ public:
                             const float* latent_in_all, float* out_accum, int n_tokens,
                             int latent_dim, int inter_dim, float clamp_scale,
                             volatile uint32_t* signal = nullptr, uint32_t signal_val = 0,
-                            CpuMxfp4Pool* partner = nullptr, const float* partner_out = nullptr);
+                            CpuMxfp4Pool* partner = nullptr, const float* partner_out = nullptr,
+                            bool rows = false);
+    void set_row_split(NcRowSplit* rs, int part) { rs_ = rs; rs_part_ = part; }
     // partner (STRATA_NC_NUMA_SPLIT): a pool on the other node already started on the rest of the groups; this job
     // waits for it, adds its partner_out into out_accum, then signals. n_groups may then be 0.
     void wait_groups_async();
@@ -157,6 +169,12 @@ private:
     uint32_t async_signal_val_ = 0;
     std::vector<CpuExpertGroup> async_groups_copy_;
     CpuMxfp4Pool* async_partner_ = nullptr;
+    bool async_rows_ = false, cur_rows_req_ = false;
+    NcRowSplit* rs_ = nullptr;
+    int rs_part_ = 0;
+    uint64_t rs_count_ = 0;
+    int cur_w1_lo_ = 0, cur_w1_hi_ = 0, cur_w2_lo_ = 0, cur_w2_hi_ = 0;
+    float* cur_inter_ = nullptr;
     const float* async_partner_out_ = nullptr;
     std::vector<int> pin_cpus_;
     // NC_PROF_THREADS: per-thread entry / exit time of each phase, relative to the phase start (decode jobs).
