@@ -6779,6 +6779,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (kva_state_only || (prune_all && l==39)) {
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
+                        if (!stream_all) break;   // only streamed chunks have expert transfer offsets
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
 #ifdef STRATA_WITH_LOOP
                         consumed = std::max(consumed, seq_start[sidx + 1]);
