@@ -827,6 +827,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_rd, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
     ncx::dm_init_slots(st2);
+    ncx::dm_set_global(acfg.dm_global);
     CK(cudaEventCreateWithFlags(&ev_pf, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_pfj, cudaEventDisableTiming));
     CK(cudaMalloc(&d_pf_sink, 64));
