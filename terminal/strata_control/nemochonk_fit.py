@@ -268,12 +268,23 @@ def plan_nemochonk(
 
 #: The flags the Metal engine really parses (nc/metal nc_engine.mm main(), frozen 0048114509): --model PACK, --ctx N, --serve (serve puts it first) and the developer ones (--eos, --no-mps, --no-mpp, --no-pipe,
 #: --metallib FILE: the library is found beside the program).  Nothing else is written for a Mac: no --gpus / --promote / --elastic / --kv / --mtp* / --mmproj.  A start of the Mac engine is
-#: `strata-nemochonk-metal --serve --model PACK --ctx N`.
-METAL_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib"}
+#: `strata-nemochonk-metal --serve --model PACK --ctx N [--spec-pack DMTP5.strata]`: since sp/metal (12-19) --serve drafts with the DMTP5 shard named by --spec-pack (greedy, lossless; on by default on
+#: a Mac: nemochonk_family.DEFAULT_DMTP5_METAL).
+METAL_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib", "dmtp5": "--spec-pack"}
 
 
-def metal_args(ctx: int) -> list[str]:
-    return [METAL_ENGINE_FLAGS["ctx"], str(int(ctx))]
+def metal_args(ctx: int, dmtp5_path=None) -> list[str]:
+    return [METAL_ENGINE_FLAGS["ctx"], str(int(ctx))] + ([METAL_ENGINE_FLAGS["dmtp5"], str(dmtp5_path)] if dmtp5_path else [])
+
+
+def dmtp5_wanted_metal(choice) -> bool:
+    """Drafting on a Mac: `on` / `off` win; nothing said (or `auto`) is ON (nemochonk_family.DEFAULT_DMTP5_METAL)."""
+    word = str(choice or "").strip().lower()
+    if word in ("on", "true", "1", "yes", "mtp"):
+        return True
+    if word in ("off", "false", "0", "no"):
+        return False
+    return bool(F.DEFAULT_DMTP5_METAL)
 
 
 # =========================================================================================================== our pack rules
@@ -364,8 +375,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     if build not in F.MODEL_FILES:
         raise KeyError(build)
     tier = tier_flag(tier)
-    if backend == "metal":                              # the Mac engine (frozen): one pool, no pictures, no drafting, the engine's own KV (nothing to choose)
-        unified, mac, vision, dmtp5 = True, True, False, "off"
+    if backend == "metal":                              # the Mac engine: one pool, no pictures, the engine's own KV (nothing to choose); drafting ON unless said off (DEFAULT_DMTP5_METAL)
+        unified, mac, vision, dmtp5 = True, True, False, ("on" if dmtp5_wanted_metal(dmtp5) else "off")
     if kv not in F.KV_FORMATS:
         kv = F.DEFAULT_KV
     slots = max(1, min(int(slots or 1), F.PARALLEL_MAX))
@@ -485,10 +496,12 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
-    if backend == "metal":                               # a Mac: `--ctx N` only (METAL_ENGINE_FLAGS); no pictures, no drafting, one pool
-        p = plan(build, [], ram_gib, ctx=ctx, vision=False, dmtp5="off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
-        return {**p, "args": metal_args(p["ctx"]), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)", "ram_needed_gb": round(p["vram_use_gib"], 1),
-                "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": False, "dmtp5_planned": False, "mtp": False, "promote": 0}
+    if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5]` (METAL_ENGINE_FLAGS); no pictures, one pool; drafting on by default when the shard is there
+        want = dmtp5_wanted_metal(dmtp5)
+        p = plan(build, [], ram_gib, ctx=ctx, vision=False, dmtp5="on" if want else "off", kv=kv, tier=tier, unified=True, mac=True, disk_free_gib=disk_free_gib, backend="metal")
+        use = bool(want and dmtp5_path)
+        return {**p, "args": metal_args(p["ctx"], dmtp5_path if use else None), "mode": "metal_unified", "note": "Apple Silicon: one memory pool, Metal engine (serve line protocol)",
+                "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice)
     use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)

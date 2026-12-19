@@ -529,11 +529,9 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
-    if backend == "metal":                                    # the frozen Mac engine: no pictures, no drafting (asked for: said, never an error)
+    if backend == "metal":                                    # the Mac engine: no pictures (asked for: said, never an error); drafting is on by default there (DEFAULT_DMTP5_METAL)
         if s.vision in ("on", "gpu", "cpu", "yes"):
             out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_PICTURES_WORDS[0].upper() + nemochonk_family.METAL_NO_PICTURES_WORDS[1:]}.", "It answers text only on a Mac."))
-        if s.mtp == "on":
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_DRAFTING_WORDS[0].upper() + nemochonk_family.METAL_NO_DRAFTING_WORDS[1:]}.", "It starts without drafting."))
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:

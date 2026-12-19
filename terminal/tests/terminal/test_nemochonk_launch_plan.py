@@ -149,8 +149,9 @@ class PlanLine(unittest.TestCase):
     def test_drafting_line_is_off_unless_asked_for(self):
         self.assertEqual(runner_for("nemochonk").drafting_plan_line(), "Drafting: off (--mtp on turns it on)")
         self.assertTrue(runner_for("nemochonk", mtp="on").drafting_plan_line().startswith("Drafting: DMTP5 (on"))
-        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):
-            self.assertIn("not on the Mac yet", runner_for("nemochonk").drafting_plan_line())
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):          # the Mac: DMTP5 drafting ON by default (F.DEFAULT_DMTP5_METAL), --mtp off turns it off
+            self.assertIn("on by default on a Mac", runner_for("nemochonk").drafting_plan_line())
+            self.assertEqual(runner_for("nemochonk", mtp="off").drafting_plan_line(), "Drafting: off (--mtp on turns it on)")
 
 
 class Derive(unittest.TestCase):

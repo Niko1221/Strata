@@ -126,10 +126,12 @@ DEFAULT_KV = "bf16"
 BACKENDS = ("cuda", "hip", "metal", "sycl")
 #: The Metal engine (nc/metal 0048114509, frozen): its own program `strata-nemochonk-metal` (`--version` says "strata-nemochonk-metal <version>", which shape_engine's check accepts: it starts with
 #: strata-nemochonk), the kernel library nc_kernels.metallib beside it.  It speaks serve's `--serve` line protocol only (INFO ... backend=metal, READY <ctx> stop, GEN / STOP / QUIT; no HTTP --port), reads
-#: NO pictures (no --mmproj, no image= key), has no logprobs and no DMTP5 / MTP in --serve; one memory pool (a Mac's unified memory).  Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
+#: NO pictures (no --mmproj, no image= key), has no logprobs; one memory pool (a Mac's unified memory).  Since sp/metal (12-19) its --serve drafts with the DMTP5 shard when it is given
+#: `--spec-pack DMTP5.strata` (greedy, the answer is the plain answer; it backs off to plain decoding when drafting loses).  Its flags: nemochonk_fit.METAL_ENGINE_FLAGS.
 METAL_EXE = "strata-nemochonk-metal"
 METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
-METAL_NO_DRAFTING_WORDS = "drafting is not on the Mac yet"
+METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
+METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
@@ -239,6 +241,14 @@ def not_shipped_words(backend: str | None, platform: str | None = None, machine:
 #: RTX 3060 27.1 -> 14.0).  So the shard is not downloaded, not counted in the memory plan and no `--mtp` flag is written, until the person opts in (`--mtp on`, the launcher / app setting); then setup fetches the
 #: shard and ncx gets `--dmtp5 FILE` (nemochonk_fit.PACK_ENGINE_FLAGS; a community GGUF takes the PR engine's `--mtp 1 --mtp-dir FILE`).  THE one switch: flip it to True only when a net-positive drafting path lands (the coordinator says when).
 DEFAULT_DMTP5 = False
+#: The Mac (Metal engine) is the exception, ON by default (rc0235 lead, 12-19): sp/metal's DMTP5 drafting inside --serve is net positive on the M5 Max (serve Compact 66-68 -> 73-79.5 tok/s, Ultra +11-17 %),
+#: greedy and lossless, and it backs off to plain decoding when it loses.  A Mac install fetches the shard and the start gets `--spec-pack FILE` (nemochonk_fit.METAL_ENGINE_FLAGS); `--mtp off` leaves it out.
+DEFAULT_DMTP5_METAL = True
+
+
+def default_dmtp5(backend: str | None = None) -> bool:
+    """The drafting default of a start on `backend`: ON for the Mac (metal), DEFAULT_DMTP5 (off) everywhere else."""
+    return DEFAULT_DMTP5_METAL if str(backend or "").lower() == "metal" else DEFAULT_DMTP5
 #: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
 #: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
