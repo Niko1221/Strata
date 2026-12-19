@@ -6205,6 +6205,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     xn_fp8_ready = false;
 #endif
+                    if (!stream_all) break;   // only streamed chunks have expert transfer offsets
 #ifdef STRATA_WITH_LOOP
                     consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
@@ -6605,6 +6606,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
                         // thread fills the ring and the next fully computed layer waits for a copy that never comes
+                        if (!stream_all) break;   // only streamed chunks have expert transfer offsets
 #ifdef STRATA_WITH_LOOP
                         consumed = std::max(consumed, seq_start[sidx + 1]);
 #else
