@@ -1,0 +1,42 @@
+{
+ "exe": "component:strata-hy4",
+ "args": [
+  "--native",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-SQ-96.strata",
+  "--engram",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
+  "--max-context",
+  "262144",
+  "--vision",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-Vision.strata",
+  "--vram-experts-gb",
+  "0.85",
+  "--ram-experts-gb",
+  "81.28"
+ ],
+ "cwd": "/home/user/.local/share/strata/components/control/0.1.75.0",
+ "tokenizer": "/home/user/.local/share/strata/Strata-data/packs/hy4-flash-sq-96/tokenizer",
+ "model_name": "hy4-flash-sq-96",
+ "arch": "hy4flash",
+ "log": "/home/user/.local/share/strata/install/strata-hy4-flash-sq-96.log",
+ "lib_dirs": [],
+ "port": 8091,
+ "drafting": "dfly2",
+ "gpu": 0,
+ "gpus_asked": true,
+ "shape_title": "Tencent Hy4-Flash",
+ "args_written": [
+  "--native",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-SQ-96.strata",
+  "--engram",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
+  "--max-context",
+  "262144",
+  "--vision",
+  "/home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-Vision.strata",
+  "--vram-experts-gb",
+  "0.85",
+  "--ram-experts-gb",
+  "81.28"
+ ]
+}

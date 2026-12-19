@@ -1,0 +1,109 @@
+START COMMANDS — Strata engine A/B, ThinkStation P620 (2x RTX 3080 20 GB + A3000)
+Measured 2026-12-02/03. Harness: bench.py (this directory). Configs: configs/ (this directory).
+
+====================================================================
+1. HOW AN ARM IS STARTED
+====================================================================
+bench.py does not run the panel config as a shell line. It loads
+configs/<model>.json, takes its "args" array, drops "--vision", rewrites
+cwd / port / log / exe, writes a per-run config, and launches the Control's
+own server wrapper (bench.py, class Server.start):
+
+  <control-python> serve/server.py --engine strata \
+      --config <run_dir>/run-<version>-<spec>-<port>.json \
+      --port <port> --host 127.0.0.1
+
+  cwd          = ~/.local/share/strata/components/control/0.1.70   (--version old)
+               = ~/.local/share/strata/components/control/0.1.72   (--version new)
+  control-python = <cwd>/python/bin/python3.12
+
+That wrapper then execs the engine binary named by the run config's "exe",
+with the run config's "args". The engine argv lines are in section 2.
+It waits for /health to report loaded:true before any measurement.
+
+====================================================================
+2. EFFECTIVE ENGINE ARGV  (verbatim from the configs, "--vision" removed,
+   original order and values preserved)
+====================================================================
+Q4 — configs/qwen-q4-2369.json
+  --pack /home/user/Desktop/AI-Stash/packs/ud-q4_k_xl --native /home/user/Desktop/models/04-qwen3.8-flash-next-ud-q4_k_xl/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf --expert-profile /home/user/Desktop/AI-Stash/build/xolotl-strata/data/expert-profile.bin --expert-cache auto --prefill auto:22784 --spec 4 --spec-min-p 0.5 --mtp /home/user/strata-run/mtp/rt --mtp-hnorm stream --conversation-cache-mib 18432 --conversation-cache-slots 8 --conversation-cache-min-tokens 2048 --max-context 262144 --kv k8v4 --kv-resident 49152 --vram-reserve-mib 2048 --aux-cpus auto --host-core last --short-read 32 --pipeline-windows 2 --prefill-pipe 1 --control-vector-scaled /home/user/strata-run/cvec/Qwen3.8-Flash-Next-refusal-projection.gguf:1.0 --control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer
+
+Q6 — configs/qwen-q6-2376.json
+  --pack /home/user/Desktop/AI-Stash/packs/unsloth-ud-q6_k_xl --native /home/user/Desktop/models/16-qwen3.8-flash-next-ud-q6_k_xl/UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf --expert-profile /home/user/Desktop/AI-Stash/build/xolotl-strata/data/expert-profile.bin --expert-cache auto --prefill auto:22784 --spec 4 --spec-min-p 0.5 --mtp /home/user/Desktop/AI-Stash/mtp/rt --max-context 262144 --kv int8 --kv-resident 32768 --pipeline-windows 2 --prefill-pipe 1 --vram-reserve-mib 1024 --aux-cpus auto
+
+Inkling — configs/inkling-sq20-8093.json
+  --native /home/user/.local/share/strata/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQ-20.strata --max-context 262144 --turbo-max --vram-reserve-mib 512 --kv k8v8
+
+Hy4 — configs/hy4-sq96-8091.json
+  --native /home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-SQ-96.strata --engram /home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-Engram-Q8.strata --max-context 262144 --vram-experts-gb 0.85 --ram-experts-gb 81.28
+
+Note on "--vision": in the two Qwen configs it is a bare flag and only the
+flag is removed. In the two shape configs it carries a value, so flag AND
+value are removed together (Inkling-2-Mini-Vision.strata, Hy4-Flash-Vision.strata).
+
+Fully expanded Q4 example, old arm (Control 0.1.70 + engine 0.1.69):
+  ~/.local/share/strata/components/engine/0.1.69-linux-x86_64-cuda-cuda13/strata <Q4 argv above>
+
+Fully expanded Q4 example, new arm (Control 0.1.72 + engine 0.1.72):
+  ~/.local/share/strata/components/engine/0.1.72-linux-x86_64-cuda-cuda13/strata <Q4 argv above>
+
+====================================================================
+3. VERSION PINNING
+====================================================================
+Control: bench.py, top-level CTRL dict
+  old -> ~/.local/share/strata/components/control/0.1.70
+  new -> ~/.local/share/strata/components/control/0.1.72
+PY[version] = CTRL[version]/python/bin/python3.12; serve/server.py comes from
+that same Control directory, so the server code is pinned too.
+
+Engine binary:
+  qwen4/qwen6  bench.py sets cfg["exe"] explicitly, so "old" really runs
+               components/engine/0.1.69-linux-x86_64-cuda-cuda13/strata and
+               "new" runs components/engine/0.1.72-linux-x86_64-cuda-cuda13/strata
+  inkling/hy4  kind "shape": pin_shape() renames every package under
+               components/shapes/<shape>/engine that does not match the wanted
+               version to ".<name>.benching" (leading dot), so component
+               scanning sees exactly one package; it is restored in a finally
+               block. Versions: inkling old 0.1.70 / new 0.1.72,
+               hy4 old 0.1.64 / new 0.1.67.
+
+Each results row records the resolved version in its "engine" field. For shape
+models that field is written from the requested version, so it documents the
+intent, not a runtime read-back — see METHOD-NOTES.md item 3.
+
+Which of these components are still installed (checked 2026-12-07, when this
+package was assembled; a later Strata update replaced some of them):
+
+  control/0.1.70                  absent  (only control/0.1.72 and control/0.1.75.0 remain)
+  engine/0.1.69-...-cuda-cuda13   absent  (only engine/0.1.72-... and engine/0.1.73-... remain)
+  shapes/inkling2/engine/0.1.70   absent  (0.1.72 and 0.1.73 remain)
+  shapes/hy4/engine/0.1.64        present
+  shapes/hy4/engine/0.1.67        present
+
+So the Hy4 pair can be re-run here as-is. The Qwen "old" arm and the Inkling
+"old" arm need control 0.1.70, engine 0.1.69 and shape inkling2 0.1.70
+reinstalled first; they are not on this machine any more. The rows in results/
+were produced while those components were installed.
+
+====================================================================
+4. NOISE CONTROLS
+====================================================================
+Unique nonce per request: every prompt is sent as
+  "[bench <uuid4 hex>]\n" + <case prompt>
+so no request can hit the engine's prefix cache. Without this, the second
+repeat of the same prompt returns prompt_n in single digits (a ~5-token
+cached prefix) instead of the full ~31k, and prefill timings are meaningless.
+
+Warm-up: after /health reports loaded:true, one throw-away turn
+("warm-up: say ok", max_tokens 8) is sent before any measured case, so the
+first measured prompt does not pay GEMM/bf16-fp16 library warm-up or
+first-touch CUDA-graph costs.
+
+Serialisation: an exclusive flock on ~/strata-bench/lock allows one GPU job at
+a time; the panel's own engines are stopped first and their ports drained.
+
+====================================================================
+5. MODEL AND PACK PATHS
+====================================================================
+Model weights and pack paths are the "--pack" / "--native" values in the
+configs above; see model-provenance.json for the resolved filenames.

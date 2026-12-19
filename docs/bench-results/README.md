@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 3 loose files, 2644 files in all.
 
 
 ## 2026-09
@@ -178,6 +178,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
+| [2026-12-03-community-2x-rtx3080-20g-p620-engine-ab](2026-12-03-community-2x-rtx3080-20g-p620-engine-ab/) | Community benchmark: 2x RTX 3080 20 GB (sm_86, no NVLink), Threadripper PRO 5955WX, engine 0.1.69 vs 0.1.72 | 34 |
 | [2026-12-03-community-rtx-5090-qwen4-35b-a3b](2026-12-03-community-rtx-5090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 5090 (Qwen4-35B-A3B UD-Q4_K_XL +/- Q8_0 MTP) | 4 |
 | [2026-12-03-qwen4-35b-a3b-1x-v100](2026-12-03-qwen4-35b-a3b-1x-v100/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |
 | [2026-12-03-qwen4-35b-a3b-1x-v100-mtp](2026-12-03-qwen4-35b-a3b-1x-v100-mtp/) | Community benchmark on Tesla V100-PCIE-16GB | 2 |

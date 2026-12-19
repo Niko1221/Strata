@@ -1,0 +1,52 @@
+=== nvidia-smi ===
+index, name, memory.total [MiB], driver_version, pcie.link.gen.current, pcie.link.width.current, power.limit [W]
+0, NVIDIA GeForce RTX 3080, 20480 MiB, 580.196.07, 1, 16, 320.00 W
+1, NVIDIA GeForce RTX 3080, 20480 MiB, 580.196.07, 1, 16, 320.00 W
+2, NVIDIA RTX A3000 Laptop GPU, 12288 MiB, 580.196.07, 2, 16, [N/A]
+
+=== nvidia-smi topo ===
+	[4mGPU0	GPU1	GPU2	CPU Affinity	NUMA Affinity	GPU NUMA ID[0m
+GPU0	 X 	PHB	NODE	0-31	0		N/A
+GPU1	PHB	 X 	NODE	0-31	0		N/A
+GPU2	NODE	NODE	 X 	0-31	0		N/A
+
+Legend:
+
+  X    = Self
+
+=== lscpu ===
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  32
+On-line CPU(s) list:                     0-31
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD Ryzen Threadripper PRO 5955WX 16-Cores
+CPU family:                              25
+Model:                                   8
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+Socket(s):                               1
+Stepping:                                2
+Frequency boost:                         enabled
+CPU(s) scaling MHz:                      63%
+CPU max MHz:                             4580.4561
+CPU min MHz:                             413.8970
+BogoMIPS:                                7985.27
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local user_shstk clzero irperf xsaveerptr rdpru wbnoinvd amd_ppin brs arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm debug_swap
+
+=== free ===
+               total        used        free      shared  buff/cache   available
+Mem:           125Gi        48Gi       2.3Gi       3.4Gi        89Gi        77Gi
+Swap:          8.0Gi       320Ki       8.0Gi
+
+=== os ===
+Linux user-ThinkStation-P620 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 x86_64 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+
+=== nvcc ===
+Cuda compilation tools, release 13.2, V13.2.86
+Build cuda_13.2.r13.2/compiler.37953736_0
