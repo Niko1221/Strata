@@ -596,6 +596,10 @@ export function dismissToast(id: string) {
 
 /* ------------------------------------------------------------------- prefs */
 
+/* #6060: the languages whose interface reads right to left. A language joins this set when its script does; the page
+   direction follows it, and everything directional in the UI is keyed off `dir` on <html> (see app.css). */
+const RTL_LANGUAGES = new Set<string>(['he', 'fa']);
+
 /**
  * Preferences live on <html> as data attributes plus one custom property, so CSS
  * owns presentation and React owns state — the same split the theme already
@@ -606,7 +610,7 @@ function applyPrefs() {
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
-  root.dir = state.language === 'he' ? 'rtl' : 'ltr';             // #6060: Hebrew reads right to left
+  root.dir = RTL_LANGUAGES.has(state.language) ? 'rtl' : 'ltr';   // #6060: Hebrew and Persian read right to left
   if(state.fontFamily)root.style.setProperty('--st-font',`${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
   else root.style.removeProperty('--st-font');
   root.dataset.theme = state.theme === 'system' ? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : state.theme;

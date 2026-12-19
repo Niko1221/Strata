@@ -7760,6 +7760,21 @@ button.sent-quote__label { text-decoration: underline; text-underline-offset: 2p
 @media (max-width: 560px) { .askq__opts, .askq__own, .askq__problem, .askq__agent { margin-left: 0; padding-left: 0; } .askq__acts { padding-left: 14px; } .askq__own { width: 100%; } .askq__item { padding-right: 0; } }
 /* #6060: in a right-to-left language the send arrow points the way the text runs */
 [dir="rtl"] .st-icon:has(> use[href$="#i-send"]) { transform: scaleX(-1); }
+/* #6060: an answer can be written in any script whatever the interface language is, so every text block follows its own first
+   strong character (`unicode-bidi: plaintext`): English paragraphs keep their left-to-right shape, Persian and Hebrew ones run
+   right to left, and a mixed sentence keeps its numbers and punctuation where they belong. Plaintext is a no-op for pure Latin
+   text, so the default path does not change. */
+.st-bubble :is(p, li, h2, h3, h4, blockquote, td, th),
+.document-markdown :is(p, li, h2, h3, h4, blockquote, td, th),
+.task-answer :is(p, li, h2, h3, h4, blockquote, td, th),
+.st-bubble__text { unicode-bidi: plaintext; }
+/* Code never mirrors: a snippet keeps its own left-to-right shape even inside a right-to-left page, paragraph or quote. The
+   isolate keeps the snippet's internal bidi from leaking into the surrounding text. */
+.st-bubble :is(pre, code, kbd, samp, .st-code, .cm-editor),
+.document-markdown :is(pre, code, kbd, samp, .st-code, .cm-editor),
+.task-answer :is(pre, code, kbd, samp, .st-code, .cm-editor) { direction: ltr; unicode-bidi: isolate; text-align: left; }
+/* #6060: the quote bar sits on the side the text starts from. */
+[dir="rtl"] .document-markdown blockquote { border-left: 0; border-right: 3px solid var(--st-accent); }
 
 /* A helper's log (View log, #5254): what it did, oldest first, in a list that scrolls inside the dialog. */
 .subagent-log { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow-y: auto; }
