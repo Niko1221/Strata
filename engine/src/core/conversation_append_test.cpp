@@ -3,6 +3,7 @@
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -1948,6 +1949,311 @@ void append_writer_tests() {
     append_torn_test();
 }
 
+// --- the v3 streaming reader (spec 2026-12-18-session-streaming-design.md §1, task 2b) ----------
+// The streaming reader on the format the fleet actually writes: the same candidate cascade and the
+// same verification as session_file_read, but the K/V arrives one layer at a time through the
+// callback and the bounded preflight is asked instead of the whole-file peak.
+
+struct StreamAdmit {
+    int calls = 0;
+    uint64_t last_need = 0;
+    uint64_t budget = UINT64_MAX;
+    bool operator()(uint64_t need, std::string& why) {
+        ++calls;
+        last_need = need;
+        if (need > budget) {
+            why = "stream admit: need " + std::to_string(need);
+            return false;
+        }
+        return true;
+    }
+};
+
+void stream_limits_take(std::array<uint64_t, 5>& state, uint64_t& ids, const ConversationCheckpoint& ck) {
+    ids = std::max(ids, ck.ids.size());
+    state[0] = std::max(state[0], ck.gdn.size());
+    state[1] = std::max(state[1], ck.ple.size());
+    state[2] = std::max(state[2], ck.tails.size());
+    state[3] = std::max(state[3], ck.dead.size());
+    state[4] = std::max(state[4], ck.block_pos.size());
+    for (const auto& p : ck.stage_parts) stream_limits_take(state, ids, p);
+}
+
+// closed limits that admit exactly the fixture's final state (the engine-shape ask): every bound
+// closed so the streaming peak is a closed number, every cap at or above the fixture's real sizes.
+// max_kv_layers stays OPEN: session_read_max_file_bytes' derived size bound is v2-shaped (it does
+// not model the per-generation re-emission overhead of an append chain), and the engine's real
+// bounds are payload-scale so the gate never bites there.  The streaming peak does not read
+// max_kv_layers, so the closed-need story is unchanged.
+SessionReadLimits stream_limits_v3(const SavedConversation& c) {
+    SessionReadLimits lim;
+    uint64_t ids = 0;
+    std::array<uint64_t, 5> state{};
+    stream_limits_take(state, ids, c.live);
+    for (const auto& ck : c.checkpoints) stream_limits_take(state, ids, ck);
+    lim.max_tokens = ids + 1;
+    lim.max_checkpoints = c.checkpoints.size() + 1;
+    lim.max_stages = c.stage_table.size();
+    lim.max_state_bytes = state;
+    for (const auto& k : c.kv)
+        lim.max_kv_bytes.push_back(
+            {k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()});
+    return lim;
+}
+
+// A three-generation chain (the append_chain_test fixture, grown through the real writer): the
+// streaming read reassembles gen 3 exactly, in file order, under ONE bounded admission — and
+// agrees with the whole-image oracle field-for-field.
+void stream_v3_parity(uint8_t seed) {
+    const SessionFileIdentity id{0x1234567890ABCDEFull, 0x0F0F0F0F0F0F0F0Full};
+    std::string error;
+    SessionWriteOptions opt;
+    opt.use_v3 = true;
+    const int64_t idx = 128, page = 64, hd = 256;
+    const std::vector<int64_t> idxb{idx, idx, idx};
+
+    SavedConversation c1 = chain_c1(seed, 1024, idx, page, hd);
+    const Bounds b1 = gen_bounds(c1, idxb);
+    const fs::path p = uniq("stream3");
+    size_t bytes = 0;
+    check(session_file_write(p.string(), chain_meta(c1), chain_sources(c1, idx), id, bytes, error, opt),
+          "stream v3: gen 1 written");
+    SessionAppendPlan plan1;
+    check(session_file_append_plan(p.string(), id, plan1, error), "stream v3: plan on gen 1");
+    SavedConversation c2 = chain_next(c1, b1, 1100, 1100, 1100 / idx + 1, uint8_t(seed + 11), idxb);
+    size_t delta2 = 0;
+    check(session_file_append(p.string(), chain_meta(c2), chain_sources(c2, idx), id, plan1, delta2, error, opt),
+          "stream v3: gen 2 appended");
+    const Bounds b2 = gen_bounds(c2, idxb);
+    SessionAppendPlan plan2;
+    check(session_file_append_plan(p.string(), id, plan2, error) && plan2.checkpoint.trailer.gen == 2,
+          "stream v3: plan re-derives from gen 2");
+    SavedConversation c3 = chain_next(c2, b2, 1200, 1200, 1200 / idx + 1, uint8_t(seed + 23), idxb);
+    size_t delta3 = 0;
+    check(session_file_append(p.string(), chain_meta(c3), chain_sources(c3, idx), id, plan2, delta3, error, opt),
+          "stream v3: gen 3 appended");
+
+    // the whole-image oracle (the parity authority)
+    SessionReadLimits base = stream_limits_v3(c3);
+    SavedConversation whole;
+    size_t whole_bytes = 0;
+    const bool oracle_ok = session_file_read(p.string(), id, whole, whole_bytes, error, base);
+    if (!oracle_ok) std::fprintf(stderr, "DEBUG oracle: [%s]\n", error.c_str());
+    check(oracle_ok, "stream v3: the oracle reads");
+    check(same_conv(whole, c3), "stream v3: the oracle equals gen 3");
+
+    // the streaming read: one layer at a time, ONE bounded admission for the clean chain
+    StreamAdmit fake;
+    base.admit = [&fake](uint64_t need, std::string& why) { return fake(need, why); };
+    SavedConversation small;
+    std::vector<ConversationKv> collected;
+    std::vector<uint64_t> order;
+    size_t read = 0;
+    SessionStatus st;
+    std::string serr;
+    const bool streamed = session_file_read_streaming(p.string(), id, small,
+            [&](const ConversationKv& kv, uint64_t j) {
+                collected.push_back(kv);
+                order.push_back(j);
+                return true;
+            },
+            read, serr, base, &st);
+    if (!streamed) std::fprintf(stderr, "DEBUG stream: ok=0 st=%d [%s]\n", (int) st.error, serr.c_str());
+    check(streamed, "stream v3: the three-generation file streams");
+    check(serr.empty() && st.error == SessionError::none, "stream v3: no error");
+    check(fake.calls == 1, "stream v3: ONE admission for the clean chain");
+    check(fake.last_need != 0 && fake.last_need != UINT64_MAX, "stream v3: the need is closed");
+    check(small.kv.empty(), "stream v3: the small image carries no whole-image kv");
+    check(order.size() == 3 && order[0] == 0 && order[1] == 1 && order[2] == 2,
+          "stream v3: the layers arrive in file order");
+    check(read == whole_bytes, "stream v3: the coverage matches the whole-image read");
+    SavedConversation rebuilt = small;
+    rebuilt.kv = std::move(collected);
+    check(same_conv(rebuilt, c3), "stream v3: the reassembled image equals gen 3");
+    check(same_conv(rebuilt, whole), "stream v3: parity with the whole-image oracle");
+
+    // a null callback: whole-image semantics (the parity-oracle mode) — every layer into small.kv
+    StreamAdmit fake2;
+    base.admit = [&fake2](uint64_t need, std::string& why) { return fake2(need, why); };
+    SavedConversation oracle;
+    size_t read2 = 0;
+    SessionStatus st2;
+    std::string serr2;
+    check(session_file_read_streaming(p.string(), id, oracle, nullptr, read2, serr2, base, &st2),
+          "stream v3: a null callback assembles the whole image");
+    check(same_conv(oracle, c3) && read2 == whole_bytes && fake2.calls == 1,
+          "stream v3: the null-callback image equals gen 3");
+}
+
+// The torn-tail cascade through the streaming reader: a damaged newest trailer demotes to the
+// previous checkpoint exactly as the whole-image reader does (chain_read_test's flip fixture) —
+// and the layers that arrive are the LANDED generation's.
+void stream_v3_cascade(uint8_t seed) {
+    const SessionFileIdentity id{0x1234567890ABCDEFull, 0x0F0F0F0F0F0F0F0Full};
+    std::string error;
+    SessionWriteOptions opt;
+    opt.use_v3 = true;
+    const int64_t idx = 128, page = 64, hd = 256;
+    const std::vector<int64_t> idxb{idx, idx, idx};
+
+    SavedConversation c1 = chain_c1(seed, 1024, idx, page, hd);
+    const Bounds b1 = gen_bounds(c1, idxb);
+    const fs::path p = uniq("stream-casc");
+    size_t bytes = 0;
+    check(session_file_write(p.string(), chain_meta(c1), chain_sources(c1, idx), id, bytes, error, opt),
+          "stream v3 cascade: gen 1 written");
+    SessionAppendPlan plan1;
+    check(session_file_append_plan(p.string(), id, plan1, error), "stream v3 cascade: plan on gen 1");
+    SavedConversation c2 = chain_next(c1, b1, 1100, 1100, 1100 / idx + 1, uint8_t(seed + 11), idxb);
+    size_t delta2 = 0;
+    check(session_file_append(p.string(), chain_meta(c2), chain_sources(c2, idx), id, plan1, delta2, error, opt),
+          "stream v3 cascade: gen 2 appended");
+
+    // a byte flip inside gen 2's trailer record: the newest candidate can no longer verify
+    std::vector<SessionCheckpoint> cps;
+    check(session_file_checkpoints(p.string(), id, cps, error) && cps.size() >= 2 &&
+              cps.front().trailer.gen == 2,
+          "stream v3 cascade: both generations validate before the damage");
+    const uint64_t committed2 = cps.front().trailer.committed_bytes;
+    auto damaged = slurp_bin(p);
+    damaged[(size_t) committed2 + 37] ^= 0xFF;
+    const fs::path q = uniq("stream-flip");
+    write_file(q, damaged);
+
+    SessionReadLimits base = stream_limits_v3(c2);
+    SavedConversation whole;
+    size_t whole_bytes = 0;
+    check(session_file_read(q.string(), id, whole, whole_bytes, error, base),
+          "stream v3 cascade: the oracle reads the damaged file");
+    check(same_conv(whole, c1), "stream v3 cascade: the oracle demotes to gen 1");
+
+    StreamAdmit fake;
+    base.admit = [&fake](uint64_t need, std::string& why) { return fake(need, why); };
+    SavedConversation small;
+    std::vector<ConversationKv> collected;
+    std::vector<uint64_t> order;
+    size_t read = 0;
+    SessionStatus st;
+    std::string serr;
+    check(session_file_read_streaming(q.string(), id, small,
+            [&](const ConversationKv& kv, uint64_t j) {
+                collected.push_back(kv);
+                order.push_back(j);
+                return true;
+            },
+            read, serr, base, &st),
+          "stream v3 cascade: the damaged newest generation demotes");
+    check(fake.calls >= 1 && fake.calls <= 2, "stream v3 cascade: one bounded ask per attempt");
+    check(small.kv.empty() && order.size() == c1.kv.size(),
+          "stream v3 cascade: the landed generation's layers arrive");
+    SavedConversation rebuilt = small;
+    rebuilt.kv = std::move(collected);
+    check(same_conv(rebuilt, c1), "stream v3 cascade: the stream lands on gen 1");
+    check(read == whole_bytes, "stream v3 cascade: the coverage matches the demoted oracle");
+}
+
+// The streaming reader's refusals on a single-generation v3 file: the aborting callback, the
+// refused admission, the open bounds failing closed, the missing admit, and the small-parts-first
+// rule (a limits refusal delivers no layer).
+void stream_v3_refusals(uint8_t seed) {
+    const SessionFileIdentity id{0x1234567890ABCDEFull, 0x0F0F0F0F0F0F0F0Full};
+    std::string error;
+    SessionWriteOptions opt;
+    opt.use_v3 = true;
+    const SavedConversation conv = make_conv(seed);
+    const fs::path p = uniq("stream-ref");
+    size_t bytes = 0;
+    check(session_file_write(p.string(), conv, id, bytes, error, opt),
+          "stream v3 refusals: single-generation write");
+
+    SessionReadLimits lim = stream_limits_v3(conv);
+    StreamAdmit fake;
+    lim.admit = [&fake](uint64_t need, std::string& why) { return fake(need, why); };
+
+    // the callback refuses mid-stream: layer 1 aborts, layer 2 never arrives
+    std::vector<uint64_t> got;
+    SavedConversation small;
+    size_t read = 0;
+    SessionStatus st;
+    std::string serr;
+    check(!session_file_read_streaming(p.string(), id, small,
+            [&](const ConversationKv&, uint64_t j) {
+                got.push_back(j);
+                return j == 0;
+            },
+            read, serr, lim, &st),
+          "stream v3: a refusing callback fails the read");
+    check(got.size() == 2, "stream v3: the abort stops at the refusing layer");
+
+    // the bounded admission refuses below the need: before any parse, no callback at all
+    StreamAdmit tight;
+    tight.budget = 1024;
+    lim.admit = [&tight](uint64_t need, std::string& why) { return tight(need, why); };
+    int layers = 0;
+    SavedConversation small2;
+    size_t read2 = 0;
+    SessionStatus st2;
+    std::string serr2;
+    check(!session_file_read_streaming(p.string(), id, small2,
+            [&](const ConversationKv&, uint64_t) { ++layers; return true; },
+            read2, serr2, lim, &st2),
+          "stream v3: a refused admission fails the read");
+    check(tight.calls == 1 && layers == 0 && st2.error == SessionError::memory,
+          "stream v3: the refusal is the admission's, before any parse");
+
+    // open bounds fail closed: the peak is UINT64_MAX and the admit is asked exactly that
+    SessionReadLimits openlim;  // every bound open
+    StreamAdmit openfake;
+    openfake.budget = 1;
+    openlim.admit = [&openfake](uint64_t need, std::string& why) { return openfake(need, why); };
+    SavedConversation small3;
+    size_t read3 = 0;
+    SessionStatus st3;
+    std::string serr3;
+    check(!session_file_read_streaming(p.string(), id, small3,
+            [&](const ConversationKv&, uint64_t) { return true; },
+            read3, serr3, openlim, &st3),
+          "stream v3: open bounds fail closed");
+    check(openfake.calls == 1 && openfake.last_need == UINT64_MAX,
+          "stream v3: the open peak is UINT64_MAX, asked once");
+
+    // a missing admit refuses rather than materializes
+    SessionReadLimits noadmit = lim;
+    noadmit.admit = nullptr;
+    SavedConversation small4;
+    size_t read4 = 0;
+    SessionStatus st4;
+    std::string serr4;
+    check(!session_file_read_streaming(p.string(), id, small4,
+            [&](const ConversationKv&, uint64_t) { return true; },
+            read4, serr4, noadmit, &st4),
+          "stream v3: a missing admit refuses");
+    check(st4.error == SessionError::memory, "stream v3: the missing admit is a memory refusal");
+
+    // small parts first: a limits refusal in the live record delivers no layer at all
+    SessionReadLimits tight_tokens = stream_limits_v3(conv);
+    tight_tokens.max_tokens = conv.live.ids.size() - 1;  // below the file's live record
+    StreamAdmit tf;
+    tight_tokens.admit = [&tf](uint64_t need, std::string& why) { return tf(need, why); };
+    int layers5 = 0;
+    SavedConversation small5;
+    size_t read5 = 0;
+    SessionStatus st5;
+    std::string serr5;
+    check(!session_file_read_streaming(p.string(), id, small5,
+            [&](const ConversationKv&, uint64_t) { ++layers5; return true; },
+            read5, serr5, tight_tokens, &st5),
+          "stream v3: a small-parts refusal fails the read");
+    check(layers5 == 0 && tf.calls == 1 && st5.error == SessionError::invalid,
+          "stream v3: small parts first — no layer was delivered");
+}
+
+void stream_v3_tests() {
+    stream_v3_parity(7);
+    stream_v3_cascade(11);
+    stream_v3_refusals(9);
+}
+
 int main() {
     append_dir = fs::temp_directory_path() / "strata_append_test";
     fs::remove_all(append_dir);
@@ -1960,6 +2266,7 @@ int main() {
     reader_tests();
     append_writer_tests();
     save_gate_tests();
+    stream_v3_tests();
     fs::remove_all(append_dir);
     std::printf("conversation_append_test: %d checks passed\n", checks);
     return 0;
