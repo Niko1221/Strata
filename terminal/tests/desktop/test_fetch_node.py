@@ -18,8 +18,8 @@ POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 class PinTests(unittest.TestCase):
     def test_both_scripts_pin_the_same_windows_digest_and_version(self):
-        sh = (SCRIPTS / "fetch-node.sh").read_text()
-        ps = (SCRIPTS / "fetch-node.ps1").read_text()
+        sh = (SCRIPTS / "fetch-node.sh").read_text(encoding="utf-8")
+        ps = (SCRIPTS / "fetch-node.ps1").read_text(encoding="utf-8")
         sh_digest = re.search(r'win-x64\)\s+echo "([0-9a-f]{64})"', sh).group(1)
         ps_digest = re.search(r"\$Expected = '([0-9a-f]{64})'", ps).group(1)
         self.assertEqual(sh_digest, ps_digest)
@@ -32,7 +32,7 @@ class PowerShellTests(unittest.TestCase):
     def run_script(self, *args):
         return subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                str(SCRIPTS / "fetch-node.ps1"), *args],
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
 
     def test_a_zip_with_the_wrong_digest_is_refused_and_nothing_is_installed(self):
         with tempfile.TemporaryDirectory() as directory:
