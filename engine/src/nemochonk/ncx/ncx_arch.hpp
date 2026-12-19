@@ -227,9 +227,6 @@ inline ArchConfig arch_table(ArchClass c) {
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
         case ArchClass::RDNA4:
             k.trunk_dp = true; k.expert_i8 = 2;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            // explicit VRAM headroom: the pool is planned against the WDDM budget of the process (src/core/device.cu); with the default 0.375 GiB reserve it takes all of it and
-            // the desktop / another program growing evicts our pages. 1.5 GiB of reserve: R9700 Compact decode 75.15 (0.375) / 75.21 (1.0) / 74.58 (2.0) tok/s, hit rate 0.988 / 0.987 / 0.984
-            k.reserve_gib = 1.5;
             k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
             k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
