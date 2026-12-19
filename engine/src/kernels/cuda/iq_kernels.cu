@@ -1059,7 +1059,7 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;    
 
 // STRATA_HIP_WAVE32_KERNELS only: DPP row_xmask / permlanex16 butterflies on gfx11/115x/12 (OFF: upstream's shuffles).
 #if STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define STRATA_IQ_W32_DPP 1
 #else
 #define STRATA_IQ_W32_DPP 0
@@ -1179,7 +1179,7 @@ __device__ __forceinline__ void iq_sync_lds() {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
 #elif STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-      defined(__gfx1150__) || defined(__gfx1151__))
+      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
     strata::kernels::hip_unsloth::hip_lds_barrier();
 #else
     __syncthreads();   // every other target keeps the full barrier (the other HIP targets were not run for this change)

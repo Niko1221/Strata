@@ -4979,6 +4979,7 @@ ROCM_INDEXES = {"gfx1100": "https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/",   
                 "gfx1032": "https://rocm.nightlies.amd.com/v2/gfx103X-all/",   # RX 6600 / 6650 XT (same RDNA2 family)
                 "gfx1151": "https://rocm.nightlies.amd.com/v2/gfx1151/",       # Strix Halo (docs/STRIX_HALO.md)
                 "gfx1150": "https://rocm.nightlies.amd.com/v2/gfx1150/",       # Strix Point: only with STRATA_EXPERIMENTAL_GFX1150=1
+                "gfx1152": "https://rocm.nightlies.amd.com/v2/gfx1152/",       # Krackan Point: only with STRATA_EXPERIMENTAL_GFX1152=1
                 "gfx1103": "https://rocm.nightlies.amd.com/v2/gfx110X-all/"}   # Radeon 780M: only with STRATA_EXPERIMENTAL_GFX1103=1
 # The TheRock nightly indexes are pruned and move on, and each GPU family's index holds its own range (#1103: gfx103X-all
 # starts at 7.13.0a20260422 and has no 7.10; #1267: the 7.10 wheel segfaults on a Strix Halo with kernel 7.2.8), so one
@@ -4998,11 +4999,17 @@ GFX1103_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1103", "1") != "0"
 # Radeon 890M / 880M iGPU (Ryzen AI 300, Strix Point, gfx1150): first-class UMA AMD GPU by default
 # (STRATA_EXPERIMENTAL_GFX1150=0 disables). Uses Wave32 WMMA + coherent UMA GTT allocation + gfx1150 hipBLASLt table.
 GFX1150_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1150", "1") != "0"
+# Radeon 860M / 840M iGPU (Ryzen AI 300 "Krackan Point", gfx1152): the RDNA 3.5 sibling of the two above - the same
+# Wave32 WMMA kernels (verified on a Radeon 840M: the intrinsics and the 16-element fragment layout are the gfx11 ones).
+# No tuning on it yet: no arch defaults, no hipBLASLt table, no ready-made package (unvalidated, docs/AMD_HIP.md).
+# (STRATA_EXPERIMENTAL_GFX1152=0 disables.)
+GFX1152_OPT_IN = os.environ.get("STRATA_EXPERIMENTAL_GFX1152", "1") != "0"
 # The Instinct MI50 / MI60 / Radeon VII (gfx906) also runs, from a source build on a system ROCm 6.x (the last line
 # with gfx906 libraries; AMD's wheels hold 7.x families only): setup lists the card but does not drive that build
 # (docs/AMD_HIP.md, the gfx906 section).
 AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906") \
-            + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ())
+            + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ()) \
+            + (("gfx1152",) if GFX1152_OPT_IN else ())
 # The exact (bit-identical) speed switches the engine turns on by default on gfx1151 (src/core/arch_defaults.cpp), less
 # STRATA_HCD_EXACT: that one copies the gfx1151 hipBLASLt table's solutions 1176 / 1177, and the gfx1103 table
 # (tools/hip/gfx1103-hipblaslt-100401.txt) picks others, so it would only report that it cannot run.  A gfx1103 install
@@ -5048,7 +5055,8 @@ AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX
              "RX 9070 / 9070 XT / Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030) and RX 6700 XT "
              "(gfx1031, #524), and the RX 7600 / 7600 XT (gfx1102, one run reported, #942), and the RX 6600 / 6600 XT / 6650 XT "
              "(gfx1032), all unvalidated, and the Ryzen AI Max \"Strix Halo\" APU (Radeon 8060S / 8050S / 8040S, "
-             "gfx1151: experimental, docs/STRIX_HALO.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
+             "gfx1151: experimental, docs/STRIX_HALO.md), and the Ryzen AI 300 \"Krackan Point\" APU (Radeon 860M / 840M, "
+             "gfx1152: its matrix-core kernels are the gfx1151 ones, unvalidated on one, docs/AMD_HIP.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
              "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md)")
 
 
@@ -5162,10 +5170,11 @@ def rdna2_notes(gpu) -> list[str]:
 
 def is_uma_apu(g) -> bool:
     """A unified-memory AMD APU whose "VRAM" is a BIOS carve-out plus shared system memory: Strix Halo (gfx1151), and
-    the opt-in gfx1150 (Strix Point) / gfx1103 (Phoenix / Hawk Point) iGPUs.  Everything else is a discrete card."""
+    the opt-in gfx1150 (Strix Point) / gfx1152 (Krackan Point) / gfx1103 (Phoenix / Hawk Point) iGPUs.  Everything else is a discrete card."""
     arch = g.get("arch") if isinstance(g, dict) else None
     return (is_strix_halo(g)
             or (GFX1150_OPT_IN and gfx_arch_is(arch, "gfx1150"))
+            or (GFX1152_OPT_IN and gfx_arch_is(arch, "gfx1152"))
             or (GFX1103_OPT_IN and gfx_arch_is(arch, "gfx1103")))
 
 
@@ -5447,12 +5456,34 @@ def gfx1150_notes(gpu, ram, package: str | None = None) -> list[str]:
     return notes
 
 
+def gfx1152_notes(gpu, ram) -> list[str]:
+    """What setup tells the owner of a Radeon 860M / 840M (Ryzen AI 300 "Krackan Point", gfx1152, unified memory): never
+    the Strix Halo text, which is about another chip (gfx1151).  The engine's matrix-core kernels run on it (same RDNA 3.5
+    WMMA, verified on a Radeon 840M); no tuning, no hipBLASLt table and no ready-made package exist for it yet."""
+    notes = [f"  Radeon 860M / 840M class (gfx1152, Krackan Point): the CPU and the GPU share one memory pool ({ram:.0f} GB "
+             f"seen by the OS + a {gpu.get('dedicated_gb', 0.0):.1f} GB BIOS carve-out), so the model's experts live in "
+             "that pool and the expert cache is sized from the memory the OS can give back."]
+    if not WIN:
+        notes.append("  The engine is compiled here for gfx1152 (experimental opt-in, STRATA_EXPERIMENTAL_GFX1152=1, unvalidated: docs/AMD_HIP.md).")
+    else:
+        notes.append("  The Windows engine for the Ryzen AI 300 iGPUs (the hip-strixpoint package) carries gfx1152 code since this version; "
+                     "it has not been run on a Radeon 860M / 840M (unvalidated: docs/AMD_HIP.md). An older build of it has none: build one "
+                     "with STRATA_HIP_ARCHS=gfx1150;gfx1152 tools\\hip\\build_windows.bat and start setup with --prebuilt dist\\.")
+    if not WIN and gpu.get("shared_gb", 0) < 0.75 * ram - 1:
+        notes.append(f"!the GPU can reach {gpu.get('shared_gb', 0):.0f} GB of shared memory (the GTT pool; the kernel's "
+                     "default is about half of the RAM). The kernel option ttm.pages_limit raises it; setup changes no "
+                     "host setting - a bigger model needs the room, a smaller one runs as it is")
+    return notes
+
+
 def igpu_notes(gpu, ram) -> list[str]:
-    """The unified-memory notes for exactly this chip: Strix Halo (gfx1151) or the gfx1150 / gfx1103 opt-in, nothing else."""
+    """The unified-memory notes for exactly this chip: Strix Halo (gfx1151) or the gfx1150 / gfx1152 / gfx1103 opt-in, nothing else."""
     if is_strix_halo(gpu):
         return strix_halo_notes(gpu, ram)
     if GFX1150_OPT_IN and gfx_arch_is(gpu.get("arch"), "gfx1150"):
         return gfx1150_notes(gpu, ram)
+    if GFX1152_OPT_IN and gfx_arch_is(gpu.get("arch"), "gfx1152"):
+        return gfx1152_notes(gpu, ram)
     if gfx_arch_is(gpu.get("arch"), "gfx1103"):
         return gfx1103_notes(gpu, ram)
     return []

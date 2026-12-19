@@ -1,6 +1,6 @@
 // src/q4lite/q4_gdn_wmma_g11.inc - COPY of the gfx11 chunked-GDN WMMA kernels of src/prefill/kernels.cu (lines 1886-2201: helpers, gdn_wmma_prep_kernel, gdn_wmma_scan_kernel; not edited there: the q4lite lane keeps its changes inside src/q4lite)
 // with ONE difference: the key-head pairing of Qwen4 (HF order: value head vh uses key head vh / VPK) through Q4_GDN_VH / Q4_GDN_QH.  The comments below are the original ones.  Included by q4_gdn_wmma.cu (HIP only).
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define STRATA_GDN_WMMA 1   // device pass with the gfx11 WMMA intrinsic (the list of gfx_arch_is_gfx11_wmma)
 #endif
 constexpr int GW_CK = 16;          // tokens per chunk (a WMMA tile)

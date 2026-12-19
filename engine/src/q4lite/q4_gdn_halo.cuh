@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(kS * kRG) k_halo_gdn_step_norm_batch(BatchPtrs
 
 // ---- STRATA_HALO_Q4 (fast form): Zero-spill FP16-h GDN WMMA prefill (16-tok tiled conv_l2 -> h16 -> prep/scan -> y16) ----
 #if defined(STRATA_USE_HIP)
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
 #define HALO_GDN_WMMA11 1
 #endif
 

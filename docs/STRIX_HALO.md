@@ -31,7 +31,7 @@ On Windows, [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md) has the speeds measur
   and the memory plan use) counts what Linux can give back (`MemAvailable` less 6 GiB for the system; `STRATA_UMA_HEADROOM_GIB`
   changes the 6) for any integrated GPU on Linux, a DGX Spark included.
 - **gfx11 matrix cores.** The prompt attention, the block scorer, the prompt GEMMs and the prompt experts have WMMA kernels for
-  gfx1100 / 1101 / 1102 / 1103 / 1150 / 1151. A gfx11 part outside that list (gfx1152) takes the portable path.
+  gfx1100 / 1101 / 1102 / 1103 / 1150 / 1151 / 1152. A gfx11 part outside that list (gfx1153, ...) takes the portable path.
 - **The hipBLASLt table.** `terminal/tools/hip/gfx1151-hipblaslt-100401.txt` is for ROCm 7.14.1's hipBLASLt (`100401`), including the prompt
   shapes at `--prefill 16384`. Setup's own ROCm for gfx1151 (the 7.14.0a20260608 wheels, hipBLASLt 1.4.0) takes
   `terminal/tools/hip/gfx1151-hipblaslt-100400.txt`, calibrated against that library.
