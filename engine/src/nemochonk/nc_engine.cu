@@ -546,6 +546,9 @@ struct GpuCtx {
     uint32_t*      d_cpu_flag = nullptr;
     uint32_t*      d_cpu_flag_to = nullptr;
     uint32_t       cpu_flag_seq = 0;
+    // STRATA_NC_CPU_ZEROCOPY: device view of the mapped ring. At decode the add kernel reads the CPU experts' output
+    // straight over PCIe, instead of a 3 KB H2D that queues behind a 3.3 MB expert promotion on the copy engine.
+    float*         d_latent_cpu_ring_map[CPU_OUT_RING] = {};
     cudaEvent_t    cpu_ring_ev[CPU_OUT_RING] = {};
     bool           cpu_ring_busy[CPU_OUT_RING] = {};
     int            cpu_ring_cur = 0;
@@ -631,7 +634,7 @@ struct GpuCtx {
         d_draft32k_w = nullptr; d_draft32k_s = nullptr; d_draft32k_ids = nullptr; draft32k_n = 0;
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
-            if (h_latent_cpu_ring[i]) { cudaFreeHost(h_latent_cpu_ring[i]); h_latent_cpu_ring[i] = nullptr; }
+            if (h_latent_cpu_ring[i]) { cudaFreeHost(h_latent_cpu_ring[i]); h_latent_cpu_ring[i] = nullptr; d_latent_cpu_ring_map[i] = nullptr; }
             if (i == 0 && h_cpu_flag) { cudaFreeHost(h_cpu_flag); h_cpu_flag = nullptr; d_cpu_flag = d_cpu_flag_to = nullptr; }
             cpu_ring_busy[i] = false;
         }
@@ -4278,11 +4281,18 @@ struct NcEngine::Impl {
                     cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                          h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
                 }
-                cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
-                                cudaMemcpyHostToDevice, g.stream);
-                cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
-                g.cpu_ring_busy[plan.cpu_slot] = true;
-                nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
+                const float* d_cpu_map = g.d_latent_cpu_ring_map[plan.cpu_slot];
+                if (d_cpu_map && T <= 6) {   // STRATA_NC_CPU_ZEROCOPY: launched after the CPU pool is done (waited above)
+                    nc_add_f32(g.d_latent_accum, d_cpu_map, (int64_t)T * L, g.stream);
+                    cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
+                    g.cpu_ring_busy[plan.cpu_slot] = true;
+                } else {
+                    cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
+                                    cudaMemcpyHostToDevice, g.stream);
+                    cudaEventRecord(g.cpu_ring_ev[plan.cpu_slot], g.stream);
+                    g.cpu_ring_busy[plan.cpu_slot] = true;
+                    nc_add_f32(g.d_latent_accum, g.d_latent_cpu_in, (int64_t)T * L, g.stream);
+                }
             }
 
             uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
@@ -5074,8 +5084,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             g.d_cpu_flag_to = g.d_cpu_flag + 1;
             std::fprintf(stderr, "[nc] STRATA_NC_CPU_SIGNAL: decode CPU experts signal the GPU stream directly\n");
         }
+        static const bool cpu_zerocopy = std::getenv("STRATA_NC_CPU_ZEROCOPY") && std::atoi(std::getenv("STRATA_NC_CPU_ZEROCOPY")) > 0;
+        if (cpu_zerocopy) std::fprintf(stderr, "[nc] STRATA_NC_CPU_ZEROCOPY: decode reads the CPU experts' output over PCIe, no H2D\n");
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
-            NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
+            if (cpu_zerocopy) {
+                NC_CUDA_CHECK(cudaHostAlloc((void**)&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
+                NC_CUDA_CHECK(cudaHostGetDevicePointer((void**)&g.d_latent_cpu_ring_map[ri], (void*)g.h_latent_cpu_ring[ri], 0));
+            } else {
+                NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
+            }
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
             g.cpu_ring_busy[ri] = false;
         }
