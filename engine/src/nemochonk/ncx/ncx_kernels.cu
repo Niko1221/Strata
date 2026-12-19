@@ -711,7 +711,18 @@ __global__ void __launch_bounds__(256) k_l2_prefetch(const uint4* __restrict__ p
     for (; i < n16; i += stride) { const uint4 a = p[i]; acc ^= a.x ^ a.y ^ a.z ^ a.w; }
     if (acc == 0x9e3779b9u) sink[0] = acc;
 }
+// variant with the PTX prefetch hint (no registers held, no waiting on the data): one 128 B line per request
+__global__ void __launch_bounds__(256) k_l2_prefetch_ptx(const uint8_t* __restrict__ p, size_t nlines) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nlines; i += stride)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + i * 128));
+}
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st) {
+    static const bool use_ptx = std::getenv("NCX_PF_PTX") != nullptr && std::atoi(std::getenv("NCX_PF_PTX")) != 0;
+    if (use_ptx) {
+        if (bytes >= 128) k_l2_prefetch_ptx<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint8_t*>(p), bytes / 128);
+        return;
+    }
     const size_t n16 = bytes / 16;
     if (n16 == 0) return;
     k_l2_prefetch<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint4*>(p), n16, sink);
