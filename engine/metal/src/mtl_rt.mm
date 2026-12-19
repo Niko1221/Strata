@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -42,6 +43,14 @@ struct Context::Impl {
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
+    struct LibArch {
+        id<MTLBinaryArchive> arch = nil;
+        std::string path;
+        bool dirty = false;
+    };
+    std::vector<LibArch> archs;
+    std::mutex arch_mu;
+    uint64_t arch_hits = 0, arch_misses = 0;
     id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
     uint64_t ev_v = 0;
     // #6078, the GPU keep-alive.  After about a second with no command buffer, macOS lets go of the process's GPU allocations, and the
@@ -354,6 +363,40 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         return -1;
     }
     impl_->libs.push_back(lib);
+    Context::Impl::LibArch la;
+    const char* aenv = std::getenv("STRATA_METAL_ARCHIVE");
+    const bool arch_on = !(aenv && std::string(aenv) == "0");
+    if (arch_on) {
+        std::string dir;
+        if (const char* d = std::getenv("STRATA_METAL_ARCHIVE_DIR"); d && *d) dir = d;
+        else if (const char* h = std::getenv("HOME"); h && *h) dir = std::string(h) + "/.cache/strata-metal";
+        if (!dir.empty()) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:dir.c_str()]
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            char osv[64] = {};
+            size_t osl = sizeof(osv) - 1;
+            (void) sysctlbyname("kern.osversion", osv, &osl, nullptr, 0);
+            std::string key = std::string([[impl_->dev name] UTF8String]) + "|" + osv + "|" + (fast_math ? "fast|" : "safe|");
+            uint64_t h = 14695981039346656037ull;
+            for (unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
+            for (unsigned char c : src) { h ^= c; h *= 1099511628211ull; }
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx.metallib", (unsigned long long) h);
+            la.path = dir + "/" + hex;
+            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+            NSString* ns_path = [NSString stringWithUTF8String:la.path.c_str()];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:ns_path]) ad.url = [NSURL fileURLWithPath:ns_path];
+            NSError* aerr = nil;
+            la.arch = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            if (!la.arch && ad.url != nil) {
+                ad.url = nil;
+                la.arch = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            }
+        }
+    }
+    impl_->archs.push_back(std::move(la));
     return (int)impl_->libs.size() - 1;
 }
 
@@ -387,10 +430,32 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f;
     d.supportIndirectCommandBuffers = YES;
-    id<MTLComputePipelineState> ps = [impl_->dev newComputePipelineStateWithDescriptor:d
-                                                                               options:MTLPipelineOptionNone
-                                                                            reflection:nil
-                                                                                 error:&err];
+    id<MTLComputePipelineState> ps = nil;
+    if ((size_t) lib < impl_->archs.size() && impl_->archs[lib].arch != nil) {
+        d.binaryArchives = @[impl_->archs[lib].arch];
+        NSError* merr = nil;
+        ps = [impl_->dev newComputePipelineStateWithDescriptor:d
+                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                    reflection:nil
+                                                         error:&merr];
+        if (ps != nil) {
+            std::lock_guard<std::mutex> lk(impl_->arch_mu);
+            ++impl_->arch_hits;
+        }
+    }
+    if (!ps) {
+        ps = [impl_->dev newComputePipelineStateWithDescriptor:d
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&err];
+        if (ps != nil && (size_t) lib < impl_->archs.size() && impl_->archs[lib].arch != nil) {
+            std::lock_guard<std::mutex> lk(impl_->arch_mu);
+            NSError* aerr = nil;
+            if ([impl_->archs[lib].arch addComputePipelineFunctionsWithDescriptor:d error:&aerr])
+                impl_->archs[lib].dirty = true;
+            ++impl_->arch_misses;
+        }
+    }
     if (!ps) {
         std::fprintf(stderr, "mtl: pipeline %s: %s\n", fn.c_str(), [[err localizedDescription] UTF8String]);
         std::exit(3);
@@ -920,7 +985,34 @@ void Context::reset_fill_stats() {
     fill_->gpu_ns = 0;
 }
 
+void Context::flush_archives() {
+    std::lock_guard<std::mutex> lk(impl_->arch_mu);
+    int saved = 0;
+    for (auto& la : impl_->archs) {
+        if (!la.dirty || la.arch == nil || la.path.empty()) continue;
+        @autoreleasepool {
+            const std::string tmp = la.path + ".tmp." + std::to_string((long long) getpid());
+            NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+            NSError* err = nil;
+            if ([la.arch serializeToURL:tmp_url error:&err]) {
+                if (std::rename(tmp.c_str(), la.path.c_str()) == 0) {
+                    la.dirty = false;
+                    ++saved;
+                } else {
+                    std::remove(tmp.c_str());
+                }
+            } else {
+                std::remove(tmp.c_str());
+            }
+        }
+    }
+    if (saved > 0)
+        std::fprintf(stderr, "mtl: binary archive cache updated (%d lib(s) saved; hits %llu, misses %llu)\n",
+                     saved, (unsigned long long) impl_->arch_hits, (unsigned long long) impl_->arch_misses);
+}
+
 Context::~Context() {
+    flush_archives();
     // the filler first: its thread uses a queue and buffers that must outlive it (see set_seg_fill)
     if (fill_ != nullptr) {
         {
