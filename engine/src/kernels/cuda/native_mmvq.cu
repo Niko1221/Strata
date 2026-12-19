@@ -5106,7 +5106,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    if (n_out >= 256 &&
+        (ncols >= dense_i8_tc_min_t() ||
+         (ggml_type == 14 && n_out >= 16384 && ncols >= 3 && ncols <= 16 && dense_i8_tc_q6k_bm64_dec_enabled())) &&
+        ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
         // In-place Q8 replaces the GGUF blocks with separate code and scale planes.
@@ -5695,7 +5698,9 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
-    if (g_tune_rows == 0 && n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    const bool q6k_bm64_head =
+        ggml_type == 14 && n_out >= 16384 && ncols >= 3 && ncols <= 16 && dense_i8_tc_q6k_bm64_dec_enabled();
+    if (g_tune_rows == 0 && n_out >= 256 && (ncols >= dense_i8_tc_min_t() || q6k_bm64_head) && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
         return false;
