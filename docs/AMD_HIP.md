@@ -595,12 +595,16 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
-## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
+## RX 7900 XT, RX 6700 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
-host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those cards: the card
 must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
-PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
+PCI ID counts only when the driver reports no model name). The RX 6900 XT (gfx1030, 80 CUs that HIP on Linux reports as 40, 16 GB)
+takes the RX 6700 XT's path; the RX 6800 and RX 6800 XT, which share its PCI ID 0x73BF, are refused. It was measured on two
+RX 6900 XT with a layer split and a Zen 3 host (AVX2, so without the CPU parts): Qwen4-35B-A3B UD-IQ4_XS prompt read +50% at 32K
+to +104% at 4K over the default path, decode +1 to +6%, `STRATA_RDNA23_EXACT=1` 5 to 7% slower than the default on the prompt
+([details](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md)). Any other card, NVIDIA included, prints one refusal line and runs the
 default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
 keeps the default CPU code.
 
