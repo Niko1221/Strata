@@ -345,6 +345,36 @@ __device__ __forceinline__ void w2_rows(const ExpDesc& d, int r0, int lane, cons
     }
 }
 
+// sp-micro: MXFP4 second matrix, the words / scales of 8 superblocks (half of a row) for RW rows, requested without touching the activation
+template <int RW>
+__device__ __forceinline__ void w2_mx_load(const ExpDesc& d, int r0, int lane, int i0, uint32_t (&wv)[RW][8], uint32_t (&ev)[RW][8]) {
+    constexpr int ROWS = 768, COLS = 4096;
+    const uint8_t* base = d.base + d.w2off;
+    const uint8_t* sb = base + (size_t)ROWS * (COLS >> 1);
+    #pragma unroll
+    for (int j = 0; j < RW; ++j)
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int it = i0 + u;
+            wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+            ev[j][u] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
+        }
+}
+template <int RW, bool X16>
+__device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, const int8_t* xr, const float* xsc, const uint32_t (&wv)[RW][8],
+                                          const uint32_t (&ev)[RW][8], float (&acc)[RW]) {
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int it = i0 + u;
+        const int2 xh = *reinterpret_cast<const int2*>(xq + it * 256 + lane * 8);
+        int2 xlo = make_int2(0, 0);
+        if constexpr (X16) xlo = *reinterpret_cast<const int2*>(xr + it * 256 + lane * 8);
+        const float xl = xsc[it * 2 + (lane >> 4)];
+        #pragma unroll
+        for (int j = 0; j < RW; ++j) acc[j] = fmaf(mx_val<X16>(wv[j][u], xh, xlo, ev[j][u]), xl, acc[j]);
+    }
+}
+
 template <int RW, bool X16>
 __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
@@ -358,17 +388,25 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     const ExpDesc d = tab[ids[p]];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (d.c2 == DC_S3) init_s3_lut(lut);
+    const int r0 = blockIdx.x * (8 * RW) + warp * RW;
+    // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
+    const bool mx = d.c2 == DC_MX;
+    uint32_t wa[RW][8], ea[RW][8];
+    if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
     const int8_t* ap = aq + (size_t)p * 8192;
     *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
     if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
     if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
     __syncthreads();
-    const int r0 = blockIdx.x * (8 * RW) + warp * RW;
     float acc[RW];
     #pragma unroll
     for (int j = 0; j < RW; ++j) acc[j] = 0.f;
-    if (d.c2 == DC_MX) w2_rows<DC_MX, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
-    else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+    if (mx) {
+        uint32_t wb[RW][8], eb[RW][8];
+        w2_mx_load<RW>(d, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
+        w2_mx_mul<RW, X16>(0, lane, xq, xr, xsc, wa, ea, acc);
+        w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
+    } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
     else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
     #pragma unroll
     for (int j = 0; j < RW; ++j) {
