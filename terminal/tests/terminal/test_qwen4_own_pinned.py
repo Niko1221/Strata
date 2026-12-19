@@ -9,55 +9,71 @@ from strata_control import model_scan, models, qwen4_family as q4
 from tests.terminal.launch_support import HW_12, Home, run_cli
 from tests.terminal.test_own_files import gguf_bytes
 
+_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS")
+
+
+@pytest.fixture(params=_BUILDS)
+def build(request):
+    return request.param
+
+
+def _small_contents() -> tuple[bytes, bytes]:
+    return gguf_bytes(["IQ4_NL", "Q8_0"]), gguf_bytes(["IQ4_NL", "Q8_0"], metadata=False)
+
 
 @pytest.fixture(autouse=True)
 def small_pins(monkeypatch):
     original = q4.gguf_files
-    contents = (gguf_bytes(["IQ4_NL", "Q8_0"]), gguf_bytes(["IQ4_NL", "Q8_0"], metadata=False))
+    contents = _small_contents()
     def small_files(build=None):
         files = original(build)
-        if build == "UD-Q4_K_XL":
+        if build in _BUILDS:
             for role, data in zip(("shard1", "shard2"), contents):
                 name, _size, sha = files[role]
                 files[role] = (name, len(data), sha)
         return files
     monkeypatch.setattr(q4, "gguf_files", small_files)
-    monkeypatch.setattr(models, "_QWEN4_XL_HEADER", (4, 132, frozenset({"IQ4_NL", "Q8_0"})), raising=False)
+    monkeypatch.setattr(
+        models,
+        "_QWEN4_HEADERS",
+        {b: (4, 132, frozenset({"IQ4_NL", "Q8_0"})) for b in _BUILDS},
+        raising=False,
+    )
 
 
-def files_in(folder: Path) -> list[Path]:
+def files_in(folder: Path, build: str = "UD-Q4_K_XL") -> list[Path]:
     paths = []
-    for role, contents in (("shard1", gguf_bytes(["IQ4_NL", "Q8_0"])),
-                           ("shard2", gguf_bytes(["IQ4_NL", "Q8_0"], metadata=False))):
-        name, _size, _sha = q4.gguf_files("UD-Q4_K_XL")[role]
-        path = folder / name
-        with path.open("wb") as f:
-            f.write(contents)
+    for i, data in enumerate(_small_contents(), 1):
+        path = folder / f"Qwen4-35B-A3B-{build}-{i:05d}-of-00002.gguf"
+        path.write_bytes(data)
         paths.append(path)
     return paths
 
 
-def test_scan_and_import_recognize_pinned_qwen4_set(tmp_path):
-    files_in(tmp_path)
+def test_scan_and_import_recognize_pinned_qwen4_set(tmp_path, build):
+    files_in(tmp_path, build)
     scan = model_scan.scan(tmp_path)
-    assert any(b["family"] == q4.FAMILY and b["model"] == "UD-Q4_K_XL" and b["can_start"] for b in scan["builds"])
+    assert any(b["family"] == q4.FAMILY and b["model"] == build and b["can_start"] for b in scan["builds"])
     plan = models.plan_import(str(tmp_path))
     assert plan["issues"] == []
-    assert (plan["candidate_selection"]["family"], plan["candidate_selection"]["model"]) == (q4.FAMILY, "UD-Q4_K_XL")
+    assert (plan["candidate_selection"]["family"], plan["candidate_selection"]["model"]) == (q4.FAMILY, build)
 
 
-def test_missing_or_different_shard_is_not_accepted(tmp_path):
-    paths = files_in(tmp_path)
+def test_missing_or_different_shard_is_not_accepted(tmp_path, build):
+    paths = files_in(tmp_path, build)
     paths[1].unlink()
     assert models.plan_import(str(tmp_path))["issues"]
-    paths = files_in(tmp_path)
-    with paths[0].open("r+b") as f:
-        f.truncate(1000)
-    assert models.plan_import(str(tmp_path))["issues"]
+    for idx in (0, 1):
+        paths = files_in(tmp_path, build)
+        with paths[idx].open("ab") as f:
+            f.write(b"\x00")
+        plan = models.plan_import(str(tmp_path))
+        assert plan["issues"]
+        assert plan["candidate_selection"] is None
 
 
-def test_wrong_architecture_remains_rejected(tmp_path):
-    paths = files_in(tmp_path)
+def test_wrong_architecture_remains_rejected(tmp_path, build):
+    paths = files_in(tmp_path, build)
     with paths[0].open("r+b") as f:
         data = f.read(2048)
         f.seek(0)
@@ -65,8 +81,8 @@ def test_wrong_architecture_remains_rejected(tmp_path):
     assert models.plan_import(str(tmp_path))["issues"]
 
 
-def test_unexpected_expert_format_is_not_selected(tmp_path):
-    paths = files_in(tmp_path)
+def test_unexpected_expert_format_is_not_selected(tmp_path, build):
+    paths = files_in(tmp_path, build)
     inspect = models.inspect_metadata
     def other_expert(path):
         info = inspect(path)
@@ -79,20 +95,28 @@ def test_unexpected_expert_format_is_not_selected(tmp_path):
     assert plan["candidate_selection"] is None
 
 
+def test_same_size_other_fingerprint_is_rejected(tmp_path, monkeypatch, build):
+    files_in(tmp_path, build)
+    monkeypatch.setitem(models._QWEN4_HEADERS, build, (4, 133, frozenset({"IQ4_NL", "Q8_0"})))
+    plan = models.plan_import(str(tmp_path))
+    assert plan["issues"]
+    assert plan["candidate_selection"] is None
+
+
 @pytest.mark.parametrize("pick_first", [False, True])
-def test_launch_plan_infers_family_from_pinned_files(tmp_path, pick_first):
-    paths = files_in(tmp_path)
+def test_launch_plan_infers_family_from_pinned_files(tmp_path, build, pick_first):
+    paths = files_in(tmp_path, build)
     with Home(), mock.patch.object(Catalog, "hardware", return_value=HW_12):
         code, out, err = run_cli(["launch", "--model-path", str(paths[0] if pick_first else tmp_path), "--context", "64k", "--plan", "--no-tui"])
     assert code == 0, err or out
-    assert "Qwen4-35B-A3B UD-Q4_K_XL" in out
+    assert f"Qwen4-35B-A3B {build}" in out
 
 
-def test_other_model_set_is_not_silently_selected(tmp_path):
-    paths = files_in(tmp_path)
+def test_other_model_set_is_not_silently_selected(tmp_path, build):
+    paths = files_in(tmp_path, build)
     (tmp_path / "other.gguf").write_bytes(gguf_bytes(["IQ4_NL", "Q8_0"]))
     plan = models.plan_import(str(tmp_path))
     assert "multiple_model_groups" in plan["issues"]
     chosen = models.plan_import(str(paths[0]))
     assert chosen["issues"] == []
-    assert chosen["candidate_selection"]["model"] == "UD-Q4_K_XL"
+    assert chosen["candidate_selection"]["model"] == build
