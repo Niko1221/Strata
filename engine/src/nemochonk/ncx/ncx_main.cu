@@ -301,6 +301,11 @@ struct Engine {
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
+    float* h_ycpu_m = nullptr;   // sp-moe: mapped pinned CPU-expert output / pair index of decode steps (T <= 6), read by the scatter kernel in place
+    float* d_ycpu_m = nullptr;
+    int* h_cpidx_m = nullptr;
+    int* d_cpidx_m = nullptr;
+    bool cpu_mapped = std::getenv("NCX_CPU_MAPPED") == nullptr || std::atoi(std::getenv("NCX_CPU_MAPPED")) != 0;
     int* d_cpidx = nullptr;
     ncx::ArchInfo arch;
     ncx::ArchConfig acfg;
@@ -690,6 +695,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+    ncx::dm_register_streams(st, st2);
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_rd, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&stp, cudaStreamNonBlocking));
@@ -1070,6 +1076,14 @@ void Engine::setup_experts() {
             h_ycpu.assign((size_t)Tmax * TOPK * LAT, 0.f);
             d_ycpu = dalloc<float>((size_t)Tmax * TOPK * LAT);
             d_cpidx = dalloc<int>((size_t)Tmax * TOPK);
+            if (cpu_mapped) {
+                const size_t nm = (size_t)6 * TOPK;
+                if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
+                    cudaHostAlloc((void**)&h_cpidx_m, nm * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_cpidx_m, h_cpidx_m, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    cpu_mapped = false;
+                }
+            }
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
         }
     }
@@ -1213,9 +1227,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
             cpool->wait();
-            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_cpidx, pp.cpair.data(), pp.cpair.size() * 4, cudaMemcpyHostToDevice, st));
-            ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+            if (cpu_mapped && T <= 6) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
+                std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
+                ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
+            } else {
+                CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), pp.cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_cpidx, pp.cpair.data(), pp.cpair.size() * 4, cudaMemcpyHostToDevice, st));
+                ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+            }
         }
         ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
@@ -1282,7 +1301,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.flags = h_tab_meta[(size_t)g].flags;
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
-                j.y = h_ycpu.data() + cjobs.size() * LAT;
+                j.y = ((cpu_mapped && T <= 6) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
                 cjobs.push_back(j);
                 cpair.push_back(p);
             }
@@ -1408,9 +1427,14 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     if (!cjobs.empty()) {
         cpool->wait();
-        CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
-        ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+        if (cpu_mapped && T <= 6) {
+            std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
+            ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
+        } else {
+            CK(cudaMemcpyAsync(d_ycpu, h_ycpu.data(), cjobs.size() * LAT * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_cpidx, cpair.data(), cpair.size() * 4, cudaMemcpyHostToDevice, st));
+            ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)cjobs.size(), xs.y, st);
+        }
     }
     ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
