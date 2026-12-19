@@ -977,6 +977,15 @@ GIT_BASH_ENV = {"MSYSTEM": "MINGW64", "CI": "", "STRATA_NO_PROMPT": ""}
 class FlagsCommand(unittest.TestCase):
     """Every `strata launch` flag, run through the real parser with the computer faked and nothing installed."""
 
+    def test_explicit_vram_reserve_reaches_the_launch_plan(self):
+        for value in ("8192", "0"):
+            with self.subTest(value=value):
+                plan = self.plan("--family", "qwen4-35b-a3b", "--model", "Ultra", "--vram-reserve-mib", value)
+                self.assertEqual(plan["settings"]["extra"]["--vram-reserve-mib"], value)
+        code, out, err = run_cli(["launch", "--plan", "--vram-reserve-mib", "-1"])
+        self.assertEqual(code, 2)
+        self.assertIn("non-negative whole number of MiB", out + err)
+
     def setUp(self):
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
