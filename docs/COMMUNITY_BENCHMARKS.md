@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-15: NVIDIA RTX 2070 8 GB (sm_75), Xeon W-2135, 46.8 GiB RAM, Linux](bench-results/2026-12-15-community-rtx-2070-qwen4-35b-a3b-gsq-rco-iq3-xxs/README.md):
+  release `q4_lite` engine `0.1.77` (CUDA 13), `Qwen4-35B-A3B` GSQ-RCO IQ3_XXS native-experts pack: the install's settings and the lever set of #9731 without `--expert-profile-save`, each without and with `STRATA_BF16_TC=1`, one `tools/strata_bench.py --long` run per setting (chat decode 65.9 / 60.3 / 66.3 / 67.2 tok/s, 16K prompt 1,360.6 / 1,748.7 / 1,383.6 / 1,834.2 tok/s, agent decode 88.1 / 92.2 / 100.7 / 101.4 tok/s; medians with ranges in the report); hidden word found 3 of 3 at 28.7K tokens on the two install-setting runs.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
