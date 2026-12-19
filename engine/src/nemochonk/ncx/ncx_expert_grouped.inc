@@ -257,6 +257,13 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_grouped_attr = true;
     }
 #endif
+    { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
+#if defined(STRATA_USE_HIP)
+        "AMD f16 WMMA"
+#else
+        "TF32 mma"
+#endif
+        ); } }
     const int* wl_e = g_gs.wl;
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;

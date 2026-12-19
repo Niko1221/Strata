@@ -78,6 +78,7 @@ struct ArchConfig {
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
+    bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
     bool wmma_gemm = false;        // AMD: f16 WMMA GEMM of the int8 trunk for prefill chunks (ncx_hip_gemm.cuh); NCX_WMMA_GEMM overrides
     bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     int default_tmax = 512;     // prefill chunk (tokens) when --tmax is not given
@@ -215,21 +216,25 @@ inline ArchConfig arch_table(ArchClass c) {
         // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
         case ArchClass::RDNA4:
+            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true; k.wmma_gemm = true;  // sp-hip PP: f16 WMMA grouped experts + int8 trunk GEMM for prefill chunks (ncx_expert_grouped_hip.inc / ncx_hip_gemm.cuh)  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.grouped_prefill = true;  // sp-hip PP: f16 WMMA grouped experts for prefill chunks (ncx_expert_grouped_hip.inc): R9700 4K prefill 272 -> 343 tok/s. The int8 trunk GEMM (wmma_gemm, ncx_hip_gemm.cuh) is slower than dequant + hipBLAS on gfx12 (287 vs 343 with both) and stays off.  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
             k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
         case ArchClass::RDNA3:
+            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true; k.wmma_gemm = true;  // v_dot4 (sudot4) int8 experts + trunk with 16-bit activations
+            k.grouped_prefill = true;  // v_dot4 (sudot4) int8 experts + trunk with 16-bit activations
             k.default_tmax = 2048;  // with the WMMA experts the prefill is bound by the 7.1 GB/s host link: one expert pass per chunk, so bigger chunks win (4K prefill: 1024 502, 2048 577, 4096 618 tok/s, decode 62.7 / 60.6 at 1024 / 2048). RX 7900 XT 12-19 (Compact, 4096-token prefill / decode 128, 19.6 GiB cap): tmax 512 350 / 63.4, 1024 480 / 62.7, 2048 558 / 60.6 tok/s
             k.measured = true;
             k.source = "RX 7900 XT gfx1100 (boxia, sp-hip 12-19): int8 dot4 experts + trunk, prefill chunk 1024"; break;
         case ArchClass::RDNA35:
+            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true; k.wmma_gemm = true;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
+            k.grouped_prefill = true;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
             k.source = "sp-hip: int8 dot4 experts, not fully measured: Strix Halo gfx1151, UMA"; break;
         case ArchClass::RDNA2:
+            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             // gfx1030 / 1031 / 1032 have v_dot4_i32_i8 (sdot4, no sudot4 / WMMA); hip_compat __dp4a picks it, other gfx103x fall back to the emulation.
             k.trunk_dp = true; k.expert_i8 = 2;
             // RX 6700 XT 12 GB (gfx1031, boxia, pinned H2D only 2.8 GB/s, so most experts are computed on the CPU / streamed): the prefill chunk decides how often an expert
@@ -266,6 +271,7 @@ inline void arch_apply_env(ArchConfig& k) {
     k.trunk_dp = env_int("NCX_TRUNK_DP", k.trunk_dp ? 1 : 0) != 0;
     if (const char* v = std::getenv("NCX_DM_SMEM")) k.dm_global = std::atoi(v) == 0;
     if (const char* v = std::getenv("NCX_EXPERT_INT8")) k.expert_int8 = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_WY")) k.gdp_wy = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WMMA_GEMM")) k.wmma_gemm = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;

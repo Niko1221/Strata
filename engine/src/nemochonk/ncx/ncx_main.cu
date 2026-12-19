@@ -1688,7 +1688,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                            rec ? g.v_hist : nullptr);
     pmark("g_conv");
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
-    const bool use_wy = (T >= 32) && !rec && !no_wy;
+    const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
         nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
