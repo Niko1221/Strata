@@ -66,6 +66,11 @@ inline void decode16(const uint8_t* W, int N, int K, int n, int k0, const uint8_
 #pragma unroll
             for (int p = 0; p < 8; ++p) o[p] = pack2h(sb_weight<CODE>(pl, t0 + 2 * p, eff, e8p), sb_weight<CODE>(pl, t0 + 2 * p + 1, eff, e8p));
         }
+    } else if constexpr (CODE == C_S8R) {
+        const int8_t* wp = reinterpret_cast<const int8_t*>(W) + static_cast<size_t>(n) * K + k0;
+        const float eff = static_cast<float>(reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * K)[static_cast<size_t>(n) * (K >> 6) + (k0 >> 6)]);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) o[p] = pack2h(eff * static_cast<float>(wp[2 * p]), eff * static_cast<float>(wp[2 * p + 1]));
     } else if constexpr (CODE == C_MXFP4) {
         const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1) + (k0 >> 1);
         const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
@@ -199,6 +204,7 @@ inline bool gemm_xmx(sycl::queue& q, int code, const uint8_t* W, int N, int K, c
         case C_E8P: if (M >= 96) gemm_xmx_launch<C_E8P, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_E8P, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_S8K: if (M >= 96) gemm_xmx_launch<C_S8K, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_S8K, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_MXFP4: if (M >= 96) gemm_xmx_launch<C_MXFP4, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_MXFP4, 4>(q, W, N, K, Xh, Y, M, e8p); break;
+        case C_S8R: if (M >= 96) gemm_xmx_launch<C_S8R, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_S8R, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         case C_BF16: if (M >= 96) gemm_xmx_launch<C_BF16, 8>(q, W, N, K, Xh, Y, M, e8p); else gemm_xmx_launch<C_BF16, 4>(q, W, N, K, Xh, Y, M, e8p); break;
         default: return false;
     }

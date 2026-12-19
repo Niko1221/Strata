@@ -60,6 +60,7 @@ struct Tensor {
     int code = -1, rows = 0, cols = 0;
     uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
     bool fwht = false;
+    bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
     const uint8_t* host = nullptr;
     uint8_t* dev = nullptr;
 };

@@ -165,6 +165,26 @@ static int bench_xmx(int code, int N, int K, int M) {
     return 0;
 }
 
+// launch cost: back-to-back tiny kernels on an in-order queue, plain launches and a recorded command graph
+static int bench_launch() {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
+    float* d = sycl::malloc_device<float>(4096, q);
+    q.memset(d, 0, 4096 * 4).wait();
+    auto one = [&]() { q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> id) { d[id[0]] += 1.0f; }); };
+    for (int i = 0; i < 200; ++i) one();
+    q.wait();
+    for (int rep = 0; rep < 3; ++rep) {
+        const int n = 2000;
+        const double t0 = now_s();
+        for (int i = 0; i < n; ++i) one();
+        const double t1 = now_s();
+        q.wait();
+        const double t2 = now_s();
+        std::printf("launch x%d: submit %.2f us/launch, total %.2f us/launch\n", n, (t1 - t0) / n * 1e6, (t2 - t0) / n * 1e6);
+    }
+    return 0;
+}
+
 #ifndef NCSY_VERSION
 #define NCSY_VERSION "0.1.85"
 #endif
@@ -242,6 +262,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--spills") return report_spills();
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--bench-launch") return bench_launch();
     Opts o;
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;

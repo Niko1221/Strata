@@ -11,6 +11,31 @@ namespace ncsy {
 
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
+// S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
+static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
+    const int nsb = K >> 8;
+    int8_t* wq = reinterpret_cast<int8_t*>(dst);
+    uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * K);
+    const int nth = static_cast<int>(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+    std::vector<std::thread> th;
+    for (int ti = 0; ti < nth; ++ti) {
+        th.emplace_back([=]() {
+            for (int n = ti; n < N; n += nth) {
+                for (int i = 0; i < nsb; ++i) {
+                    const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 262;
+                    const float D = rd_half(bp);
+                    std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    for (int g = 0; g < 4; ++g) {
+                        const float eff = D * (static_cast<float>(bp[2 + g]) * (1.0f / 255.0f));
+                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+}
+
 void Engine::load(const Opts& op) {
     o = op;
     CH = o.chunk;
@@ -75,6 +100,17 @@ void Engine::load(const Opts& op) {
     }
     // upload the trunk (everything except what the host reads itself) into one device arena
     const double t0 = now_s();
+    // S8_K trunk matrices are repacked while they are uploaded (int8 [N][K] + fp16 group scales: 16-byte aligned loads in the decode GEMV)
+    if (!std::getenv("NCSY_NO_S8R")) {
+        for (auto& kv : tens) {
+            Tensor& t = kv.second;
+            if (t.code == C_S8K && kv.first != "tok_embeddings.weight" && t.rows > 0 && t.cols % 256 == 0) {
+                t.repack = true;
+                t.code = C_S8R;
+                t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
+            }
+        }
+    }
     size_t total = 0;
     for (auto& kv : tens) if (kv.second.code != 21 || kv.first == "sq.e8p_tables") total += (kv.second.bytes + 255) & ~size_t(255);
     uint8_t* arena = dalloc<uint8_t>(total);
@@ -85,10 +121,17 @@ void Engine::load(const Opts& op) {
         if (t.code == 21 && kv.first != "sq.e8p_tables") continue;
         t.dev = arena + cur_off;
         cur_off += (t.bytes + 255) & ~size_t(255);
+        std::vector<uint8_t> tmp;
+        const uint8_t* srcp = t.host;
+        if (t.repack) {
+            tmp.resize(t.bytes);
+            repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            srcp = tmp.data();
+        }
         // copy in <=256 MiB pieces
         for (uint64_t c = 0; c < t.bytes; c += (256u << 20)) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(256u << 20, t.bytes - c));
-            q.memcpy(t.dev + c, t.host + c, n);
+            q.memcpy(t.dev + c, srcp + c, n);
         }
         q.wait();
     }
@@ -120,6 +163,12 @@ void Engine::load(const Opts& op) {
     items_h = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
     xin10 = dalloc<float>(10 * 768);
     h10 = dalloc<float>(10 * 4096);
+    {
+        size_t bad_al = 0;
+        for (auto& e : ents) if (e.w2_off % 8) ++bad_al;
+        g_multi_lc = bad_al == 0 && !std::getenv("NCSY_OLD_MULTI");
+        std::fprintf(stderr, "[ncsy] lane-contiguous expert GEMV: %s (slabs with w2_off %% 8 != 0: %zu)\n", g_multi_lc ? "on" : "off", bad_al);
+    }
     uniform_flags = !ents.empty();
     for (auto& e : ents) if (e.flags != 3) uniform_flags = false;
     std::fprintf(stderr, "[ncsy] expert flags uniform (FWHT on w1 and w2): %d\n", uniform_flags ? 1 : 0);
@@ -146,7 +195,7 @@ void Engine::load(const Opts& op) {
                 used = 0;
             }
             exp_dev[i] = cur_chunk + used;
-            used += bb;
+            used += (bb + 15) & ~static_cast<size_t>(15);  // 16-byte aligned slabs (vector loads in the expert GEMV)
             pool_bytes += bb;
             q.memcpy(exp_dev[i], sec4 + ents[i].body_off, bb);
             ++n_resident;
@@ -191,7 +240,7 @@ void Engine::load(const Opts& op) {
                     used = 0;
                 }
                 exp_host[i] = cur + used;
-                used += bb;
+                used += (bb + 15) & ~static_cast<size_t>(15);  // 16-byte aligned slabs (vector loads in the expert GEMV)
                 ram_bytes += bb;
                 todo.push_back({exp_host[i], i});
             }
