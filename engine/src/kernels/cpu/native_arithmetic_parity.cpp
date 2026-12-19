@@ -50,7 +50,15 @@ bool check_format(int gu, int down, int ff, bool folded = false) {
         const size_t block = cpu::tq_supported(type) ? cpu::tq_block_bytes(type) : ggml_type_size(static_cast<ggml_type>(type));
         for (size_t at = first; at < last; at += block) {
             if (type == cpu::kNvfp4Type) std::memset(blob.data() + at, 0x28, 4); // finite UE4M3 sub-block scales
-            else {
+            else if (type == 29) { // IQ1_M packs d16 in top nibbles of scales[0..3] at +48
+                uint16_t sc[4];
+                std::memcpy(sc, blob.data() + at + 48, 8);
+                sc[0] = static_cast<uint16_t>((sc[0] & 0x0fffu) | ((scale & 0x000fu) << 12));
+                sc[1] = static_cast<uint16_t>((sc[1] & 0x0fffu) | ((scale & 0x00f0u) << 8));
+                sc[2] = static_cast<uint16_t>((sc[2] & 0x0fffu) | ((scale & 0x0f00u) << 4));
+                sc[3] = static_cast<uint16_t>((sc[3] & 0x0fffu) | (scale & 0xf000u));
+                std::memcpy(blob.data() + at + 48, sc, 8);
+            } else {
                 std::memcpy(blob.data() + at, &scale, sizeof(scale));
                 if (type == 12 || type == 7) std::memcpy(blob.data() + at + 2, &scale, sizeof(scale));
             }
@@ -110,6 +118,11 @@ int main() {
     // 16/17 and IQ4_XS exercise the per-token legacy fallback as well as optimized 18/21/22.
     for (int gu : {16, 17, 18, 21, 22, 23}) {
         if (!check_format(gu, 20, 64) || !check_format(gu, 20, 96) || !check_format(gu, 42, 64))
+            return 1;
+    }
+    // IQ1_S (19), IQ1_M (29), and i-quant down projections (16/19/22/29) at 256-aligned ff: bit-exact AVX-512 VNNI rows.
+    for (int ty : {19, 29, 16, 22}) {
+        if (!check_format(ty, ty, 256) || !check_format(ty, 20, 256))
             return 1;
     }
     // NVFP4's kernels already preserve singleton arithmetic. Mixed formats also carry scale tails.
