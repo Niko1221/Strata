@@ -320,7 +320,8 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
         return runner_for("nemochonk", model="Compact", **kw), patch
 
     def test_the_runner_default_follows_the_card_class(self):
-        cases = (([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", PACK]}, True),
+        cases = (([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", "C:/m/" + F.MODEL_FILES["Compact"]]}, True),
+                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", PACK]}, False),          # Ultra on a 5090: under 40 % resident with the drafter (live engine 39 %)
                  ([{"name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "arch": "120", "vram_gb": 95.0}], "nvidia", {"args": []}, True),
                  ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", {"backend": "hip"}, False),    # RDNA4: on when asked, not by default (0.2.35.1)
                  ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", None, True),                 # no installed config yet: the card's make
