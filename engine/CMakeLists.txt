@@ -287,6 +287,14 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
                                                 src/core/session_restore_mark.cpp src/core/shared_kv_pool.cpp)
   target_include_directories(session_stream_abort_test PRIVATE include)
   add_test(NAME session_stream_abort_test COMMAND session_stream_abort_test)
+  # The streaming restore's RAM ladder (spec §3 / task 4): the admit boundary with the streaming
+  # composition, the reclaim cascade running at most once per restore, and the refusal's wording.
+  # The ladder's own TU keeps the abort test's link set (shared_kv_pool + the CUDA stubs) out.
+  add_executable(session_stream_admit_test src/core/session_stream_admit_test.cpp
+                                                src/core/session_read_admit.cpp src/core/conversation_memory.cpp
+                                                src/core/conversation_file.cpp)
+  target_include_directories(session_stream_admit_test PRIVATE include)
+  add_test(NAME session_stream_admit_test COMMAND session_stream_admit_test)
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)
