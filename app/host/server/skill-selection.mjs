@@ -4,6 +4,16 @@ const STOPWORDS = new Set([
   'please', 'thanks', 'now', 'just', 'only', 'also', 'again', 'some', 'more', 'make',
   'give', 'tell', 'show', 'look', 'check', 'plain', 'question', 'hello', 'there', 'about',
   'file', 'files', 'code', 'using', 'used', 'need', 'want', 'like',
+  // German function words: the app is localised, so a German prompt must not reach a skill
+  // through its articles alone ("den", "und", "ist"). Nouns and verbs stay features.
+  'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einer', 'eines', 'einem', 'einen',
+  'und', 'oder', 'aber', 'ist', 'sind', 'war', 'waren', 'sein', 'seine', 'nicht', 'kein', 'keine',
+  'mit', 'für', 'von', 'zu', 'zum', 'zur', 'im', 'in', 'am', 'an', 'auf', 'aus', 'bei', 'nach',
+  'vor', 'über', 'unter', 'durch', 'als', 'auch', 'dass', 'wie', 'was', 'wer', 'wo', 'wann',
+  'warum', 'bitte', 'mal', 'noch', 'schon', 'nur', 'sich', 'ich', 'du', 'er', 'sie', 'es',
+  'wir', 'ihr', 'mich', 'mir', 'dich', 'dir', 'kann', 'können', 'muss', 'müssen', 'soll',
+  'sollen', 'will', 'wollen', 'wird', 'werden', 'wurde', 'hat', 'habe', 'haben', 'hatte',
+  'dieser', 'diese', 'dieses', 'diesen', 'diesem', 'man', 'dann', 'denn', 'doch', 'etwa', 'etwas',
 ]);
 
 const INTENT_SYNONYMS = [
