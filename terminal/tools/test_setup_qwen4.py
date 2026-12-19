@@ -256,10 +256,18 @@ class Choices(unittest.TestCase):
                 setup.qwen4_pick_engine(ns(backend="sycl" if backend == "sycl" else None), {"arch": arch}, backend == "hip", backend)
             self.assertFalse(warn.called, (backend, arch))                              # Strix Halo, Intel SYCL and (0.2.34, QA0234 evidence) Blackwell, RDNA 2 / 3 / 4 and Metal are level="tested": no warn, no fail
             self.assertFalse(fail.called, (backend, arch))
-        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
             with self.assertRaises(SystemExit):
                 setup.qwen4_pick_engine(ns(), {"arch": "gfx1103"}, True, "hip")         # 780M iGPU remains in NOT_OFFERED_GFX
             self.assertIn("not offered", fail.call_args[0][0])
+        with mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_GFX1103": "1"}), \
+             mock.patch.object(setup, "warn") as warn, mock.patch.object(setup, "fail") as fail:
+            setup.qwen4_pick_engine(ns(), {"arch": "gfx1103"}, True, "hip")
+            self.assertFalse(fail.called)
+            self.assertTrue(warn.called)
+            self.assertTrue(setup.qwen4_fit.engine_pick("hip", "gfx1103:xnack-")["supported"])
+            for arch in ("gfx1150", "gfx1152"):
+                self.assertFalse(setup.qwen4_fit.engine_pick("hip", arch)["supported"])
 
     def test_pascal_volta_use_the_cuda_12_engine_without_the_opt_in(self):
         found = [{"index": 0, "arch": "61", "name": "GTX 1070 Ti", "vram_gb": 8.0}, {"index": 1, "arch": "70", "name": "Tesla V100", "vram_gb": 32.0}]

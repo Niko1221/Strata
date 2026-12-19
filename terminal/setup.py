@@ -13407,7 +13407,7 @@ def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
     eff_backend = "sycl" if getattr(a, "backend", None) == "sycl" else backend
     arch = (gpu or {}).get("arch")
     pick = qwen4_fit.engine_pick(eff_backend, arch)
-    if eff_backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
+    if eff_backend == "hip" and pick["level"] == "unsupported" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
         fail(pick["words"], "choose another model, or use a PC with an NVIDIA card, Intel Arc card, Strix Halo or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
     if pick["level"] != "tested":
         warn(pick["words"])

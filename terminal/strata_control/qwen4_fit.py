@@ -14,6 +14,8 @@ marked ESTIMATE so a lane that measures can change one line.
 
 from __future__ import annotations
 
+import os
+
 GIB = 1 << 30
 GIB_TO_GB = 1.073741824
 
@@ -697,6 +699,11 @@ ENGINE_PICK = (
 NOT_OFFERED_GFX = ("gfx1103", "gfx1152")
 
 
+def gfx1103_qwen4_enabled() -> bool:
+    """Qwen4 on the Radeon 780M stays opt-in until the Windows path is validated."""
+    return os.environ.get("STRATA_EXPERIMENTAL_GFX1103", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def engine_pick(backend: str | None, arch=None) -> dict:
     """The engine row of a card: `backend` ("cuda" / "hip" / "metal" / "sycl"), `arch` the NVIDIA compute capability (number) or the AMD gcnArchName ("gfx1100:sramecc-:xnack-").  Returns the row
     plus "supported" (True when the model is offered on it) and "words"; an unknown card is {"key": "", "supported": False}."""
@@ -710,6 +717,9 @@ def engine_pick(backend: str | None, arch=None) -> dict:
     if be == "hip":
         name = str(arch or "").split(":")[0].lower()
         if name in NOT_OFFERED_GFX:
+            if name == "gfx1103" and gfx1103_qwen4_enabled():
+                return {"key": "gfx1103", "label": "Radeon 780M (gfx1103)", "backend": "hip", "level": "compiled", "supported": True,
+                        "words": "Radeon 780M (gfx1103): experimental HIP build required. Qwen4-35B-A3B is unverified on this card"}
             return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name}: smaller integrated Radeon cards are not offered Qwen4-35B-A3B in this release"}
         for r in ENGINE_PICK:
             if r["backend"] == "hip" and name in r["gfx"]:
