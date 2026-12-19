@@ -240,7 +240,7 @@ class Selection(unittest.TestCase):
             cfg.write_text(json.dumps({"gpu": [1]}), encoding="utf-8")
             patches = (mock.patch.object(ec, "detect_backend", lambda environ=None: ("cuda", "test")), mock.patch.object(ec, "gpu_makes_present", return_value={"cuda"}),
                        mock.patch.object(ec, "runtime_version", return_value=None), mock.patch.object(ec, "nvidia_driver_version", return_value="590.10"),
-                       mock.patch.object(ec, "cuda_archs_present", return_value=["sm_70", "sm_120"]))
+                       mock.patch.object(ec, "_smi_query", side_effect={"compute_cap": ["7.0", "12.0"], "index,compute_cap": ["0, 7.0", "1, 12.0"]}.__getitem__))
             for p in patches:
                 p.start()
                 self.addCleanup(p.stop)
@@ -249,6 +249,12 @@ class Selection(unittest.TestCase):
                 self.assertEqual((hw["cuda_archs"], hw["cuda_devices"]), (["sm_120"], [1]))
                 cfg.write_text(json.dumps({"gpu": [0, 1]}), encoding="utf-8")
                 self.assertEqual(updater.detect_hardware({})["cuda_archs"], ["sm_70", "sm_120"])
+                rows = {"compute_cap": ["12.0", "[N/A]", "7.0"], "index,compute_cap": ["4, 12.0", "0, [N/A]", "1, 7.0"]}
+                with mock.patch.object(ec, "_smi_query", side_effect=rows.__getitem__):
+                    for devices, want in (([4], ["sm_120"]), ([1, 4], ["sm_70", "sm_120"]), ([0], ["sm_120", "sm_70"])):
+                        cfg.write_text(json.dumps({"gpu": devices}), encoding="utf-8")
+                        hw = updater.detect_hardware({})
+                        self.assertEqual((hw["cuda_archs"], hw["cuda_devices"]), (want, devices))
                 cfg.write_text(json.dumps({"model_name": "x"}), encoding="utf-8")                  # names no card: every card counts
                 hw = updater.detect_hardware({})
                 self.assertEqual(hw["cuda_archs"], ["sm_70", "sm_120"])
