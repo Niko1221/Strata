@@ -16959,6 +16959,15 @@ int main(int argc, char** argv) {
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
+        // The terminal projection below follows the ordinary single-card CUDA MTP round.
+        // Keep alternate drafter, storage, and execution paths in their existing compatibility domain.
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool serial_terminal_mtp = use_mtp && !use_df2 && split_devs.empty() && !peer.valid() && !remote_opt &&
+            o.batch == 0 && o.pipeline_windows == 0 && o.kv == "fp16" && o.kv_resident == 0 &&
+            mtp.kv_state().kv_mode == 0 && mtp.retained_serial_catchup();
+#else
+        constexpr bool serial_terminal_mtp = false;
+#endif
         std::optional<uint64_t> model_fp, config_fp;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
                                     const std::function<void()>& next_file) -> bool {
@@ -17032,6 +17041,7 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_core_end", lad.core_end});
                 }
 #endif
+                c.serial_mtp_terminal_kv = serial_terminal_mtp;
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -28345,6 +28355,7 @@ int main(int argc, char** argv) {
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
             const char* finish = "length";
+            bool terminal_mtp_kv_current = true;
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
@@ -30734,8 +30745,25 @@ int main(int argc, char** argv) {
                     }
                     return ok;
                 };
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
+                bool drafted = true;
+                if (draft_on && !eos && produced_n < cap_now()) {
+                    drafted = req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only();
+                } else if (serial_terminal_mtp) {
+                    using strata::program::draft_kv::TerminalResult;
+                    const bool supported = stop_bound && !hold_on && req_sp.greedy && !mtp.coupled() &&
+                        !gated_proposal && !req_df2 && !srv_mtp_tree && !srv_round_tree && !from_sfx &&
+                        chain_n == 0 && !win_forced && a < mtp.max_t();
+                    const auto terminal = strata::program::draft_kv::finish_serial_window(
+                        o.prompt_cache > 0 && req_ckpt, merged, a + 1, supported, [&](int kept) {
+                            // Linear commit retained window[0..a]. For cell p+i use that row's residual and
+                            // outv[i], its verified next token. Include the exempt last cell to match draft width.
+                            return mtp.prefill(ver.final_R_all(), outv.data(), kept, p, err);
+                        });
+                    drafted = terminal != TerminalResult::failed;
+                    // This request shares the session identity with ordinary MTP. Use earlier prompt
+                    // checkpoints when its terminal rows needed catch-up through another path.
+                    terminal_mtp_kv_current = terminal != TerminalResult::needs_replay;
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -31049,7 +31077,7 @@ int main(int argc, char** argv) {
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
-                if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+                if (nf_hit || !terminal_mtp_kv_current) live_ok = false;   // the next request can use an earlier checkpoint
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at

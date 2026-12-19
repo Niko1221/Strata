@@ -112,6 +112,8 @@ public:
         }
     }
     int max_t() const { return max_t_; }
+    // Whether the ordinary draft round uses retained-width catch-up without experimental draft paths.
+    bool retained_serial_catchup() const;
     uint64_t vram_bytes() const { return vram_; }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:

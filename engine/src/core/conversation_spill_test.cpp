@@ -64,7 +64,15 @@ int main() {
         };
         const fs::path proot = fs::temp_directory_path() / ("strata-spill-persist-" + std::to_string(std::random_device{}()));
         fs::remove_all(proot, ec);
-        const SessionFileIdentity A{0xa1, 5}, B{0xb2, 5}, A2{0xa1, 6};
+        SessionConfig serial;
+        serial.engine_version = "0.1.83";
+        serial.backend = "cuda";
+        serial.kv = "fp16";
+        serial.max_context = 8192;
+        serial.mtp_window = 32768;
+        const SessionFileIdentity A{0xa1, session_config_fingerprint(serial)}, B{0xb2, A.config};
+        serial.serial_mtp_terminal_kv = true;
+        const SessionFileIdentity A2{A.model, session_config_fingerprint(serial)};
         const uint64_t cap = uint64_t(5) << 20;   // three entries (about 1 MiB each, 2 MiB reserved per write)
         std::string e;
         size_t cleaned = 0, adopted = 99;
@@ -178,9 +186,21 @@ int main() {
             }
             check(peak <= cap && s.size() <= 3 && files_on_disk() <= 6, "churn: forty unrelated conversations: the LRU tier stays under the cap");
         }
-        {   // the same model, other settings: the files are not this run's
+        {   // same model and engine version, after the serial MTP terminal repair
             ConversationSpill s;
-            check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 0 && s.size() == 0, "restart: another config fingerprint adopts nothing");
+            check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 0 && s.size() == 0,
+                  "restart after MTP repair: no legacy entries adopted");
+            check(s.put(img({80, 81, 82}, 11), A2, e), "restart after MTP repair: write a corrected entry");
+        }
+        {
+            ConversationSpill s;
+            check(s.open(proot, cap, e, nullptr, &A2, &adopted) && adopted == 1 && s.size() == 1,
+                  "corrected restart: the new fingerprint adopts the corrected entry");
+            const auto m = s.best(std::vector<int32_t>{80, 81, 82, 83}, {}, true);
+            SavedConversation back;
+            check(m.tokens == 3 && s.take_serial(m.serial, A2, {}, back, e) &&
+                  back.live.ids == std::vector<int32_t>({80, 81, 82}) &&
+                  back.live.gdn == std::vector<uint8_t>(1 << 20, 11), "corrected restart: read back byte for byte");
         }
         {   // restart: another model fingerprint
             ConversationSpill s;

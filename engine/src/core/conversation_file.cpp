@@ -914,6 +914,8 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.u64("cvec", c.cvec);
     b.u64("switches", c.switches.size());
     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
+    // Older same-version MTP files can contain stale cells. MTP-free identities keep their original bytes.
+    if (c.serial_mtp_terminal_kv) b.i64("mtp_terminal_kv", 1);
     return b.digest();
 }
 

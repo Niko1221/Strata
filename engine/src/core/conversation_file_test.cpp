@@ -384,6 +384,24 @@ int main() {
         check(differs([](SessionConfig& d) { d.cvec = 7; }), "control vectors enter the config");
         check(differs([](SessionConfig& d) { d.switches[0].second = 1; }), "a switch value enters the config");
         check(differs([](SessionConfig& d) { d.switches.push_back({"X", 0}); }), "the switch list enters the config");
+        SessionConfig serial = c;
+        serial.serial_mtp_terminal_kv = true;
+        const SessionFileIdentity before_fix{id.model, base};
+        const SessionFileIdentity corrected{id.model, session_config_fingerprint(serial)};
+        check(corrected.config != before_fix.config, "same-version MTP terminal repair changes the identity");
+        c.mtp_window = serial.mtp_window = -1;
+        // The unpatched engine's digest for the M0 fixture above.
+        check(session_config_fingerprint(c) == 0xe4b4626c4cf7fa9dull, "the M0 fingerprint is preserved");
+        check(session_config_fingerprint(serial) != session_config_fingerprint(c),
+              "an explicitly negative MTP window still takes the repair marker");
+        const fs::path legacy = dir / "legacy-mtp.bin", current = dir / "current-mtp.bin";
+        check(session_file_write(legacy.string(), original, before_fix, written, error), "write a same-version legacy session");
+        check(rejects(legacy, corrected, "config"), "the corrected identity refuses a legacy session");
+        check(session_file_write(current.string(), original, corrected, written, error), "write a corrected session");
+        SavedConversation restored;
+        size_t restored_bytes = 0;
+        check(session_file_read(current.string(), corrected, restored, restored_bytes, error) && same(original, restored),
+              "the corrected session round-trips with the existing schema");
         // field boundaries: ("ab","c") and ("a","bc") hash differently
         SessionIdentityBuilder x(1), y(1);
         x.str("ab", "c"); y.str("a", "bc");
