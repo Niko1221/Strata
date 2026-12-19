@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <limits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -29,6 +31,7 @@
 #include "strata/core/ink_dspark_layout.hpp"
 #include "strata/core/ink_names.hpp"
 #include "strata/core/mapped_pages.hpp"
+#include "strata/core/ssd_stream_scheduler.hpp"
 #include "ink_q8f_pack.h"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -315,6 +318,14 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
 }
 
 }  // namespace gguf_detail
+
+struct GgufExpertStreamDesc {
+    std::array<strata::core::ExpertProjSpan, 3> spans{};
+    std::array<uint8_t, 32> prefix{};
+    uint32_t body_bytes = 0;
+    uint32_t dn_offset = 0;
+    uint8_t prefix_bytes = 0;
+};
 
 struct GgufAdapter {
     std::unique_ptr<strata::GgufModel> model;
@@ -1103,6 +1114,130 @@ struct GgufAdapter {
 
     bool read_section1(std::vector<uint8_t>& out, std::string&) const {
         out = sec1_arena;
+        return true;
+    }
+
+    // Describe a lossless GGUF_RAW expert as three source projections. The source offsets are
+    // relative to the mapped tensor payloads, never physical GGUF file offsets.
+    bool cold_expert_stream_desc(size_t dir_index, GgufExpertStreamDesc& out, std::string& err) const {
+        out = {};
+        if (layers.empty() || expert_dir.empty() || expert_dir.size() % layers.size() != 0 ||
+            dir_index >= expert_dir.size()) {
+            err = "GGUF cold source: invalid expert directory index";
+            return false;
+        }
+        const size_t n_experts = expert_dir.size() / layers.size();
+        const size_t il = dir_index / n_experts;
+        const size_t e = dir_index % n_experts;
+        const auto& lm = layers[il];
+        const auto& entry = expert_dir[dir_index];
+        if (lm.body_bytes != entry.body_bytes || lm.dn_offset != entry.dn_offset) {
+            err = "GGUF cold source: adapter metadata disagrees with the expert directory";
+            return false;
+        }
+        if (lm.is_nvfp4_to_sf4) {
+            err = "GGUF cold source: NVFP4-to-SF4 experts require the existing repack path";
+            return false;
+        }
+        if (!lm.gu_base || !lm.dn_base || lm.body_bytes < 32u ||
+            e >= lm.gate_scale.size() || e >= lm.up_scale.size() || e >= lm.dn_scale.size()) {
+            err = "GGUF cold source: incomplete expert tensor metadata";
+            return false;
+        }
+
+        size_t gate_bytes = lm.gu_stride;
+        size_t up_bytes = lm.up_stride;
+        uint64_t gate_off = 0;
+        uint64_t up_off = 0;
+        const uint64_t expert = static_cast<uint64_t>(e);
+        if (lm.is_fused_gu) {
+            if ((lm.gu_stride & 1u) != 0u || lm.gu_stride == 0u) {
+                err = "GGUF cold source: fused gate/up stride cannot be split evenly";
+                return false;
+            }
+            gate_bytes = lm.gu_stride / 2u;
+            up_bytes = gate_bytes;
+            if (expert > (std::numeric_limits<uint64_t>::max() - gate_bytes) / lm.gu_stride) {
+                err = "GGUF cold source: fused source offset overflow";
+                return false;
+            }
+            gate_off = expert * lm.gu_stride;
+            up_off = gate_off + gate_bytes;
+        } else {
+            if (!lm.up_base || lm.gu_stride == 0u || lm.up_stride == 0u ||
+                expert > std::numeric_limits<uint64_t>::max() / lm.gu_stride ||
+                expert > std::numeric_limits<uint64_t>::max() / lm.up_stride) {
+                err = "GGUF cold source: incomplete separate gate/up tensors";
+                return false;
+            }
+            gate_off = expert * lm.gu_stride;
+            up_off = expert * lm.up_stride;
+        }
+        if (lm.dn_stride == 0u || expert > std::numeric_limits<uint64_t>::max() / lm.dn_stride) {
+            err = "GGUF cold source: invalid down tensor stride";
+            return false;
+        }
+        const uint64_t dn_off = expert * lm.dn_stride;
+        const size_t up_dst = 32u + gate_bytes;
+        if (gate_bytes == 0u || up_bytes == 0u ||
+            gate_bytes > lm.body_bytes - 32u ||
+            up_dst > lm.body_bytes ||
+            up_bytes > lm.body_bytes - up_dst ||
+            lm.dn_offset < up_dst ||
+            lm.dn_offset > lm.body_bytes ||
+            lm.dn_stride > lm.body_bytes - lm.dn_offset) {
+            err = "GGUF cold source: canonical expert body layout is out of bounds";
+            return false;
+        }
+
+        strata::quant::sk::GgufExpertHeader hdr{};
+        hdr.magic = 0x47475546u;
+        hdr.gu_type = lm.gu_type;
+        hdr.dn_type = lm.dn_type;
+        hdr.flags = 0u;
+        hdr.gate_scale = lm.gate_scale[e];
+        hdr.up_scale = lm.up_scale[e];
+        hdr.dn_scale = lm.dn_scale[e];
+        hdr.reserved = 0u;
+        static_assert(sizeof(hdr) <= 32u, "GGUF expert header must fit the cold prefix");
+        std::memcpy(out.prefix.data(), &hdr, sizeof(hdr));
+        out.prefix_bytes = static_cast<uint8_t>(sizeof(hdr));
+        out.body_bytes = lm.body_bytes;
+        out.dn_offset = lm.dn_offset;
+        const int file_base = static_cast<int>(il * 3u);
+        out.spans[0] = {file_base + 0, gate_off, 32u, gate_bytes};
+        out.spans[1] = {file_base + 1, up_off, up_dst, up_bytes};
+        out.spans[2] = {file_base + 2, dn_off, lm.dn_offset, lm.dn_stride};
+        return true;
+    }
+
+    // Read a bounded chunk from one of the layer's three mapped GGUF source regions.
+    // This callback deliberately does not call release_mapped_pages(): asynchronous cold reads
+    // may still be using neighbouring source pages.
+    bool read_cold_chunk(int file_idx, uint64_t off, uint8_t* dst, size_t len) const {
+        if (!dst || file_idx < 0 || layers.empty() || expert_dir.empty() ||
+            expert_dir.size() % layers.size() != 0) return false;
+        const size_t n_experts = expert_dir.size() / layers.size();
+        const size_t il = static_cast<size_t>(file_idx / 3);
+        const int projection = file_idx % 3;
+        if (il >= layers.size()) return false;
+        const auto& lm = layers[il];
+        const uint8_t* base = nullptr;
+        size_t stride = 0;
+        if (projection == 0) {
+            base = lm.gu_base;
+            stride = lm.gu_stride;
+        } else if (projection == 1) {
+            base = lm.is_fused_gu ? lm.gu_base : lm.up_base;
+            stride = lm.is_fused_gu ? lm.gu_stride : lm.up_stride;
+        } else {
+            base = lm.dn_base;
+            stride = lm.dn_stride;
+        }
+        if (!base || stride == 0u || n_experts > std::numeric_limits<size_t>::max() / stride) return false;
+        const size_t total = stride * n_experts;
+        if (off > total || len > total - static_cast<size_t>(off)) return false;
+        std::memcpy(dst, base + static_cast<size_t>(off), len);
         return true;
     }
 
