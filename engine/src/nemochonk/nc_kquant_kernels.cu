@@ -2346,6 +2346,336 @@ void nc_kquant_experts_gpu_batched(
     }
 }
 
+// =====================================================================================================================
+// Tensor-core grouped MoE prefill for scale-only GGUF expert types (no per-block minimum): MXFP4 (GGUF), IQ2_XXS,
+// IQ2_XS, IQ3_XXS, IQ4_NL, IQ4_XS, Q8_0. One block = 64 weight rows x up to 64 tokens of one expert. Each k-tile of
+// 128 weights is decoded once into int8 + a scale per 16 weights in shared memory; activations are the int8 Q8_1
+// image with one scale per 32. mma.sync m16n8k16 s8 gives the exact integer dot of every 16 weights, which is
+// scaled into fp32 accumulators. sm_80+ (the host only launches it there).
+// =====================================================================================================================
+namespace {
+
+constexpr int KQTC_BM = 64, KQTC_BN = 64, KQTC_KT = 128, KQTC_LD = KQTC_KT + 16;  // LD: bank-conflict-free rows
+
+__host__ __device__ constexpr bool kq_tc_type(NcQuantType qt) {
+    return qt == NcQuantType::MXFP4_BLK || qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS ||
+           qt == NcQuantType::IQ3_XXS || qt == NcQuantType::IQ4_NL || qt == NcQuantType::IQ4_XS ||
+           qt == NcQuantType::Q8_0;
+}
+
+// 8 bits -> 8 bytes of 0xFF (bit set) / 0x00, low 4 bits in .x, high 4 in .y
+__device__ __forceinline__ uint2 kqtc_sign_bytes(uint32_t s) {
+    const uint32_t lo = ((( s       & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    const uint32_t hi = ((((s >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    return make_uint2(lo, hi);
+}
+// Bytewise: m ? -g : g  (g bytes < 128)
+__device__ __forceinline__ uint32_t kqtc_apply_sign(uint32_t g, uint32_t m) { return __vsub4(g ^ m, m); }
+
+__device__ __forceinline__ uint32_t kqtc_lut4(const int8_t* lut, uint32_t nib4) {
+    return (uint32_t)(uint8_t)lut[nib4 & 15u] | ((uint32_t)(uint8_t)lut[(nib4 >> 4) & 15u] << 8) |
+           ((uint32_t)(uint8_t)lut[(nib4 >> 8) & 15u] << 16) | ((uint32_t)(uint8_t)lut[(nib4 >> 12) & 15u] << 24);
+}
+
+__device__ __forceinline__ float kqtc_e8m0_half(uint8_t e) {
+    return e < 2 ? (e ? 0x1p-127f : 0.0f) : __uint_as_float((uint32_t)(e - 1) << 23);
+}
+
+// Decode 32 weights (block `blk` of 32 in a row) into out[8] words of int8 and the scales of its two 16-halves.
+template <NcQuantType QT>
+__device__ __forceinline__ void kqtc_decode32(const uint8_t* __restrict__ row, int blk, uint32_t (&out)[8],
+                                              float& s_lo, float& s_hi) {
+    if constexpr (QT == NcQuantType::MXFP4_BLK) {
+        const uint8_t* p = row + (size_t)blk * 17u;
+        s_lo = s_hi = kqtc_e8m0_half(p[0]);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t q = (uint32_t)p[1 + 4 * w] | ((uint32_t)p[2 + 4 * w] << 8) |
+                               ((uint32_t)p[3 + 4 * w] << 16) | ((uint32_t)p[4 + 4 * w] << 24);
+            // low nibbles -> weights 4w..4w+3, high nibbles -> 16+4w..
+            const uint32_t lo = (q & 0x0Fu) | ((q >> 4) & 0xF0u) | ((q >> 8) & 0xF00u) | ((q >> 12) & 0xF000u);
+            const uint32_t hi = ((q >> 4) & 0x0Fu) | ((q >> 8) & 0xF0u) | ((q >> 12) & 0xF00u) | ((q >> 16) & 0xF000u);
+            out[w]     = kqtc_lut4(iq::c_kvalues_mxfp4x2, lo);
+            out[4 + w] = kqtc_lut4(iq::c_kvalues_mxfp4x2, hi);
+        }
+    } else if constexpr (QT == NcQuantType::IQ4_NL) {
+        const uint8_t* p = row + (size_t)blk * 18u;
+        s_lo = s_hi = ld_f16_f32(p);
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t q = (uint32_t)p[2 + 4 * w] | ((uint32_t)p[3 + 4 * w] << 8) |
+                               ((uint32_t)p[4 + 4 * w] << 16) | ((uint32_t)p[5 + 4 * w] << 24);
+            const uint32_t lo = (q & 0x0Fu) | ((q >> 4) & 0xF0u) | ((q >> 8) & 0xF00u) | ((q >> 12) & 0xF000u);
+            const uint32_t hi = ((q >> 4) & 0x0Fu) | ((q >> 8) & 0xF0u) | ((q >> 12) & 0xF00u) | ((q >> 16) & 0xF000u);
+            out[w]     = kqtc_lut4(iq::c_kvalues_iq4nl, lo);
+            out[4 + w] = kqtc_lut4(iq::c_kvalues_iq4nl, hi);
+        }
+    } else if constexpr (QT == NcQuantType::IQ4_XS) {
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 136u;
+        const float d = ld_f16_f32(p);
+        const uint16_t sh = ld_u16(p + 2);
+        const int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+        s_lo = s_hi = d * (float)(ls - 32);
+        const uint8_t* qs = p + 8 + ib * 16;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t q = (uint32_t)qs[4 * w] | ((uint32_t)qs[4 * w + 1] << 8) |
+                               ((uint32_t)qs[4 * w + 2] << 16) | ((uint32_t)qs[4 * w + 3] << 24);
+            const uint32_t lo = (q & 0x0Fu) | ((q >> 4) & 0xF0u) | ((q >> 8) & 0xF00u) | ((q >> 12) & 0xF000u);
+            const uint32_t hi = ((q >> 4) & 0x0Fu) | ((q >> 8) & 0xF0u) | ((q >> 12) & 0xF00u) | ((q >> 16) & 0xF000u);
+            out[w]     = kqtc_lut4(iq::c_kvalues_iq4nl, lo);
+            out[4 + w] = kqtc_lut4(iq::c_kvalues_iq4nl, hi);
+        }
+    } else if constexpr (QT == NcQuantType::Q8_0) {
+        const uint8_t* p = row + (size_t)blk * 34u;
+        s_lo = s_hi = ld_f16_f32(p);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) out[w] = (uint32_t)ld_u16(p + 2 + 4 * w) | ((uint32_t)ld_u16(p + 4 + 4 * w) << 16);
+    } else if constexpr (QT == NcQuantType::IQ2_XXS) {
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 66u;
+        const uint8_t* q = p + 2 + ib * 8;
+        const uint32_t aux1 = (uint32_t)ld_u16(q + 4) | ((uint32_t)ld_u16(q + 6) << 16);
+        s_lo = s_hi = ld_f16_f32(p) * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq::c_iq2xxs_grid[q[l]];
+            const uint2 m = kqtc_sign_bytes(iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u]);
+            out[2 * l]     = kqtc_apply_sign((uint32_t)g, m.x);
+            out[2 * l + 1] = kqtc_apply_sign((uint32_t)(g >> 32), m.y);
+        }
+    } else if constexpr (QT == NcQuantType::IQ2_XS) {
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 74u;
+        const float d = ld_f16_f32(p) * 0.25f;
+        const uint8_t sc = p[66 + ib];
+        s_lo = d * (0.5f + (float)(sc & 15u));
+        s_hi = d * (0.5f + (float)(sc >> 4));
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q16 = ld_u16(p + 2 + ib * 8 + 2 * l);
+            const uint64_t g = iq::c_iq2xs_grid[q16 & 511u];
+            const uint2 m = kqtc_sign_bytes(iq::c_ksigns_iq2xs[q16 >> 9]);
+            out[2 * l]     = kqtc_apply_sign((uint32_t)g, m.x);
+            out[2 * l + 1] = kqtc_apply_sign((uint32_t)(g >> 32), m.y);
+        }
+    } else {  // IQ3_XXS
+        const int sb = blk >> 3, ib = blk & 7;
+        const uint8_t* p = row + (size_t)sb * 98u;
+        const uint8_t* q = p + 2 + ib * 8;
+        const uint32_t aux1 = (uint32_t)ld_u16(p + 66 + ib * 4) | ((uint32_t)ld_u16(p + 68 + ib * 4) << 16);
+        s_lo = s_hi = ld_f16_f32(p) * (0.5f + (float)(aux1 >> 28)) * 0.5f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 m = kqtc_sign_bytes(iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u]);
+            out[2 * l]     = kqtc_apply_sign(iq::c_iq3xxs_grid[q[2 * l]], m.x);
+            out[2 * l + 1] = kqtc_apply_sign(iq::c_iq3xxs_grid[q[2 * l + 1]], m.y);
+        }
+    }
+}
+
+__device__ __forceinline__ void kqtc_mma_s8_m16n8k16(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b));
+#else
+    (void)c; (void)a0; (void)a1; (void)b;
+#endif
+}
+
+struct KqTcSmem {
+    int8_t w[KQTC_BM][KQTC_LD];            // decoded weights of the k-tile
+    int8_t x[KQTC_BN][KQTC_LD];            // activations of the k-tile
+    float  ws[KQTC_BM][KQTC_KT / 16];      // weight scale per 16
+    float  xd[KQTC_BN][KQTC_KT / 32];      // activation scale per 32
+};
+
+// acc[nt][i] for this warp: rows wr*16 + gid (+8), tokens wc*32 + nt*8 + tig*2 (+1). 8 warps: 4 x 2.
+// `tok_col(j)` gives the activation image column of token j of the chunk, or nullptr past nc.
+template <NcQuantType QT, class TokCol>
+__device__ __forceinline__ void kqtc_gemm_tile(KqTcSmem& sm, const uint8_t* __restrict__ wbase, size_t rb,
+                                               int row0, int M, int K, size_t dsz, int nc, const TokCol& tok_col,
+                                               float (&acc)[4][4]) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int wr = warp >> 1, wc = warp & 1;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.0f;
+
+    for (int k0 = 0; k0 < K; k0 += KQTC_KT) {
+        const int kt = min(KQTC_KT, K - k0);   // multiple of 32
+        __syncthreads();
+        // decode: 64 rows x (kt/32) blocks, one per thread (kt = 128 -> 256 units)
+        for (int u = tid; u < KQTC_BM * (kt >> 5); u += blockDim.x) {
+            const int r = u / (kt >> 5), b = u - r * (kt >> 5);
+            uint32_t v[8];
+            float slo = 0.0f, shi = 0.0f;
+            if (row0 + r < M) {
+                kqtc_decode32<QT>(wbase + (size_t)(row0 + r) * rb, (k0 >> 5) + b, v, slo, shi);
+            } else {
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) v[w] = 0u;
+            }
+            uint4* dst = reinterpret_cast<uint4*>(&sm.w[r][b * 32]);
+            dst[0] = make_uint4(v[0], v[1], v[2], v[3]);
+            dst[1] = make_uint4(v[4], v[5], v[6], v[7]);
+            sm.ws[r][2 * b] = slo;
+            sm.ws[r][2 * b + 1] = shi;
+        }
+        // activations: KQTC_BN tokens x kt bytes (uint4 chunks) + scales
+        const int ch = kt >> 4;
+        for (int u = tid; u < KQTC_BN * ch; u += blockDim.x) {
+            const int j = u / ch, c = u - j * ch;
+            const uint8_t* col = (j < nc) ? tok_col(j) : nullptr;
+            reinterpret_cast<uint4*>(&sm.x[j][0])[c] =
+                col ? __ldg(reinterpret_cast<const uint4*>(col + k0) + c) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        for (int u = tid; u < KQTC_BN * (kt >> 5); u += blockDim.x) {
+            const int j = u / (kt >> 5), b = u - j * (kt >> 5);
+            const uint8_t* col = (j < nc) ? tok_col(j) : nullptr;
+            sm.xd[j][b] = col ? __ldg(reinterpret_cast<const float*>(col + K) + (k0 >> 5) + b) : 0.0f;
+        }
+        __syncthreads();
+
+        const int ra = wr * 16 + gid;
+        #pragma unroll 2
+        for (int k16 = 0; k16 < (kt >> 4); ++k16) {
+            const int kk = k16 * 16 + tig * 4;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm.w[ra][kk]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm.w[ra + 8][kk]);
+            const float w0 = sm.ws[ra][k16], w1 = sm.ws[ra + 8][k16];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int tb = wc * 32 + nt * 8;
+                const uint32_t bb = *reinterpret_cast<const uint32_t*>(&sm.x[tb + gid][kk]);
+                int c[4] = {0, 0, 0, 0};
+                kqtc_mma_s8_m16n8k16(c, a0, a1, bb);
+                const float x0 = sm.xd[tb + tig * 2][k16 >> 1], x1 = sm.xd[tb + tig * 2 + 1][k16 >> 1];
+                acc[nt][0] = fmaf((float)c[0], w0 * x0, acc[nt][0]);
+                acc[nt][1] = fmaf((float)c[1], w0 * x1, acc[nt][1]);
+                acc[nt][2] = fmaf((float)c[2], w1 * x0, acc[nt][2]);
+                acc[nt][3] = fmaf((float)c[3], w1 * x1, acc[nt][3]);
+            }
+        }
+    }
+}
+
+template <NcQuantType QT>
+__global__ void __launch_bounds__(256, 2)
+k_kquant_moe_w1_grouped_tc(const uint8_t* __restrict__ latent_img, const GpuExpertGroup* __restrict__ groups,
+                           const int32_t* __restrict__ group_tok_ids, int n_groups,
+                           __nv_bfloat16* __restrict__ inter_out, uint8_t* __restrict__ inter_act_img,
+                           int L, int I, size_t col_bytes, size_t dsz, size_t i_cs, size_t i_dsz, float clamp_scale) {
+    __shared__ __align__(16) KqTcSmem sm;
+    const int g = blockIdx.y, row0 = blockIdx.x * KQTC_BM;
+    if (g >= n_groups || row0 >= I) return;
+    const GpuExpertGroup grp = groups[g];
+    const size_t rb = kq_row_bytes_ct<QT>(L);
+    const bool fuse_q8 = (inter_act_img != nullptr) && ((I & 31) == 0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int wr = warp >> 1, wc = warp & 1;
+    // epilogue staging reuses the tile memory: [token][row] floats
+    float (*s_out)[KQTC_BM + 1] = reinterpret_cast<float (*)[KQTC_BM + 1]>(&sm);
+    static_assert(sizeof(KqTcSmem) >= sizeof(float) * KQTC_BN * (KQTC_BM + 1), "epilogue staging fits");
+
+    for (int off = 0; off < grp.count; off += KQTC_BN) {
+        const int nc = min(KQTC_BN, grp.count - off);
+        auto tok_col = [&](int j) -> const uint8_t* {
+            const int t = group_tok_ids ? __ldg(group_tok_ids + grp.tok_offset + off + j) : (grp.tok_offset + off + j);
+            return latent_img + (size_t)t * col_bytes;
+        };
+        float acc[4][4];
+        kqtc_gemm_tile<QT>(sm, grp.w1_packed, rb, row0, I, L, dsz, nc, tok_col, acc);
+        __syncthreads();
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int r = wr * 16 + gid, t = wc * 32 + nt * 8 + tig * 2;
+            s_out[t][r]         = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(acc[nt][0], clamp_scale)));
+            s_out[t + 1][r]     = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(acc[nt][1], clamp_scale)));
+            s_out[t][r + 8]     = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(acc[nt][2], clamp_scale)));
+            s_out[t + 1][r + 8] = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(acc[nt][3], clamp_scale)));
+        }
+        __syncthreads();
+        if (fuse_q8) {
+            // one warp per (token, 32-row block): the Q8_1 inter image is per token, blocks of 32 along I
+            for (int u = warp; u < nc * (KQTC_BM / 32); u += 8) {
+                const int j = u >> 1, half = u & 1;
+                if (row0 + half * 32 >= I) continue;
+                kq_store_q8_block_32(s_out[j][half * 32 + lane], (row0 >> 5) + half, lane,
+                                     inter_act_img + (size_t)(grp.tok_offset + off + j) * i_cs, I, i_dsz);
+            }
+        } else {
+            for (int u = threadIdx.x; u < nc * KQTC_BM; u += blockDim.x) {
+                const int j = u / KQTC_BM, r = u - j * KQTC_BM;
+                if (row0 + r < I) inter_out[(int64_t)(grp.tok_offset + off + j) * I + row0 + r] = kq_f32_to_bf16(s_out[j][r]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <NcQuantType QT>
+__global__ void __launch_bounds__(256, 2)
+k_kquant_moe_w2_grouped_tc(const uint8_t* __restrict__ inter_act_img, const GpuExpertGroup* __restrict__ groups,
+                           int n_groups, const int32_t* __restrict__ group_tok_ids,
+                           const float* __restrict__ group_weights, float* __restrict__ latent_accum,
+                           int L, int I, size_t col_bytes, size_t dsz) {
+    __shared__ __align__(16) KqTcSmem sm;
+    const int g = blockIdx.y, row0 = blockIdx.x * KQTC_BM;
+    if (g >= n_groups || row0 >= L) return;
+    const GpuExpertGroup grp = groups[g];
+    const size_t rb = kq_row_bytes_ct<QT>(I);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int wr = warp >> 1, wc = warp & 1;
+    for (int off = 0; off < grp.count; off += KQTC_BN) {
+        const int nc = min(KQTC_BN, grp.count - off);
+        auto tok_col = [&](int j) -> const uint8_t* {
+            return inter_act_img + (size_t)(grp.tok_offset + off + j) * col_bytes;
+        };
+        float acc[4][4];
+        kqtc_gemm_tile<QT>(sm, grp.w2_packed, rb, row0, L, I, dsz, nc, tok_col, acc);
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = row0 + wr * 16 + gid + ((i & 2) ? 8 : 0);
+                const int j = wc * 32 + nt * 8 + tig * 2 + (i & 1);
+                if (j < nc && r < L) {
+                    const int task = grp.tok_offset + off + j;
+                    atomicAdd(&latent_accum[(int64_t)__ldg(group_tok_ids + task) * L + r], __ldg(group_weights + task) * acc[nt][i]);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+bool nc_kquant_grouped_tc_supported(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim, int inter_dim) {
+#if defined(STRATA_USE_HIP)
+    (void)w1_qt; (void)w2_qt; (void)latent_dim; (void)inter_dim;
+    return false;
+#else
+    return kq_tc_type(w1_qt) && kq_tc_type(w2_qt) && (latent_dim & 31) == 0 && (inter_dim & 31) == 0;
+#endif
+}
+
+#define NC_KQTC_SWITCH(QT_, KERNEL, GRID, STREAM, ...) \
+    switch (QT_) { \
+        case NcQuantType::MXFP4_BLK: KERNEL<NcQuantType::MXFP4_BLK><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ2_XXS: KERNEL<NcQuantType::IQ2_XXS><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ2_XS: KERNEL<NcQuantType::IQ2_XS><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ3_XXS: KERNEL<NcQuantType::IQ3_XXS><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ4_NL: KERNEL<NcQuantType::IQ4_NL><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::IQ4_XS: KERNEL<NcQuantType::IQ4_XS><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        case NcQuantType::Q8_0: KERNEL<NcQuantType::Q8_0><<<GRID, 256, 0, STREAM>>>(__VA_ARGS__); break; \
+        default: break; \
+    }
+
 void nc_kquant_experts_gpu_grouped(
     NcQuantType w1_qt, NcQuantType w2_qt,
     const __nv_bfloat16* latent_in, int n_tokens,
@@ -2358,8 +2688,9 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool use_tc) {
     if (n_groups <= 0 || total_tasks <= 0) return;
+    use_tc = use_tc && nc_kquant_grouped_tc_supported(w1_qt, w2_qt, latent_dim, inter_dim);
 
     if (latent_in != nullptr) {
         nc_quant_bf16_to_act_img(latent_in, latent_act_scratch, n_tokens, latent_dim, stream);
@@ -2378,6 +2709,17 @@ void nc_kquant_experts_gpu_grouped(
     const size_t i_dsz = nc_act_img_dsz(inter_dim);
     const size_t i_cs  = nc_act_img_col_bytes(inter_dim);
     uint8_t* fused_i_q8 = ((inter_dim & 31) == 0) ? inter_act_scratch : nullptr;
+
+    if (use_tc) {
+        const dim3 t1((unsigned)((inter_dim + KQTC_BM - 1) / KQTC_BM), (unsigned)n_groups);
+        NC_KQTC_SWITCH(w1_qt, k_kquant_moe_w1_grouped_tc, t1, stream, w1_lat_img, d_groups, w1_tok_ids, n_groups,
+            inter_scratch, fused_i_q8, latent_dim, inter_dim, l_cs, l_dsz, i_cs, i_dsz, clamp_scale)
+        if (!fused_i_q8) nc_quant_bf16_to_act_img(inter_scratch, inter_act_scratch, total_tasks, inter_dim, stream);
+        const dim3 t2((unsigned)((latent_dim + KQTC_BM - 1) / KQTC_BM), (unsigned)n_groups);
+        NC_KQTC_SWITCH(w2_qt, k_kquant_moe_w2_grouped_tc, t2, stream, inter_act_scratch, d_groups, n_groups,
+            d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz)
+        return;
+    }
 
     dim3 g1((inter_dim + 31) / 32, n_groups);
     switch (w1_qt) {

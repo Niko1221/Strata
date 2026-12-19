@@ -4043,9 +4043,12 @@ struct NcEngine::Impl {
             }
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
+            const bool kq_tc_shape = m.is_kquant && nc_kquant_grouped_tc_supported(m.w1_qtype, m.w2_qtype,
+                                                                                    cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            const bool tc_shape = mxfp4_tc_shape || kq_tc_shape;
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -4316,7 +4319,8 @@ struct NcEngine::Impl {
                             p_grps, plan.n_peer_groups, plan.n_peer_tasks,
                             p_toks, p_wts, peer.d_moe_inter,
                             peer.d_moe_lat_q8, peer.d_moe_glat_q8, peer.d_moe_inter_q8, peer.d_latent_accum,
-                            L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                            L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
+                            T >= 32 && nc_tc_ok(peer.sm_version));
                     } else {
                         nc_mxfp4_experts_gpu_grouped(
                             peer.d_latent_in, p_grps, plan.n_peer_groups,
@@ -4457,7 +4461,7 @@ struct NcEngine::Impl {
                         dg_grps, plan.n_gpu_groups, plan.n_gpu_tasks,
                         dg_toks, dg_wts, g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                        L, I, cfg.clamp_scale, g.stream, T >= 32 && nc_tc_ok(g.sm_version));
                 }
             } else if (!plan.use_grouped_gpu) {
                 nc_mxfp4_experts_gpu_batched(
@@ -4552,7 +4556,10 @@ struct NcEngine::Impl {
                 }
             } else {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : ((mxfp4_tc_shape && nc_tc_ok(g.sm_version)) ? 64u : 8u);
+            const bool kq_tc = m.is_kquant && nc_tc_ok(g.sm_version) &&
+                               nc_kquant_grouped_tc_supported(m.w1_qtype, m.w2_qtype, L, I);
+            const size_t max_cg = m.is_kquant ? (kq_tc ? 64u : ((L > 1024) ? 4u : 8u))
+                                              : ((mxfp4_tc_shape && nc_tc_ok(g.sm_version)) ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
@@ -4613,7 +4620,7 @@ struct NcEngine::Impl {
                         g.d_cold_groups[buf], c_grps, c_toks,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter,
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream);
+                        L, I, cfg.clamp_scale, g.stream, kq_tc);
                 } else {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
