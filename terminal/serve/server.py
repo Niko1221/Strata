@@ -8781,10 +8781,34 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+class _ChunkedWriter:
+    """Wrap a socket `wfile` to emit RFC 9112 chunked transfer encoding for SSE responses (#8121)."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._finished = False
+
+    def write(self, data: bytes) -> int:
+        if not data or self._finished:
+            return 0
+        self._raw.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self) -> None:
+        self._raw.flush()
+
+    def finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._raw.write(b"0\r\n\r\n")
+        self._raw.flush()
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0; _sse() upgrades per-response to HTTP/1.1 chunked (#8121)
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -8797,7 +8821,20 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
+            self._sse_writer = None
+            self._raw_wfile = None
+            try:
+                super().handle_one_request()
+            finally:
+                if self._sse_writer is not None:
+                    try:
+                        self._sse_writer.finish()
+                    except OSError:
+                        pass
+                    self.wfile = self._raw_wfile
+                    self._sse_writer = None
+                    self._raw_wfile = None
+                    self.protocol_version = "HTTP/1.0"
             self._drain_body()
 
         def send_response(self, code, message=None):
@@ -9907,12 +9944,19 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
             self._cors()
             self.end_headers()
+            self._raw_wfile = self.wfile
+            self._sse_writer = _ChunkedWriter(self._raw_wfile)
+            self.wfile = self._sse_writer
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
