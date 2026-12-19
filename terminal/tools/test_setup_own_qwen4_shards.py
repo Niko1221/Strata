@@ -66,7 +66,7 @@ class OwnFolderShardNames(unittest.TestCase):
             def download(url, dst, base, **kw):
                 got.append(Path(dst))
                 Path(dst).write_bytes(BLOB)
-            with mock.patch.multiple(setup, download=download, **QUIET), mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size: (urls, (), None)):
+            with mock.patch.multiple(setup, download=download, **QUIET), mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size, *, sha=None: (urls, (), None)):
                 path = setup.qwen4_gguf_fetch(a, "shard2", folder, True, "UD-IQ4_XS")
             self.assertEqual(path, strata / qwen4_family.FAMILY / qwen4_family.GGUF_FILES["shard2"][0])
             self.assertEqual(got, [path])
