@@ -245,7 +245,7 @@ struct Engine {
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
-    bool spec_on = std::getenv("NCX_SPEC_TAIL") == nullptr || std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;
+    bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // opt-in: queued-ahead routed tail (md5-identical, no measurable gain on a 5090: best runs 233.9 with and without, the step is GPU-throughput bound once the mixer and the experts overlap)
     // sp-moe: NCX_TL=1 timeline of the mixer / routed chains of a decode layer (GPU events: fork, mixer end on the 2nd stream, routed end, layer end)
     bool tl_on = std::getenv("NCX_TL") != nullptr;
     std::vector<cudaEvent_t> tl_ev;
