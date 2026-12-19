@@ -26,8 +26,8 @@ VECTOR = frozenset({0, 1, 30, 8, 11, 12, 13, 14, 23})                           
 
 _VECTOR_NAMES = re.compile(r"(attn_norm|post_attention_norm|ssm_alpha|ssm_beta|ssm_dt|ssm_a|ssm_conv1d|ssm_norm|attn_q_norm|attn_k_norm|"
                            r"ffn_gate_inp|ffn_gate_inp_shexp|nextn\.enorm|nextn\.hnorm|nextn\.shared_head_norm)(\.weight|\.bias)?$")
-_MATRIX_NAMES = re.compile(r"(attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp|"
-                           r"nextn\.eh_proj)\.weight$")
+_MATRIX_NAMES = re.compile(r"(attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down|"
+                           r"ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp|nextn\.eh_proj)\.weight$")
 
 
 def kind_of(name: str) -> str:
