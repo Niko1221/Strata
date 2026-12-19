@@ -44,6 +44,12 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+// sp-mega 12-19: the early shared expert / parallel down projection default ON for NVIDIA; OFF for HIP (only a syntax compile ran there, and HIP had an early-path regression before)
+#if defined(STRATA_USE_HIP)
+#define NCX_MEGA_DEFAULT false
+#else
+#define NCX_MEGA_DEFAULT true
+#endif
 #include <thread>
 #include <vector>
 
@@ -1854,9 +1860,9 @@ void Engine::forward(const int* ids, int T) {
     // sp-mega: the shared expert depends on the mixer only (it reads the POST-mixer stream); the routed output joins it in the final write.
     // With the mixer on the second stream, the shared expert chain runs there right behind it and beside the routed branch; the write
     // (routed + shared, the same nc_wide_write call the unfused qlin_write makes) follows the join. NCX_SH_EARLY=0 turns it off.
-    static const bool sh_early_on = !std::getenv("NCX_SH_EARLY") || std::atoi(std::getenv("NCX_SH_EARLY")) != 0;
+    static const bool sh_early_on = std::getenv("NCX_SH_EARLY") ? std::atoi(std::getenv("NCX_SH_EARLY")) != 0 : NCX_MEGA_DEFAULT;
     bool sh_early_done = false;
-    static const bool down_par_on = !std::getenv("NCX_DOWN_PAR") || std::atoi(std::getenv("NCX_DOWN_PAR")) != 0;
+    static const bool down_par_on = std::getenv("NCX_DOWN_PAR") ? std::atoi(std::getenv("NCX_DOWN_PAR")) != 0 : NCX_MEGA_DEFAULT;
     auto shared_early = [&](Layer& l) {
         if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
         nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
