@@ -148,6 +148,36 @@ int main() {
               "a name length near 2^64: refused as a truncated header");
         if (err.find("unexpected end of file in header") == std::string::npos) std::printf("  (%s)\n", err.c_str());
     }
+    {
+        // UINT64_MAX is not a GGUF alignment (the field is a uint32 nonzero power of two).  The old
+        // round-up overflowed to data_start 0, so the header itself became the tensor payload.
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 1);                       // n_tensors
+        put<uint64_t>(b, 1);                       // n_kv
+        put_str(b, "general.alignment");
+        put<uint32_t>(b, 10);                      // U64 metadata value
+        put<uint64_t>(b, UINT64_MAX);
+        put_str(b, "x");
+        put<uint32_t>(b, 1);                       // n_dims
+        put<uint64_t>(b, 8);
+        put<uint32_t>(b, 0);                       // F32
+        put<uint64_t>(b, 0);                       // offset from data_start
+        b.resize(96, 0);
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
+        std::string err;
+        try {
+            strata::GgufFile g(path.string());
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.find("general.alignment") != std::string::npos,
+              "a huge non-power-of-two alignment: refused instead of overflowing data_start");
+        if (err.find("general.alignment") == std::string::npos) std::printf("  (%s)\n", err.c_str());
+    }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

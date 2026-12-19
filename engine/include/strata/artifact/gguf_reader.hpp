@@ -545,10 +545,14 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            if (a->type != MetaType::U32 || a->u == 0 || (a->u & (a->u - 1)) != 0)
+                throw std::runtime_error("GGUF: general.alignment must be a uint32 nonzero power of two");
+            align = a->u;
+        }
         alignment_ = align;
-        data_start_ = (c.pos() + align - 1) / align * align;
+        const uint64_t pad = c.pos() % align;
+        data_start_ = pad ? c.pos() + (align - pad) : c.pos();
         if (data_start_ > size_) {
             // A file with tensors needs its data section.  One without (a split model's metadata-only first
             // shard) may end at its header, before the aligned start - unsloth's UD-Q5_K_XL shard 1 ends 6 bytes
