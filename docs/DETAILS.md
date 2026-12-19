@@ -363,7 +363,10 @@ and on Windows. `STRATA_PREFILL_HOST_PLAN=0` turns it off; `STRATA_SSD_GBPS` ove
 With `--stats` the engine prints the tiers of the decode (`expert tiers`: blobs from the RAM copy, blobs and MB from the
 files, read time; `routing prefetch`: how many file reads had been warmed). The server log has the same per request, and
 `GET /metrics` lists `ram_blobs`, `file_blobs`, `file_mb`, `drafts_offered` and `drafts_accepted` per recent request, with
-`totals` since the start. `hit_rate` is the VRAM share of the experts looked up; experts the GPU reads over PCIe
+`totals` since the start. In a batch, `dflash2_no_room` counts each slot that had budget for a DFlash2 draft but got
+no spare row in a verified decode window. One window can count several slots. The field is absent on a request unless
+the engine reports a count. With batch DFlash2 active, the total starts at zero. Older engines do not report skips.
+`hit_rate` is the VRAM share of the experts looked up; experts the GPU reads over PCIe
 (`--pcie-frac`) are not in it, so a higher `--pcie-frac` raises it even when decoding gets slower. `pcie_share` is their
 share of all routed experts. The Monitor tab shows both. The request list in the Monitor tab also shows the prompt's own speed: what the cache already held is not read
 again, so it is the fresh tokens (`prompt_tokens` minus `reused`) over the prompt time (`prompt_ms`), and a request that read no

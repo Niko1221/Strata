@@ -230,6 +230,15 @@ class SlotLegAccounting(unittest.TestCase):
         self.assertEqual((total["generated"], total["decode_ms"], total["prompt_ms"]), (35, 450.0, 50.0))
         self.assertNotIn("prompt_read", total)
 
+    def test_no_room_counts_survive_returns_to_solo(self):
+        carry = {}
+        carry_leg(carry, {"dflash2_no_room": 2})
+        carry_leg(carry, {"generated": 15})
+        carry_leg(carry, {"dflash2_no_room": 3})
+        total = add_carry(carry, {"generated": 5})
+        self.assertEqual(total["dflash2_no_room"], 5)
+        self.assertEqual(request_stats([total, {}, {"dflash2_no_room": 1}])["dflash2_no_room"], 6)
+
     def test_missing_slot_time_stays_unknown_after_solo_carry(self):
         carry = {}
         carry_leg(carry, {"generated": 10, "decode_ms": None, "prompt_ms": 50.0})

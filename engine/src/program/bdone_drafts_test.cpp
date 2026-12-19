@@ -15,6 +15,8 @@ int main() {
     CHECK(bdone_drafts_text(5, 0) == " drafts=5:0");      // proposals checked, none kept: the counters say so (not "0 drafts")
     CHECK(bdone_drafts_text(5, 9) == " drafts=5:5");      // never more kept than checked
     CHECK(bdone_drafts_text(5, -2) == " drafts=5:0");
+    CHECK(bdone_drafts_text(0, 0, 4) == " dflash2_no_room=4");
+    CHECK(bdone_drafts_text(5, 3, 4) == " drafts=5:3 dflash2_no_room=4");
     if (failed) return 1;
     std::printf("bdone_drafts_test: ok\n");
     return 0;

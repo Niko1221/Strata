@@ -2604,7 +2604,10 @@ class DoneLineEngine(MockEngine):
         try:
             yield from super().generate(ids, max_new, sampling, cancel, embeddings)
         finally:
-            StrataEngine._parse_done(self, self.done_lines.pop(0))
+            done, _, bdone = self.done_lines.pop(0).partition("\n")
+            StrataEngine._parse_done(self, done)
+            if bdone:
+                StrataEngine._apply_bdone(self, bdone.split())
 
 
 class DraftCounts(unittest.TestCase):
@@ -2614,11 +2617,13 @@ class DraftCounts(unittest.TestCase):
     def test_drafts_in_history_and_totals(self):
         tok = ByteTokenizer()
         engine = DoneLineEngine(tok, "</think>\n\nok", max_context=CTX, done_lines=[
-            "DONE 4 20 40.0 30.0 stop 7 12 0",                  # 7 of 12 drafts accepted
+            "DONE 4 20 40.0 30.0 stop 7 12 0\nBDONE 0 4 stop 1.0 dflash2_no_room=2",
             "DONE 4 20 40.0 30.0 stop",                          # an engine that reports no drafts
-            "DONE 4 20 40.0 30.0 stop 3 5 0 9 10"])
+            "DONE 4 20 40.0 30.0 stop 0 0 0 9 10\nBDONE 1 4 stop 1.0 drafts=5:3 dflash2_no_room=4"])
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.assertEqual((svc.totals["drafts_offered"], svc.totals["drafts_accepted"]), (0, 0))
+        self.assertNotIn("dflash2_no_room", svc.totals)
+        self.assertNotIn("dflash2_no_room", svc.metrics()["totals"])
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
@@ -2636,6 +2641,18 @@ class DraftCounts(unittest.TestCase):
         rows = m["requests"]                                      # newest first
         self.assertEqual([(r["drafts_offered"], r["drafts_accepted"]) for r in rows], [(5, 3), (None, None), (12, 7)])
         self.assertEqual((m["totals"]["drafts_offered"], m["totals"]["drafts_accepted"]), (17, 10))
+        self.assertNotIn("dflash2_no_room", rows[1])
+        self.assertEqual([r.get("dflash2_no_room") for r in rows], [4, None, 2])
+        self.assertEqual(m["totals"]["dflash2_no_room"], 6)
+
+    def test_no_room_without_draft_tokens(self):
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.last = {}
+        StrataEngine._apply_bdone(engine, "BDONE 0 4 stop 1.0 dflash2_no_room=-1 dflash2_no_room=abc".split())
+        self.assertNotIn("dflash2_no_room", engine.last)
+        StrataEngine._apply_bdone(engine, "BDONE 0 4 stop 1.0 dflash2_no_room=3".split())
+        self.assertEqual(engine.last["dflash2_no_room"], 3)
+        self.assertNotIn("drafts_offered", engine.last)
 
 
 class ControlLineReading(unittest.TestCase):

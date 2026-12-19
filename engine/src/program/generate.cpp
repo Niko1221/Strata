@@ -20087,6 +20087,7 @@ int main(int argc, char** argv) {
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
+            int64_t dflash2_no_room = 0;              ///< --batch DFlash2: verified windows where this slot had no spare row for a draft (#10256)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
@@ -21058,6 +21059,7 @@ int main(int argc, char** argv) {
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
             int sfx_match_used[64] = {};
+            bool df2_no_room[64] = {};
             int nact_all = 0;
             for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++nact_all;
             bool df2_backoff = false;
@@ -21138,6 +21140,8 @@ int main(int argc, char** argv) {
                     }
                     // 2) Compute DFlash2 draft budget for comparison (0 if this slot skipped taps during earlier backoff)
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
+                    // A zero share is different from a draft pruned for confidence. Charge only slots in a committed window below.
+                    if (b < 64) df2_no_room[b] = share == 0 && !q.df2_skipped && room_cap > 0 && configured > 0 && df2_cap > 0;
                     const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
                         spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
@@ -21682,7 +21686,7 @@ int main(int argc, char** argv) {
                                      "(%lld tokens generated) cleanly to free pages for surviving slots\n",
                              A, victim, (long long) vsl.produced);
                 std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
-                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
+                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc, vsl.dflash2_no_room).c_str());
                 std::fflush(stdout);
                 vsl.active = false;
                 vsl.cached = false;
@@ -21809,6 +21813,7 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
+                if (batch_df2 && active[a] < 64 && df2_no_room[active[a]]) ++bs[(size_t) active[a]].dflash2_no_room;
             }
             if (kqp_ring_batch_mtp && step_off > 0) {
                 const double r_acc = (double) step_acc / (double) step_off;
@@ -21878,7 +21883,7 @@ int main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc, sl.dflash2_no_room).c_str());
                         sl.active = false;
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
@@ -22618,7 +22623,7 @@ int main(int argc, char** argv) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     char rd_txt[40] = "";   // (STRATA_SLOT_READ: what the slot's own read of the turn took)
                     if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
-                    std::printf("BDONE %d %lld %s %.1f%s%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    std::printf("BDONE %d %lld %s %.1f%s%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc, sl.dflash2_no_room).c_str());
                     sl.active = false;
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
@@ -22866,7 +22871,7 @@ int main(int argc, char** argv) {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc, sl.dflash2_no_room).c_str());
                         sl.active = false;
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
@@ -22946,7 +22951,7 @@ int main(int argc, char** argv) {
                                      "ending slot %d (%lld tokens generated) cleanly to free pages for surviving slots\n",
                              n_act, victim, (long long) vsl.produced);
                 std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
-                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
+                            strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc, vsl.dflash2_no_room).c_str());
                 std::fflush(stdout);
                 if (vsl.rd_ck_due && rd_ck_pending > 0) --rd_ck_pending;
                 vsl.active = false;
