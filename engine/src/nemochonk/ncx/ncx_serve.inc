@@ -240,6 +240,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             std::vector<uint16_t> all;
+            std::vector<size_t> counts;
+            const size_t ctx_lim = (size_t)e.max_ctx - 1;
             size_t total = 0;
             bool bad = false;
             for (auto& pth : image_paths) {
@@ -252,13 +254,37 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     bad = true;
                     break;
                 }
-                total += (size_t)gh * (size_t)gw;
+                if (gh <= 0 || gw <= 0) {
+                    std::printf("ERR image_failed invalid grid %dx%d\n", gh, gw);
+                    bad = true;
+                    break;
+                }
+                const size_t ghs = (size_t)gh, gws = (size_t)gw;
+                if (ghs > ctx_lim / gws || ghs * gws > ctx_lim - total) {
+                    std::printf("ERR prompt_exceeds_ctx\n");
+                    bad = true;
+                    break;
+                }
+                const size_t n = ghs * gws;
+                counts.push_back(n);
+                total += n;
                 all.insert(all.end(), emb.begin(), emb.end());
             }
             if (bad) { std::fflush(stdout); continue; }
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
-            if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            if (n10 != total && n10 != counts.size()) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            if (n10 != total) {
+                if (ids.size() - n10 > ctx_lim - total) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
+                std::vector<int> expanded;
+                expanded.reserve(ids.size() - n10 + total);
+                size_t img_i = 0;
+                for (int t : ids) {
+                    if (t == 10) expanded.insert(expanded.end(), counts[img_i++], 10);
+                    else expanded.push_back(t);
+                }
+                ids.swap(expanded);
+            }
             e.img_emb.swap(all);
             e.img_count = total;
             e.img_next = 0;
