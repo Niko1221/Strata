@@ -1606,12 +1606,7 @@ struct NcEngine::Impl {
         const size_t n = (size_t)N * (size_t)(K / 32);
         std::vector<float> sf(n);
         if (!st.read_into(*sloc, sf.data(), n * 4, err)) return false;
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t bits; std::memcpy(&bits, &sf[i], 4);
-            if (sf[i] > 0.0f && (bits & 0x007FFFFFu) != 0) { err = weight_name + ": qscale is not a power of two"; return false; }
-            dst[i] = (sf[i] <= 0.0f) ? 0 : (uint8_t)((bits >> 23) & 0xFFu);
-        }
-        return true;
+        return nc_f32_scales_to_e8m0(sf.data(), n, dst, weight_name, err);
     }
 
     // Upload a host BF16 [N, K] matrix converted per `mode` (see dense_conv_mode). For mode 1, `w` must already carry
@@ -1733,10 +1728,7 @@ struct NcEngine::Impl {
             } else if (sloc->dtype == "F32") {
                 std::vector<float> sf32(sbytes);
                 if (!st.read_into(*sloc, sf32.data(), sbytes * 4, err)) return false;
-                for (size_t i = 0; i < sbytes; ++i) {
-                    uint32_t bits; std::memcpy(&bits, &sf32[i], 4);
-                    e8m0[i] = (sf32[i] <= 0.0f) ? 0 : (uint8_t)((bits >> 23) & 0xFFu);
-                }
+                if (!nc_f32_scales_to_e8m0(sf32.data(), sbytes, e8m0.data(), weight_name, err)) return false;
             } else {
                 err = "unsupported FP8 scale dtype: " + sloc->dtype;
                 return false;
@@ -1835,10 +1827,7 @@ struct NcEngine::Impl {
                 } else if (sloc->dtype == "F32") {
                     std::vector<float> sf32(sb);
                     if (!st.read_into(*sloc, sf32.data(), sb * 4, err)) return false;
-                    for (size_t i = 0; i < sb; ++i) {
-                        uint32_t bits; std::memcpy(&bits, &sf32[i], 4);
-                        sdst[i] = (sf32[i] <= 0.0f) ? 0 : (uint8_t)((bits >> 23) & 0xFFu);
-                    }
+                    if (!nc_f32_scales_to_e8m0(sf32.data(), sb, sdst, it.first, err)) return false;
                 } else {
                     err = "unsupported FP8 scale dtype: " + sloc->dtype;
                     return false;
