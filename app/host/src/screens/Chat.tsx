@@ -668,7 +668,7 @@ export function ChatScreen() {
             // The threshold has to tolerate the height estimate moving under
             // us, or the pill flickers as turns render during a scroll.
             const distance = distanceFromBottom(el);
-            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
+            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current, streamingRef.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
             setLastPromptOff(promptOffset(el));
         }} onWheel={(e) => {

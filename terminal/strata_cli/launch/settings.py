@@ -383,6 +383,27 @@ def inkling_slots_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: f
     return out
 
 
+def qwen4_planned_slots(build: str, backend: str, n: int) -> int | None:
+    """The requests a Qwen4 start of `build` runs together for --parallel n, from the server's own rule (serve/server_parts/engines.py parallel_plan), when the installed engine package has
+    the wide windows (BUILD.json verify_max_t above 8) or a KQP switch of the person's is set: there the fixed 8 of the 8-row engine is wrong (0.2.34: a W=128 package with KQP ran 16 while
+    this said "keeps 8").  None: the 8-row package, or nothing can be read - the caller keeps its own number."""
+    try:
+        from serve import kqp_default
+        from serve.server_parts import engines
+        from strata_control import qwen4_family
+        ref = "component:strata-q4-lite" if build in getattr(qwen4_family, "GGUF_BUILDS", ()) else "component:strata-q4-lite/strata-q4-lite"
+        cfg = {"exe": ref, "arch": "qwen4exp_q4_lite", "backend": backend, "model_name": "qwen4-35b-a3b-" + str(build).lower(), "parallel": int(n), "args": []}
+        have = kqp_default.effective_env(cfg)
+        wide = kqp_default.verify_max_t(ref, cfg)
+        mine = str(have.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0")       # the one switch the server's rule reads (64 requests)
+        if (wide is None or wide <= 8) and not mine:
+            return None
+        _batch, slots, _line = engines.parallel_plan(cfg, [], int(n))
+        return int(slots)
+    except Exception:                                         # noqa: BLE001 - a plan that cannot work this out keeps the old number
+        return None
+
+
 def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, vendor: str | None = None) -> list[Notice]:
     """`--parallel N` for Qwen4-35B-A3B: a .strata build on NVIDIA or AMD runs up to qwen4_family.PARALLEL_MAX requests at once once the engine takes the flag (READY-TO-FILL: STRATA_BUILD_FLAG_READY["parallel"]);
     the GGUF build, a Mac and an engine without slots answer one at a time; Loop (2 steps) runs one request at a time.  Warn, never block."""
@@ -400,7 +421,16 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     if str(s.loop or "").lower() == "on":
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
+    if backend == "metal":                                    # a Mac with STRATA_KQP_METAL's wide engine: as many requests as its memory holds with this model at this context (the server's cap, serve/server_parts/engines.py)
+        held = qwen4_family.metal_parallel_cap(build, ram_gb, int(s.context or qwen4_fit.DEFAULT_CONTEXT))
+        if n > held:
+            out.append(Notice("warn", f"{n} requests at once is more than this Mac's memory holds with {build} at this context: it keeps {held}.",
+                              "The others wait their turn; a shorter context or a smaller model holds more."))
+        return out
     top = qwen4_family.MAIN_PARALLEL_MAX if qwen4_family.main_parallel_offered(build, backend) else qwen4_family.PARALLEL_MAX      # the main route's batch window holds eight rows
+    planned = qwen4_planned_slots(build, backend, n)
+    if planned is not None:
+        top = planned                                         # a wide-window package or a KQP switch: the server's own number (engines.parallel_plan), the slot sessions the engine makes
     if n > top:
         out.append(Notice("warn", f"{n} requests at once is more than this engine runs for Qwen4-35B-A3B: it keeps {top}.", "The others wait their turn."))
         return out

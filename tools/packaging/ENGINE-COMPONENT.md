@@ -40,7 +40,7 @@ A package folder is immutable: a new build is a new folder.
 Example (shortened):
 
 ```json
-{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.83",
+{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.84",
  "platform": "linux-x86_64", "backend": "cuda", "archs": ["sm_86"], "min_driver": {"nvidia": "580.65"},
  "build_id": "be885026f96a-cuda13.0", "entrypoint": "strata",
  "files": [{"path": "strata", "sha256": "<64 hex>", "bytes": 191000000}], "signature": null}
@@ -83,7 +83,7 @@ UTF-8). It contains every file hash, so one signature covers the whole package. 
 
 ## Building a package
 
-    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.83 \
+    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.84 \
         --out <components>/engine --arch sm_86 --arch compute_89 --min-driver nvidia=580.65 \
         [--build-id <id>] [--variant cuda13] [--platform linux-x86_64] [--include 'rocm/**' --include strata-vision.exe | --tree]
     python packaging/package_engine.py --verify <package folder>       # full hash check
@@ -98,7 +98,7 @@ the manifest file (which holds every file's hash), used as the package's digest 
 
 ## What each target's package holds
 
-Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`; Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
+Variants in the release: Windows `cuda13`, `cuda12`, `rx9070`, `rdna3`, `rdna2`, `strixpoint` (0.2.34: gfx1150, Radeon 890M / 880M); Linux `cuda13`, `cuda12`, `rx9070`, `rx7900`, `halo`, `rx6000`, plus
 the SYCL and Metal packages, and (0.2.7.1) Linux ARM64 `cuda13` for the NVIDIA DGX Spark.
 
 | Package | Built on | Contents | Notes |
@@ -144,7 +144,7 @@ At run time a reader that still cannot start tells why (stderr tail, exit status
 
 ## Picture reader in an Intel Arc (SYCL) q4_lite package
 
-The `strata-q4-lite` package of Intel Arc (`build_sycl_port_windows.py`, `build_sycl_port_linux.sh`, and `build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`) carries
+The `strata-q4-lite` component package of Intel Arc (`build_sycl_windows.py` / `build_sycl_linux.sh` with `SHAPE=q4_lite`; the strata-q4-lite port packagers are deleted since 0.2.34) carries
 the CPU picture reader `strata-vision[.exe]` beside `strata` (built by `packaging/vision_cpu.py`: Strata's own reader, portable, no GPU runtime; `--no-reader` / `READER=0` leave it out).
 `package_engine.py` then writes the capability word `strata_vision` into the manifest's `features` (a package without the reader writes none), `feed_tool.py` copies it into the feed
 entry, and the Control moves a Qwen4 tier that spills the card to the main `strata` route with pictures on only for a package that declares it

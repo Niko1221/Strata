@@ -52,30 +52,13 @@ class CapabilityWords(unittest.TestCase):
         self.assertEqual(qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"], package_engine.MAIN_ROUTE_FEATURE)
 
 
-class PortPackagersKeepTheWord(unittest.TestCase):
-    def test_windows_packager_adds_strata_tiers_to_the_words_it_finds(self):
-        text = (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r'data\["features"\] = sorted\(set\(data\.get\("features"\) or \[\]\) \| \{FEATURE\}\)')
-        self.assertNotRegex(text, r'data\["features"\] = \[FEATURE\]')
-        self.assertIn('- {"strata_on_main", READER_FEATURE}', text)    # a manifest with only the main-route word and the reader word (strata_vision, package_engine.py) is fine without --serves
-
-    def test_windows_pure_aot_package_says_min_runtime(self):
-        text = (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8")
-        self.assertIn('if "spir64" not in archs:', text)
-        self.assertIn('arch_args += ["--min-runtime", MIN_RUNTIME_AOT]', text)
-        m = re.search(r'^MIN_RUNTIME_AOT = "([0-9.]+)"', text, re.M)
-        self.assertTrue(m and m.group(1) == "0.1.78")
-        from strata_control import feed
-        self.assertEqual(feed.SYCL_WINDOWS_ARCH_GATED_FROM, m.group(1))
-
-    def test_linux_packager_adds_strata_tiers_to_the_words_it_finds(self):
-        text = (PACK / "build_sycl_port_linux.sh").read_text(encoding="utf-8")
-        self.assertRegex(text, r'd\["features"\] = sorted\(set\(d\.get\("features"\) or \[\]\) \| \{"strata_tiers"\}\)')
-        self.assertNotRegex(text, r'd\["features"\] = \["strata_tiers"\]')
-
+class PortPackagersAreGone(unittest.TestCase):
+    def test_the_sycl_port_packagers_are_deleted(self):
+        for name in ("build_sycl_port_windows.py", "build_sycl_port_linux.sh"):          # 0.2.34: no package holds strata-q4-lite; git keeps them
+            self.assertFalse((PACK / name).exists(), name)
 
 class OneEnginePackages(unittest.TestCase):
-    """Owner decision 2026-12-14 (one engine, release 0.2.32): only a hip q4_lite package may carry strata-q4-lite (package_engine.Q4LITE_PACKAGE_BACKENDS)."""
+    """Owner decision 2026-12-14 (one engine, release 0.2.32; AMD 2026-12-16, release 0.2.34): no q4_lite package may carry strata-q4-lite (package_engine.Q4LITE_PACKAGE_BACKENDS is empty)."""
 
     def _src(self, root: Path, win: bool) -> Path:
         src = root / "src"
@@ -84,15 +67,16 @@ class OneEnginePackages(unittest.TestCase):
             (src / name).write_bytes(b"MZ" if win else b"\x7fELF")
         return src
 
-    def test_the_switch_names_amd_only(self):
-        self.assertEqual(tuple(package_engine.Q4LITE_PACKAGE_BACKENDS), ("hip",))
+    def test_the_switch_names_no_backend(self):
+        self.assertEqual(tuple(package_engine.Q4LITE_PACKAGE_BACKENDS), ())
         from strata_control import qwen4_family
         self.assertEqual(tuple(qwen4_family.Q4LITE_BACKENDS), tuple(package_engine.Q4LITE_PACKAGE_BACKENDS))
         self.assertEqual(package_engine.Q4LITE_PROGRAM, qwen4_family.STRATA_PROGRAM)
 
-    def test_a_cuda_sycl_or_metal_q4_lite_package_with_the_program_is_refused(self):
+    def test_a_q4_lite_package_with_the_program_is_refused_on_every_backend(self):
         import tempfile
         for backend, target, archs in (("cuda", "linux-x86_64", ("sm_86",)), ("sycl", "linux-x86_64", ("spir64",)), ("cuda", "windows-x86_64", ("sm_86",)), ("sycl", "windows-x86_64", ("bmg-g31",))):
+            # (a hip package is refused before this by its own BUILD.json rule; the switch itself names no backend: test_the_switch_names_no_backend)
             with self.subTest(backend=backend, target=target), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 src = self._src(root, target.startswith("windows"))
@@ -107,12 +91,13 @@ class OneEnginePackages(unittest.TestCase):
         self.assertEqual(package_engine.capability_words("q4_lite", "sycl", ["strata_tiers"]), ["strata_on_main", "strata_tiers"])
         self.assertEqual(package_engine.capability_words("q4_lite", "hip"), ["strata_on_main"])
 
-    def test_the_two_sycl_port_packagers_are_retired_and_the_cuda_ones_skip_the_program(self):
-        self.assertIn("retired", (PACK / "build_sycl_port_linux.sh").read_text(encoding="utf-8"))
-        self.assertIn("retired", (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8"))
-        self.assertIn('q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}', (PACK / "build_cuda_linux.sh").read_text(encoding="utf-8"))
-        self.assertIn('os.environ.get("Q4LITE_IN_CUDA_PACKAGE") == "1"', (PACK / "build_cuda_windows.py").read_text(encoding="utf-8"))
-        self.assertIn('q4lite_bin="$OUT/bq/strata-q4-lite"', (PACK / "build_hip_linux.sh").read_text(encoding="utf-8"))          # AMD still builds it
+    def test_no_script_builds_the_program(self):
+        for script in ("build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh", "build_hip_linux.sh", "../../engine/spark/build_engine.sh"):
+            text = (PACK / script).read_text(encoding="utf-8")
+            for word in ("Q4LITE_IN_CUDA_PACKAGE", "q4lite_bin", "q4lite_exe", "--target strata-q4-lite", "engine/src/q4lite\" -B", "-S engine/src/q4lite"):
+                self.assertNotIn(word, text, (script, word))
+        hip = (PACK / "build_hip_linux.sh").read_text(encoding="utf-8")
+        self.assertIn('if [ "${SHAPE:-}" = q4_lite ] && [ -z "${MIN_RUNTIME:-}" ] && [ -z "${NO_PACKAGE:-}" ]; then', hip)          # a hip q4_lite package names the first Control that needs no strata-q4-lite
 
 
 class GatedOneEnginePackages(unittest.TestCase):
@@ -148,14 +133,13 @@ class GatedOneEnginePackages(unittest.TestCase):
 
     def test_the_aarch64_pair_neither_builds_nor_includes_the_program(self):
         spark = (PACK.parent.parent / "engine" / "spark" / "build_engine.sh").read_text(encoding="utf-8")
-        self.assertIn("q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}", spark)
-        self.assertIn('if [ "${SHAPE:-}" = q4_lite ] && [ "$q4lite_in_cuda_package" = 1 ]', spark)
         aarch = (PACK / "build_cuda_linux_aarch64.sh").read_text(encoding="utf-8")
-        self.assertIn('$( [ "${Q4LITE_IN_CUDA_PACKAGE:-0}" = 1 ] && [ -f "$stage/engine/strata-q4-lite" ] && echo "--include strata-q4-lite" )', aarch)
+        for text in (spark, aarch):
+            self.assertIsNone(re.search(r'--include"?,? ?"?strata-q4-lite|--target strata-q4-lite|cp [^\n]*strata-q4-lite', text))
         self.assertIn("req=$shape_pkg", aarch)                   # --min-runtime comes with shape_pkg (shape_build.sh)
 
-    def test_no_other_non_hip_script_includes_the_program(self):
-        for script in ("build_sycl_linux.sh", "build_sycl_windows.py", "mac/build_engine.sh"):
+    def test_no_script_includes_the_program(self):
+        for script in ("build_sycl_linux.sh", "build_sycl_windows.py", "mac/build_engine.sh", "build_hip_linux.sh", "build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh"):
             text = (PACK / script).read_text(encoding="utf-8")
             self.assertIsNone(re.search(r'--include"?,? ?"?strata-q4-lite|--target strata-q4-lite|cp [^\n]*strata-q4-lite', text), script)
 

@@ -26,7 +26,11 @@ class MacBuildEngineShape(unittest.TestCase):
         self.assertIn('SHAPE_ARGS=(--shape "$SHAPE")', self.sh)
         self.assertIn('--platform macos-arm64 --tree "${SHAPE_ARGS[@]}"', self.sh)
         self.assertIn('GEOM_JSON=\', "geometry": "\'"$SHAPE"\'"\'', self.sh)
-        self.assertIn('"vision": "metal"\'"$GEOM_JSON"\'}', self.sh)
+        self.assertIn('"vision": "metal"\'"$GEOM_JSON$WINDOW_JSON"\'}', self.sh)
+        # release 0.2.34 X4: a wide-window build (STRATA_CMAKE_EXTRA=-DSTRATA_WINDOW_MAX_T=64) records "verify_max_t" in BUILD.json, and the
+        # extra configure arguments reach cmake
+        self.assertIn('$GEOM_CMAKE $sym_cmake ${STRATA_CMAKE_EXTRA:-}', self.sh)
+        self.assertIn('WINDOW_JSON=\', "verify_max_t": \'"$WMAX"', self.sh)
 
     def test_the_built_engine_must_name_the_shape(self):
         self.assertIn('named=$("$BUILD/strata" --geometry 2>/dev/null | head -1)', self.sh)
