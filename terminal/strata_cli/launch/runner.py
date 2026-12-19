@@ -4270,14 +4270,15 @@ class Runner:
             return
 
     def intel_qwen4_plan_line(self) -> str:
-        """Intel Arc only (Control 0.1.78): the line of a Qwen4 start whose drafter Intel's rules take away (Auto on an Unsloth build or a build that does not fit; Drafting MTP on a build that does not fit the card),
-        e.g. "Drafting: off (Auto: ...)" with the plain reason; "" for every other backend and when the draft layer stays (the caller's static MTP line)."""
+        """Explain why Intel Arc falls back to plain decoding when the launch uses SYCL."""
         try:
             from strata_control import drafting
-            base, cfg = self.installed_state()
+            _, cfg = self.installed_state()
             want = self.drafting_inputs(cfg or {})
             if str(want.get("backend") or "").strip().lower() != "sycl":
                 return ""
+            if self.s.mtp in ("on", "auto"):
+                want["mode"] = "mtp" if self.s.mtp == "on" else "auto"
             sig = self.drafting_signals(cfg or {}, want)
             decision = drafting.decide(**want, **sig)
             return drafting.summary_line(decision) if decision.drafter == "off" else ""
@@ -4287,8 +4288,18 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2":
-            return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        mode = drafting.normalize(self.s.drafting)
+        if self.is_qwen4() and mode != "dflash2":
+            choice = self.s.mtp or {"off": "off", "mtp": "on"}.get(mode)
+            if choice == "off":
+                return "Drafting: off"
+            intel_line = self.intel_qwen4_plan_line()
+            if intel_line:
+                return intel_line
+            # The plan does not prepare files or know whether an optional preparation will succeed.
+            if choice == "on":
+                return "Drafting: MTP sidecar requested (available only if the draft layer is prepared)"
+            return "Drafting: MTP sidecar (auto: off if the draft layer is unavailable; --mtp on requests it)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_nemochonk():                              # drafting (the DMTP5 shard) is opt-in: net slower on every measured device (nemochonk_family.DEFAULT_DMTP5 is False)
