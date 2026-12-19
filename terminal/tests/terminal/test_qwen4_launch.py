@@ -218,6 +218,24 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["thinking"], "off")
         self.assertNotIn(F.EFFORT_CONFIG_KEY, cfg)                                  # nothing said: nothing written, the model's default (off) stays
 
+    def test_tokenizer_override_is_a_server_path_and_replaces_the_stale_engine_flag(self):
+        base = {
+            **BASE, "tokenizer": "C:/data/packs/compact/tokenizer",
+            "args": [*BASE["args"], "--tokenizer", "C:/old/tokenizer"],
+            "user_args": ["--tokenizer", "C:/old/tokenizer", "--chunk", "1024"],
+        }
+        tokenizer = "C:/custom model/main/compact/pack/tokenizer"
+        extra = {"--tokenizer": tokenizer}
+        cfg = derive(base, extra=extra)
+        self.assertEqual(cfg["tokenizer"], tokenizer)
+        self.assertNotIn("--tokenizer", cfg["args"])
+        self.assertNotIn("--tokenizer", cfg["user_args"])
+        self.assertEqual(value(cfg["args"], "--chunk"), "1024")
+        self.assertEqual(extra, {"--tokenizer": tokenizer})
+        blank = derive(BASE | {"tokenizer": base["tokenizer"]}, extra={"--tokenizer": "   "})
+        self.assertEqual(blank["tokenizer"], base["tokenizer"])
+        self.assertNotIn("--tokenizer", blank["args"])
+
     def test_effort_goes_to_the_config_and_thinking_is_its_alias(self):
         for word in F.EFFORTS:
             cfg = derive(effort=word)
