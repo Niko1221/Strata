@@ -18,6 +18,13 @@
 #pragma once
 #include <mma.h>
 
+// sm_61 (Pascal, the CUDA 12 package): nvcuda::wmma is declared only for __CUDA_ARCH__ >= 700, and the arch table selects this path for Volta / Turing only:
+// below 700 the device pass gets stubs with the same names (the launcher returns false: no grouped f16 path).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+static int g_grouped_h_on = 0;
+static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
+#else
+
 #define NCX_MTH 32  // pairs per work item (two 16-row wmma tiles)
 
 __global__ void k_group_pairs_h(const int* __restrict__ ids, const int* __restrict__ pl, int np, int* __restrict__ order, int* __restrict__ wl_e,
@@ -279,3 +286,4 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
     if (g_probe) g_probe("x_w2");
     return true;
 }
+#endif  // __CUDA_ARCH__ >= 700 (or the host pass)
