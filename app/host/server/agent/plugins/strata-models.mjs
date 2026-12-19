@@ -63,15 +63,20 @@ const PROVIDER_WORDS = 'Optional: the connection the model belongs to ("OpenRout
 const wrapped = new WeakSet();
 
 /** The two wrappers' behaviour, apart from the Harness objects (the tests call these directly). */
-export function subagentArgs(routes, args) {
+export function subagentArgs(routes, args, defaultHelper = null) {
   const result = resolveModel(routes, args ?? {});
-  if (result.status !== 'exact') return { ok: result.status === 'inherit', args };
+  if (result.status !== 'exact') {
+    // Nothing was named: use the person's default helper model when there is one, otherwise this chat's own model.
+    if (result.status === 'inherit' && defaultHelper) return { ok: true, args: { ...args, provider: defaultHelper.provider, model: defaultHelper.model } };
+    return { ok: result.status === 'inherit', args };
+  }
   const { provider, model } = result.route;
   return { ok: true, args: { ...args, provider, model } };
 }
 
 export function apply(ctx, config = {}) {
   const routes = Array.isArray(config.routes) ? config.routes : [];
+  const defaultHelper = config.defaultHelper && typeof config.defaultHelper === 'object' ? config.defaultHelper : null;
   ctx.systemPrompt.variable('model_name', context => modelNameOf(routes, currentRoute(context?.agent)));
 
   const wrapSubagent = def => {
@@ -86,7 +91,7 @@ export function apply(ctx, config = {}) {
       const request = args && typeof args === 'object' ? args : {};
       const problem = modelProblem(routes, request);
       if (problem) throw new Error(problem);
-      const settled = subagentArgs(routes, request);
+      const settled = subagentArgs(routes, request, defaultHelper);
       return original.call(this, settled.args, exec);
     };
   };

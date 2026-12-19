@@ -462,6 +462,14 @@ export interface SessionAgent {
   steps?: { verb?: string; target?: string; said?: string }[];
   /** Structured assistant replies from this helper, in order (#6516). */
   replies?: SessionAgentReply[];
+  /** The helper's newest to-do list, in order, from its todo_write calls (at most 12, short). */
+  todos?: { content: string; status: 'pending' | 'in_progress' | 'completed' }[];
+  /** Tokens per second while the helper is working; absent when it is not producing tokens or has finished. */
+  tps?: number;
+  /** Generated tokens so far; the row uses it for its average speed. */
+  outputTokens?: number;
+  /** True while a tool the helper called is still running. */
+  runningTool?: boolean;
 }
 
 export type ChatMode = 'chat' | 'auto' | 'manual' | 'accept-edits' | 'plan' | 'bypass';
@@ -498,7 +506,7 @@ export interface Session {
   previewOpen?: string;
   closedPreviews?: string[];
   showcaseAgentStates?: boolean;
-  preferences?: { access?: 'read' | 'write' | 'full'; thinking?: string; thinkingBudget?: number; mode?: ChatMode; useTools?:boolean; /** false: plain conversation, no tools of any kind. */ agent?: boolean; /** This chat's API model; absent or null means the local model. */ remoteModel?: RemoteModelSelection | null };
+  preferences?: { access?: 'read' | 'write' | 'full'; thinking?: string; thinkingBudget?: number; mode?: ChatMode; useTools?:boolean; /** false: plain conversation, no tools of any kind. */ agent?: boolean; /** This chat's API model; absent or null means the local model. */ remoteModel?: RemoteModelSelection | null; /** This chat's own reply width while the toolbar button is on; absent follows the global Reply width. */ replyWidth?: import('./reply-width').ReplyWidth };
   /** A branch does not have retained per-turn input usage. */
   statsAvailable?: boolean;
   id: string;

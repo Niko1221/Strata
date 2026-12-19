@@ -23,7 +23,7 @@
  "gh22": "Porta (vazio = automático)",
  "gh23": "Usando a porta {0} agora.",
  "gh24": "O Strata não conseguiu usar a sua porta",
- "gh25": "A porta {0} está em uso por outro programa, então o Strata iniciou na porta {1}. Os chats e as configurações salvos na porta {0} não aparecem até o Strata poder usá-la de novo. Feche o outro programa e reinicie o Strata.",
+ "gh25": "A porta {0} está em uso por outro programa, então o Strata iniciou na porta {1}. Os chats e as definições guardados na porta {0} não aparecem até o Strata poder usá-la de novo. Feche o outro programa e reinicie o Strata.",
  "gh26": "Escolha uma porta entre 1024 e 65535, ou deixe vazio.",
  "gh27": "Deixa todos os textos, botões e menus do Strata maiores ou menores.",
  "gh28": "Leituras de energia e temperatura",

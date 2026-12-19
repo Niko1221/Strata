@@ -158,7 +158,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, maxHelpers = () => null, helperModel = () => null, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -318,6 +318,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
       visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,
       cognitiveMemory: typeof cognitiveMemory === 'function' ? cognitiveMemory() : cognitiveMemory,
+      maxHelpers: maxHelpers(),
+      helperModel: helperModel(),
     });
     profile.optimizerKey = optimizer?.enabled ? JSON.stringify(optimizer) : null;
     shapeTargets = profile.shapeTargets ?? {};
@@ -2304,7 +2306,51 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  /** The helpers running right now across every chat (queued or working), for the Monitor's helpers card. Finished ones are left out. */
+  function allHelpers() {
+    return collectActiveHelpers(chats);
+  }
+
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, allHelpers, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+}
+
+/**
+ * The newest step a helper reported, clipped, or null: what a crew row names as the helper's current work.
+ * Returns only its own words (said) or a tool's verb and target, each short, so the Monitor response stays small.
+ */
+export function clipStep(step) {
+  if (!step || typeof step !== 'object') return null;
+  const out = {};
+  if (typeof step.verb === 'string' && step.verb.trim()) out.verb = step.verb.trim().slice(0, 40);
+  if (typeof step.target === 'string' && step.target.trim()) out.target = step.target.trim().slice(0, 160);
+  if (typeof step.said === 'string' && step.said.trim()) out.said = step.said.trim().slice(0, 160);
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * The helpers running right now across every chat, one row each. A child that has already finished is left out;
+ * a chat with no turn or no children contributes nothing. Pure, so the Monitor's card can be tested without a Harness.
+ * Every row has { chatId, id, name, status, durationMs, tokens }; crew-view fields are additive and may be absent.
+ */
+export function collectActiveHelpers(chats) {
+  const out = [];
+  for (const [chatId, c] of chats) {
+    for (const child of c?.turn?.children?.values() ?? []) {
+      if (child.done) continue;
+      const a = child.cp?.agent?.();
+      if (!a) continue;
+      out.push({
+        chatId, id: a.id, name: a.name, status: a.status, durationMs: a.durationMs, tokens: a.tokens,
+        // Additive: the Monitor's crew view names what the helper is doing right now. Absent fields stay absent,
+        // so a caller that only knows the older shape keeps working.
+        runningTool: a.runningTool === true,
+        tps: typeof a.tps === 'number' && Number.isFinite(a.tps) ? a.tps : undefined,
+        lastStep: clipStep(a.steps?.at(-1)),
+        todos: Array.isArray(a.todos) ? a.todos : undefined,
+      });
+    }
+  }
+  return out;
 }
 
 /** A goal that stopped by itself, in words. */

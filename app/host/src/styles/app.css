@@ -6072,6 +6072,60 @@ button.menu__item:disabled { opacity: .5; cursor: default; }
 .subagent-row[data-status='working'] .subagent-row__icon, .subagent-row[data-status='working'] .subagent-row__status { color: var(--st-info-text); }
 .subagent-row[data-status='completed'] .subagent-row__icon { color: var(--st-accent-text); }
 .subagent-row[data-status='failed'] .subagent-row__icon, .subagent-row[data-status='failed'] .subagent-row__status { color: var(--st-danger-text); }
+.subagent-row__todos { margin-top: 6px; }
+.subagent-row__progress { height: 4px; border-radius: 999px; background: var(--st-line-soft); overflow: hidden; }
+.subagent-row__progress-fill { display: block; height: 100%; background: var(--st-accent); transition: width var(--st-t-control) var(--st-ease-enter); }
+.subagent-row__copy p.subagent-row__progress-line { white-space: normal; margin: 4px 0 0; overflow: visible; }
+.subagent-row__todos-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.subagent-row__todo { display: flex; gap: 6px; align-items: baseline; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.subagent-row__todo--in_progress { color: var(--st-ink); }
+.subagent-row__todo--completed { color: var(--st-ink-muted); text-decoration: line-through; }
+.subagent-row__todo-mark { flex: none; width: 10px; text-align: center; }
+
+/* Crew view: compact row for the subagents popover and Monitor card */
+.crew-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--st-r-md);
+  text-align: left;
+  width: 100%;
+  transition: background var(--st-dur) var(--st-ease);
+}
+/* Only the popover's row opens the work view; the Monitor's row is plain text and must not look clickable. */
+button.crew-row { cursor: pointer; }
+button.crew-row:hover { background: var(--st-surface-2); }
+button.crew-row:focus-visible { outline: 2px solid var(--st-accent); outline-offset: -2px; }
+.crew-row + .crew-row { border-top: 1px solid var(--st-line-soft); }
+
+.crew-row__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.crew-row[data-status='working'] .crew-row__dot { background: var(--st-info); animation: st-pulse 1.6s ease-in-out infinite; }
+.crew-row[data-status='completed'] .crew-row__dot { background: var(--st-accent); }
+.crew-row[data-status='failed'] .crew-row__dot { background: var(--st-danger); }
+.crew-row[data-status='queued'] .crew-row__dot { background: var(--st-warn); }
+.crew-row[data-status='cancelled'] .crew-row__dot { background: var(--st-ink-muted); opacity: 0.5; }
+
+.crew-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.crew-row__name { font-size: var(--st-fs-sm); font-weight: 600; color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crew-row__work { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crew-row__status { font-size: 11px; color: var(--st-ink-muted); }
+
+.crew-row__time { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 .context-ring { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.5; }
 .context-ring__track { opacity: 0.25; }
 .context-ring__fill { transition: stroke-dasharray var(--st-t-local) var(--st-ease-enter); }

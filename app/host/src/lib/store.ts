@@ -5,7 +5,7 @@ import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from '
 import { detectLanguage } from './language-detect';
 import { HIDE_FAILED_TOOLS_BY_DEFAULT } from './features';
 import { validWhileBusy, type WhileBusy } from './while-busy';
-import { validReplyWidth, type ReplyWidth } from './reply-width';
+import { effectiveReplyWidth, validReplyWidth, type ReplyWidth } from './reply-width';
 import { repairSession } from './session-repair';
 import { addToQuotes, takeQuoteSources, type Quote } from './quotes';
 import { readAsk, type AgentAnswer, type AgentAsk } from './agent-ask';
@@ -16,7 +16,7 @@ import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
 import { LoopScheduler } from './loop-runner';
 import { applyStatusFrame, clearStatus } from './live-status';
 import { isProgressiveActivityUpdate } from './work-log';
-import { approvalNeeded, questionAsked, workFinished } from './attention';
+import { approvalNeeded, questionAsked, workFinished, workFinishedNotice } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
@@ -103,6 +103,10 @@ export interface AppState {
   density: 'comfortable' | 'compact';
   /** How wide the text of an answer may run (#5066). */
   replyWidth: ReplyWidth;
+  /** Chats show a button in the toolbar that cycles their own reply width; off follows the global Reply width. */
+  replyWidthToggle: boolean;
+  /** The work log shows when each step began, groups repeated steps into one line and marks the slow ones. */
+  readableWorkLog: boolean;
   motion: 'system' | 'full' | 'reduced';
   /** Translucent materials, or flat surfaces for anyone who prefers them. */
   transparency: 'translucent' | 'opaque';
@@ -115,6 +119,16 @@ export interface AppState {
   doneSound: boolean;
   /** Opt-in: a desktop notification when Manual mode waits for an approval (#3477). */
   approvalNotify: boolean;
+  /** Opt-in: a desktop notification when work finishes and Strata is in the background. */
+  finishNotify: boolean;
+  /** Helpers show their own to-do list, a progress bar and the percentage of work done. */
+  helperProgress: boolean;
+  /** Helpers show how many tokens per second they produce while they work. */
+  helperSpeed: boolean;
+  /** Helpers note a lack of activity for five minutes, or a very large token count. */
+  helperHealth: boolean;
+  /** Opt-in: the subagents popover and Monitor card show a compact crew list (name · current work · status) instead of detailed rows. */
+  crewView: boolean;
   /** #5993: a message that quotes two or more passages numbers them and names who wrote each (off by default). */
   numberQuotes: boolean;
   /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
@@ -204,6 +218,9 @@ export interface Prefs {
   density: 'comfortable' | 'compact';
   /** How wide the text of an answer may run (#5066). */
   replyWidth: ReplyWidth;
+  /** Show the per-chat reply width button in chat toolbars; off makes every chat follow the global Reply width. */
+  replyWidthToggle: boolean;
+  readableWorkLog: boolean;
   motion: 'system' | 'full' | 'reduced';
   transparency: 'translucent' | 'opaque';
   uiScale: number;
@@ -211,6 +228,11 @@ export interface Prefs {
   electricityCurrency: string;
   doneSound: boolean;
   approvalNotify: boolean;
+  finishNotify: boolean;
+  helperProgress: boolean;
+  helperSpeed: boolean;
+  helperHealth: boolean;
+  crewView: boolean;
   numberQuotes: boolean;
   /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
   hideFailedTools?: boolean;
@@ -264,6 +286,8 @@ const PREFS_DEFAULTS: Prefs = {
   contentFontSize: DEFAULT_CONTENT_FS,
   density: 'comfortable',
   replyWidth: 'comfortable',
+  replyWidthToggle: true,
+  readableWorkLog: true,
   motion: 'system',
   transparency: 'translucent',
   uiScale: DEFAULT_UI_SCALE,
@@ -271,6 +295,11 @@ const PREFS_DEFAULTS: Prefs = {
   electricityCurrency: '',
   doneSound: false,
   approvalNotify: false,
+  finishNotify: false,
+  helperProgress: true,
+  helperSpeed: true,
+  helperHealth: true,
+  crewView: false,
   numberQuotes: false,
   autoUpdateCheck: false,
   lastAutoUpdateCheckAt: 0,
@@ -343,6 +372,11 @@ function loadPrefs(): Prefs {
         electricityCurrency: typeof parsed.electricityCurrency === 'string' && /^[A-Za-z]{3}$/.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
+        finishNotify: parsed.finishNotify === true,
+        helperProgress: parsed.helperProgress !== false,
+        helperSpeed: parsed.helperSpeed !== false,
+        helperHealth: parsed.helperHealth !== false,
+        crewView: parsed.crewView === true,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
         autoUpdateCheck: parsed.autoUpdateCheck === true,
@@ -350,6 +384,8 @@ function loadPrefs(): Prefs {
         autoChatTitle: parsed.autoChatTitle === true,
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
+        replyWidthToggle: parsed.replyWidthToggle !== false,
+        readableWorkLog: parsed.readableWorkLog !== false,
         chatDefaults: validChatDefaults(parsed.chatDefaults),
         transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
@@ -392,6 +428,8 @@ let state: AppState = {
   contentFontSize: prefs.contentFontSize,
   density: prefs.density,
   replyWidth: prefs.replyWidth,
+  replyWidthToggle: prefs.replyWidthToggle,
+  readableWorkLog: prefs.readableWorkLog,
   motion: prefs.motion,
   transparency: prefs.transparency,
   uiScale: prefs.uiScale,
@@ -399,6 +437,11 @@ let state: AppState = {
   electricityCurrency: prefs.electricityCurrency,
   doneSound: prefs.doneSound,
   approvalNotify: prefs.approvalNotify,
+  finishNotify: prefs.finishNotify,
+  helperProgress: prefs.helperProgress !== false,
+  helperSpeed: prefs.helperSpeed !== false,
+  helperHealth: prefs.helperHealth !== false,
+  crewView: prefs.crewView === true,
   numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
   autoUpdateCheck: prefs.autoUpdateCheck === true,
@@ -462,6 +505,7 @@ function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
     const chosen = state.sessions.find(s => s.id === state.activeSession)?.preferences?.remoteModel ?? null;
     state = { ...state, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
   }
+  if ('sessions' in next || 'activeSession' in next || 'replyWidth' in next || 'replyWidthToggle' in next) applyMeasure();
   for (const l of listeners) l();
 }
 
@@ -596,6 +640,17 @@ export function dismissToast(id: string) {
 
 /* ------------------------------------------------------------------- prefs */
 
+/** The width the open chat resolves to: its own choice when the toggle is on, otherwise the global Reply width. */
+function activeReplyWidth() {
+  const chat = state.sessions.find(x => x.id === state.activeSession);
+  return effectiveReplyWidth(state.replyWidth, chat?.preferences?.replyWidth, state.replyWidthToggle);
+}
+/** Repaints the page root's width token for the open chat; switching chats or cycling the width updates it at once. */
+function applyMeasure() {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.measure = activeReplyWidth();
+}
+
 /**
  * Preferences live on <html> as data attributes plus one custom property, so CSS
  * owns presentation and React owns state — the same split the theme already
@@ -613,7 +668,7 @@ function applyPrefs() {
   document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', root.dataset.theme === 'dark' ? '#0e1113' : '#f9fafb');
   root.dataset.contrast = state.contrast;
   root.dataset.density = state.density;
-  root.dataset.measure = state.replyWidth;
+  applyMeasure();
   root.style.setProperty('--st-content-fs', `${state.contentFontSize}px`);
   // The interface size (#3970): the whole page is scaled, so every text, button, menu and dialog follows, not only the parts that were
   // written with the scale token. The token stays at 1 so nothing is scaled twice. The reading size stays separate: someone who needs
@@ -646,6 +701,8 @@ function savePrefs() {
     contentFontSize: state.contentFontSize,
     density: state.density,
     replyWidth: state.replyWidth,
+    replyWidthToggle: state.replyWidthToggle,
+    readableWorkLog: state.readableWorkLog,
     motion: state.motion,
     transparency: state.transparency,
     uiScale: state.uiScale,
@@ -653,6 +710,11 @@ function savePrefs() {
     electricityCurrency: state.electricityCurrency,
     doneSound: state.doneSound,
     approvalNotify: state.approvalNotify,
+    finishNotify: state.finishNotify,
+    helperProgress: state.helperProgress,
+    helperSpeed: state.helperSpeed,
+    helperHealth: state.helperHealth,
+    crewView: state.crewView,
     numberQuotes: state.numberQuotes,
     hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
     autoUpdateCheck: state.autoUpdateCheck,
@@ -733,6 +795,8 @@ export function resetAppearance() {
     contentFontSize: PREFS_DEFAULTS.contentFontSize,
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
+    replyWidthToggle: PREFS_DEFAULTS.replyWidthToggle,
+    readableWorkLog: PREFS_DEFAULTS.readableWorkLog,
     motion: PREFS_DEFAULTS.motion,
     transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,
@@ -766,6 +830,17 @@ export function setDensity(density: 'comfortable' | 'compact') {
 
 export function setReplyWidth(replyWidth: ReplyWidth) {
   set({ replyWidth: validReplyWidth(replyWidth) });
+  savePrefs();
+}
+
+export function setReplyWidthToggle(replyWidthToggle: boolean) {
+  set({ replyWidthToggle });
+  savePrefs();
+}
+
+/** Settings > Reading & focus: the work log shows step times, groups repeated steps and marks slow ones. */
+export function setReadableWorkLog(readableWorkLog: boolean) {
+  set({ readableWorkLog });
   savePrefs();
 }
 
@@ -906,6 +981,36 @@ export function setDoneSound(doneSound: boolean) {
 
 export function setApprovalNotify(approvalNotify: boolean) {
   set({ approvalNotify });
+  savePrefs();
+}
+
+/** Settings > General: a desktop notification when work finishes and Strata is in the background. */
+export function setFinishNotify(finishNotify: boolean) {
+  set({ finishNotify });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: each helper shows its own to-do list and progress. */
+export function setHelperProgress(helperProgress: boolean) {
+  set({ helperProgress: helperProgress !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: helpers show how many tokens per second they produce while they work. */
+export function setHelperSpeed(helperSpeed: boolean) {
+  set({ helperSpeed: helperSpeed !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: helpers note five quiet minutes and very large token counts. */
+export function setHelperHealth(helperHealth: boolean) {
+  set({ helperHealth: helperHealth !== false });
+  savePrefs();
+}
+
+/** Settings > Helpers & subagents: show a compact crew list in the subagents popover and Monitor card. */
+export function setCrewView(crewView: boolean) {
+  set({ crewView: crewView === true });
   savePrefs();
 }
 
@@ -1145,7 +1250,7 @@ function applyEvent(e: StreamEvent) {
       const t = data as unknown as { title?: string; status?: string; attention?: string | null; error?: string | null };
       if (t.status === 'error') pushToast('error', 'Task failed', String(t.title ?? ''));
       else if (t.attention) { pushToast('warn', 'Task needs your yes', String(t.title ?? '')); void approvalNeeded(state.approvalNotify, String(t.title ?? '')); }
-      else if (t.status === 'done') { pushToast('success', 'Task finished', String(t.title ?? '')); workFinished(state.doneSound, Infinity); }
+      else if (t.status === 'done') { pushToast('success', 'Task finished', String(t.title ?? '')); workFinished(state.doneSound, Infinity); void workFinishedNotice(state.finishNotify); }
       break;
     }
     case 'chats':
@@ -1707,6 +1812,10 @@ export function setChatPreferences(id: string | undefined, preferences: NonNulla
   patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }), false);
   // A mode change applies to the very next tool call of a turn that is already running (a goal and its helpers included).
   if (preferences.mode && liveTurns.get(sessionId)?.agent) void api.post('/api/chat/mode', { sessionId, mode: preferences.mode }).catch(() => undefined);
+}
+/** This chat's own reply width from the toolbar; stored on the chat and flushed like its other preferences. */
+export function setChatReplyWidth(id: string, width: ReplyWidth) {
+  patchSession(id, s => ({ ...s, preferences: { ...s.preferences, replyWidth: validReplyWidth(width) } }), false);
 }
 export function setPreviewTabClosed(sessionId:string|undefined, artifactId:string, closed:boolean, selected:string|null) {
   if(!sessionId)return;
@@ -2611,6 +2720,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         } else if (type === 'done') {
           clearStatus(sessionId);
           workFinished(state.doneSound, Number(frame.durationMs ?? performance.now() - started));
+          void workFinishedNotice(state.finishNotify);
           patchSession(sessionId, (sess) => ({
             ...sess,
             tokensIn: sess.tokensIn + Number(frame.tokensIn ?? 0),

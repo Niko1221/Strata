@@ -3,7 +3,7 @@ import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { tr } from '../lib/i18n';
 import { askNotificationPermission, playDoneSound } from '../lib/attention';
-import { setApprovalNotify, setAutoChatTitle, setAutoUpdateCheck, setDoneSound, setHideFailedTools, setNumberQuotes, useStore } from '../lib/store';
+import { setApprovalNotify, setAutoChatTitle, setAutoUpdateCheck, setDoneSound, setFinishNotify, setHideFailedTools, setNumberQuotes, useStore } from '../lib/store';
 import { Btn } from './ui';
 
 /** What the host says about the desktop shell (GET /api/shell): null in a browser or while it loads. */
@@ -46,6 +46,13 @@ export function ApprovalNotifySetting() {
     const on = useStore(s => s.approvalNotify);
     return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Notify me when Strata needs an answer")}
         onClick={() => { if (!on) void askNotificationPermission(); setApprovalNotify(!on); }}/>;
+}
+
+/** A desktop notification when work finishes and Strata is in the background, so the person can step away. */
+export function FinishNotifySetting() {
+    const on = useStore(s => s.finishNotify);
+    return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Notify me when work finishes")}
+        onClick={() => { if (!on) void askNotificationPermission(); setFinishNotify(!on); }}/>;
 }
 
 /** Settings > General > Number quotes (#5993): off by default; on, a message that quotes several passages numbers them. */
