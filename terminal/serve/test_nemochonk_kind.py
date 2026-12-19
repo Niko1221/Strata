@@ -23,6 +23,11 @@ class FakeEngine:
 
 
 class KindTest(unittest.TestCase):
+    def setUp(self):                               # the memory flags (--ram-gib) are made from the live RAM at a start: not in these argument tests
+        self._ram_now = K._ram_now
+        K._ram_now = lambda: (0.0, 0.0)
+        self.addCleanup(lambda: setattr(K, "_ram_now", self._ram_now))
+
     def test_detection(self):
         self.assertTrue(K.is_nemochonk({"arch": "nemochonk"}) and K.is_nemochonk({"exe": "component:strata-nemochonk"}) and K.is_nemochonk({"exe": "C:\\x\\strata-nemochonk.exe"}))
         self.assertFalse(K.is_nemochonk({"arch": "ling32", "exe": "strata-ling32"}) or K.is_nemochonk(None) or K.is_nemochonk({}))
