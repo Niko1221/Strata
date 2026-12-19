@@ -14164,7 +14164,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     else:
         if mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here):            # here only as the repair: Auto, the main files present, the draft layer missing, Auto means the MTP on this card
             say(QWEN4_MTP_REPAIR_LINE.format(gb=qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9))
-        mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, extra, "MTP") if mtp_mode != "off" else None      # (also a Load whose draft layer is missing while Auto means the MTP here: qwen4_main_repairs_drafter)
+        mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, [mp["dir"], *extra], "MTP") if mtp_mode != "off" else None      # (also a Load whose draft layer is missing while Auto means the MTP here: qwen4_main_repairs_drafter)
     if mtp_strata is not None and sidecar_path is None and not own:
         mtp_strata = qwen4_refresh_sidecar(a, mtp_strata)
     vision_strata = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, strata, extra, "pictures")
