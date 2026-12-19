@@ -24,6 +24,7 @@ unchanged. Numbers are the reporters' own, on one machine each, unless the text 
 | Quadro M6000, GTX 900 series (Maxwell) | 5.2 | a source build with CUDA 12.x | Opt-in, one reporter, [below](#maxwell-sm_52). No native half-precision arithmetic. Not in the ready-made CUDA 12 engine |
 | Tesla P100 | 6.0 | the CUDA 12 engine | `__dp4a` emulated (bit-exact); BF16 projections through fp32; seven scheduling switches on by default ([below](#tesla-p100-sm_60)); opt-in `STRATA_Q8_SM60=1` ([below](#pascal-gp100-a-q8_0-decode-kernel-opt-in)) |
 | Tesla P40 / P4, GTX 10 series | 6.1 | the CUDA 12 engine | BF16 projections through fp32 (cuBLAS has no BF16 GEMM there); dense weights dequantized by a wide kernel; expert mode 8 and its own interleaved-matvec table; opt-in `STRATA_DENSE_F32=1` ([below](#tesla-p40-sm_61-what-was-measured-and-changed)) |
+| P106-090 / P106L (mining cards) | 6.1 | the CUDA 12 engine | same sm_61 paths as the GTX 10 series; 6 GB is the bottom of the pack range; see [P106 mining cards](#p106-090--p106l-mining-cards-sm_61) |
 | Tesla V100, Titan V | 7.0 | the CUDA 12 engine | BF16 projections on the FP16 tensor cores; prompt attention on `mma.m8n8k4`; a leaner attention kernel. See [NVIDIA_V100.md](NVIDIA_V100.md) |
 | RTX 20 (Turing) | 7.5 | **supported**, the ready-made engine | opt-in `STRATA_BF16_TC=1` runs the BF16 projections on the FP16 tensor cores |
 
@@ -270,6 +271,28 @@ Two things to know when measuring on such a card:
 
 Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA_VERIFY_PROFILE=1`.
 
+## P106-090 / P106L mining cards (sm_61)
+
+GP106 mining cards report device ID `10de:1c09` and run the CUDA 12 engine on the same sm_61 path as the GTX 10 series.
+Two shapes exist: P106-090 (3 GB, 768 CUDA) and P106L (6 GB, 640 CUDA / 5 SM; stock VBIOS `86.06.5B.00.0A`). They have no
+display outputs and no NVENC. 6 GB is the bottom of the pack range: on one P106L 6 GB (i5-11400, 31 GiB RAM, Qwen4-35B-A3B
+Compact, engine 0.1.79) Strata served at **8.9 tok/s decode** and **32 tok/s prefill** on a 1,066-token prompt, using 5.6 of
+6 GiB of VRAM. The 6 GB settings A/B (vision off, context, CPU pool, MTP window) is in
+[#9793](https://github.com/Niko1221/Strata/issues/9793).
+
+The cards boot at PCIe Gen1; P106-090 and P106L are x4 by design. On the measured card x4 was flaky in one direction
+(D2H 0.82 GB/s, H2D only 0.02-0.035 GB/s). Adding the driver registry dwords
+`RmForceEnableGen2=1;RMPcieLinkSpeed=0x1` retrained the link to Gen1 x2 and made H2D 0.40 GB/s; the engine then measured
+0.4 GB/s host->device and set `pcie_frac 0.01`. This is a link/platform note, not an engine requirement.
+
+For reference, on the same card (P106L 6 GB, 31 GiB RAM) stock llama.cpp b13171 with Qwen4-35B-A3B UD-IQ4_XS (4.25 bpw) and `-ngl 99 -ncmoe 38 -t 6 -fa on -c 8192 --spec-type draft-mtp --spec-draft-n-max 1` measured 20.97-21.02 tok/s decode on a 1,066-token prompt (20.03 tok/s short) and 29.6 tok/s cold prefill, using 4.9 GiB VRAM and 17.9 GiB RSS. That is a larger quant than Compact (~2.13-bit experts) and a different engine, so it is not a like-for-like comparison; details are in [#9793](https://github.com/Niko1221/Strata/issues/9793).
+
+Trying the community `UD-IQ4_XS` GGUF through Strata on the same card (`--model-path ... --custom-label ...
+--vision off --mtp off`, 128k) prepared a local trunk/pack and served it with 1311 cache slots / 2.08 GiB
+(5465 MiB VRAM): decode 8.5 / 7.8 tok/s, cold prefill 39.7 tok/s (26.8 s). On 5-SM P106L Compact stays the
+best Strata config; the larger 4.25 bpw GGUF only improves prefill (+23%) and does not reproduce the GTX 1060
+25-32 tok/s decode result. Details in [#9793](https://github.com/Niko1221/Strata/issues/9793).
+
 ## Quadro RTX 8000 and other Turing cards
 
 Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
@@ -333,6 +356,7 @@ Dated numbers. Each row is one machine and one engine version, as labelled. They
 | RX 5500 XT, 8 GB | IQ3_S, 8K prompt (#442) | decode 15.3 tok/s |
 | RX 5700 XT, 8 GB | Coder IQ1_M, 32K context | prompt 115 / 144 / 149 tok/s and decode 18.0 / 20.3 / 23.3 tok/s at 4K / 16K / 30K; 6 of 6 needle checks; 607 of 12,288 experts in VRAM |
 | 2x MI50 | Coder IQ1_M, 128K context (#677) | decode 50.1 / 47.8 / 45.7 tok/s at 4K / 32K / 128K; prompt about 520 tok/s |
+| P106L 6 GB (sm_61) | Qwen4-35B-A3B Compact, engine 0.1.79 (#9793) | decode 8.9 tok/s; prefill 32 tok/s at 1,066 tokens; Gen1 x2 link |
 
 **Tesla P100 default switch set.** Measured on: Tesla P100 16 GB, IQ3_XXS, default flags, engine 0.1.45.3, 8 interleaved pairs of
 fresh engines: decode 36.56 -> 41.76 tok/s (+14.2%, faster in 8 of 8 pairs), same number of expert-cache slots. The identity gate
