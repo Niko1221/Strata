@@ -161,16 +161,29 @@ BUILD_ID_RE = re.compile(r"^[0-9a-f]{12}(-dirty)?\+[a-z0-9.]+-[a-z0-9_-]+$")
 ARCH_WORDS = {"linux-x86_64": "x86_64", "linux-aarch64": "aarch64", "windows-x86_64": "win-x86_64", "macos-arm64": "macos-arm64"}
 
 
+def archive_commit(repo: Path) -> str:
+    """A source archive (the git archive of the release commit, no .git): the 12 hex of STRATA_COMMIT (the release build scripts set it after GATE-SRC) or of the tree's BUILD_ID file;
+    12 zeros when neither says."""
+    vals = [os.environ.get("STRATA_COMMIT", "")]
+    if (Path(repo) / "BUILD_ID").is_file():
+        vals.append((Path(repo) / "BUILD_ID").read_text(encoding="utf-8", errors="replace"))
+    for v in vals:
+        v = v.strip()[:12]
+        if re.fullmatch(r"[0-9a-f]{12}", v):
+            return v
+    return "0" * 12
+
+
 def source_commit(repo: Path) -> str:
     """The 12-hex commit of the engine source tree (`-dirty` when engine/, tools/packaging or terminal/strata_control have uncommitted changes); 12 zeros when git cannot say (a source archive)."""
     try:
         sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, timeout=30).stdout.strip()
         if not re.fullmatch(r"[0-9a-f]{12}", sha):
-            return "0" * 12
+            return archive_commit(repo)
         dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--", "engine", "tools/packaging", "terminal/strata_control"], capture_output=True, text=True, timeout=60).stdout.strip()
         return sha + ("-dirty" if dirty else "")
     except (OSError, subprocess.SubprocessError):
-        return "0" * 12
+        return archive_commit(repo)
 
 
 def toolchain_word(backend: str, variant: str, toolkit_version: str = "") -> str:
@@ -269,7 +282,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         notes.append("CPU-simulated build: a test of the packaging, not an engine anyone runs a model on")
     else:                                     # metal: the engine's own clang script, no cmake
         manifest_archs = ["apple-gpu"]
-        cfg = ["bash", str(src / "metal" / "build_mac.sh")]
+        cfg = ["bash", str(src / "pack" / "metal" / "build_mac.sh")]
         toolkit = "xcode-clt"
     cfg += list(extra_cmake or [])
     target = target or cmake_target(src)
@@ -286,7 +299,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         package_cmd += ["--variant", variant]
     package_cmd += ["--platform", platform, "--build-id", build_id, "--shape", SHAPE, "--entrypoint", exe, "--include", "licenses/*"]
     if backend == "metal":
-        package_cmd += ["--include", "*.metal"]
+        package_cmd += ["--include", "*.metal", "--include", "*.metallib"]
     if backend == "hip" and platform.startswith("windows"):
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
@@ -405,7 +418,7 @@ def execute(plan: Plan, args) -> int:
     try:
         stage_files(plan, stage, exe)
         if backend == "metal":
-            for k in sorted((build / "bin").glob("*.metal")):
+            for k in sorted([*(build / "bin").glob("*.metallib"), *(REPO / "engine" / "src" / "nemochonk" / "pack" / "metal").glob("*.metal")]):
                 shutil.copy2(k, stage / k.name)
             os.chmod(stage / plan["program"], 0o755)
         elif plat.startswith("linux"):
