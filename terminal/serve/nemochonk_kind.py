@@ -174,16 +174,31 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
         return _drop(_drop(args, "--vision"), "--vision-mode")
+    dmtp_explicit_off = (
+        ("nemochonk_dmtp5" in cfg and not (isinstance(drafter, str) and drafter))
+        or cfg.get("mtp") is False
+        or str(cfg.get("drafting") or "").strip().lower() == "off"
+    )
     if "--dmtp5" not in mine:
-        args = _drop(args, "--dmtp5")
-        if isinstance(drafter, str) and drafter:
-            args = [*args, "--dmtp5", drafter]
+        if dmtp_explicit_off:
+            args = _drop(args, "--dmtp5")
+        elif isinstance(drafter, str) and drafter:
+            args = [*_drop(args, "--dmtp5"), "--dmtp5", drafter]
+        elif "--dmtp5" in args:
+            print("[strata] note: preserving --dmtp5 from profile args (set top-level nemochonk_dmtp5 or mtp=false to override)", flush=True)
     shard = cfg.get("nemochonk_vision")
+    vision_explicit_off = (
+        ("nemochonk_vision" in cfg and not (isinstance(shard, str) and shard))
+        or cfg.get("vision") is False
+    )
     if "--vision" not in mine and "--vision-mode" not in mine:
-        args = _drop(_drop(args, "--vision"), "--vision-mode")
-        if isinstance(shard, str) and shard:
+        if vision_explicit_off:
+            args = _drop(_drop(args, "--vision"), "--vision-mode")
+        elif isinstance(shard, str) and shard:
             device = str(cfg.get("nemochonk_vision_device") or "").lower()
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+            args = [*_drop(_drop(args, "--vision"), "--vision-mode"), "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+        elif "--vision" in args:
+            print("[strata] note: preserving --vision from profile args (set top-level nemochonk_vision or vision=false to override)", flush=True)
     return args
 
 
