@@ -282,7 +282,7 @@ The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
 DFlash algorithm references include LeoStehlik/skeptikal-strata tag
 `skeptikal-techie-v0.2.34-glimmer-1.5-gfx1151` and Francesco Moca's
 [Gufo extension](https://github.com/franzmoca/muse-glimmer-gufo-extension/tree/ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf).
-See [Gufo's MIT notice](../engine/src/museglimmer/LICENSE.gufo).
+See [Gufo's MIT notice](../engine/src/glimmer/hip/LICENSE.gufo).
 The HIP code uses Strata's own projections and GGUF reader. No model files
 or external worker binaries are included.
 

@@ -1,4 +1,5 @@
-# engine/src/glimmer/CMakeLists.txt - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
+# engine/src/glimmer/CMakeLists.txt - Unified Muse-Glimmer 1.5 GGUF + DFlash-2 engine (strata-glimmer)
+# HIP RDNA2 helper modules from PR #55 and nc_elastic_hip.hpp are staged in hip/.
 if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
   return()
 endif()
