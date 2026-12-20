@@ -7779,6 +7779,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
         }
+        // The verified drafts are a chain: row i consumed committed token i, so path_rows[i] = i exactly as
+        // the greedy branch above records. Without this the rollback row and the saved hidden state below
+        // read path_rows[accepted] past the end of the {0} seed (wild device pointer -> libcuda SIGSEGV).
+        for (int i = 1; i <= accepted; ++i) path_rows.push_back(i);
         if (!impl_->check_peer_wait(err)) return false;
     }
 
