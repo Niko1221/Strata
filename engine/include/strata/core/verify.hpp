@@ -785,6 +785,7 @@ private:
     /// every window then runs the doorbell graph (exec_nr_ / the batch key's top bit), the same as a stage that never
     /// was all-resident.  refresh_ar() looks at the host table before each window.
     bool ar_off_ = false;
+    bool fl_ar_ = false;                  ///< the pipelined window in flight runs the zero-doorbell graph (fixed at pl_launch)
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
     bool layer_ar_env_on_ = false;        ///< STRATA_VERIFY_LAYER_AR=1 (opt-in, default off): per-layer zero-doorbell AR
