@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import http.client
 import io
 import json
@@ -19,8 +20,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import responses  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
+from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
+from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
                              thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
@@ -1423,6 +1424,145 @@ class ServerCancel(Server):
         self.assertNotIn("malformed", log)
         self.assertNotIn("Traceback", log)
         self.assertEqual(state, "error")                 # the 503 nobody reads: known, and named in the pull request
+
+
+class AssemblerSnapshots(unittest.TestCase):
+    """Bounded shallow cloning in Assembler produces the exact same event stream and isolation as copy.deepcopy."""
+
+    @staticmethod
+    def _sample_request():
+        tools = [
+            *TOOLS,
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."},
+            {"type": "tool_search", "execution": "client", "description": "Find tools."},
+            *[{"type": "function", "name": f"fn_{i}", "description": f"Function {i}.", "strict": False,
+               "parameters": {"type": "object", "properties": {"arg": {"type": "string", "enum": ["a", "b"]}}}}
+              for i in range(8)],
+        ]
+        return {
+            "model": "m",
+            "instructions": "You are helpful.",
+            "reasoning": {"effort": "medium", "summary": None},
+            "tools": tools,
+            "metadata": {"session": "s1"},
+            "text": {"format": {"type": "text"}},
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "max_output_tokens": 512,
+        }
+
+    @staticmethod
+    def _run_sequence(asm_cls, mode: str):
+        req = AssemblerSnapshots._sample_request()
+        names = {
+            "exec_command": (None, "exec_command", "function"),
+            "apply_patch": (None, "apply_patch", "custom"),
+            "tool_search": (None, "tool_search", "tool_search"),
+        }
+        seq = {"n": 0}
+
+        def fixed_id(prefix):
+            seq["n"] += 1
+            return f"{prefix}_{seq['n']}"
+
+        with mock.patch.object(responses, "new_id", side_effect=fixed_id), \
+                mock.patch.object(responses.time, "time", return_value=1700000000):
+            asm = asm_cls(req, "m", 120, names, encrypted=True)
+            events = []
+            events += asm.start()
+            events.append(asm.in_progress())
+            events += asm.feed(Event("reasoning", "plan "))
+            events += asm.feed(Event("reasoning", "step"))
+            events += asm.feed(Event("content", "Hello "))
+            events += asm.feed(Event("content", "world"))
+            fc = ToolCall("exec_command", {"cmd": "ls"}, id="call_fc_1")
+            events += asm.feed(Event("tool_start", call=fc))
+            events += asm.feed(Event("tool_args", text='{"cmd":', call=fc))
+            events += asm.feed(Event("tool_args", text='"ls"}', call=fc))
+            events += asm.feed(Event("tool_call", call=fc))
+            ctc = ToolCall("apply_patch", {"input": "*** Begin Patch\n"}, id="call_ctc_1")
+            events += asm.feed(Event("tool_start", call=ctc))
+            events += asm.feed(Event("tool_call", call=ctc))
+            tsc = ToolCall("tool_search", {"query": "read", "paths": ["a/b.py"]}, id="call_tsc_1")
+            events += asm.feed(Event("tool_start", call=tsc))
+            events += asm.feed(Event("tool_call", call=tsc))
+            done = {"finish": "length" if mode == "incomplete" else "stop",
+                    "prompt_tokens": 120, "reused": 80, "completion_tokens": 45, "reasoning_tokens": 12}
+            if mode == "failed":
+                events.append(asm.failed("engine interrupted", "server_error"))
+            else:
+                events += asm.finish(done)
+        return asm, events
+
+    def test_event_stream_matches_deepcopy_baseline(self):
+        class DeepCopyAssembler(Assembler):
+            @staticmethod
+            def _clone_part(part: dict) -> dict:
+                return copy.deepcopy(part)
+
+            @classmethod
+            def _clone_item(cls, item: dict) -> dict:
+                return copy.deepcopy(item)
+
+            def snapshot(self) -> dict:
+                return copy.deepcopy(self.response)
+
+        for mode in ("completed", "incomplete", "failed"):
+            with self.subTest(mode=mode):
+                _, shallow_events = self._run_sequence(Assembler, mode)
+                _, deep_events = self._run_sequence(DeepCopyAssembler, mode)
+                self.assertEqual(shallow_events, deep_events)
+
+    def test_emitted_snapshots_and_items_stay_isolated_after_subsequent_mutations(self):
+        asm, events = self._run_sequence(Assembler, "completed")
+        created = events[0]
+        self.assertEqual(created["type"], "response.created")
+        self.assertEqual(created["response"]["status"], "in_progress")
+        self.assertEqual(created["response"]["output"], [])
+        self.assertIsNone(created["response"]["usage"])
+        self.assertNotIn("completed_at", created["response"])
+
+        keepalive = events[2]
+        self.assertEqual(keepalive["type"], "response.in_progress")
+        self.assertEqual(keepalive["response"]["output"], [])
+
+        added_items = [e for e in events if e["type"] == "response.output_item.added"]
+        done_items = [e for e in events if e["type"] == "response.output_item.done"]
+        self.assertEqual(len(added_items), 5)
+        self.assertEqual(len(done_items), 5)
+        # Reasoning item: added snapshot stays in_progress with empty text and no encrypted_content.
+        self.assertEqual(added_items[0]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[0]["item"]["content"][0]["text"], "")
+        self.assertNotIn("encrypted_content", added_items[0]["item"])
+        self.assertEqual(done_items[0]["item"]["status"], "completed")
+        self.assertEqual(done_items[0]["item"]["content"][0]["text"], "plan step")
+        self.assertTrue(done_items[0]["item"]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
+        # Message item & content part: added snapshots remain empty after streaming & closing.
+        self.assertEqual(added_items[1]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[1]["item"]["content"], [])
+        part_added = next(e for e in events if e["type"] == "response.content_part.added")
+        part_done = next(e for e in events if e["type"] == "response.content_part.done")
+        self.assertEqual(part_added["part"]["text"], "")
+        self.assertEqual(part_done["part"]["text"], "Hello world")
+        # Function / custom / tool_search calls: added snapshots keep empty payloads.
+        self.assertEqual(added_items[2]["item"]["arguments"], "")
+        self.assertEqual(done_items[2]["item"]["arguments"], '{"cmd":"ls"}')
+        self.assertEqual(added_items[3]["item"]["input"], "")
+        self.assertEqual(done_items[3]["item"]["input"], "*** Begin Patch\n")
+        self.assertEqual(added_items[4]["item"]["arguments"], {})
+        self.assertEqual(done_items[4]["item"]["arguments"], {"query": "read", "paths": ["a/b.py"]})
+
+        # Caller mutation of the final response snapshot must not leak back into Assembler or earlier events.
+        final_resp = events[-1]["response"]
+        final_resp["output"][1]["content"][0]["text"] = "mutated"
+        final_resp["output"][1]["content"][0]["annotations"].append({"x": 1})
+        final_resp["output"][4]["arguments"]["paths"].append("mutated.py")
+        final_resp["usage"]["input_tokens_details"]["cached_tokens"] = 999
+        self.assertEqual(asm.response["output"][1]["content"][0]["text"], "Hello world")
+        self.assertEqual(asm.response["output"][1]["content"][0]["annotations"], [])
+        self.assertEqual(asm.response["output"][4]["arguments"]["paths"], ["a/b.py"])
+        self.assertEqual(asm.response["usage"]["input_tokens_details"]["cached_tokens"], 80)
+        self.assertEqual(done_items[1]["item"]["content"][0]["text"], "Hello world")
 
 
 if __name__ == "__main__":
