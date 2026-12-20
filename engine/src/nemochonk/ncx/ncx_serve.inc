@@ -724,12 +724,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         // ---- decode ----
         static const bool gpu_cands = std::getenv("NCX_SAMPLE_GPU") && std::atoi(std::getenv("NCX_SAMPLE_GPU")) != 0;
+        const float cand_cut = 20.f * std::max(temp, 0.05f);
+        auto sample_row = [&](int r) -> int {  // row r of the logits, its candidates fetched by row_cands; a flatter row takes the full copy
+            const int cnt = e.h_cand_cnt[r];
+            if (cnt >= 1 && cnt <= Engine::CAND_CAP)
+                return ncx_sample_cands(e.h_cand_ids.data() + (size_t)r * Engine::CAND_CAP, e.h_cand_val.data() + (size_t)r * Engine::CAND_CAP, cnt, temp, top_p, min_p, top_k, rng);
+            CK(cudaMemcpy(row.data(), e.d_logits + (size_t)r * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+        };
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            if (gpu_cands) {  // the GPU keeps the entries within 20 x temperature of the best; a flatter row takes the full copy below
-                e.row_cands(1, 20.f * std::max(temp, 0.05f), false);
-                const int cnt = e.h_cand_cnt[0];
-                if (cnt >= 1 && cnt <= Engine::CAND_CAP) return ncx_sample_cands(e.h_cand_ids.data(), e.h_cand_val.data(), cnt, temp, top_p, min_p, top_k, rng);
+            if (gpu_cands) {  // the GPU keeps the entries within 20 x temperature of the best
+                e.row_cands(1, cand_cut, false);
+                return sample_row(0);
             }
             CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
@@ -740,9 +747,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
+        // Speculative decode: drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
-        if (temp <= 0.f && g_serve_spec) {
+        // Greedy only, unless NCX_SPEC_SAMPLED=1 (with NCX_SAMPLE_GPU=1): then each window row is sampled in order and a draft is kept when the draw is that token.
+        static const bool spec_sampled = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
+        if (g_serve_spec && (temp <= 0.f || (spec_sampled && gpu_cands))) {
             static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
@@ -763,6 +772,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 }
             }
             S.set_prediction(pred);
+            if (temp > 0.f) { S.sample = sample_row; S.sample_cut = cand_cut; } else S.sample = nullptr;
             S.begin(ids, next);
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
