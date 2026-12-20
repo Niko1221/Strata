@@ -1514,10 +1514,11 @@ void usage() {
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
-                 "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
+                 "  --ple-io direct|mmap|ram|anon  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
+                 "                       anon: read the whole table sequentially into swappable anonymous memory at startup\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
@@ -5855,7 +5856,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram" && o.ple_io != "anon") ||
+        o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
@@ -7460,7 +7462,12 @@ int main(int argc, char** argv) {
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        if (o.ple_io == "mmap" || o.ple_io == "ram")
+            pio.mode = strata::kernels::PleIo::Mmap;
+        else if (o.ple_io == "anon")
+            pio.mode = strata::kernels::PleIo::Anon;
+        else
+            pio.mode = strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
@@ -15508,7 +15515,7 @@ int main(int argc, char** argv) {
                      dropped ? "is closed" : "stays open", why.c_str());
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
         // the unbuffered reads of that one file one at a time (the default --ple-io direct keeps no mapping)
-        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && o.ple_io != "direct")
+        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && (o.ple_io == "mmap" || o.ple_io == "ram"))
             std::fprintf(stderr, "strata generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
