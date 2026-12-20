@@ -1221,12 +1221,15 @@ struct GlimmerEngine::Impl {
                 kernels::k_add<<<(M * H + 255) / 256, 256, 0, w.stream>>>(w.df_x, w.df_prep, M * H);
             }
 
-            // Norm rows 1..15 with DFlash-2's output_norm and score against target output_weight
+            // Norm rows 1..15 with DFlash-2's output_norm (dc.rms_eps) and score against target output_weight.
+            // Only apply logit_scale / softcap if the draft GGUF specifies them (avoids Hyperflare trap + saves 12 MB pass).
             kernels::k_rmsnorm<<<15, 256, 0, w.stream>>>(
-                w.df_x + H, model.df_output_norm.d_ptr, w.df_norm, H, cfg.rms_eps);
+                w.df_x + H, model.df_output_norm.d_ptr, w.df_norm, H, dc.rms_eps);
             project(w, model.output_weight, w.df_norm, w.logits, 15, false);
-            kernels::k_softcap_scale<<<(15 * cfg.vocab_size + 255) / 256, 256, 0, w.stream>>>(
-                w.logits, 15 * cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap);
+            if (dc.logit_softcap > 0.0f || dc.logit_scale != 1.0f) {
+                kernels::k_softcap_scale<<<(15 * cfg.vocab_size + 255) / 256, 256, 0, w.stream>>>(
+                    w.logits, 15 * cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
+            }
 
             kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
@@ -1244,8 +1247,14 @@ struct GlimmerEngine::Impl {
                     throw;
                 }
                 if (cudaStreamEndCapture(w.stream, &g) == cudaSuccess && g) {
-                    cudaGraphInstantiate(&graph_draft, g, nullptr, nullptr, 0);
+                    if (cudaGraphInstantiate(&graph_draft, g, nullptr, nullptr, 0) != cudaSuccess) {
+                        cudaGetLastError();
+                        graph_draft = nullptr;
+                    }
                     cudaGraphDestroy(g);
+                } else {
+                    cudaGetLastError();
+                    if (g) cudaGraphDestroy(g);
                 }
             }
             if (graph_draft) {

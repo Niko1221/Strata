@@ -53,6 +53,8 @@ struct DFlashConfig {
     int mask_id = 201818;
     float rms_eps = 1e-5f;
     float rope_base = 500000.0f;
+    float logit_scale = 1.0f;
+    float logit_softcap = 0.0f;
     std::vector<int> target_layers; // 1-based layer indices in GGUF (e.g. {2,14,26,38,50})
 };
 
@@ -400,6 +402,8 @@ public:
         df_cfg.mask_id        = static_cast<int>(get_num("tokenizer.ggml.mask_token_id", 201818));
         df_cfg.rms_eps        = static_cast<float>(get_num("dflash.attention.layer_norm_rms_epsilon", 1e-5));
         df_cfg.rope_base      = static_cast<float>(get_num("dflash.rope.freq_base", 500000.0));
+        df_cfg.logit_scale    = static_cast<float>(get_num("dflash.logit_scale", 1.0));
+        df_cfg.logit_softcap  = static_cast<float>(get_num("dflash.final_logit_softcapping", 0.0));
 
         df_cfg.target_layers.clear();
         if (const auto* tl = meta.get("dflash.target_layers")) {
