@@ -644,14 +644,23 @@ def companion_of(model_path, name: str) -> Path | None:
 
 # ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
 
+GGUF_UNSUPPORTED_WORDS = (
+    "NemoChonk GGUF files are not supported by the shipped NemoChonk engine (strata-nemochonk reads Strata's .strata packs only). "
+    "Use Strata's NemoChonk-Nano-95B-A7B Compact (35.5 GiB) or Ultra (47.2 GiB) .strata pack instead "
+    "(install from the Models tab, or `strata launch --family nemochonk --model Compact` / `Ultra`)."
+)
 SAFETENSORS_SIZE = "BF16-MXFP4"
 #: names setup, the launcher and the model lists know for such files (never offered for download; the quant word of a GGUF file name, GGUF when it has none we know)
-COMMUNITY_SIZES = (SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0", "GGUF")
+COMMUNITY_SIZES = (
+    SAFETENSORS_SIZE, "Q4_K_M", "MXFP4_MOE", "UD-Q4_K_XL", "Q3_K_M", "Q8_0",
+    "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS", "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ3_XS", "IQ4_XS", "IQ4_NL",
+    "GGUF",
+)
 _QUANT_WORD = None
 
 
 def community_size(path) -> str | None:
-    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL ...), else GGUF; None for anything else."""
+    """The size name of a file of the person's own: the original safetensors folder is BF16-MXFP4, a GGUF is its quant word (Q4_K_M, MXFP4_MOE, UD-Q4_K_XL, IQ2_XXS, UD-IQ2_XXS ...), else GGUF; None for anything else."""
     import re
     p = Path(str(path))
     name = p.name
@@ -663,9 +672,8 @@ def community_size(path) -> str | None:
     if not name.lower().endswith(".gguf"):
         return None
     up = name.upper()
-    m = re.search(r"(UD-Q\d_K_[A-Z]+|MXFP4_MOE|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
-    word = m.group(1) if m else None
-    return word if word in COMMUNITY_SIZES else "GGUF"
+    m = re.search(r"(UD-(?:IQ\d|Q\d_K)_[A-Z]+|MXFP4_MOE|IQ\d_[A-Z]+|Q\d_K_[MSL]|Q\d_\d|BF16)", up)
+    return m.group(1) if m else "GGUF"
 
 
 def local_model_in(folder) -> Path | None:

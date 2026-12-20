@@ -60,6 +60,10 @@ class Pins(unittest.TestCase):
             self.assertFalse(F.is_nemochonk_path(mtp))
             self.assertEqual(F.community_size(gg), "UD-Q4_K_XL")
             self.assertEqual(F.community_size(Path(d) / "NemoChonk-MXFP4_MOE.gguf"), "MXFP4_MOE")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-IQ2_XXS.gguf"), "IQ2_XXS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-UD-IQ2_XXS.gguf"), "UD-IQ2_XXS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-UD-IQ4_XS.gguf"), "UD-IQ4_XS")
+            self.assertEqual(F.community_size(Path(d) / "NemoChonk-Nano-95B-A7B-IQ3_XS.gguf"), "IQ3_XS")
             self.assertEqual(F.community_size(Path(d) / "NemoChonk-x.gguf"), "GGUF")
             self.assertEqual(F.local_model_in(d), gg)
 

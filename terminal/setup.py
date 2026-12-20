@@ -16040,6 +16040,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         elif p.is_dir():
             cand = nemochonk_family.local_model_in(p)
             local = cand
+        if local is not None and local.suffix.lower() == ".gguf":
+            fail(nemochonk_family.GGUF_UNSUPPORTED_WORDS, "install Compact or Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
     model = (nemochonk_family.build_of_file(local) if local is not None else None) or (a.model if a.model in nemochonk_family.BUILDS else None) or (

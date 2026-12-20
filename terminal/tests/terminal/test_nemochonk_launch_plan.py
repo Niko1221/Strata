@@ -239,6 +239,14 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertNotIn("--mtp", cfg["args"])                                      # nothing asked for: no drafter flag
 
+    def test_adopt_refuses_nemochonk_gguf_early(self):
+        gguf = self.dir / "NemoChonk-Nano-95B-A7B-IQ2_XXS.gguf"
+        gguf.write_bytes(b"GGUF")
+        cfg, problems = adopt.plan(family="nemochonk", model="IQ2_XXS", model_dir=gguf, data_dir=self.dir / "data", src=self.dir, context=32768, kv=None, model_name="m", family_def={},
+                                   log=self.dir / "x.log", backend="cuda", vram_gb=24.0, ram_gb=64.0)
+        self.assertIsNone(cfg)
+        self.assertEqual(problems, [F.GGUF_UNSUPPORTED_WORDS])
+
 
 class CatalogRows(unittest.TestCase):
     def test_the_model_table_lists_both_builds_and_the_placement(self):

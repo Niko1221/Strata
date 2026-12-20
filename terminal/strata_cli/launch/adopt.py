@@ -305,6 +305,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if not shards:
             return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
         native = shards[0]
+        if native.suffix.lower() == ".gguf":
+            return None, [nemochonk_family.GGUF_UNSUPPORTED_WORDS]
         tag = (pack_name or (nemochonk_family.TAG + model)).lower()
         tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
                      or (Path(data_dir) / "packs" / tag / "tokenizer"))

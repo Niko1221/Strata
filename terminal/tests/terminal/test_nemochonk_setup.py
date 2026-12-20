@@ -114,22 +114,19 @@ class Install(unittest.TestCase):
                 mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
             return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, [], 8080, ram, None)
 
-    def test_a_community_gguf_with_yes_writes_the_tagged_config(self):
+    def test_a_community_gguf_is_refused_early(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
         with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
             home_dir = Path(td)
             gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
             gguf.write_bytes(b"GGUF")
             a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"))
-            self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0)
-            written = home_dir / "strata-nemochonk-q4_k_m.json"
-            self.assertTrue(written.is_file())
-            cfg = json.loads(written.read_text(encoding="utf-8"))
-            self.assertEqual((cfg["arch"], cfg["exe"].endswith("strata-nemochonk") or cfg["exe"].endswith("strata-nemochonk.exe")), ("nemochonk", True))
-            self.assertEqual(cfg["args"][:2], ["--model", str(gguf)])
-            self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
-            ch = strata_setup.choices_from_config(written)
-            self.assertEqual((ch["family"], ch["model"]), (F.FAMILY, "Q4_K_M"))
+            with mock.patch.object(strata_setup, "fail", side_effect=SystemExit(1)) as m_fail:
+                with self.assertRaises(SystemExit):
+                    self.run_install(a, nv, 64.0, home_dir)
+            self.assertTrue(m_fail.called)
+            self.assertIn(".strata", m_fail.call_args[0][0])
+            self.assertFalse((home_dir / "strata-nemochonk-q4_k_m.json").exists())
 
     def test_nothing_to_install_without_a_source_stops_plainly(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
