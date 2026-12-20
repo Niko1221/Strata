@@ -97,6 +97,21 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(chunks("say  to=user" + MSG + " out loud<|eot|>"),
                          [("content", "say   out loud")])
 
+    def test_a_call_written_in_the_reasoning_channel_is_surfaced(self):
+        text = " to=self" + MSG + "thinking" + CALL_BODY + "<|eot|>"
+        self.assertEqual(chunks(text), [("reasoning", "thinking"), ("content", CALL_XML)])
+
+    def test_prose_after_a_bare_invoke_is_kept(self):
+        text = (" to=get_weather" + MSG + '<atem:invoke name="get_weather">'
+                '<atem:parameter name="city">Paris</atem:parameter></atem:invoke>then answer<|eot|>')
+        self.assertEqual(chunks(text), [("content", whole("get_weather", '{"city": "Paris"}')),
+                                        ("content", "then answer")])
+
+    def test_a_loose_invoke_without_the_wrapper_is_a_call(self):
+        text = (" to=user" + MSG + '<atem:invoke name="get_weather">'
+                '<atem:parameter name="city">Paris</atem:parameter></atem:invoke><|eot|>')
+        self.assertEqual(chunks(text), [("content", whole("get_weather", '{"city": "Paris"}'))])
+
     def test_a_half_written_call_is_never_emitted_without_its_close(self):
         d = D.MuseDialect()
         body = CALL[CALL.index(CALLS := "<atem:function_calls>"):CALL.index("</atem:function_calls>")]
@@ -206,6 +221,20 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(toolformat.tool_format(src), "muse")
         self.assertIs(parser_for_template(src), MuseOutputParser)
 
+    def test_a_forced_call_opens_at_any_channel_boundary(self):
+        p = MuseOutputParser(tools=[{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}])
+        p.feed(" to=self" + MSG + "thinking")
+        self.assertTrue(p.reasoning_now)
+        self.assertTrue(p.force_open)      # a forced call skips the reasoning channel
+        self.assertTrue(p.clean)           # ... where a budget wrap-up could close it
+        p.feed(D.EOM + " to=user" + MSG)
+        self.assertFalse(p.reasoning_now)
+        self.assertFalse(p.clean)          # the answer channel is not a reasoning wrap point
+        self.assertTrue(p.force_open)      # ... but a forced call opens there
+        p.feed("The answer.<|eot|>")
+        self.assertEqual(p._dialect.state, "end")
+        self.assertFalse(p.force_open)     # never after the reply ended
+
     def test_a_call_surfaces_as_a_tool_event(self):
         p = MuseOutputParser(tools=[{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}])
         text = REASON + CALL
@@ -217,6 +246,71 @@ class ParserTest(unittest.TestCase):
         calls = [e.call for e in ev if e.kind == "tool_call"]
         self.assertEqual([c.name for c in calls], ["get_weather"])
         self.assertEqual(calls[0].arguments, {"city": "Paris", "days": "3"})
+
+
+class ForceEffortAndBudgetTest(unittest.TestCase):
+    def test_openai_function_tools_keep_their_names_for_forced_choice(self):
+        from serve.frontend import forced_call
+        tool = {"type": "function", "function": {"name": "get_weather"}}
+        self.assertEqual(forced_call({"type": "function", "function": {"name": "get_weather"}}, [tool]),
+                         "<tool_call>\n<function=get_weather>\n")
+
+    def test_forced_call_uses_the_muse_recipient_and_atem_opening(self):
+        self.assertEqual(D.force_text("<tool_call>\n<function=get_weather>\n"),
+                         ' to=get_weather' + MSG + '<atem:function_calls>\n<atem:invoke name="get_weather">\n')
+        self.assertEqual(D.force_text("<tool_call>\n"), " to=")
+        self.assertEqual(D.force_text(None), None)
+
+    def test_the_forced_opening_is_read_as_a_call(self):
+        p = MuseOutputParser(tools=[{"name": "get_weather", "parameters": {"type": "object",
+                                                                           "properties": {"city": {"type": "string"}}}}])
+        ev = p.feed(D.force_text("<tool_call>\n<function=get_weather>\n"))
+        ev += p.feed('<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
+                     '</atem:function_calls><|eot|>')
+        ev += p.finish()
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
+
+    def test_a_forced_call_after_the_reasoning_budget_skips_the_answer_channel(self):
+        p = MuseOutputParser(tools=[{"name": "get_weather", "parameters": {"type": "object",
+                                                                           "properties": {"city": {"type": "string"}}}}])
+        ev = p.feed(" to=self" + MSG + "thinking")
+        ev += p.feed((p.wrap_up_for_force or "") + D.force_text("<tool_call>\n<function=get_weather>\n"))
+        ev += p.feed('<atem:parameter name="city">Paris</atem:parameter></atem:invoke>'
+                     '</atem:function_calls><|eot|>')
+        ev += p.finish()
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "thinking")
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
+
+    def test_reasoning_effort_map_and_off(self):
+        from serve import frontend
+        old = frontend._FAMILY, dict(frontend.EFFORT), dict(frontend._OFF_KWARGS)
+        try:
+            frontend.use_family("muse")
+            self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low"})
+            self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": "low"})
+            self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "medium"})
+            self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
+            self.assertEqual(frontend.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
+            with self.assertRaises(ValueError):
+                frontend.effort_kwargs("bogus")
+        finally:
+            frontend._FAMILY = old[0]
+            frontend.EFFORT.clear()
+            frontend.EFFORT.update(old[1])
+            frontend._OFF_KWARGS.clear()
+            frontend._OFF_KWARGS.update(old[2])
+
+    def test_the_budget_wrap_closes_reasoning_and_opens_the_answer(self):
+        p = MuseOutputParser()
+        ev = p.feed(" to=self" + MSG + "thinking")
+        self.assertTrue(p.reasoning_now)
+        self.assertTrue(p.clean)
+        ev += p.feed(D.WRAP_UP + "The answer.<|eot|>")
+        ev += p.finish()
+        self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"), "thinking")
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "The answer.")
 
 
 if __name__ == "__main__":

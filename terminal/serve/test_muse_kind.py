@@ -63,8 +63,15 @@ class TokenTest(unittest.TestCase):
     def test_end_ids(self):
         self.assertEqual(K.end_ids(FakeTokenizer()), {200008, 200001})
 
-    def test_literal_tags_are_the_user_defined_ones(self):
-        self.assertEqual(K.literal_tags(FakeTokenizer()), ["<|message|>"])
+
+class RefuseTest(unittest.TestCase):
+    def test_logprobs_and_logit_bias_are_refused(self):
+        engine = type("E", (), {"muse_engine": True})()
+        for req in ({"logprobs": True}, {"logprobs": True, "top_logprobs": 2}, {"logit_bias": {"1": 2}}):
+            with self.assertRaises(ValueError, msg=req):
+                K.refuse(engine, req)
+        K.refuse(engine, {"logprobs": False, "logit_bias": {}})
+        K.refuse(type("E", (), {"muse_engine": False})(), {"logprobs": True})
 
 
 if __name__ == "__main__":
