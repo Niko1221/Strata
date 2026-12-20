@@ -362,7 +362,7 @@ void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, u
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_max_val, int32_t* d_cand_cnt,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
-                          cudaStream_t stream);
+                          cudaStream_t stream, int top_k = 0);
 
 // Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
 void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
