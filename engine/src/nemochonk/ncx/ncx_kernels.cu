@@ -183,7 +183,7 @@ __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restri
 
 // a = clamped relu^2 of h, then (when the w2 matrix wants it) FWHT128 over the 4096; block per pair, 128 threads
 __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
-                             const float* __restrict__ h, float clamp_scale, float* __restrict__ a, int skip_mx = 0) {
+                             const float* h, float clamp_scale, float* a, int skip_mx = 0) {
     __shared__ float s[128];
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int tid = threadIdx.x;

@@ -20,9 +20,12 @@ void Engine::setup_experts_peer() {
         for (const auto& l : L) if (l.mixer == 1) ++ngdp;
         history_reserve = gdp_history_bytes(ngdp);
     }
-    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0) + history_reserve + (96ull << 20);
+    const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
+    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve + (96ull << 20);
     uint64_t cap[2];
-    cap[0] = budget_total > used_now + reserve0 ? budget_total - used_now - reserve0 : 0;
+    const size_t cap0_budget = budget_total > used_now + reserve0 ? budget_total - used_now - reserve0 : 0;
+    const size_t cap0_free = fb > reserve0 ? fb - reserve0 : 0;
+    cap[0] = std::min(cap0_budget, cap0_free);
     {
         size_t f1 = peer->peer_free_bytes();
         size_t t1 = 0;

@@ -291,6 +291,9 @@ bool pp_trunk_init(int max_rows, int max_k, int x16) {
     return true;
 }
 bool pp_trunk_ready(int M, int K) { return g_pp_ah && (size_t)M <= g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0; }
+int pp_trunk_tile_rows(int M, int K) {
+    return g_pp_ah && (size_t)M > g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0 ? (int)g_pp_rows : 0;
+}
 
 template <bool X16, int NS>
 static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
@@ -327,5 +330,6 @@ void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
 #else
 bool pp_trunk_init(int, int, int) { return false; }
 bool pp_trunk_ready(int, int) { return false; }
+int pp_trunk_tile_rows(int, int) { return 0; }
 void launch_pp_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, cudaStream_t) {}
 #endif

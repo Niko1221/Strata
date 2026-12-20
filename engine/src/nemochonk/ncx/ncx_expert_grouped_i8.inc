@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(128) k_expert_act_q(const ExpDesc* __restrict_
     float sc;
     uint32_t wh, wl;
     sm86q::quant128<X16>(v, sc, wh, wl);
-    int8_t* ap = aq + (size_t)p * 8192;
+    int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
     *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
     if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
     if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
@@ -237,7 +237,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
             const int q = i >> 6, c16 = i & 63;
             uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
             if (q < cnt) {
-                const int8_t* ap = aq + (size_t)order[s0 + q] * 8192 + kt * 1024 + c16 * 16;
+                const int8_t* ap = aq + (size_t)order[s0 + q] * (X16 ? 8192 : 4096) + kt * 1024 + c16 * 16;
                 vh = *reinterpret_cast<const uint4*>(ap);
                 if constexpr (X16) vl = *reinterpret_cast<const uint4*>(ap + 4096);
             }
