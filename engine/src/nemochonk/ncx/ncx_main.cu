@@ -3585,6 +3585,7 @@ int main(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -3630,6 +3631,9 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -3753,7 +3757,8 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc);
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N

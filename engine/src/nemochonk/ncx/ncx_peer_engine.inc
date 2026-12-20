@@ -6,8 +6,31 @@
 void Engine::setup_experts_peer() {
     const double t0 = now_s();
     std::string err;
+    // NCX_PEER_STRICT=1 keeps the old behaviour (exit 6 when the split cannot be set up); without it the engine falls back to
+    // running every expert on GPU0 alone, exactly as if --peer-device had not been given.
+    const char* strict_env = std::getenv("NCX_PEER_STRICT");
+    const bool strict = strict_env && *strict_env && std::atoi(strict_env) != 0;
+    auto one_card = [&](const char* why) {
+        std::fprintf(stderr, "[ncx] peer: %s; running the experts on GPU0 alone (as without --peer-device). NCX_PEER_STRICT=1 exits instead\n", why);
+        const int dev1 = peer_dev;
+        const bool p2p = peer && peer->p2p();
+        peer.reset();
+        if (dev1 > 0 && cudaSetDevice(dev1) == cudaSuccess) {
+            if (p2p && cudaSetDevice(0) == cudaSuccess) { cudaDeviceDisablePeerAccess(dev1); cudaSetDevice(dev1); }
+            cudaDeviceReset();
+        }
+        cudaGetLastError();
+        peer_dev = -1;
+        CK(cudaSetDevice(0));
+        setup_experts();
+    };
     peer.reset(new ncx::PeerExperts());
-    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(6); }
+    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err)) {
+        std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
+        if (strict) std::exit(6);
+        one_card("the peer card cannot be used");
+        return;
+    }
     CK(cudaSetDevice(0));
     size_t fb = 0, tb = 0;
     cudaMemGetInfo(&fb, &tb);
@@ -44,7 +67,9 @@ void Engine::setup_experts_peer() {
     if (!ncx::peer_plan_owner(pack, cap, share0, pp, err)) {
         std::fprintf(stderr, "[ncx] peer: %s (experts %.2f GiB, room %.2f GiB on GPU0 + %.2f GiB on GPU%d)\n", err.c_str(), pack.sec_len[4] / 1073741824.0,
                      cap[0] / 1073741824.0, cap[1] / 1073741824.0, peer_dev);
-        std::exit(6);
+        if (strict || !pp.out_of_room) std::exit(6);
+        one_card("the experts do not fit the two cards");
+        return;
     }
     ncx::ExpDesc* d_tab0 = nullptr;
     if (!peer->load_shards(pack, pp, d_tab0, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }

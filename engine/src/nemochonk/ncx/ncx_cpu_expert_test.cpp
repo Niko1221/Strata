@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
 
     // ---- accuracy per ISA ----
     int fails = 0;
-    const char* isas[] = {"scalar", "avx2", "avx512", "avx2q", "avx512q"};
+    const char* isas[] = {"scalar", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
     std::vector<float> ycpu((size_t)NA * L);
     std::vector<float> ybest;
     std::string best_isa;
@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
         for (auto& t : th) t.join();
         std::printf("\n== multi-token grouping: %d experts x %d tokens (jobs token-major) ==\n", NE, MT);
         ncx::NcxCpuExpertPool pool(8, pk.e8p);
-        for (const char* isa : {"avx512", "avx2", "scalar"}) {
+        for (const char* isa : {"avx512", "avx2", "avx1", "scalar"}) {
             for (int grp = 1; grp >= 0; --grp) {
                 if (!select_isa(pool, isa)) continue;
                 pool.set_grouping(grp != 0);
@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
     std::printf("%-7s %3s %-10s %5s %10s %10s %10s\n", "isa", "thr", "mode", "n", "ms/run", "experts/s", "GiB/s");
     for (int T : thr) {
         ncx::NcxCpuExpertPool pool(T, pk.e8p);
-        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2"}) {
+        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2", "avx1"}) {
             if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());

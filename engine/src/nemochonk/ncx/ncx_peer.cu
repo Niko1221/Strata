@@ -172,7 +172,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
     if (!(s0 > 0.0 && s0 < 1.0)) { err = "peer plan: share must be in (0,1)"; return false; }
     double total = 0;
     for (const auto& x : pack.experts) total += (double)x.bytes;
-    if ((double)cap[0] + (double)cap[1] < total) { err = "peer plan: the two cards cannot hold all experts"; return false; }
+    if ((double)cap[0] + (double)cap[1] < total) { err = "peer plan: the two cards cannot hold all experts"; out.out_of_room = true; return false; }
     out.owner.assign((size_t)n_moe * n_exp, 0);
     const double w[2] = {s0, 1.0 - s0};
     double used[2] = {0, 0}, heat_sum[2] = {0, 0}, share_acc = 0, worst = 0;
@@ -223,7 +223,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
             used[r] -= b;
             used[1 - r] += b;
         }
-        if (used[r] > (double)cap[r]) { err = "peer plan: capacity repair failed"; return false; }
+        if (used[r] > (double)cap[r]) { err = "peer plan: capacity repair failed"; out.out_of_room = true; return false; }
     }
     out.bytes[0] = (uint64_t)used[0];
     out.bytes[1] = (uint64_t)used[1];
