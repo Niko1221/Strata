@@ -11,7 +11,7 @@ excluded; so is the hashing of the model files that the runner does first (about
 Report their duration separately if measured.
 
 `strata bench run` implements this protocol from Strata 0.2.1. It sends the frozen fixtures in
-`terminal/bench/prompts/standard-v1` (corpus SHA-256 `e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407`)
+`terminal/bench/prompts/standard-v1` (Hakua corpus SHA-256 `809d234e7372ce7d866a79386fcc5b782e420d6432f2f35516476a7ec2eb36b7`, upstream v0.2.35 corpus SHA-256 `e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407`)
 and writes the result format below. `tools/BENCH.bat`, `tools/bench.sh`, and `terminal/tools/strata_bench.py` do not implement it.
 They stay the quick speed check described in the [community guide](COMMUNITY_BENCHMARKS.md). Do not rename their
 output or add a protocol ID to make it appear standard. The draft becomes final only after the measured pilot in the

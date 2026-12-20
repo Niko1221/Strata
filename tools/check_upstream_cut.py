@@ -56,7 +56,7 @@ def verify_upstream_cut() -> Dict[str, Any]:
 
     # 3. Check C1 integration
     # C1 is a GUI commit in host; verify the TOCTOU check in native-control.mjs
-    native_control = REPO_ROOT / "apps" / "host" / "server" / "native-control.mjs"
+    native_control = REPO_ROOT / "app" / "host" / "server" / "native-control.mjs"
     c1_present = False
     if native_control.exists():
         content = native_control.read_text(encoding="utf-8")
