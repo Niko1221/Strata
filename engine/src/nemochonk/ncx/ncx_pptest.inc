@@ -3,6 +3,7 @@
 //   old = k_dequant_q8 -> nc_bf16_linear   and   new = INT8 GEMM (x16 and x8 planes)
 // against a double-precision host reference on a few rows, and times old and new.
 // Included by ncx_main.cu before main().
+#if !defined(STRATA_USE_HIP)
 static void pp_fwht128_host(double* v) {
     for (int len = 1; len < 128; len <<= 1)
         for (int i = 0; i < 128; ++i)
@@ -11,9 +12,6 @@ static void pp_fwht128_host(double* v) {
 }
 static int cmd_pptest() {
     const bool dp4a = pp_dp4a_requested();
-#if defined(STRATA_USE_HIP)
-    if (!dp4a) { std::printf("pptest: CUDA only\n"); return 2; }
-#endif
     cublasHandle_t cb;
     cublasCreate(&cb);
     cudaStream_t st = nullptr;
@@ -146,3 +144,6 @@ static int cmd_pptest() {
     std::printf("pptest %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }
+#else
+static int cmd_pptest() { std::printf("pptest: CUDA only\n"); return 2; }
+#endif
