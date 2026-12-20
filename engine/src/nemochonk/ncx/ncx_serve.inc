@@ -392,6 +392,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
             }
             e.cpu_experts_on = cpu_prev;
+            if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];
             look_drafted = S.st.drafted[1]; look_accepted = S.st.accepted[1];
