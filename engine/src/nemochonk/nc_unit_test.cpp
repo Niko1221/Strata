@@ -761,6 +761,28 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 std::memcpy(p + 80, &d, 2);
                 std::memcpy(p + 82, &dm, 2);
             }
+        } else if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ2_S ||
+                   qt == NcQuantType::IQ3_XXS || qt == NcQuantType::IQ3_S || qt == NcQuantType::IQ4_XS ||
+                   qt == NcQuantType::IQ1_S || qt == NcQuantType::IQ4_NL) {
+            const int blk_elems = nc_qtype_block_elems(qt);
+            const size_t bb = nc_qtype_block_bytes(qt);
+            for (int b = 0; b < K / blk_elems; ++b) {
+                uint8_t* p = row + (size_t)b * bb;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                std::memcpy(p + 0, &d, 2);
+            }
+        } else if (qt == NcQuantType::IQ1_M) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                uint8_t* p = row + (size_t)sb * 56u;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                uint16_t sc[4];
+                std::memcpy(sc, p + 48, 8);
+                sc[0] = (uint16_t)((sc[0] & 0x0FFFu) | ((d & 0x000Fu) << 12));
+                sc[1] = (uint16_t)((sc[1] & 0x0FFFu) | ((d & 0x00F0u) << 8));
+                sc[2] = (uint16_t)((sc[2] & 0x0FFFu) | ((d & 0x0F00u) << 4));
+                sc[3] = (uint16_t)((sc[3] & 0x0FFFu) | (d & 0xF000u));
+                std::memcpy(p + 48, sc, 8);
+            }
         }
     }
 }
