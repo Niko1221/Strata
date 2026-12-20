@@ -97,7 +97,7 @@ for f in types isa dispatch selfcheck act_ref dot_generic dequant; do
     QUANT_OBJS="$QUANT_OBJS $OUT_DIR/quant_$f.o"
 done
 if [ "$(uname -m)" = "x86_64" ]; then
-    # x86 tiers of ggml's ported dots/acts (cmake pins -ffp-contract=fast for these)
+    # x86 SIMD quant dot/act tiers (cmake pins -ffp-contract=fast for these)
     for pair in "dot_avx2.cpp:-mavx2,-mfma,-mf16c,-ffp-contract=fast" \
                 "act_avx2.cpp:-mavx2,-mfma,-mf16c,-ffp-contract=fast" \
                 "dot_avx.cpp:-mavx,-mno-avx2,-mno-fma,-mno-f16c,-ffp-contract=fast" \
