@@ -14,11 +14,9 @@
 //   layers with a window mask; the full layers attend to everything), the sigmoid output gate, the SwiGLU
 //   FFN, and the head's logit_scale then softcap 20.
 //
-// The kernels are written for exactness first: F32 everywhere, one block a row for the matrix-vector
-// products, one warp a query head for the attention (an online softmax, no score buffer).  A weight matrix
-// is materialized as F32 on the card (its rows read through WeightSource and uploaded once), so the real
-// 21 GB file does not fit on a card through this path: the CPU reference is its path until quantized
-// kernels exist.
+// The residual and KV state use FP32. The Q4_K path keeps packed weights
+// and can batch independent causal prompt rows on SM86 and SM120. The
+// scalar path also handles tiered weights and nonconstant expert routers.
 //
 // The device is CUDA's order (0 first); the runner's --device/--gpus selects it, and the test checks
 // parity against the CPU reference on every visible device.
@@ -31,6 +29,8 @@
 #include <cuda_fp16.h>
 
 #include "placement.hpp"
+#include "muse_split.hpp"
+#include "muse_qk.cuh"
 #include "muse_index.hpp"
 #include "muse_index.cuh"
 #include "muse_compact.cuh"
@@ -116,33 +116,6 @@ struct GpuMat {
 
 // ---- kernels ---------------------------------------------------------------------------------------
 
-/// The sum over a block, in shared memory `sh` (blockDim a power of two).
-__device__ float block_sum(float v, float* sh) {
-    sh[threadIdx.x] = v;
-    __syncthreads();
-    for (int s = (int) blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-        __syncthreads();
-    }
-    return sh[0];
-}
-
-/// out[row] = rms_norm(x[row]) * w over n, one block a row (in place allowed).
-__global__ void k_rms_norm(const float* x, const float* w, float* out, int n, float eps, bool residual = false) {
-    extern __shared__ float sh[];
-    const float* xr = x + (size_t) blockIdx.x * n;
-    float* orow = out + (size_t) blockIdx.x * n;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        // Preserve the separate FP32 rounding before adding the residual.
-        const float v = __fmul_rn(xr[i] * r, w ? w[i] : 1.0f);
-        orow[i] = residual ? orow[i] + v : v;
-    }
-}
-
 /// y[r] = dot(W row r, x), one block a row.
 __global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
     extern __shared__ float sh[];
@@ -153,22 +126,6 @@ __global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
     for (int i = threadIdx.x; i < cols; i += blockDim.x) s += row[i] * x[i];
     s = block_sum(s, sh);
     if (threadIdx.x == 0) y[blockIdx.x] = s;
-}
-
-/// The interleaved rotation, the CPU reference's formula: pair (2i, 2i + 1) turns by pos * base^(-2i/D);
-/// one block a head, the angle in double as on the host.
-__global__ void k_rope(float* x, int D, int pos, float base, const int* cursor) {
-    if (cursor) pos = *cursor;
-    pos += (int) blockIdx.y;
-    float* v = x + ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * D;
-    const int half = D / 2;
-    for (int i = threadIdx.x; i < half; i += blockDim.x) {
-        const double theta = (double) pos * pow((double) base, -2.0 * (double) i / (double) D);
-        const float cs = (float) cos(theta), sn = (float) sin(theta);
-        const float a = v[2 * i], b = v[2 * i + 1];
-        v[2 * i] = a * cs - b * sn;
-        v[2 * i + 1] = a * sn + b * cs;
-    }
 }
 
 /// The sum over a warp, on every lane.
@@ -304,6 +261,42 @@ std::vector<MatFootprint> footprints_of(const Config& cfg, const WeightSource& w
         for (const core::TensorWant& t : core::layer_tensors(cfg.g, l)) add("blk." + std::to_string(l) + "." + t.name, l);
     return out;
 }
+#ifdef STRATA_MUSE_WIN_RELAY
+// Only use a bandwidth hint where the measured per-card budgets still fit
+// every matrix. Never turn a resident model into a streaming one just to
+// rebalance. The regular tier planner remains the final admission check.
+size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const PlacementOptions& o,
+                        uint64_t left, uint64_t right, size_t preferred) {
+    const auto& g = cfg.g;
+    std::vector<uint64_t> cost(size_t(g.n_layers), 0);
+    auto feet = footprints_of(cfg, w);
+    if (!o.julietta_layer0.empty()) account_julietta(feet);
+    for (const auto& m : feet) {
+        if (m.layer < 0) {
+            auto& available = m.name == "token_embd.weight" ? left : right;
+            if (available < m.bytes) return 0;
+            available -= m.bytes;
+        } else {
+            auto& bytes = cost.at(size_t(m.layer));
+            if (m.bytes > UINT64_MAX-bytes) return 0;
+            bytes += m.bytes;
+        }
+    }
+    // The index projection and norms are allocated before per-GPU
+    // planning. Charge those layers only. Leave the existing reserve for
+    // the KV cache, workspace, CUDA runtime and later graph allocations.
+    if (!o.qsa_path.empty()) {
+        constexpr uint64_t bytes = (640ull*6656 + 256)*sizeof(float);
+        for (int64_t i=0; i<g.n_layers; ++i) {
+            if (!full_attention_layer(g, i)) continue;
+            if (cost[size_t(i)] > UINT64_MAX-bytes) return 0;
+            cost[size_t(i)] += bytes;
+        }
+    }
+    return resident_cut(cost, left, right, preferred);
+}
+#endif
+
 TierBudget budget_of(const PlacementOptions& o, int device) {
     TierBudget b;
     cuda_check(cudaSetDevice(device), "cudaSetDevice");
@@ -495,6 +488,14 @@ public:
             if (free_bytes < per_row * batch_ + V * sizeof(float) + (64u << 20)) batch_ = 1;
         }
         const int B = batch_;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        const auto* qk = std::getenv("STRATA_MUSE_FUSED_QK");
+        if ((!evolve || std::strcmp(evolve,"0") != 0) && (!qk || std::strcmp(qk,"0") != 0) &&
+            (sm_ == 86 || sm_ == 120) && fused_qk_width(int(D))) {
+            phase_ = static_cast<float2*>(alloc_bytes(size_t(B) * (D/2) * sizeof(float2)));
+            std::fprintf(stderr,"CUDA %d Muse fused QK width %d\n",dev_,int(D));
+        }
+#endif
         const char* tensor = std::getenv("STRATA_MUSE_IMMA");
         allow_imma_ = B == 8 && (!tensor || std::strcmp(tensor, "0") != 0);
         if (B > 1) {
@@ -697,6 +698,9 @@ private:
         const auto& g = cfg_.g;
         const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
         const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (phase_) k_rope_table<<<rows,128,0,stream>>>(phase_,int(D),int(pos_),float(cfg_.rope_base),cursor);
+#endif
         // a gemv whose weight may be streamed: prefetch the next one while this runs
         auto gemv_t = [&](TieredMat& W, const float* x, float* y, int64_t* shared_cols = nullptr) {
             const GpuMat& M = use(W);
@@ -735,12 +739,21 @@ private:
             gemv_t(L.wk, h_, key_row, &attn_cols);
             gemv_t(L.wv, h_, value_row, &attn_cols);
             if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
-            if (!final_kv) launch_rms_norm(q_, L.qn, D, rows * H, 0.0f, stream);
-            launch_rms_norm(key_row, L.kn, D, rows * KVH, 0.0f, stream);
-            // Match Muse iRoPE even when the final prefill step only computes K/V.
-            if (!full_attention_layer(g, l)) {
-                if (!final_kv) k_rope<<<dim3(H, rows), 64, 0, stream>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
-                k_rope<<<dim3(KVH, rows), 64, 0, stream>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
+            // Full-attention layers have no RoPE. The last prefill layer
+            // still normalizes keys even when it can skip the query.
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (phase_) {
+                norm_qk(q_,key_row,L.qn,L.kn,final_kv?0:int(H),int(KVH),int(D),rows,
+                        cfg_.rms_eps,full_attention_layer(g,l)?nullptr:phase_,stream);
+            } else
+#endif
+            {
+                if (!final_kv) launch_rms_norm(q_, L.qn, D, rows * H, 0.0f, stream);
+                launch_rms_norm(key_row, L.kn, D, rows * KVH, 0.0f, stream);
+                if (!full_attention_layer(g, l)) {
+                    if (!final_kv) k_rope<<<dim3(H, rows), 64, 0, stream>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
+                    k_rope<<<dim3(KVH, rows), 64, 0, stream>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
+                }
             }
             if (rows > 1 || cursor)
                 k_cache_rows<<<dim3(blocks_of(KVW), rows), kThreads, 0, stream>>>(dst, key_row, value_row, (int) KVW, cursor);
@@ -1590,6 +1603,7 @@ private:
     float* fg_ = nullptr;
     float* fu_ = nullptr;
     float* fd_ = nullptr;
+    float2* phase_ = nullptr;
     float* logits_ = nullptr;
     float* rl_ = nullptr;        // the router's logits (MoE)
     float* moe_fg_ = nullptr;    // the selected experts' SwiGLU outputs, one FF each (MoE)
@@ -1662,6 +1676,19 @@ public:
                 link::PseudoSIFabric si;
                 si.init({lhs, rhs}, layers, 1);
                 cut = std::clamp<int64_t>(si.plan_layer_split(int(layers))[0], 1, layers - 1);
+                const auto* mode = std::getenv("STRATA_MUSE_ROOFLINE");
+                if (mode && std::strcmp(mode, "1") == 0) {
+                    lhs.mem_bandwidth_gbps = link::cuda_memory_bandwidth_gbps(a);
+                    rhs.mem_bandwidth_gbps = link::cuda_memory_bandwidth_gbps(b);
+                    if (lhs.mem_bandwidth_gbps > 0 && rhs.mem_bandwidth_gbps > 0) {
+                        si.init({lhs, rhs}, layers, 1);
+                        const auto target = si.plan_roofline_layer_split(int(layers))[0];
+                        const size_t fit = fit_resident_cut(cfg, w, local, lhs.free_vram_bytes, rhs.free_vram_bytes, target);
+                        std::fprintf(stderr, "Muse Pseudo-SI bandwidth %.0f + %.0f GB/s, target %d, resident %zu\n",
+                                     lhs.mem_bandwidth_gbps, rhs.mem_bandwidth_gbps, target, fit);
+                        if (fit) cut = int64_t(fit);
+                    }
+                }
                 std::fprintf(stderr, "Muse Pseudo-SI usable MiB %llu + %llu, cut %lld/%lld\n",
                              (unsigned long long)(lhs.free_vram_bytes >> 20),
                              (unsigned long long)(rhs.free_vram_bytes >> 20), (long long)cut, (long long)layers);
@@ -1675,14 +1702,7 @@ public:
                 cudaGetLastError();
                 std::fprintf(stderr, "Muse pinned relay unavailable, using pageable transfer\n");
             } else if (relay_->hardware_p2p_safe()) {
-                const auto set = cudaSetDevice(a);
-                cuda_check(set, "select peer source");
-                const auto status = cudaDeviceEnablePeerAccess(b, 0);
-                if (status == cudaSuccess || status == cudaErrorPeerAccessAlreadyEnabled) {
-                    peer = 1;
-                    relay_.reset();
-                }
-                if (status != cudaSuccess) cudaGetLastError();
+                peer = 1;  // enable once, after both allocations, with the relay as fallback
             }
             // The ring already overlaps both GPUs on their CUDA streams.
             if (peer || relay_) pipeline_ = false;
@@ -1695,7 +1715,19 @@ public:
             cuda_check(cudaSetDevice(a), "enable peer device");
             const auto status = cudaDeviceEnablePeerAccess(b, 0);
             if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+#ifdef STRATA_MUSE_WIN_RELAY
+            else if (status != cudaSuccess && relay_ &&
+                     (status == cudaErrorPeerAccessUnsupported || status == cudaErrorTooManyPeers)) {
+                cudaGetLastError();
+                peer = 0;
+            }
+#endif
             else cuda_check(status, "enable direct peer access");
+#ifdef STRATA_MUSE_WIN_RELAY
+            if (peer) relay_.reset();
+#endif
+        }
+        if (peer) {
             a_->connect_peer(*b_);
             std::fprintf(stderr, "Muse transfer: CUDA P2P FP32\n");
 #ifdef STRATA_MUSE_WIN_RELAY

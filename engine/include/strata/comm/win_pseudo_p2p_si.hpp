@@ -764,6 +764,17 @@ public:
 };
 #endif
 
+inline double cuda_memory_bandwidth_gbps(int device) {
+    int mem_khz = 0, bus_bits = 0;
+    if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0.0;
+    }
+    if (mem_khz <= 0 || bus_bits <= 0) return 0.0;
+    return 2.0 * static_cast<double>(mem_khz) * 1e3 * (static_cast<double>(bus_bits) / 8.0) / 1e9;
+}
+
 // Respect CUDA_VISIBLE_DEVICES and any explicit order. Device discovery
 // must not switch the caller's current device to the last card visited.
 inline std::vector<DeviceDescriptor> discover_cuda_devices() {
@@ -808,12 +819,7 @@ inline std::vector<DeviceDescriptor> discover_cuda_devices() {
         d.persisting_l2_max_bytes = (prop.major >= 8 && prop.persistingL2CacheMaxSize > 0)
             ? static_cast<uint64_t>(prop.persistingL2CacheMaxSize)
             : 0ull;
-        int mem_khz = 0, bus_bits = 0;
-        if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, i) == cudaSuccess &&
-            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, i) == cudaSuccess &&
-            mem_khz > 0 && bus_bits > 0) {
-            d.mem_bandwidth_gbps = (2.0 * static_cast<double>(mem_khz) * 1e3 * (static_cast<double>(bus_bits) / 8.0)) / 1e9;
-        }
+        d.mem_bandwidth_gbps = cuda_memory_bandwidth_gbps(i);
         d.name = prop.name;
         out.push_back(std::move(d));
     }

@@ -158,6 +158,67 @@ The scripts retain protocol transcripts and raw scores. Use a fresh
 PowerShell process for the environment changes. Check placements in the
 logs before comparing a different system.
 
+### Matching rotary positions on the two cards
+
+Changing the split exposed a rounding difference in the interleaved
+rotation. With the same 8 input tokens and the four-layer fixture, the
+single-card hidden states agreed at position 0. At position 1, layer 0,
+154 of 256 floats differed. A RoPE-only reproducer saw up to 9.54e-7
+absolute difference between SM86 and SM120. An explicit round-to-nearest
+multiply on each product prevents different choices of fused operations
+on the two cards. See the [CUDA 13.5 single-precision intrinsics](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-math-api/cuda_math_api/group__CUDA__MATH__INTRINSIC__SINGLE.html).
+
+Both the separate and fused implementations now use the same rounding.
+The fused kernel uses one warp per query or key head. Its reduction tree
+preserves the original order. All sliding layers reuse one phase table
+per device and batch. Full-attention layers skip the rotation. Set
+`STRATA_MUSE_FUSED_QK=0` to run separate kernels with corrected rounding.
+
+The model-free `muse_qk_test` checks widths 4, 32, 64, 128 and 256,
+1, 3 and 8 rows, full and sliding layers, key-only and combined heads,
+and positions 0, 1, 2047 and 65535. Each GPU passed 720 byte comparisons
+against the scalar kernels. All 60 cross-device comparisons at 2047
+passed. In the table, one unit is a 32-query, 2-key, width-128 sliding
+operation. The fused timing includes making the table every time.
+CUDA events cover graphs of 64 repeats, 3 warmups and 9 alternating
+samples. The figures are median microseconds per operation.
+
+| GPU | Rows | Separate | Fused | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 3080 | 1 | 15.952 | 7.616 | 2.09× |
+| RTX 3080 | 8 | 24.560 | 7.984 | 3.08× |
+| RTX 5060 Ti | 1 | 9.923 | 4.833 | 2.05× |
+| RTX 5060 Ti | 8 | 23.622 | 4.993 | 4.73× |
+
+### Optional bandwidth-aware Pseudo-SI
+
+On Windows CUDA, `STRATA_MUSE_ROOFLINE=1` asks Pseudo-SI for its
+bandwidth-weighted cut using just the two selected cards. The estimate
+uses memory clock and bus width, 760 and 448 GB/s here. These are
+theoretical memory bandwidths. They do not measure PCIe transfer.
+The cut must leave the input and output matrices, uneven layer sizes,
+Julietta weights and applicable QSA projections within the respective
+weight budgets. If no fully resident cut exists, the existing capacity
+plan and tier admission still apply. Native peer access is requested
+only once. This pair used the pinned FP32 relay in both orders.
+
+The four-layer MoE fixture showed why the switch remains optional.
+With 97 input tokens and 16 output tokens, using the same warm timing
+method as above, changing 1+3 to 2+2 layers (3080 first) changed prefill
+from 19,597 to 16,769 tokens/s. In reverse order, changing 3+1 to 2+2
+changed it from 16,034 to 18,716 tokens/s. These numbers are specific
+to the tiny fixture.
+
+Run `python tools/evolution/muse_small_split.py ENGINE FIXTURE OUTPUT`
+with a fresh output directory. The test checks 31 inputs for each
+combination of Dense and all-active MoE-4, both split policies, both
+device orders and two repeats. Before the fix, the worst observed prompt
+KL divergence between splits was 8.57e-8 despite identical IDs. After the
+fix all 496 requests had bitwise identical prompt scores and generation
+IDs against their corresponding reference inputs. This establishes zero
+KL for these recorded prompt rows only. It does not establish equality
+to a previous executable, sparse expert routing or the 30B model.
+
 ## DeepSeek V4.1 Flash 1214 handoff
 
 In the Windows CUDA build use `strata.exe --dsv41 --p2p-si-info` or

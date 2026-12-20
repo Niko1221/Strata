@@ -16,6 +16,7 @@
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
 #include "placement.hpp"
+#include "muse_split.hpp"
 #include "muse_index.hpp"
 
 #include "strata/quant/dequant.hpp"
@@ -1200,6 +1201,16 @@ int main(int argc, char** argv) {
         using strata::muse_glimmer::Tier;
         using strata::muse_glimmer::TierBudget;
         using strata::muse_glimmer::plan_matrix_placement;
+        using strata::muse_glimmer::resident_cut;
+        const std::vector<uint64_t> sizes{3, 8, 4, 7};
+        check(resident_cut(sizes, 20, 20, 2) == 2, "resident split keeps affordable bandwidth target");
+        check(resident_cut(sizes, 10, 19, 3) == 1, "resident split limits first GPU");
+        check(resident_cut(sizes, 15, 8, 1) == 3, "resident split limits second GPU");
+        check(resident_cut(sizes, 10, 18, 2) == 0, "resident split refuses implicit spill");
+        check(resident_cut(sizes, 99, 99, 0) == 1 && resident_cut(sizes, 99, 99, 4) == 3,
+              "resident split uses both devices");
+        const std::vector<uint64_t> huge{UINT64_MAX, 1, UINT64_MAX};
+        check(resident_cut(huge, UINT64_MAX, UINT64_MAX, 1) == 0, "resident split resists integer wrap");
         const std::vector<MatFootprint> feet = {{"a", 0, 3ull << 30}, {"b", 0, 2ull << 30}, {"c", 1, 1ull << 30}};
         std::vector<MatFootprint> jt = {{"other", 1, 900000000},
             {"blk.0.ffn_gate_inp.weight", 0, 1}, {"blk.0.ffn_down_exps.weight", 0, 1},
