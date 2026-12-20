@@ -81,7 +81,7 @@ static int cmd_ident2(Engine& e, const std::string& prompts, int first, int ntok
         int n_acc = 0;
         // accepted drafts = rows whose NEXT fed token equals the target's argmax
         while (n_acc < T - 1 && am[n_acc] == vt[(size_t)n_acc + 1]) ++n_acc;
-        if (T > 1) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st);
+        if (T > 1) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
         e.pos = e.pos;  // forward() advanced pos by T: put it back to "after y_cur + n_acc drafts"
         e.pos -= (T - 1 - n_acc);
         i += n_acc + 1;
