@@ -150,6 +150,34 @@ class ReportShapes(unittest.TestCase):
         self.assertEqual("".join(e.text for e in out if e.kind == "content"), raw)
 
 
+class EmptyEnvelopeBesideACall(unittest.TestCase):
+    """An empty `<tool_call></tool_call>` in a reply that also has a real call is dropped, not sent as answer text."""
+    EMPTY = "<tool_call>\n</tool_call>"
+
+    def sent(self, raw, step=0):
+        out, hold = run_hold(raw, step)
+        out += hold.release()                           # the server's end-of-reply flush
+        return "".join(e.text for e in out if e.kind == "content"), [e for e in out if e.kind == "tool_call"]
+
+    def test_dropped_before_or_after_the_call_whole_or_in_pieces(self):
+        real = call("read", file_path="a")
+        for step in (0, 1, 5):
+            for name, raw, want in [("before", "Looking.\n\n" + self.EMPTY + "\n" + real, "Looking."),
+                                    ("after", real + "\n" + self.EMPTY, ""),
+                                    ("two", self.EMPTY + "\n" + self.EMPTY + "\n" + real, "")]:
+                with self.subTest(name=name, step=step):
+                    text, calls = self.sent(raw, step)
+                    self.assertEqual((text.strip(), len(calls)), (want, 1))
+
+    def test_kept_without_a_call_so_the_retry_sees_it(self):
+        text, calls = self.sent(self.EMPTY)
+        self.assertEqual((text, calls), (self.EMPTY, []))
+
+    def test_other_markup_beside_a_call_is_still_sent(self):
+        text, _ = self.sent(call("nope", a=1) + "\n" + call("read", file_path="a"))
+        self.assertIn("<function=nope>", text)
+
+
 class Scripted(MockEngine):
     """Each generate() call (a pass, the retry included) gets the next text; the last one repeats."""
 
