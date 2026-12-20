@@ -871,11 +871,9 @@ def mark_continuation(messages: list[dict], req: dict) -> None:
     """vLLM's `continue_final_message` (opt-in): the last message is a reply that is not finished, and the model goes
     on from its last character instead of starting a new turn.  A last message with text continues the answer; one
     with only `reasoning_content` continues the thinking.  vLLM's `add_generation_prompt: false` is accepted with it.
-    Without the option nothing changes."""
+    Without the option nothing changes: `add_generation_prompt` is ignored then, as before."""
     want = req.get("continue_final_message")
-    if want in (None, False):
-        if req.get("add_generation_prompt") is False:
-            raise ValueError("add_generation_prompt: false is taken only with continue_final_message: true")
+    if want is None or want is False:       # (identity, not ==: 0 and 0.0 are not false here)
         return
     if want is not True:
         raise ValueError("continue_final_message must be true or false")

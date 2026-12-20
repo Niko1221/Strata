@@ -94,7 +94,9 @@ class QwenTemplate(Base):
             request(continue_final_message=True),                                                # last is the user's
             request({"role": "assistant", "content": "1,"}, continue_final_message="yes"),
             request({"role": "assistant", "content": "1,"}, continue_final_message=True, add_generation_prompt=True),
-            request({"role": "assistant", "content": "1,"}, add_generation_prompt=False),       # without the option
+            request({"role": "assistant", "content": "1,"}, continue_final_message=0),          # not a boolean
+            request({"role": "assistant", "content": "1,"}, continue_final_message=0.0),
+            request({"role": "assistant", "content": "1,"}, continue_final_message=1),
             request({"role": "assistant", "content": ""}, continue_final_message=True),         # nothing to go on from
             request({"role": "assistant", "content": "",
                      "tool_calls": [{"function": {"name": "f", "arguments": {}}}]}, continue_final_message=True),
@@ -102,6 +104,14 @@ class QwenTemplate(Base):
         for req in bad:
             with self.assertRaises(ValueError, msg=str(req)):
                 FE.openai_to_messages(req)
+
+    def test_add_generation_prompt_is_ignored_without_the_option(self):
+        # as on main: a client that already sends add_generation_prompt (either value) sees no change
+        m = {"role": "assistant", "content": "1,"}
+        plain = self.prompt(request(m))
+        self.assertEqual(self.prompt(request(m, add_generation_prompt=False)), plain)
+        self.assertEqual(self.prompt(request(m, add_generation_prompt=True)), plain)
+        self.assertEqual(self.prompt(request(m, add_generation_prompt=False, continue_final_message=False)), plain)
 
     def test_thinking_cannot_go_on_with_thinking_off(self):
         req = request({"role": "assistant", "content": "", "reasoning_content": "Hmm"}, continue_final_message=True,
