@@ -58,7 +58,7 @@ def metrics(label, ids, masked, weight, y, gates):
                           usage=(gates[ids] > 0).sum(axis=0).tolist()), allow_nan=False), flush=True)
 
 
-def run(root, checkpoint, active, steps, check):
+def run(root, checkpoint, active, steps, check, refine=None):
     print(jt.__version__, jt.cuda_device_name(0), flush=True)
     if checkpoint.exists() and not check:
         raise FileExistsError(checkpoint)
@@ -70,7 +70,17 @@ def run(root, checkpoint, active, steps, check):
         test = np.arange(len(h))
     else:
         train, test = np.split(rng.permutation(len(f)), [1536])
-        router = learn_router(h, f, down, train)
+        if refine:
+            with np.load(refine, allow_pickle=False) as saved:
+                if int(saved['active']) != active:
+                    raise ValueError("expert count differs from checkpoint")
+                router, down = saved['router'], saved['down']
+                if router.shape != (4, h.shape[1]) or down.shape != (y.shape[1], f.shape[1]):
+                    raise ValueError("wrong checkpoint dimensions")
+                if not np.isfinite(router).all() or not np.isfinite(down).all():
+                    raise ValueError("non-finite checkpoint")
+        else:
+            router = learn_router(h, f, down, train)
     gates = route(h, router, active)
     masked = f * np.repeat(gates, WIDTHS, axis=1)
     metrics("before", test, masked, gpu(down), y, gates)
@@ -78,13 +88,26 @@ def run(root, checkpoint, active, steps, check):
         metrics("after", test, masked, gpu(updated), y, gates)
         return
     w = gpu(down, True)
-    opt = jt.AdamW([w], lr=0.0001, weight_decay=0)
+    opt = jt.AdamW([w], lr=0.00001 if refine else 0.0001, weight_decay=0)
     scale = float(np.mean(y[train]**2))
     for i in range(steps):
         ids = rng.choice(train, 256, replace=False)
         opt.zero_grad()
-        diff = jt.linear(gpu(masked[ids]), w, None) - gpu(y[ids])
+        pred = jt.linear(gpu(masked[ids]), w, None)
+        target = gpu(y[ids])
+        diff = pred - target
         loss = (diff*diff).mean() / scale
+        if refine:
+            # Distill the FFN channel distribution. Vocabulary KL is measured
+            # separately by replaying matched prefixes through the full model.
+            inv = gpu(np.broadcast_to(0.25 / np.maximum(
+                np.sqrt(np.mean(y[ids]**2, axis=1, keepdims=True)), 1e-8), y[ids].shape).copy())
+            teacher = jt.softmax(target * inv)
+            student = jt.softmax(pred * inv)
+            kl = (teacher * (jt.log(teacher + 1e-30) - jt.log(student + 1e-30))).mean() * y.shape[1]
+            loss = loss + kl * 16.0
+            if i in (0, steps - 1):
+                print("batch channel KL", i, float(kl.cpu().numpy().item()), flush=True)
         loss.backward()
         opt.step()
         del loss, diff
@@ -101,5 +124,8 @@ if __name__ == "__main__":
     ap.add_argument("--active", type=int, choices=[1, 2, 3, 4], default=3)
     ap.add_argument("--steps", type=int, default=96)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--refine", type=Path, help="continue down projection training with FFN channel KL and MSE")
     args = ap.parse_args()
-    run(args.root, args.checkpoint, args.active, args.steps, args.check)
+    if args.steps <= 0 or (args.check and args.refine):
+        ap.error("positive steps required and --refine cannot be combined with --check")
+    run(args.root, args.checkpoint, args.active, args.steps, args.check, args.refine)
