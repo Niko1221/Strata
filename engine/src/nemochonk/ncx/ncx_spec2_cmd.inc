@@ -76,7 +76,10 @@ static int cmd_spec2(Engine& e, const std::string& prompts, int first, int max_p
             p = endp;
         }
     }
-    e.cpu_experts_on = false;  // identical expert arithmetic in windows and plain steps
+    e.cpu_experts_on = e.spec_allow_cpu_experts();  // keep calibrated CPU miss compute on slow-PCIe / tight-VRAM cards
+    if (e.cpu_experts_on && e.cpool) {
+        std::fprintf(stderr, "[ncx] spec2: concurrent CPU miss compute ON (set NCX_SPEC_CPU=0 for GPU-only bit-identity)\n");
+    }
     gdp_hist_setup(e);
     Spec2 S(e);
     S.cfg.use_mtp = !no_mtp && e.mtp.loaded;

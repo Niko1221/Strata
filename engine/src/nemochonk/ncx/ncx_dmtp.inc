@@ -45,11 +45,11 @@ bool Engine::load_dmtp(const std::string& path) {
     ncx_mem_info(&fb_before, &tb_before);
     const size_t used_before = tb_before - fb_before;
 
-    m.hot_experts = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
-    if (m.hot_experts <= 0 || m.hot_experts >= NEXP) m.hot_experts = NEXP;
+    const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
+    m.hot_experts = default_mtp_hot_experts(budget_gib);
     m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
-                                         : (m.router_mode == 1 ? TOPK : 6);
+                                         : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
     {
         int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
                                                   : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
@@ -119,14 +119,25 @@ bool Engine::load_dmtp(const std::string& path) {
         std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         std::vector<uint8_t> h_mask((size_t)NEXP, 0);
         if (m.hot_experts < NEXP) {
+            std::vector<int> order((size_t)NEXP);
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                return m.pack.experts[(size_t)a].p_hit > m.pack.experts[(size_t)b].p_hit;
+            });
             std::vector<int> keep;
             keep.reserve((size_t)m.hot_experts);
-            for (int i = 0; i < NEXP && (int)keep.size() < m.hot_experts; ++i) {
+            for (int i : order) {
+                if ((int)keep.size() >= m.hot_experts) break;
                 const ncx::Expert& x = m.pack.experts[(size_t)i];
                 if (x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4) keep.push_back(i);
             }
-            if (keep.empty()) {
-                for (int i = 0; i < NEXP && (int)keep.size() < m.hot_experts; ++i) keep.push_back(i);
+            if ((int)keep.size() < m.hot_experts) {
+                std::vector<uint8_t> seen_e((size_t)NEXP, 0);
+                for (int e : keep) seen_e[(size_t)e] = 1;
+                for (int i : order) {
+                    if ((int)keep.size() >= m.hot_experts) break;
+                    if (!seen_e[(size_t)i]) keep.push_back(i);
+                }
             }
             size_t tot = 0;
             std::vector<size_t> offs(keep.size());
@@ -284,8 +295,9 @@ bool Engine::load_dmtp(const std::string& path) {
     size_t fb_after = 0, tb_after = 0;
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy 16K+512 (15.5 MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
-                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, m.W_mtp,
+    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy %d+%d (%.1f MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, Mtp::PROXY_BASE, Mtp::PROXY_CTX,
+                 ((double)Mtp::PROXY_TILES * 48.0 * 32.0 * 20.0) / 1048576.0, m.W_mtp,
                  ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, m.n_gdp_commit,
                  (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
@@ -449,18 +461,20 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
 // Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
 //   step_kind 0: Pass 1 from (tok, h_prev) -> out
 //   step_kind 1: Pass 1 reusing precomputed anchor (u0_anchor, x_attn_anchor) -> out
-//   step_kind 2: Depth 2 chained from (d1, out) -> out_b
-//   step_kind 3: Depth 3 chained from (d2, out_b) -> out
+//   step_kind >= 2 (even): Depth 2,4,6 chained from (prev_tok, out) -> out_b (g_chain_ab)
+//   step_kind >= 3 (odd):  Depth 3,5,7 chained from (prev_tok, out_b) -> out (g_chain_ba)
 ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind) {
     Mtp& m = mtp;
     if (pp_on) pp_end();
     mtp_flush_ctx();
     const bool reuse_row = (step_kind == 1);
-    const bf16* h_in = (step_kind == 0) ? m.h_prev : ((step_kind == 2) ? m.out : ((step_kind == 3) ? m.out_b : nullptr));
-    bf16* h_out = (step_kind == 2) ? m.out_b : m.out;
+    const bool ab = (step_kind >= 2 && (step_kind & 1) == 0);
+    const bool ba = (step_kind >= 3 && (step_kind & 1) == 1);
+    const bf16* h_in = (step_kind == 0) ? m.h_prev : (ab ? m.out : (ba ? m.out_b : nullptr));
+    bf16* h_out = ab ? m.out_b : m.out;
     cudaGraphExec_t* ge = (step_kind == 0) ? &m.g_step0
                         : (step_kind == 1) ? &m.g_reuse
-                        : (step_kind == 2) ? &m.g_chain_ab
+                        : ab               ? &m.g_chain_ab
                                            : &m.g_chain_ba;
     if (!reuse_row) {
         embed_rows(tok_or_null, 1);
@@ -604,19 +618,17 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     while ((int)out.size() < max_new && y_cur != EOS) {
         ++m.cycles;
         const double tc0 = now_s();
-        // ---- Chained Fast Partial-MTP depth 1..3 via CUDA Graph + 2-bit proxy head ----
-        const int max_d = std::max(1, std::min({acfg.mtp_max_depth, 3, max_new - (int)out.size()}));
+        // ---- Chained Fast Partial-MTP depth 1..7 via CUDA Graph + 2-bit proxy head ----
+        const int max_d = std::max(1, std::min({acfg.mtp_max_depth, 7, max_new - (int)out.size()}));
         const int p0 = m.mpos;
-        const ncx::MtpProxyResult pr1 = mtp_draft_step(&y_cur, p0, 0);
+        ncx::MtpProxyResult pr = mtp_draft_step(&y_cur, p0, 0);
         m.mpos = p0 + 1;
-        std::vector<int> chain{pr1.tok};
-        if (max_d >= 2 && pr1.tok != EOS && pr1.prob >= m.dcut) {
-            const ncx::MtpProxyResult pr2 = mtp_draft_step(&pr1.tok, p0 + 1, 2);
-            chain.push_back(pr2.tok);
-            if (max_d >= 3 && pr2.tok != EOS && pr2.prob >= m.dcut) {
-                const ncx::MtpProxyResult pr3 = mtp_draft_step(&pr2.tok, p0 + 2, 3);
-                chain.push_back(pr3.tok);
-            }
+        std::vector<int> chain{pr.tok};
+        for (int d = 1; d < max_d; ++d) {
+            if (pr.tok == EOS || pr.prob < m.dcut) break;
+            const int prev_tok = chain.back();
+            pr = mtp_draft_step(&prev_tok, p0 + d, d + 1);
+            chain.push_back(pr.tok);
         }
         const int K = (int)chain.size();
         m.drafted += (uint64_t)K;

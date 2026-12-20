@@ -173,9 +173,10 @@ inline ArchConfig arch_table(ArchClass c) {
             // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
             k.spec_mtp = true;
             k.spec_gate = 0.0;
-            k.dcut = 0.35f;
-            k.mtp_max_depth = 3;
-            k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Fast Partial-MTP (Hot-64, 2b proxy, dual-stream CUDA graph, depth 2-3)";
+            k.spec_rho0 = 0.16;
+            k.dcut = 0.20f;
+            k.mtp_max_depth = 6;
+            k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Full/Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-6)";
             break;
         case ArchClass::BW_SMALL:
             // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
@@ -191,7 +192,11 @@ inline ArchConfig arch_table(ArchClass c) {
             k.bw_experts = true;       // M2: fused relu2+MXFP8 epilogue, BT4=96 (2 CTAs/SM), 1D grid (sm_120a)
             k.pp_x16 = 0;              // M2: 1-plane X8 trunk GEMM with kGrpM=8 swizzle + zero-I2F
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
-            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 0.25f;
+            k.mtp_max_depth = 4;
+            k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP";
             break;
         case ArchClass::ADA:
             // RTX 4090 / 4070 Ti (Vast, nc-vast 12-18): same picture; 4090 tmax 512/1024/2048 prefill 577/575/684 decode 86/81/85, 4070 Ti 228/325/361 and 30.4/29.7/27.4 -> 1024
@@ -205,9 +210,9 @@ inline ArchConfig arch_table(ArchClass c) {
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
             k.spec_mtp = true;
             k.spec_gate = 0.0;
-            k.dcut = 0.40f;
-            k.mtp_max_depth = 3;
-            k.source = "RTX 4090/4070 Ti (Ada): dp4a experts + Fast Partial-MTP (Hot-64, 2b proxy, dual-stream CUDA graph, adaptive depth 1-3)";
+            k.dcut = 0.22f;
+            k.mtp_max_depth = 5;
+            k.source = "RTX 4090/4070 Ti (Ada): dp4a experts + Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-5)";
             break;
         case ArchClass::AMPERE:
             // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
@@ -222,6 +227,10 @@ inline ArchConfig arch_table(ArchClass c) {
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 0.25f;
+            k.mtp_max_depth = 4;
             k.default_tmax = 2048;  // sp-moe 12-19 with the grouped pool prefill (3090, 4096-token prefill / decode): tmax 1024 1192 / 91.2, 2048 1348 / 90.7, 4096 1469 / 89.5. Before: 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
             break;
         case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
@@ -367,7 +376,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
-    k.mtp_max_depth = std::max(1, std::min(3, env_int("NCX_MTP_DEPTH", k.mtp_max_depth)));
+    k.mtp_max_depth = std::max(1, std::min(7, env_int("NCX_MTP_DEPTH", k.mtp_max_depth)));
     if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;
     k.spec_max_t = env_int("NCX_SPEC_MAXT", k.spec_max_t);
     if (k.spec_max_t < 1) k.spec_max_t = 1;

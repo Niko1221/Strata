@@ -727,7 +727,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             S.begin(ids, next);
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
-            e.cpu_experts_on = false;
+            e.cpu_experts_on = e.spec_allow_cpu_experts();
             std::vector<int> emitted;
             int y = next;
             std::printf("T %d\n", y);

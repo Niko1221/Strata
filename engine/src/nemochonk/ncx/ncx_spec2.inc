@@ -38,6 +38,7 @@ static void gdp_hist_setup(Engine& e) {
 // a live stateful cursor that tracks contiguous matches across verify cycles with zero re-hashing.
 struct SuffixDrafter {
     static constexpr int MAX_SLOTS = 4;
+    static constexpr int LONG_ORDER = 8;
     struct PosList {
         int pos[MAX_SLOTS];
         uint8_t count = 0;
@@ -51,6 +52,8 @@ struct SuffixDrafter {
     int n = 3;
     std::unordered_map<uint64_t, PosList> prompt_idx;
     std::unordered_map<uint64_t, PosList> gen_idx;
+    std::unordered_map<uint64_t, PosList> prompt_long_idx;
+    std::unordered_map<uint64_t, PosList> gen_long_idx;
     size_t prompt_len = 0;
     size_t gen_done = 0;
     // Live stateful cursor: cur_pos is the next predicted token index in H (valid when cur_pos >= 0)
@@ -62,15 +65,18 @@ struct SuffixDrafter {
         x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
         return x;
     }
-    uint64_t key(const int* p) const {
+    static uint64_t key_n(const int* p, int order) {
         uint64_t h = 0x9E3779B97F4A7C15ull;
-        for (int i = 0; i < n; ++i) h = mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
+        for (int i = 0; i < order; ++i) h = mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
         return h;
     }
+    uint64_t key(const int* p) const { return key_n(p, n); }
     void reset(const std::vector<int>& prompt, int look_min) {
         n = std::max(2, look_min);
         prompt_idx.clear();
         gen_idx.clear();
+        prompt_long_idx.clear();
+        gen_long_idx.clear();
         prompt_len = prompt.size();
         gen_done = prompt_len;
         cur_pos = -1;
@@ -79,13 +85,17 @@ struct SuffixDrafter {
         if (prompt_len >= (size_t)n) {
             prompt_idx.reserve(prompt_len);
             for (size_t i = (size_t)(n - 1); i < prompt_len; ++i) {
-                prompt_idx[key(prompt.data() + i + 1 - (size_t)n)].push((int)i);
+                prompt_idx[key_n(prompt.data() + i + 1 - (size_t)n, n)].push((int)i);
+                if (i + 1 >= (size_t)LONG_ORDER) {
+                    prompt_long_idx[key_n(prompt.data() + i + 1 - (size_t)LONG_ORDER, LONG_ORDER)].push((int)i);
+                }
             }
         }
     }
     void sync_gen(const std::vector<int>& h, size_t upto) {
         for (; gen_done <= upto && gen_done < h.size(); ++gen_done) {
-            if ((int)gen_done + 1 >= n) gen_idx[key(h.data() + gen_done + 1 - (size_t)n)].push((int)gen_done);
+            if ((int)gen_done + 1 >= n) gen_idx[key_n(h.data() + gen_done + 1 - (size_t)n, n)].push((int)gen_done);
+            if ((int)gen_done + 1 >= LONG_ORDER) gen_long_idx[key_n(h.data() + gen_done + 1 - (size_t)LONG_ORDER, LONG_ORDER)].push((int)gen_done);
         }
     }
     // Advance stateful cursor on each committed token (O(1), zero hashing while riding a match!)
@@ -112,10 +122,9 @@ struct SuffixDrafter {
             cur_pos = -1;
             cur_len = 0;
         }
-        const uint64_t k = key(h.data() + h.size() - (size_t)n);
         int best_end = -1;
         int best_len = 0;
-        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl) {
+        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl, uint64_t k) {
             auto it = tbl.find(k);
             if (it == tbl.end()) return;
             const PosList& pl = it->second;
@@ -132,8 +141,14 @@ struct SuffixDrafter {
                 }
             }
         };
-        scan(gen_idx);
-        scan(prompt_idx);
+        if ((int)h.size() >= LONG_ORDER) {
+            const uint64_t lk = key_n(h.data() + h.size() - (size_t)LONG_ORDER, LONG_ORDER);
+            scan(gen_long_idx, lk);
+            scan(prompt_long_idx, lk);
+        }
+        const uint64_t k = key_n(h.data() + h.size() - (size_t)n, n);
+        scan(gen_idx, k);
+        scan(prompt_idx, k);
         if (best_end >= 0) {
             cur_pos = best_end + 1;
             cur_len = best_len;
@@ -141,6 +156,45 @@ struct SuffixDrafter {
             match_len = best_len;
         }
         return best_end;
+    }
+    // Extend a hypothetical token sequence (e.g. a confident MTP chain) when its tail re-enters history.
+    int propose_after(const std::vector<int>& h, const int* extra, int extra_n, int max_k, int* out, int& match_len) const {
+        match_len = 0;
+        const int base_n = (int)h.size();
+        const int tot = base_n + extra_n;
+        if (tot < n + 1 || max_k <= 0) return 0;
+        const int cur = tot - 1;
+        auto at = [&](int idx) -> int { return idx < base_n ? h[(size_t)idx] : extra[idx - base_n]; };
+        int tail[LONG_ORDER];
+        int best_end = -1, best_len = 0;
+        auto check_pos = [&](int end) {
+            if (end < 0 || end >= cur) return;
+            int L = 0;
+            while (L < 64 && end - L >= 0 && cur - L >= 0 && at(end - L) == at(cur - L)) ++L;
+            if (L < n) return;
+            if (L > best_len || (L == best_len && end > best_end)) { best_len = L; best_end = end; }
+        };
+        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl, uint64_t k) {
+            auto it = tbl.find(k);
+            if (it == tbl.end()) return;
+            const PosList& pl = it->second;
+            for (int c = 0; c < (int)pl.count; ++c) check_pos(pl.pos[c]);
+        };
+        if (tot >= LONG_ORDER) {
+            for (int i = 0; i < LONG_ORDER; ++i) tail[i] = at(tot - LONG_ORDER + i);
+            const uint64_t lk = key_n(tail, LONG_ORDER);
+            scan(gen_long_idx, lk);
+            scan(prompt_long_idx, lk);
+        }
+        for (int i = 0; i < n; ++i) tail[i] = at(tot - n + i);
+        const uint64_t k = key_n(tail, n);
+        scan(gen_idx, k);
+        scan(prompt_idx, k);
+        if (best_end < 0 || best_len < n) return 0;
+        match_len = best_len;
+        int out_k = 0;
+        for (int q = best_end + 1; q <= cur && out_k < max_k; ++q) out[out_k++] = at(q);
+        return out_k;
     }
 };
 
@@ -174,9 +228,11 @@ struct Spec2 {
     double mtp_draft_ms = 0.25;
     double mtp_step_ms = 0.20;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
+    static constexpr int P_BINS = 8;
     struct Bin { double acc = 0, dr = 0; };
-    Bin pb[3], lb[4], mp[3][5];  // mp[depth][prob_bin]: empirical acceptance by draft depth (0..2) and calibrated proxy prob bin (0..4)
-    int last_b[4] = {0, 0, 0, 0};
+    Bin pb[3], lb[4], mp[2][P_BINS];  // mp[0=depth0, 1=chained][prob_bin 0..7]: fine-grained confidence calibration
+    int last_b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
     struct Stats {
@@ -246,26 +302,54 @@ struct Spec2 {
 
     static double bin_q(const Bin& b, double prior, double n0 = 6.0) { return (b.acc + prior * n0) / (b.dr + n0); }
     int pred_bin() const { return prun < 3 ? 0 : (prun < 10 ? 1 : 2); }
-    static int prob_bin(float p) { return p < 0.25f ? 0 : (p < 0.45f ? 1 : (p < 0.65f ? 2 : (p < 0.85f ? 3 : 4))); }
-    static double mp_prior(int d, int b) {
-        static const double pr[3][5] = {
-            {0.15, 0.35, 0.55, 0.72, 0.88},  // depth 0 (trunk hidden)
-            {0.10, 0.25, 0.42, 0.62, 0.78},  // depth 1 (chained MTP hidden 1)
-            {0.08, 0.20, 0.35, 0.52, 0.68},  // depth 2 (chained MTP hidden 2)
-        };
-        return pr[std::max(0, std::min(2, d))][std::max(0, std::min(4, b))];
+    static int prob_bin(float p) {
+        static const float edges[P_BINS - 1] = {0.25f, 0.45f, 0.65f, 0.78f, 0.88f, 0.94f, 0.975f};
+        int b = 0;
+        while (b < P_BINS - 1 && p >= edges[b]) ++b;
+        return b;
     }
-    static int look_bin(int L) { return L < 4 ? 0 : (L < 6 ? 1 : (L < 12 ? 2 : 3)); }
+    static double mp_prior(int d, int b) {
+        static const double pr[2][P_BINS] = {
+            {0.16, 0.36, 0.56, 0.72, 0.84, 0.91, 0.96, 0.985},  // depth 0 (trunk hidden)
+            {0.12, 0.32, 0.52, 0.68, 0.80, 0.89, 0.94, 0.975},  // depth >= 1 (chained MTP hidden)
+        };
+        return pr[d == 0 ? 0 : 1][std::max(0, std::min(P_BINS - 1, b))];
+    }
+    double mp_q(int d, int b) const {
+        const int dg = (d == 0) ? 0 : 1;
+        return bin_q(mp[dg][b], mp_prior(dg, b), 8.0);
+    }
+    double best_chain_q() const {
+        double hi = 0.0;
+        for (int b = 0; b < P_BINS; ++b) hi = std::max(hi, mp_q(1, b));
+        return hi;
+    }
+    static int look_bin(int L) { return L < 5 ? 0 : (L < 8 ? 1 : (L < 14 ? 2 : 3)); }
+    static double look_prior(int b) {
+        static const double pr[4] = {0.42, 0.72, 0.88, 0.95};
+        return pr[std::max(0, std::min(3, b))];
+    }
+    bool fresh(int t) const { return t >= 1 && t <= 8 && cn[t] >= 2 && (tick - last[t]) < 96; }
 
-    // cost of a verify window of t rows (ms)
+    // cost of a verify window of t rows (ms): piecewise linear interpolation/extrapolation from adjacent fresh measurements
     double cost(int t) const {
         t = std::max(1, std::min(8, t));
-        if (cn[t] >= 2 && tick - last[t] < 96) return cw[t];  // a size not measured for a while is priced from the model again, so it gets tried
-        double c1 = cn[1] >= 1 ? cw[1] : 7.5, rho = cfg.rho0;
-        int hi = 0;
-        for (int u = 8; u >= 2; --u) if (cn[u] >= 2 && tick - last[u] < 96) { hi = u; break; }
-        if (hi) rho = std::max(0.05, (cw[hi] / c1 - 1.0) / (hi - 1));
-        return c1 * (1.0 + rho * (t - 1));
+        if (fresh(t)) return cw[t];
+        int lo = 0, hi = 0, below = 0;
+        for (int u = 1; u <= 8; ++u) {
+            if (u == t || !fresh(u)) continue;
+            if (u < t) { below = lo; lo = u; }
+            else if (hi == 0) hi = u;
+        }
+        if (lo > 0 && hi > 0) return cw[lo] + (cw[hi] - cw[lo]) * (double)(t - lo) / (double)(hi - lo);
+        if (lo > 0 && below > 0) {
+            const double slope = std::max(cw[1] * 0.04, (cw[lo] - cw[below]) / (double)(lo - below));
+            return cw[lo] + slope * (double)(t - lo);
+        }
+        const double c1 = cn[1] >= 1 ? cw[1] : 7.5;
+        if (lo > 0) return cw[lo] + c1 * cfg.rho0 * (double)(t - lo);
+        if (hi > 0) return std::max(c1 * 0.5, cw[hi] - c1 * cfg.rho0 * (double)(hi - t));
+        return c1 * (1.0 + cfg.rho0 * (t - 1));
     }
     void measured(int t, double ms) {
         t = std::max(1, std::min(8, t));
@@ -288,7 +372,7 @@ struct Spec2 {
         return best;
     }
 
-    struct Cand { int src = -1; std::vector<int> toks; int bin = 0; double rate = 0; };
+    struct Cand { int src = -1; std::vector<int> toks; int bin = 0; int match_len = 0; double rate = 0; };
 
     Cand cand_pred(double plain_rate) {
         Cand c;
@@ -320,11 +404,11 @@ struct Spec2 {
         st.look_Lsum += (uint64_t)L;
         const int avail = std::min(cfg.max_t - 1, (int)H.size() - 1 - end);
         const int b = look_bin(L);
-        const double q = bin_q(lb[b], b == 0 ? 0.3 : (b == 1 ? 0.45 : (b == 2 ? 0.6 : 0.75)));
+        const double q = bin_q(lb[b], look_prior(b), 4.0);
         int k = 0;
         const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
         if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
-            c.src = 1; c.bin = b; c.rate = r;
+            c.src = 1; c.bin = b; c.match_len = L; c.rate = r;
             c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + k);
         }
         return c;
@@ -399,8 +483,8 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
     }
 }
 
-// Chained autoregressive Fast Partial-MTP drafting (depth 1..3) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
-// Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2 & 3 write tentative ring slots at mpos / mpos+1 without advancing mpos.
+// Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
+// Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2..7 write tentative ring slots at mpos..mpos+5 without advancing mpos.
 static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
@@ -408,7 +492,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     chain.clear();
     probs.clear();
 
-    const double ts1 = now_s();
+    const double t_chain0 = now_s();
     ncx::MtpProxyResult pr1;
     if (m.anchor_ready) {
         pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
@@ -418,25 +502,24 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         pr1 = e.mtp_draft_step(&y_cur, p0, 0);
         m.mpos = p0 + 1;
     }
-    S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts1));
     chain.push_back(pr1.tok);
     probs.push_back(pr1.prob);
 
-    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 3}));
+    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
-    double run_cur = Spec2::bin_q(S.mp[0][b0], Spec2::mp_prior(0, b0));
+    double run_cur = S.mp_q(0, b0);
     double E_cur = 1.0 + run_cur;
+    const double q_hi = S.best_chain_q();
 
     for (int d = 1; d < max_d; ++d) {
         if (chain.back() == EOS || probs.back() < m.dcut) break;
-        // Adaptive cost gate once verify window cost cw[d+2] has a fresh measurement:
-        // skip drafting depth d+1 if even an optimistic high-confidence next draft cannot beat depth d's tokens/ms.
-        if (S.cn[d + 2] >= 2 && S.tick - S.last[d + 2] < 96) {
-            const double r_cur = E_cur / S.cost(d + 1);
-            const double q_hi = Spec2::mp_prior(d, 4);
-            const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + S.mtp_step_ms);
-            if (r_next <= r_cur) break;
-        }
+        // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
+        // under-draft when marginal verify + step cost is small relative to total cycle time.
+        const double spent_ms = 1e3 * (now_s() - t_chain0);
+        const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
+        const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
+        const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
+        if (r_next <= r_cur && !probe_sz) break;
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
@@ -444,7 +527,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
-        run_cur *= Spec2::bin_q(S.mp[d][bd], Spec2::mp_prior(d, bd));
+        run_cur *= S.mp_q(d, bd);
         E_cur += run_cur;
     }
 }
@@ -463,17 +546,27 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     ++S.st.cycles;
     ++S.tick;
     const double td0 = now_s();
-    Spec2::Cand c;
+    Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
-    if (!calibrating && budget > 1) c = S.cand_pred(plain_rate);
-    if (!calibrating && budget > 1 && c.src < 0) c = S.cand_look(plain_rate);
+    if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
+    if (!calibrating && budget > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
+    S.last_mtp_len = 0;
     bool mtp_cell_done = false;
-    if (c.src >= 0) {
-        chain = c.toks;
-        src = c.src;
-        bin = c.bin;
+    // Only bypass MTP launch for lookup when lookup has a strong, multi-token match (or MTP is unavailable);
+    // otherwise evaluate MTP and pick whichever source delivers higher expected tokens/ms.
+    const bool look_strong = (c_look.src >= 0) &&
+                             (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
+                                        || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
+    if (c_pred.src >= 0) {
+        chain = c_pred.toks;
+        src = c_pred.src;
+        bin = c_pred.bin;
+    } else if (look_strong) {
+        chain = c_look.toks;
+        src = c_look.src;
+        bin = c_look.bin;
     } else if (have_mtp && !calibrating && budget > 1) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
@@ -485,24 +578,67 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
-            // keep the drafts whose expected tokens per ms beat a plain step (depth- and confidence-conditioned bins)
+            const int mtp_len = (int)ch.size();
+            // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
+            // extend it up to max_t - 1 with SuffixDrafter tokens at zero GPU draft cost!
+            if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
+                double joint = 1.0;
+                for (int i = 0; i < mtp_len; ++i) joint *= S.mp_q(i, Spec2::prob_bin(pr[(size_t)i]));
+                if (joint >= 0.45) {
+                    int ext[8];
+                    int ext_L = 0;
+                    const int room = std::min(S.cfg.max_t - 1, budget - 1) - mtp_len;
+                    const int ext_n = S.look.propose_after(S.H, ch.data(), mtp_len, room, ext, ext_L);
+                    if (ext_n > 0 && ext_L >= 5) {
+                        const float q_ext = (float)Spec2::bin_q(S.lb[Spec2::look_bin(ext_L)], Spec2::look_prior(Spec2::look_bin(ext_L)), 4.0);
+                        for (int j = 0; j < ext_n; ++j) {
+                            ch.push_back(ext[j]);
+                            pr.push_back(q_ext);
+                        }
+                    }
+                }
+            }
+            // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
+            const double plain_with_dt = 1.0 / (c1 + dt);
             double E = 1.0, run = 1.0, best = 0;
             int k_best = 0;
             for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
-                const int d = std::min(k - 1, 2);
-                const int b = Spec2::prob_bin(pr[(size_t)(k - 1)]);
-                S.last_b[k - 1] = b;
-                run *= Spec2::bin_q(S.mp[d][b], Spec2::mp_prior(d, b));
+                const int idx = k - 1;
+                double qk = 0.0;
+                if (idx < mtp_len) {
+                    const int b = Spec2::prob_bin(pr[(size_t)idx]);
+                    S.last_b[idx] = b;
+                    qk = S.mp_q(idx, b);
+                } else {
+                    qk = (double)pr[(size_t)idx];
+                }
+                run *= qk;
                 E += run;
-                // Before cw[k+1] has a fresh measurement, use a realistic dampened marginal row slope so T=3,4 get measured on pool GPUs
-                const bool fresh_k = (S.cn[k + 1] >= 2 && S.tick - S.last[k + 1] < 96);
-                const double ck = fresh_k ? S.cost(k + 1)
-                                          : (k == 1 ? S.cost(2) : S.cost(k) * 1.15);
-                const double r = E / ck;
+                const double r = E / (S.cost(k + 1) + dt);
                 if (r > best) { best = r; k_best = k; }
             }
-            if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
+            // Probe unmeasured window size k_best + 1 if joint survival is strong so T5/T6/T7 get measured
+            if (k_best > 0 && k_best < (int)ch.size() && k_best < S.cfg.max_t - 1 && !S.fresh(k_best + 2)) {
+                double jprob = 1.0;
+                for (int i = 0; i <= k_best; ++i) {
+                    jprob *= (i < mtp_len) ? S.mp_q(i, S.last_b[i]) : (double)pr[(size_t)i];
+                }
+                if (jprob >= 0.55) ++k_best;
+            }
+            if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
+                chain = c_look.toks;
+                src = c_look.src;
+                bin = c_look.bin;
+            } else if (k_best > 0 && best > plain_with_dt) {
+                chain.assign(ch.begin(), ch.begin() + k_best);
+                src = 2;
+                S.last_mtp_len = std::min(k_best, mtp_len);
+            }
         }
+    } else if (c_look.src >= 0) {
+        chain = c_look.toks;
+        src = c_look.src;
+        bin = c_look.bin;
     }
     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
         if (m.anchor_ready) {
@@ -565,9 +701,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         if (src == 0) upd(S.pb[bin]);
         else if (src == 1) upd(S.lb[bin]);
         else {
-            for (int k = 0; k < K; ++k) {
+            for (int k = 0; k < S.last_mtp_len; ++k) {
                 if (k > n_acc) break;
-                Spec2::Bin& b = S.mp[std::min(k, 2)][S.last_b[k]];
+                Spec2::Bin& b = S.mp[k == 0 ? 0 : 1][S.last_b[k]];
                 b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
             }

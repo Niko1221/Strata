@@ -142,7 +142,7 @@ __global__ void k_dequant_qsub(const uint8_t* __restrict__ raw, const uint8_t* _
 // Decode GEMV (M <= 8): dp4a with 16-bit global activation planes (row-invariant across M = 1..8)
 // ------------------------------------------------------------------------------------------------
 // Specialised fixed-K kernel (K = 1536, 3072, 4096, 6144): pre-issues all weight loads before PDL wait
-template <int CODE, int KT, int MT, typename OutT>
+template <int CODE, int KT, int MT, bool X16, typename OutT>
 __global__ void __launch_bounds__(256)
     k_gemv_qsub_dg(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
                    const uint32_t* __restrict__ su, const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
@@ -209,12 +209,20 @@ __global__ void __launch_bounds__(256)
         for (int m = 0; m < MT; ++m) {
             if (m < M) {
                 const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
-                const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
-                int sh = __dp4a(w0, (int)h4.x, 0), sl = __dp4a(w0, (int)l4.x, 0);
-                sh = __dp4a(w1, (int)h4.y, sh); sl = __dp4a(w1, (int)l4.y, sl);
-                sh = __dp4a(w2, (int)h4.z, sh); sl = __dp4a(w2, (int)l4.z, sl);
-                sh = __dp4a(w3, (int)h4.w, sh); sl = __dp4a(w3, (int)l4.w, sl);
-                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], (float)(sh * 256 + sl), acc[m]);
+                int sh = __dp4a(w0, (int)h4.x, 0x4B400000);
+                sh = __dp4a(w1, (int)h4.y, sh);
+                sh = __dp4a(w2, (int)h4.z, sh);
+                sh = __dp4a(w3, (int)h4.w, sh);
+                float fv = __uint_as_float((uint32_t)sh) - 12582912.0f;
+                if constexpr (X16) {
+                    const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
+                    int sl = __dp4a(w0, (int)l4.x, 0x4B400000);
+                    sl = __dp4a(w1, (int)l4.y, sl);
+                    sl = __dp4a(w2, (int)l4.z, sl);
+                    sl = __dp4a(w3, (int)l4.w, sl);
+                    fv = fmaf(fv, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                }
+                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], fv, acc[m]);
             }
         }
     }
@@ -228,7 +236,7 @@ __global__ void __launch_bounds__(256)
 }
 
 // Streaming general-K kernel (handles K = 12288 and any other K % 512 == 0 without register pressure)
-template <int CODE, int MT, typename OutT>
+template <int CODE, int MT, bool X16, typename OutT>
 __global__ void __launch_bounds__(256)
     k_gemv_qsub_dg_gen(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
                        const uint32_t* __restrict__ su, const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
@@ -277,12 +285,20 @@ __global__ void __launch_bounds__(256)
         for (int m = 0; m < MT; ++m) {
             if (m < M) {
                 const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
-                const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
-                int sh = __dp4a(w0, (int)h4.x, 0), sl = __dp4a(w0, (int)l4.x, 0);
-                sh = __dp4a(w1, (int)h4.y, sh); sl = __dp4a(w1, (int)l4.y, sl);
-                sh = __dp4a(w2, (int)h4.z, sh); sl = __dp4a(w2, (int)l4.z, sl);
-                sh = __dp4a(w3, (int)h4.w, sh); sl = __dp4a(w3, (int)l4.w, sl);
-                acc[m] = fmaf(ec * xsc[m * NCH + (base >> 7)], (float)(sh * 256 + sl), acc[m]);
+                int sh = __dp4a(w0, (int)h4.x, 0x4B400000);
+                sh = __dp4a(w1, (int)h4.y, sh);
+                sh = __dp4a(w2, (int)h4.z, sh);
+                sh = __dp4a(w3, (int)h4.w, sh);
+                float fv = __uint_as_float((uint32_t)sh) - 12582912.0f;
+                if constexpr (X16) {
+                    const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
+                    int sl = __dp4a(w0, (int)l4.x, 0x4B400000);
+                    sl = __dp4a(w1, (int)l4.y, sl);
+                    sl = __dp4a(w2, (int)l4.z, sl);
+                    sl = __dp4a(w3, (int)l4.w, sl);
+                    fv = fmaf(fv, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                }
+                acc[m] = fmaf(ec * xsc[m * NCH + (base >> 7)], fv, acc[m]);
             }
         }
     }
@@ -295,40 +311,52 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-template <int CODE, int KT, typename OutT>
+template <int CODE, int KT, bool X16, typename OutT>
 static void launch_dg_k(const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                         const sm86q::DmSlot& s, int M, int N, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (M == 1) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 1, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
-    else if (M == 2) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 2, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
-    else if (M <= 4) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 4, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
-    else ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 8, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    if (M == 1) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 1, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 2) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 2, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 3) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 3, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 4) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 4, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 5) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 5, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else if (M == 6) ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 6, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+    else ncpdl::launch(k_gemv_qsub_dg<CODE, KT, 8, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, y);
+}
+
+template <int CODE, bool X16, typename OutT>
+static void launch_dg_code_m(const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                             const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, OutT* y, cudaStream_t st) {
+    if (!sm86q::dm_slots_ready()) dm_init_slots(nullptr);
+    sm86q::DmSlot& s = sm86q::dm_slot_for(st);
+    if (act) ncpdl::launch(sm86q::k_dm_prep<true, X16>, dim3(K / 128, M), dim3(32), 0, st, x, K, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
+    else ncpdl::launch(sm86q::k_dm_prep<false, X16>, dim3(K / 128, M), dim3(32), 0, st, x, K, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
+    if constexpr (sizeof(OutT) == 2) {
+        switch (K) {
+            case 1536: launch_dg_k<CODE, 1536, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
+            case 3072: launch_dg_k<CODE, 3072, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
+            case 4096: launch_dg_k<CODE, 4096, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
+            case 6144: launch_dg_k<CODE, 6144, X16, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
+            default: break;
+        }
+    } else if (K == 3072) {
+        launch_dg_k<CODE, 3072, X16, OutT>(raw, hi, sd, su, s, M, N, y, st);
+        return;
+    }
+    const dim3 grid((N + 7) / 8);
+    if (M == 1) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 1, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else if (M == 2) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 2, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else if (M == 3) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 3, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else if (M == 4) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 4, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else if (M == 5) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 5, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else if (M == 6) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 6, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    else ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 8, X16, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
 }
 
 template <int CODE, typename OutT>
 static void launch_dg_code(const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, OutT* y, cudaStream_t st) {
-    if (!sm86q::dm_slots_ready()) dm_init_slots(nullptr);
-    sm86q::DmSlot& s = sm86q::dm_slot_for(st);
-    if (act) ncpdl::launch(sm86q::k_dm_prep<true>, dim3(K / 128, M), dim3(32), 0, st, x, K, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
-    else ncpdl::launch(sm86q::k_dm_prep<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, fwht ? 1 : 0, cs, s.xh, s.xl, s.xsc);
-    if constexpr (sizeof(OutT) == 2) {
-        switch (K) {
-            case 1536: launch_dg_k<CODE, 1536, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
-            case 3072: launch_dg_k<CODE, 3072, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
-            case 4096: launch_dg_k<CODE, 4096, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
-            case 6144: launch_dg_k<CODE, 6144, OutT>(raw, hi, sd, su, s, M, N, y, st); return;
-            default: break;
-        }
-    } else if (K == 3072) {
-        launch_dg_k<CODE, 3072, OutT>(raw, hi, sd, su, s, M, N, y, st);
-        return;
-    }
-    const dim3 grid((N + 7) / 8);
-    if (M == 1) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
-    else if (M == 2) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
-    else if (M <= 4) ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
-    else ncpdl::launch(k_gemv_qsub_dg_gen<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, hi, sd, su, (const int8_t*)s.xh, (const int8_t*)s.xl, (const float*)s.xsc, M, N, K, y);
+    launch_dg_code_m<CODE, true, OutT>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
 
 // ------------------------------------------------------------------------------------------------
