@@ -11,6 +11,10 @@ and --spec-min-p is zero to exercise MTP even on low-confidence prompts.
 With two GPUs and KVarN, --inject rollback or --inject before-queue rejects
 one window on stage 1. Both the native rollback message and its ordered
 stdout acknowledgement must match before the replay can count as a pass.
+Add --repeat-prompt --slots 2 --groups 1 --prompt 19954 --decode 384
+--context 262144 --resident 20480 to repeat the first wave after the
+128-row rewind history expires. The extra wave reports reused and freshly
+read tokens for each client and checks every output against isolated GEN.
 Any divergence needs investigation.
 """
 import argparse
@@ -112,7 +116,7 @@ def reference(engine, jobs, mtp):
     return answers
 
 
-def wave(engine, jobs, answers, mtp, stagger):
+def wave(engine, jobs, answers, mtp, stagger, *, repeat=False):
     """Admission T/DONE are ordered but BT/BDONE can interleave with either."""
     count = len(jobs) - 1
     pending, active, history = [], {}, []
@@ -150,6 +154,12 @@ def wave(engine, jobs, answers, mtp, stagger):
             kv.require("done" not in row and int(words[1]) == emitted == 1 and
                        int(words[2]) == prompt.count(",") + 1 and words[5] == "length",
                        "bad admission DONE")
+            if repeat:
+                kv.require(len(words) >= 15, "missing repeat prompt accounting")
+                reused, fresh = int(words[8]), int(words[14])
+                kv.require(min(reused, fresh) >= 0 and reused + fresh == int(words[2]),
+                           "inconsistent repeat prompt accounting")
+                row["prompt_counts"] = dict(reused=reused, fresh=fresh)
             row["done"] = True
         elif op == "BADM":
             kv.require(words[1:] == [str(slot), "1"] and row.get("done"), "bad admission")
@@ -177,7 +187,7 @@ def wave(engine, jobs, answers, mtp, stagger):
             if not stopping:
                 check_drafts(offered, kept, mtp)
             history.append(dict(slot=slot, client=client, emitted=emitted, finish=words[3],
-                                proposed=offered, accepted=kept))
+                                proposed=offered, accepted=kept, **row.get("prompt_counts", {})))
             del active[slot]
             if stopping:
                 kv.require(active, "cancellation did not overlap another client")
@@ -210,11 +220,17 @@ def exercise(case, profile, jobs, answers=None):
         else:
             result = []
             before = engine.stats()
-            for stagger in (False, True):
-                rows = wave(engine, jobs, answers, case.mtp, stagger)
+            waves = ["initial", "staggered"]
+            if case.repeat_prompt:
+                waves.insert(1, "repeat")
+            for name in waves:
+                stagger = name == "staggered"
+                rows = wave(engine, jobs, answers, case.mtp, stagger, repeat=name == "repeat")
                 after = engine.stats()
                 stats = kv.check_stats(case, case.kv, before, after)
                 result.append(dict(staggered=stagger, clients=rows, owners=stats))
+                if name == "repeat":
+                    result[-1]["repeat_prompt"] = True
                 before = after
         ok = True
     finally:
@@ -250,10 +266,15 @@ def main():
     parser.add_argument("--decode", type=int, default=128)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
+    parser.add_argument("--repeat-prompt", action="store_true",
+                        help="repeat both long prompts and report how much was reread")
     parser.add_argument("--inject", choices=("rollback", "before-queue"))
     parser.add_argument("--fixed-graph", action="store_true", help="require a padded KVarN graph with idle rollback")
     parser.add_argument("--async-commit", action="store_true", help="require asynchronous KVarN MTP commit")
     case = parser.parse_args()
+    if case.repeat_prompt and (case.slots != 2 or not case.kv.startswith("kvarn") or
+                               case.prompt < 1024 or case.decode < 384 or case.inject):
+        parser.error("repeat needs two KVarN slots, prompt >= 1024, decode >= 384 and no injection")
     if case.fixed_graph and (case.mtp or not case.kv.startswith("kvarn") or case.slots <= case.groups):
         parser.error("fixed graph needs --no-mtp and at least two KVarN slots per group")
     if case.async_commit and (not case.mtp or not case.kv.startswith("kvarn") or case.groups != 1):

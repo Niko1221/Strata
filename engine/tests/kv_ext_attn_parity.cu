@@ -792,6 +792,33 @@ void streamed_rows(bool has_tc) {
             page.get(pages.data(), pages.size());
             CHECK(std::all_of(pages.begin(), pages.end(), [](int p) { return p >= -1; }));
             CHECK(std::count_if(pages.begin(), pages.end(), [](int p) { return p >= 0; }) == slots);
+
+            // Abandon a queued prefetch before attention. Follow the failed
+            // join cleanup order on the copy stream, then reuse its scratch.
+            if (kb == 4 && vb == 4) {
+                cudaStream_t copy{};
+                CUDA(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+                kvarn_resolve(map, cache, f.desc.ptr, f.ids.ptr, f.step.ptr, 2, cap, copy);
+                kvarn_release_stage(map, cache.stage, copy);
+                CUDA(cudaStreamSynchronize(copy));
+                int staged = 0;
+                CUDA(cudaMemcpy(&staged, cache.stage.count, sizeof(staged), cudaMemcpyDeviceToHost));
+                CHECK(staged == temporary);
+                page.get(pages.data(), pages.size());
+                CHECK(std::all_of(pages.begin(), pages.end(), [](int p) { return p >= -1; }));
+                CUDA(cudaStreamDestroy(copy));
+
+                CUDA(cudaMemset(tmp.ptr, 0xff, temporary * kvarn_page_bytes(f.desc.get())));
+                kvarn_resolve(map, cache, f.desc.ptr, f.ids.ptr, f.step.ptr, 2, cap, nullptr);
+                CHECK(qsa_ext_prompt_batch(f.q.ptr, f.src.ptr, f.ids.ptr, cap, f.shapes, f.tc.ptr,
+                                           2, nullptr, fmt, &cache) == KvExtPromptResult::Launched);
+                f.tc.get(streamed.data(), streamed.size());
+                CHECK(f.status.get().status == 0);
+                CHECK(std::memcmp(resident.data(), streamed.data(), sizeof(resident)) == 0);
+                kvarn_release_stage(map, cache.stage, nullptr);
+                page.get(pages.data(), pages.size());
+                CHECK(std::all_of(pages.begin(), pages.end(), [](int p) { return p >= -1; }));
+            }
             cache.stage = {};
         }
     }

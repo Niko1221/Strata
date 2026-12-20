@@ -69,6 +69,24 @@ def test_overlapping_admissions():
     assert engine.commands == ["BGEN 0 2 3", "BGEN 1 2 4,5"]
 
 
+@pytest.mark.parametrize("counts", ["0 0 0 0 0 0 3", "2 0 0 0 0 0 1"])
+def test_repeat_prompt(counts):
+    lines = ["T 10", f"DONE 1 3 10 2 length 0 0 {counts}", "BADM 0 1", "T 20",
+             "DONE 1 2 10 2 length 0 0 0 0 0 0 0 0 2", "BADM 1 1",
+             "BT 1 21", "BDONE 1 2 length 5", "BT 0 11", "BDONE 0 2 length 6"]
+    jobs = [("1,2,3", 2), ("4,5", 2), JOBS[2]]
+    rows = slots.wave(Transcript(lines), jobs, ANSWERS, False, False, repeat=True)
+    assert [(r["slot"], r["reused"], r["fresh"]) for r in rows] == [
+        (1, 0, 2), (0, int(counts.split()[0]), int(counts.split()[-1]))]
+
+
+@pytest.mark.parametrize("counts", ["", "1 0 0 0 0 0 3", "-1 0 0 0 0 0 4"])
+def test_repeat_rejects_bad_accounting(counts):
+    engine = Transcript(["T 10", f"DONE 1 3 10 2 length 0 0 {counts}"])
+    with pytest.raises(slots.kv.Invalid, match="repeat prompt accounting"):
+        slots.wave(engine, JOBS, ANSWERS, False, False, repeat=True)
+
+
 def test_stagger_and_cancel():
     engine = Transcript(CANCEL.splitlines())
     rows = slots.wave(engine, JOBS, ANSWERS, True, True)

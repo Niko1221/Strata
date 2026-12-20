@@ -591,6 +591,29 @@ static void stage_commit_parity(const Stream& stream) {
     CHECK(status.get_one() == 8);
     CHECK(b.state.get_one().status == static_cast<uint32_t>(KvExtStatus::InvalidAppend));
     CHECK(b.state.get_one().committed_end == 0 && b.state.get_one().epoch == 3);
+    // Layer commits are independent. A valid first layer does not make the
+    // prefix usable when another layer reports a sticky failure.
+    verify_exact(a, k, v, keep, 4);
+    CUDA(kv_ext_prepare_host(b.desc.ptr, {0, end, 3}, stream));
+    CUDA(kv_ext_commit_window(b.desc.ptr, layers.current[1], step.ptr, end, accepted.ptr, stream));
+    CUDA(kv_ext_collect_status(sources, status.ptr, stream));
+    stream.sync();
+    const auto failed = b.state.get_one();
+    CHECK(status.get_one() == 8 && failed.status == static_cast<uint32_t>(KvExtStatus::InvalidAppend));
+    CHECK(failed.committed_end == 0 && failed.pending_end == 1 && failed.epoch == 3);
+
+    // Reuse the same graph with different data so stale ring rows cannot pass.
+    kc.put(v.data(), v.size());
+    vc.put(k.data(), k.size());
+    CUDA(kv_ext_state_reset(a.state.ptr, stream));
+    CUDA(kv_ext_state_reset(b.state.ptr, stream));
+    CUDA(kv_ext_prepare_host(a.desc.ptr, {0, end, 5}, stream));
+    CUDA(kv_ext_prepare_host(b.desc.ptr, {0, end, 4}, stream));
+    CUDA(cudaGraphLaunch(executable, stream));
+    stream.sync();
+    CHECK(status.get_one() == 0);
+    verify_exact(a, v, k, keep, 6);
+    verify_exact(b, k, v, keep, 5);
     CUDA(cudaEventDestroy(done));
     CUDA(cudaGraphExecDestroy(executable));
     CUDA(cudaGraphDestroy(graph));
