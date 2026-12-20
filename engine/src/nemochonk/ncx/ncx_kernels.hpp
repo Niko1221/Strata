@@ -122,8 +122,18 @@ struct MtpActBlk32 {
 struct MtpProxyResult {
     int32_t tok;      // exact argmax token id in [0..VOCAB-1]
     float prob;       // calibrated top-1 softmax probability
-    float logit;      // exact S8_K logit of best token
+    float logit;      // exact logit of best token
     int32_t row;      // proxy row index
+};
+struct MtpLmHeadView {
+    int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
+    const int8_t* q = nullptr;   // S8_K
+    const float* sc = nullptr;   // S8_K
+    const uint8_t* raw = nullptr; // S4_K / S3_K / MXFP4
+    const uint8_t* hi = nullptr;  // S3_K / MXFP4
+    const uint16_t* sd = nullptr; // S4_K / S3_K
+    const uint32_t* su = nullptr; // S4_K / S3_K
+    const __nv_bfloat16* bf = nullptr; // BF16
 };
 void launch_mtp_router_topk(const float* router_logits, const float* router_biases, const uint8_t* res_mask,
                             int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale,
@@ -143,11 +153,11 @@ void launch_split_q8_cols(const int8_t* q_in, const float* sc_in,
                           int8_t* q_left, float* sc_left,
                           int8_t* q_right, float* sc_right,
                           int N, int H, cudaStream_t st);
-void launch_mtp_proxy_pack_rows(const int8_t* lm_q, const float* lm_sc,
+void launch_mtp_proxy_pack_rows(const MtpLmHeadView& lm,
                                 const int32_t* d_rows, const int32_t* d_toks, int n_rows,
                                 int32_t* d_dvocab, uint4* proxy_codes, __half2* proxy_scales, cudaStream_t st);
 void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
-                           const int8_t* lm_q, const float* lm_sc,
+                           const MtpLmHeadView& lm,
                            const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,

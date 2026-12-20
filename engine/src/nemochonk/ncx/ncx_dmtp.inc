@@ -14,6 +14,27 @@ static inline float bf2f(uint16_t b) {
     return f;
 }
 
+static inline ncx::MtpLmHeadView make_lm_view(const QLin& w) {
+    ncx::MtpLmHeadView v;
+    v.code = w.code;
+    v.q = w.q;
+    v.sc = w.sc;
+    v.raw = w.raw;
+    v.hi = w.hi;
+    v.sd = w.sd;
+    v.su = w.su;
+    v.bf = w.bf;
+    return v;
+}
+
+static inline bool lm_head_supported_by_proxy(const QLin& w) {
+    if (w.code == ncx::C_S8_K) return w.q != nullptr && w.sc != nullptr;
+    if (w.code == ncx::C_S4_K) return w.raw != nullptr && w.sd != nullptr && w.su != nullptr;
+    if (w.code == ncx::C_S3_K) return w.raw != nullptr && w.hi != nullptr && w.sd != nullptr && w.su != nullptr;
+    if (w.code == ncx::C_MXFP4) return w.raw != nullptr && w.hi != nullptr;
+    return w.bf != nullptr;
+}
+
 bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
     std::string err;
@@ -49,8 +70,8 @@ bool Engine::load_dmtp(const std::string& path) {
             std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
             return false;
         }
-        m.lin_e.N = H; m.lin_e.K = H; m.lin_e.fwht = lin_full.fwht;
-        m.lin_h.N = H; m.lin_h.K = H; m.lin_h.fwht = lin_full.fwht;
+        m.lin_e.N = H; m.lin_e.K = H; m.lin_e.code = ncx::C_S8_K; m.lin_e.fwht = lin_full.fwht;
+        m.lin_h.N = H; m.lin_h.K = H; m.lin_h.code = ncx::C_S8_K; m.lin_h.fwht = lin_full.fwht;
         m.lin_e.q = dalloc<int8_t>((size_t)H * H);
         m.lin_e.sc = dalloc<float>((size_t)H * (H / 64));
         m.lin_h.q = dalloc<int8_t>((size_t)H * H);
@@ -166,10 +187,10 @@ bool Engine::load_dmtp(const std::string& path) {
     }
     P = &pack;
     // Build the 15.47 MiB L2-resident 2-bit unshrunk proxy draft head (16,384 Base + 512 Dynamic Context)
-    // directly from target lm_head.q / lm_head.sc (replaces the 192 MiB BF16 32K draft head!).
+    // directly from target lm_head (S8_K, S4_K, S3_K, MXFP4, or BF16; replaces the 192 MiB BF16 32K draft head!).
     {
-        if (!lm_head.q || !lm_head.sc) {
-            std::fprintf(stderr, "dmtp5 proxy head requires S8_K target lm_head.q/lm_head.sc\n");
+        if (!lm_head_supported_by_proxy(lm_head)) {
+            std::fprintf(stderr, "dmtp5 proxy head: unsupported target lm_head format (code=%d)\n", lm_head.code);
             return false;
         }
         const ncx::Json* lay = pack.manifest.get("section2_layout");
@@ -220,7 +241,7 @@ bool Engine::load_dmtp(const std::string& path) {
         int32_t* d_base_toks = nullptr;
         CK(cudaMalloc(&d_base_toks, (size_t)Mtp::PROXY_BASE * sizeof(int32_t)));
         CK(cudaMemcpyAsync(d_base_toks, base_toks.data(), (size_t)Mtp::PROXY_BASE * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-        ncx::launch_mtp_proxy_pack_rows(lm_head.q, lm_head.sc, nullptr, d_base_toks, Mtp::PROXY_BASE,
+        ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), nullptr, d_base_toks, Mtp::PROXY_BASE,
                                         m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(d_base_toks));
@@ -326,7 +347,7 @@ void Engine::mtp_flush_ctx() {
     std::memcpy(m.h_ctx_toks, m.pend_toks.data(), (size_t)n * sizeof(int32_t));
     CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    ncx::launch_mtp_proxy_pack_rows(lm_head.q, lm_head.sc, m.d_ctx_rows, m.d_ctx_toks, n,
+    ncx::launch_mtp_proxy_pack_rows(make_lm_view(lm_head), m.d_ctx_rows, m.d_ctx_toks, n,
                                     m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
     m.pend_rows.clear();
     m.pend_toks.clear();
@@ -335,7 +356,7 @@ void Engine::mtp_flush_ctx() {
 ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
     Mtp& m = mtp;
     mtp_flush_ctx();
-    ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, lm_head.q, lm_head.sc,
+    ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
                                m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
@@ -425,7 +446,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
     }
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
-    ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, lm_head.q, lm_head.sc,
+    ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
                                m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);

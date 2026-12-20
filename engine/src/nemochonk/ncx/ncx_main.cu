@@ -3675,7 +3675,10 @@ int main(int argc, char** argv) {
         pe.Tmax = tmax;
         pe.want_golden = (taps == "golden");
         pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
-        if (!dmtp_path.empty()) pe.mtp_gib_plan = 1.25;
+        if (!dmtp_path.empty()) {
+            const int hot_req = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
+            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.34 : 1.05;  // excludes GDP rollback history (counted in want_hist)
+        }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
@@ -3738,9 +3741,9 @@ int main(int argc, char** argv) {
     }
     if (!dmtp_path.empty()) {
         const int hot_req = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
-        // Fast Partial-MTP (~0.284 GiB: 63 MiB trunk + 204 MiB Hot-64 + 15.5 MiB 2-bit proxy + 4-8 MiB INT8 KV ring)
-        // plus ~0.23 GiB GDP verify-window history allocated inside load_dmtp.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.52 : 1.25;
+        // Fast Partial-MTP (~0.31 GiB: 63 MiB trunk + 204 MiB Hot-64 + 15.5 MiB 2-bit proxy + 4-8 MiB INT8 KV ring + scratch);
+        // GDP verify-window history (~0.23 GiB) is reserved separately via want_hist / history_reserve.
+        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.34 : 1.05;
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
