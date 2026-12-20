@@ -379,7 +379,7 @@ the conversation, `0` meaning no thinking. Strata sends the number the model was
 
 | You send | Level written | Notes |
 | --- | --- | --- |
-| `"none"`, `"off"`, `0`, `"chat_template_kwargs": {"enable_thinking": false}`, Anthropic `"thinking": {"type": "disabled"}` | `0` | No thinking pass; the answer starts at once. |
+| `"none"`, `"off"`, `0`, `"chat_template_kwargs": {"enable_thinking": false}`, Anthropic `"thinking": {"type": "disabled"}` | `0` | Without tools, the answer starts in visible text. When the model chooses whether to call a tool (`tool_choice: "auto"`), it may still generate thinking tokens before the call or reply. |
 | `"minimal"` | `0.1` | |
 | `"low"` | `0.2` | **The default** when nothing names a level: a request's own level wins, then the level set in the Chat settings shared with other apps, then `reasoning_effort` in the run config (`none`, `low`, `medium` or `high`); only when none of them is set does `low` apply (`STRATA_INKLING_EFFORT` changes that last fallback). |
 | `"medium"` | `0.7` | Anthropic `budget_tokens` 2K to 8K. |
@@ -392,10 +392,10 @@ completions `message.reasoning_content` (streamed as `delta.reasoning_content`),
 Responses API a `reasoning` output item with `reasoning_text` content. The thinking tokens are counted in
 `usage.completion_tokens_details.reasoning_tokens` (Responses: `output_tokens_details.reasoning_tokens`).
 
-**The thinking cannot run away.** A request's own `reasoning_budget_tokens` (or Anthropic `budget_tokens`) is the limit; without one
+**Thinking budget.** A request can set a budget with `reasoning_budget_tokens` (or Anthropic `budget_tokens`). Without one
 the default of its level applies: 1,024 tokens at `none` and `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at
-`xhigh` and `max`. `STRATA_INKLING_THINKING_BUDGET=<tokens>` (config `inkling_thinking_budget`) sets one number for every level, `0`
-none; a request's `reasoning_budget_tokens: 0` turns the default off for that request. Claude Code's own default request
+`xhigh` and `max`. `STRATA_INKLING_THINKING_BUDGET=<tokens>` (config `inkling_thinking_budget`) sets one number for every level.
+A value of `0`, including a request's `reasoning_budget_tokens: 0`, disables the budget. Claude Code's own default request
 (`thinking.budget_tokens` of exactly 31,999 on `/v1/messages`, level high) is held to the default of its level, 8,192 tokens, so a step
 does not think for minutes. Every other budget a client sends (any other `budget_tokens`, `reasoning_budget_tokens`, a budget with
 `reasoning_effort` and `max_completion_tokens`) is used as it is. `"inkling_budget_cap": false` in the run config (or
