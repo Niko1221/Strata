@@ -1686,6 +1686,58 @@ static bool test_gumbel_top_draw_clamp() {
     return ok;
 }
 
+static bool test_sampling_dist_topk_heap() {
+    const int V = 262144;
+    std::mt19937_64 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> lg((size_t)V);
+    for (auto& x : lg) x = nd(rng);
+    for (int i = 0; i < V; i += 7919) lg[(size_t)i] = -std::numeric_limits<float>::infinity();
+    const NcSamplingParams cfgs[] = {{0.7f, 1.0f, 0.0f, 20}, {0.7f, 0.95f, 0.0f, 20}, {0.8f, 1.0f, 0.01f, 40},
+                                     {1.0f, 1.0f, 0.0f, 0}, {0.8f, 0.99f, 0.02f, 25}};
+    bool ok = true;
+    double worst_w = 0.0;
+    int cases = 0;
+    for (const auto& sp : cfgs) {
+        NcSamplingDist d;
+        nc_sampling_dist(lg.data(), V, sp, d);
+        // Reference: collect candidates and sort the whole vocabulary (the pre-heap behaviour).
+        float max_l = lg[0];
+        for (int i = 1; i < V; ++i) if (lg[i] > max_l) max_l = lg[i];
+        float cut = -1e30f;
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) cut = max_l + sp.temp * std::log(sp.min_p);
+        std::vector<std::pair<float, int>> c;
+        c.reserve(4096);
+        for (int i = 0; i < V; ++i) if (lg[i] >= cut) c.push_back({lg[i], i});
+        std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (sp.top_k > 0 && (int)c.size() > sp.top_k) c.resize((size_t)sp.top_k);
+        const float inv_t = 1.0f / sp.temp;
+        double sum = 0.0;
+        std::vector<double> p(c.size());
+        for (size_t i = 0; i < c.size(); ++i) { p[i] = std::exp((double)((c[i].first - max_l) * inv_t)); sum += p[i]; }
+        const double inv_sum = 1.0 / sum;
+        for (auto& w : p) w *= inv_sum;
+        size_t keep = p.size();
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            for (size_t i = 0; i < p.size(); ++i) { cum += p[i]; if (cum >= (double)sp.top_p) { keep = i + 1; break; } }
+        }
+        bool e = (d.ids.size() == keep);
+        for (size_t i = 0; i < keep && e; ++i) {
+            const double w = p[i];
+            const double dw = std::fabs(d.w[i] - w);
+            worst_w = std::max(worst_w, dw);
+            if (dw > 1e-12) e = false;
+            if (d.ids[i] != c[i].second && lg[(size_t)d.ids[i]] != lg[(size_t)c[i].second]) e = false;
+        }
+        if (!e) ok = false;
+        ++cases;
+    }
+    std::printf("[%s] sampling_dist top_k heap vs full sort (%d configs, V=%d, max |dw| %.2e)\n",
+                ok ? "PASS/CHECK" : "FAIL", cases, V, worst_w);
+    return ok;
+}
+
 static bool test_gpu_sampling() {
     const int V = 262144;
     std::vector<float> h_logits(V, -20.0f);
@@ -1727,6 +1779,56 @@ static bool test_gpu_sampling() {
     bool pass = (bad == 0 && c100 > 25 && c200 > 25 && cnt == 2);
     std::printf("[%s] GPU Sampling (V=%d): c100=%d c200=%d bad=%d filtered_cnt=%d\n",
                 pass ? "PASS/CHECK" : "FAIL", V, c100, c200, bad, cnt);
+    return pass;
+}
+
+static bool test_gpu_topk_histogram_filter() {
+    const int V = 262144;
+    std::vector<float> h_logits(V);
+    for (int i = 0; i < V; ++i) {
+        // 4096 logits sit within 8.0 of max (would overflow MAX_CAND=1024 under min_p=1e-6 at temp=0.7)
+        h_logits[(size_t)i] = (i < 4096) ? (5.0f - 0.0005f * (float)i) : -12.0f;
+    }
+    h_logits[V - 1] = -INFINITY; // verify non-finite logits don't corrupt histogram indexing
+    std::vector<int> expected_top20;
+    for (int k = 0; k < 25; ++k) {
+        int id = 5000 + k * 9973;
+        h_logits[(size_t)id] = 12.0f - 0.2f * (float)k;
+        if (k < 20) expected_top20.push_back(id);
+    }
+    float* d_logits = nullptr; float* d_max = nullptr; int32_t* d_cnt = nullptr;
+    float* d_cval = nullptr; int32_t* d_cid = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max, 64 * sizeof(float));
+    cudaMalloc(&d_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cval, 1024 * sizeof(float));
+    cudaMalloc(&d_cid, (1024 + 64) * sizeof(int32_t));
+    cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+
+    // Without top_k histogram, min_p=0.0 overflows MAX_CAND=1024; with top_k=20 it must stay in [20, 1024]
+    nc_filter_logits_f32(d_logits, V, 0.7f, 0.0f, d_max, d_cnt, d_cval, d_cid, 1024, nullptr, 0);
+    int32_t cnt_no_topk = 0;
+    cudaMemcpy(&cnt_no_topk, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+    nc_filter_logits_f32(d_logits, V, 0.7f, 0.0f, d_max, d_cnt, d_cval, d_cid, 1024, nullptr, 20);
+    int32_t cnt = 0;
+    cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    bool pass = (cnt_no_topk > 1024 && cnt >= 20 && cnt <= 1024);
+    if (pass) {
+        std::vector<float> vals((size_t)cnt);
+        std::vector<int32_t> ids((size_t)cnt);
+        cudaMemcpy(vals.data(), d_cval, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ids.data(), d_cid, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        std::vector<std::pair<float, int>> cands;
+        for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int k = 0; k < 20; ++k) {
+            if (cands[(size_t)k].second != expected_top20[(size_t)k]) pass = false;
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_max); cudaFree(d_cnt); cudaFree(d_cval); cudaFree(d_cid);
+    std::printf("[%s] GPU top_k=20 histogram filter (min_p=0.0, V=%d): no_topk_cnt=%d topk_cnt=%d\n",
+                pass ? "PASS/CHECK" : "FAIL", V, cnt_no_topk, cnt);
     return pass;
 }
 
@@ -2401,6 +2503,84 @@ static bool test_mtp_spec_sampling_chain() {
                     "outcomes, accept %.1f%%: %s\n", depth, N, L, tv, p_ref.size(),
                     100.0 * (double)accepted / (double)std::max(1L, drafted), depth_ok ? "OK" : "FAIL");
     }
+    return ok;
+}
+
+static bool test_gpu_filtered_spec_sampling() {
+    const int V = 262144;
+    float* d_logits = nullptr;
+    float* d_max_val = nullptr;
+    int32_t* d_cand_cnt = nullptr;
+    float* d_cand_val = nullptr;
+    int32_t* d_cand_id = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max_val, 64 * sizeof(float));
+    cudaMalloc(&d_cand_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cand_val, 1024 * sizeof(float));
+    cudaMalloc(&d_cand_id, (1024 + 64) * sizeof(int32_t));
+
+    auto check_case = [&](const char* label, const std::vector<float>& h_logits,
+                          const NcSamplingParams& sp, double tol) -> bool {
+        cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+        int32_t cnt = 0;
+        cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        NcSamplingDist d_ref, d_gpu;
+        nc_sampling_dist(h_logits.data(), V, sp, d_ref);
+        if (cnt > 0 && cnt <= 1024) {
+            std::vector<float> vals((size_t)cnt);
+            std::vector<int32_t> ids((size_t)cnt);
+            cudaMemcpy(vals.data(), d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(ids.data(), d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            std::vector<std::pair<float, int>> cands;
+            cands.reserve((size_t)cnt);
+            for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+            nc_sampling_dist_from_cands(cands, sp, d_gpu);
+        } else {
+            nc_sampling_dist(h_logits.data(), V, sp, d_gpu);
+        }
+        // Compare probability mass per token id
+        std::unordered_map<int, double> pref, pgpu;
+        for (size_t i = 0; i < d_ref.ids.size(); ++i) pref[d_ref.ids[i]] = d_ref.w[i] / d_ref.total;
+        for (size_t i = 0; i < d_gpu.ids.size(); ++i) pgpu[d_gpu.ids[i]] = d_gpu.w[i] / d_gpu.total;
+        double max_diff = 0.0;
+        for (const auto& kv : pref) max_diff = std::max(max_diff, std::fabs(kv.second - pgpu[kv.first]));
+        for (const auto& kv : pgpu) max_diff = std::max(max_diff, std::fabs(kv.second - pref[kv.first]));
+        bool ok = (max_diff <= tol);
+        if (!ok) std::printf("[FAIL] GPU filtered spec sampling (%s): cnt=%d max_diff=%.3e tol=%.3e\n", label, cnt, max_diff, tol);
+        return ok;
+    };
+
+    bool ok = true;
+    // Case 1: NemoChonk default (min_p=0.005, top_p=1.0, top_k=0)
+    {
+        std::vector<float> lg(V, -12.0f);
+        for (int i = 0; i < 40; ++i) lg[1000 + i * 7] = 10.0f - 0.15f * i;
+        ok &= check_case("min_p=0.005", lg, NcSamplingParams{1.0f, 1.0f, 0.005f, 0}, 1e-12);
+    }
+    // Case 2: standard-v1 (min_p=0, top_k=20, top_p=0.95) wide (>20 above 1e-6)
+    {
+        std::vector<float> lg(V, -20.0f);
+        for (int i = 0; i < 60; ++i) lg[500 + i * 13] = 8.0f - 0.10f * i;
+        ok &= check_case("stdv1_wide", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
+    }
+    // Case 3: standard-v1 (min_p=0, top_k=20, top_p=0.95) peaked (cnt < 20)
+    {
+        std::vector<float> lg(V, -30.0f);
+        lg[42] = 15.0f; lg[99] = 12.0f; lg[777] = 8.0f;
+        ok &= check_case("stdv1_peaked", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-5);
+    }
+    // Case 4: overflow (>1024 candidates) -> CPU partial_sort fallback
+    {
+        std::vector<float> lg(V, 0.0f);
+        for (int i = 0; i < 2000; ++i) lg[i] = 5.0f - 0.001f * i;
+        ok &= check_case("overflow_topk20", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
+    }
+
+    cudaFree(d_logits); cudaFree(d_max_val);
+    cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
+    std::printf("[%s] GPU-filtered MTP speculative sampling parity (4 cases, V=%d): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", V, ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -3132,6 +3312,8 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+    ok &= test_gpu_topk_histogram_filter();
+    ok &= test_sampling_dist_topk_heap();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
@@ -3140,6 +3322,7 @@ int main() {
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
+    ok &= test_gpu_filtered_spec_sampling();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();

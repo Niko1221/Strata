@@ -39,36 +39,31 @@ inline int nc_argmax_logits(const float* logits, int V) {
     return best;
 }
 
-inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+inline void nc_sampling_dist_from_cands(std::vector<std::pair<float, int>>& cands,
+                                        const NcSamplingParams& sp, NcSamplingDist& d) {
     d.ids.clear();
     d.w.clear();
     d.total = 0.0;
     d.greedy = false;
-    auto set_greedy = [&]() {
-        d.ids.assign(1, nc_argmax_logits(logits, V));
+    if (cands.empty()) {
+        d.ids.assign(1, 0);
         d.w.assign(1, 1.0);
         d.total = 1.0;
         d.greedy = true;
-    };
-    if (sp.temp <= 0.0f) { set_greedy(); return; }
-
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
-    const float inv_t = 1.0f / sp.temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
-    float min_logit_cut = -1e30f;
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        return;
     }
-    if (cands.empty()) { set_greedy(); return; }
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+    };
+    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) {
+        std::partial_sort(cands.begin(), cands.begin() + sp.top_k, cands.end(), cmp);
+        cands.resize((size_t)sp.top_k);
+    } else {
+        std::sort(cands.begin(), cands.end(), cmp);
+    }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
-
+    const float max_l = cands[0].first;
+    const float inv_t = 1.0f / sp.temp;
     double sum = 0.0;
     std::vector<double> probs(cands.size());
     for (size_t i = 0; i < cands.size(); ++i) {
@@ -93,6 +88,95 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
         d.w[i] = probs[i];
         d.total += probs[i];
     }
+}
+
+inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+    d.ids.clear();
+    d.w.clear();
+    d.total = 0.0;
+    d.greedy = false;
+    auto set_greedy = [&]() {
+        d.ids.assign(1, nc_argmax_logits(logits, V));
+        d.w.assign(1, 1.0);
+        d.total = 1.0;
+        d.greedy = true;
+    };
+    if (sp.temp <= 0.0f) { set_greedy(); return; }
+
+    float max_l = logits[0];
+    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+
+    const bool use_min_p = (sp.min_p > 0.0f && sp.min_p < 1.0f);
+    auto better = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    std::vector<std::pair<float, int>> cands;
+    if (sp.top_k > 0 && !use_min_p && sp.top_k < V / 4) {
+        // top_k with no min_p cut: sorting the whole vocab is not needed. Keep the k best logits in a min-heap
+        // with one pass over V (O(V) compares, O(k) memory) and sort only those k. Ids enter the heap in increasing
+        // order and an equal logit never replaces the root, so ties go to the lower id (same order as `better`).
+        const size_t k = (size_t)sp.top_k;
+        cands.reserve(k);
+        auto sift_down = [&](size_t pos) {
+            while (true) {
+                const size_t l = 2 * pos + 1;
+                if (l >= k) break;
+                const size_t r = l + 1;
+                const size_t worst = (r < k && better(cands[l], cands[r])) ? r : l;
+                if (better(cands[pos], cands[worst])) {
+                    std::swap(cands[pos], cands[worst]);
+                    pos = worst;
+                } else {
+                    break;
+                }
+            }
+        };
+        int i = 0;
+        for (; i < V && cands.size() < k; ++i) {
+            if (logits[i] >= -1e30f) cands.push_back({logits[i], i});
+        }
+        if (cands.size() == k) {
+            for (size_t p = k / 2; p > 0; --p) sift_down(p - 1);
+            float worst_l = cands[0].first;
+            for (; i < V; ++i) {
+                const float v = logits[i];
+                if (v > worst_l) {
+                    cands[0] = {v, i};
+                    sift_down(0);
+                    worst_l = cands[0].first;
+                }
+            }
+        }
+        if (cands.empty()) { set_greedy(); return; }
+        std::sort(cands.begin(), cands.end(), better);
+    } else if (use_min_p) {
+        const float min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+        cands.reserve(256);
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        }
+    } else if (sp.top_k > 0 && sp.top_k < V) {
+        // Fast pre-pass: collect tokens within exp(-16) of max; if >= top_k survive, all top-k are exact.
+        const float fast_cut = max_l - 16.0f * sp.temp;
+        cands.reserve((size_t)std::min(V, std::max(sp.top_k * 8, 256)));
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= fast_cut) cands.push_back({logits[i], i});
+        }
+        if ((int)cands.size() < sp.top_k) {
+            cands.clear();
+            cands.reserve((size_t)V);
+            for (int i = 0; i < V; ++i) cands.push_back({logits[i], i});
+        }
+    } else {
+        // Drop only sub-float64-epsilon tail (exp(-36) ~ 2.3e-16) so peaked distributions skip sorting 262k zeros.
+        const float eps_cut = max_l - 36.0f * sp.temp;
+        cands.reserve(512);
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= eps_cut) cands.push_back({logits[i], i});
+        }
+    }
+    if (cands.empty()) { set_greedy(); return; }
+    nc_sampling_dist_from_cands(cands, sp, d);
 }
 
 inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {
@@ -148,25 +232,32 @@ inline int nc_spec_accept_or_resample(const NcSamplingDist& d, int draft, std::m
 // logits (V floats) for the position that follows drafts[0..i), for i = 0..drafts.size(), or nullptr on failure.
 // Appends the accepted drafts to out_tokens, then the replacement for the first rejected draft or, when every draft
 // was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
-template <class TargetLogitsFn>
-inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
-                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+template <class TargetDistFn>
+inline int nc_spec_verify_drafts_dist(const std::vector<int>& drafts, TargetDistFn&& target_dist,
+                                      std::mt19937_64& rng, std::vector<int>& out_tokens) {
     NcSamplingDist d;
     int accepted = 0;
     for (size_t i = 0; i < drafts.size(); ++i) {
-        const float* lg = target_logits((int)i);
-        if (!lg) return -1;
-        nc_sampling_dist(lg, V, sp, d);
+        if (!target_dist((int)i, d)) return -1;
         bool ok = false;
         out_tokens.push_back(nc_spec_accept_or_resample(d, drafts[i], rng, ok));
         if (!ok) return accepted;
         ++accepted;
     }
-    const float* lg = target_logits((int)drafts.size());
-    if (!lg) return -1;
-    nc_sampling_dist(lg, V, sp, d);
+    if (!target_dist((int)drafts.size(), d)) return -1;
     out_tokens.push_back(nc_sample_dist(d, rng));
     return accepted;
+}
+
+template <class TargetLogitsFn>
+inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
+                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+    return nc_spec_verify_drafts_dist(drafts, [&](int i, NcSamplingDist& d) -> bool {
+        const float* lg = target_logits(i);
+        if (!lg) return false;
+        nc_sampling_dist(lg, V, sp, d);
+        return true;
+    }, rng, out_tokens);
 }
 
 }  // namespace strata::nemochonk
