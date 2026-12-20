@@ -265,8 +265,13 @@ struct GlimmerEngine::Impl {
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (model.layers[l].device != d) continue;
                 const int cap = cfg.sw_pattern[l] ? std::min(max_ctx, cfg.sliding_window) : max_ctx;
-                if (kv_mode == KvMode::Q8) {
+                if (kv_mode == KvMode::Q8_0) {
                     const size_t bytes = static_cast<size_t>(cap) * kernels::kv8_stride(cfg.n_kv, cfg.head_dim);
+                    w.cache_k8[l] = w.alloc<int8_t>(bytes);
+                    w.cache_v8[l] = w.alloc<int8_t>(bytes);
+                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
+                    const bool is_q5 = (kv_mode == KvMode::Q5_0);
+                    const size_t bytes = static_cast<size_t>(cap) * kernels::kvq_stride(cfg.n_kv, cfg.head_dim, is_q5);
                     w.cache_k8[l] = w.alloc<int8_t>(bytes);
                     w.cache_v8[l] = w.alloc<int8_t>(bytes);
                 } else {
@@ -591,7 +596,7 @@ struct GlimmerEngine::Impl {
 
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
-            if (kv_mode == KvMode::Q8) {
+            if (kv_mode == KvMode::Q8_0) {
                 kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k8[l], w.cache_v8[l], w.d_pos,
@@ -605,6 +610,32 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+                }
+            } else if (kv_mode == KvMode::Q5_0) {
+                auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+                auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+                kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else {
+                    kernels::k_gqa_attention_kvq_w<true><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+                }
+            } else if (kv_mode == KvMode::Q4_0) {
+                auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+                auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+                kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else {
+                    kernels::k_gqa_attention_kvq_w<false><<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
                 }
             } else {
                 kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(

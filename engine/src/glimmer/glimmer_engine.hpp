@@ -29,7 +29,7 @@ struct RunStats {
     double tok_s = 0.0;
 };
 
-enum class KvMode { Fp16, Q8 };
+enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 
 class GlimmerEngine {
 public:

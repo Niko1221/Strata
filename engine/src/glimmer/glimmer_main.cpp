@@ -65,7 +65,7 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
-              << "                 [--kv fp16|q8] [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve-stdio]\n";
+              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve-stdio]\n";
 }
 
 } // namespace
@@ -114,9 +114,11 @@ int main(int argc, char** argv) {
         }
 
         KvMode kv_mode = KvMode::Fp16;
-        if (kv_arg == "q8" || kv_arg == "Q8") kv_mode = KvMode::Q8;
-        else if (kv_arg != "fp16" && kv_arg != "FP16") {
-            std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16 or q8)\n";
+        if (kv_arg == "q8_0" || kv_arg == "q8" || kv_arg == "Q8_0" || kv_arg == "Q8") kv_mode = KvMode::Q8_0;
+        else if (kv_arg == "q5_0" || kv_arg == "q5" || kv_arg == "Q5_0" || kv_arg == "Q5") kv_mode = KvMode::Q5_0;
+        else if (kv_arg == "q4_0" || kv_arg == "q4" || kv_arg == "Q4_0" || kv_arg == "Q4") kv_mode = KvMode::Q4_0;
+        else if (kv_arg != "fp16" && kv_arg != "f16" && kv_arg != "FP16" && kv_arg != "F16") {
+            std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16, f16, q8_0, q8, q5_0, q5, q4_0, or q4)\n";
             return 2;
         }
 
