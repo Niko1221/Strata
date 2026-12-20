@@ -359,6 +359,28 @@ class LoopAdapterSetup(unittest.TestCase):
             with mock.patch.object(F, "find_file", return_value=None):
                 self.assertTrue(R.qwen4_loop_adapter_missing(pack, ask))       # adapter missing: setup fetches it
 
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_installed_plan_counts_the_missing_loop_adapter(self):
+        # The report on #10047: a saved config without Loop, requesting --loop on. The plan (download_plan) must count the
+        # missing Loop file, and reuse a properly-sized adapter already beside the model (the cache check counts here too).
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "Qwen4-35B-A3B-Compact.strata"
+            model.write_bytes(b"x")
+            cfg = {"model_name": "qwen4-35b-a3b-compact", "args": ["--native", str(model)], "backend": "cuda"}
+            cfg_path = Path(td) / "run.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            cat = mock.Mock()
+            cat.data_dir.return_value = td
+            cat.model_folder.return_value = Path(td) / "models" / FAM
+            cat.rows.return_value = []
+            cat.installed_config.return_value = cfg_path
+            cat.tag_of.return_value = "qwen4-35b-a3b/Compact"
+            missing = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertIn("loop", [p.kind for p in missing.parts])            # adapter absent: the plan counts it
+            (Path(td) / F.LOOP_FILE).write_bytes(b"x" * F.size_of(F.LOOP_FILE))  # a properly-sized adapter beside the model
+            cached = modelstate.assess(cat, FAM, "Compact", vision="off", data_dir=td, rows=[], mtp="off", loop="on", backend="cuda")
+            self.assertNotIn("loop", [p.kind for p in cached.parts])           # adapter present: reused, not counted
+
 
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
