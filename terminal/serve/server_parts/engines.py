@@ -920,8 +920,11 @@ def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb
     default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
     if default_cap:
         return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
-    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t >= 16) runs 16 requests together without KQP, not 8
-    eff_max = 64 if kqp_par else (16 if wide is not None and wide >= 16 else PARALLEL_MAX)
+    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t in 8..16) runs up to min(verify_max_t, 16) requests together without KQP, not 8
+    wide_max = (max(PARALLEL_MAX, min(wide, 16))
+                if isinstance(wide, int) and not isinstance(wide, bool) and wide >= PARALLEL_MAX
+                else PARALLEL_MAX)
+    eff_max = 64 if kqp_par else wide_max
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         return n, eff_max, (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '
