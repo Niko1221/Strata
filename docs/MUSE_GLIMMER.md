@@ -174,7 +174,7 @@ Measurements use the stdio serve engine on an RTX 4080 SUPER, IQ4_XS, Q8 KV, `--
 Decode uses 128 generated tokens from the same prompt after a one-token cache rewind; EOS is ignored
 so every row has the same token count. These are engine timings, not a comparison with another runtime.
 
-**The pre-optimization engine is not usable for this model.** A live serving session on the unoptimized binary spent over 22 minutes prefilling a 49k-token prompt before the first token, with 32k decode at 8.2 t/s and 65k decode at 5.1 t/s. The Q8 work below is required to make long-context Muse Glimmer usable, not optional tuning.
+**The pre-optimization engine is not usable for this model.** A live serving run on the unoptimized binary spent 21 minutes prefilling a 49k-token prompt and had not produced its first token when it was cancelled; measured decode is 8.2 t/s at 32k and 5.1 t/s at 65k. The Q8 work below is required to make long-context Muse Glimmer usable, not optional tuning.
 
 | prompt tokens | baseline cold prompt t/s | baseline decode t/s | decode-only candidate t/s | decode delta |
 |---:|---:|---:|---:|---:|
