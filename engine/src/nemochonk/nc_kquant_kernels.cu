@@ -1531,6 +1531,105 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q);
 }
 
+template <typename DstT>
+__device__ __forceinline__ void kq_store4_signed(DstT* y, uint32_t g, uint8_t signs4, float scale) {
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int v = (int)((g >> (8 * k)) & 0xFFu);
+        if (signs4 & (1u << k)) v = -v;
+        y[k] = cvt_f32_dst<DstT>(scale * (float)v);
+    }
+}
+
+// IQ dequant kernels (added 2026-12-20): 1 warp per 256-element superblock, 8 values/lane.
+// Mirrors warp_dot_iq* in this file (same layouts, scales and sign tables).
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq2xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 74;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint16_t q16 = ld_u16(p + 2u + (size_t)(ib32 * 4 + l) * 2u);
+    const uint8_t scb = __ldg(p + 66u + ib32);
+    const uint8_t sc4 = (l < 2) ? (scb & 0xFu) : (scb >> 4);
+    const float scale = d * (0.5f + (float)sc4) * 0.25f;
+    const uint64_t grid = iq::c_iq2xs_grid[q16 & 511u];
+    const uint8_t signs = iq::c_ksigns_iq2xs[q16 >> 9];
+    DstT* y = dst + sb * 256 + q_off;
+    kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale);
+    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale);
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq2s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 82;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint8_t q0 = __ldg(p + 2u + (size_t)(ib32 * 4 + l));
+    const uint8_t qh = __ldg(p + 66u + (size_t)ib32);
+    const uint32_t gidx = (uint32_t)q0 | (((uint32_t)(qh >> (2 * l)) & 3u) << 8);
+    const uint64_t grid = iq::c_iq2s_grid[gidx];
+    const uint8_t sbyte = __ldg(p + 34u + (size_t)(ib32 * 4 + l));
+    const uint8_t scb = __ldg(p + 74u + (size_t)ib32);
+    const float scale = d * (0.5f + (float)((l < 2) ? (scb & 0xFu) : (scb >> 4))) * 0.25f;
+    DstT* y = dst + sb * 256 + q_off;
+    kq_store4_signed(y, (uint32_t)grid, sbyte & 0xFu, scale);
+    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (sbyte >> 4) & 0xFu, scale);
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq3xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 98;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint32_t g0 = iq::c_iq3xxs_grid[__ldg(p + 2u + (size_t)ib32 * 8u + (size_t)(2 * l))];
+    const uint32_t g1 = iq::c_iq3xxs_grid[__ldg(p + 2u + (size_t)ib32 * 8u + (size_t)(2 * l + 1))];
+    const uint32_t aux1 = ld_u32_a2(p + 66u + (size_t)ib32 * 4u);
+    const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.5f;
+    const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+    DstT* y = dst + sb * 256 + q_off;
+    kq_store4_signed(y, g0, signs & 0xFu, scale);
+    kq_store4_signed(y + 4, g1, (signs >> 4) & 0xFu, scale);
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 110;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint8_t qh = __ldg(p + 66u + (size_t)ib32);
+    const uint32_t i0 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l))     | (((uint32_t)(qh >> (2 * l))     & 1u) << 8);
+    const uint32_t i1 = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 8 + 2 * l + 1)) | (((uint32_t)(qh >> (2 * l + 1)) & 1u) << 8);
+    const uint32_t g0 = iq::c_iq3s_grid[i0];
+    const uint32_t g1 = iq::c_iq3s_grid[i1];
+    const uint8_t sbyte = __ldg(p + 74u + (size_t)(ib32 * 4 + l));
+    const uint8_t scb = __ldg(p + 106u + (size_t)(ib32 >> 1));
+    const uint8_t sc4 = (ib32 & 1) ? (scb >> 4) : (scb & 0xFu);
+    const float scale = d * (1.0f + 2.0f * (float)sc4);
+    DstT* y = dst + sb * 256 + q_off;
+    kq_store4_signed(y, g0, sbyte & 0xFu, scale);
+    kq_store4_signed(y + 4, g1, (sbyte >> 4) & 0xFu, scale);
+}
+
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(kq_bf16_to_f32(in[i]));
@@ -1933,6 +2032,57 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
         else if (qt == NcQuantType::Q6_K) k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::Q5_K) k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::Q3_K) k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ2_XS)  k_dequant_iq2xs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ2_S)   k_dequant_iq2s<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ3_XXS) k_dequant_iq3xxs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ3_S)   k_dequant_iq3s<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+    }
+}
+
+// Keep this list in sync with the cases implemented in launch_dequant_t above.
+bool nc_dequant_t_supports(NcQuantType qt) {
+    switch (qt) {
+        case NcQuantType::Q8_0:
+        case NcQuantType::Q4_K:
+        case NcQuantType::Q6_K:
+        case NcQuantType::Q5_K:
+        case NcQuantType::Q3_K:
+        case NcQuantType::IQ2_XS:
+        case NcQuantType::IQ2_S:
+        case NcQuantType::IQ3_XXS:
+        case NcQuantType::IQ3_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Fallback for quant types without a native dequant kernel: chunk M into GEMV tiles (<= 6 rows).
+template <typename OutT>
+void launch_kquant_gemv_any(NcQuantType qt, const uint8_t* W, const uint8_t* act_img, OutT* C,
+                            int M, int N, int K, cudaStream_t stream) {
+    switch (qt) {
+        case NcQuantType::Q4_K:      launch_kquant_gemv_t<NcQuantType::Q4_K, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q6_K:      launch_kquant_gemv_t<NcQuantType::Q6_K, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_K:      launch_kquant_gemv_t<NcQuantType::Q5_K, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q3_K:      launch_kquant_gemv_t<NcQuantType::Q3_K, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q8_0:      launch_kquant_gemv_t<NcQuantType::Q8_0, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q2_K:      launch_kquant_gemv_t<NcQuantType::Q2_K, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ2_XXS:   launch_kquant_gemv_t<NcQuantType::IQ2_XXS, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ2_XS:    launch_kquant_gemv_t<NcQuantType::IQ2_XS, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ3_XXS:   launch_kquant_gemv_t<NcQuantType::IQ3_XXS, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ2_S:     launch_kquant_gemv_t<NcQuantType::IQ2_S, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ3_S:     launch_kquant_gemv_t<NcQuantType::IQ3_S, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ4_NL:    launch_kquant_gemv_t<NcQuantType::IQ4_NL, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::MXFP4_BLK: launch_kquant_gemv_t<NcQuantType::MXFP4_BLK, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ4_XS:    launch_kquant_gemv_t<NcQuantType::IQ4_XS, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ1_S:     launch_kquant_gemv_t<NcQuantType::IQ1_S, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::IQ1_M:     launch_kquant_gemv_t<NcQuantType::IQ1_M, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q4_0:      launch_kquant_gemv_t<NcQuantType::Q4_0, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q4_1:      launch_kquant_gemv_t<NcQuantType::Q4_1, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_0:      launch_kquant_gemv_t<NcQuantType::Q5_0, OutT>(W, act_img, C, M, N, K, stream); break;
+        case NcQuantType::Q5_1:      launch_kquant_gemv_t<NcQuantType::Q5_1, OutT>(W, act_img, C, M, N, K, stream); break;
+        default: break;
     }
 }
 
@@ -2030,6 +2180,23 @@ void nc_kquant_linear(cublasHandle_t handle,
                      W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
                      c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
+        return;
+    }
+
+    // Safety net: types without a native launch_dequant_t kernel must not fall through to the
+    // no-op dequant + cublasGemmEx path; chunk M into <=6-row GEMV tiles instead.
+    if (M > 6 && !nc_dequant_t_supports(W.qtype)) {
+        const uint8_t* img = A_act_img;
+        if (img == nullptr) {
+            nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
+            img = act_scratch;
+        }
+        const size_t cs = nc_act_img_col_bytes(K);
+        for (int m = 0; m < M; m += 6) {
+            const int mc = (M - m < 6) ? (M - m) : 6;
+            launch_kquant_gemv_any<__nv_bfloat16>(W.qtype, W.raw, img + (size_t)m * cs,
+                                                  C + (int64_t)m * N, mc, N, K, stream);
+        }
         return;
     }
 
@@ -2165,6 +2332,23 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
                      C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        return;
+    }
+
+    // Safety net: types without a native launch_dequant_t kernel must not fall through to the
+    // no-op dequant + cublasGemmEx path; chunk M into <=6-row GEMV tiles instead.
+    if (M > 6 && !nc_dequant_t_supports(W.qtype)) {
+        const uint8_t* img = A_act_img;
+        if (img == nullptr) {
+            nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
+            img = act_scratch;
+        }
+        const size_t cs = nc_act_img_col_bytes(K);
+        for (int m = 0; m < M; m += 6) {
+            const int mc = (M - m < 6) ? (M - m) : 6;
+            launch_kquant_gemv_any<float>(W.qtype, W.raw, img + (size_t)m * cs,
+                                          C + (int64_t)m * N, mc, N, K, stream);
+        }
         return;
     }
 
