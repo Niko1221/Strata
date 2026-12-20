@@ -79,4 +79,17 @@ constexpr int64_t biggest_chunk(int64_t ceiling, Ok&& ok) {
     return best;
 }
 
+/// Explicit `--prefill N` fallback: return `requested` unchanged when it fits (preserving non-multiples of 256),
+/// otherwise step down on the 256-token grid to the largest multiple that fits. Walking downward rather than
+/// bisecting handles non-monotone loan predicates (such as gfx12 ring-slot step-downs at 6144 and 12288).
+template <class Ok>
+constexpr int64_t fit_explicit_chunk(int64_t requested, Ok&& ok) {
+    if (requested < 256) return 0;
+    if (ok(requested)) return requested;
+    for (int64_t c = (requested % 256 == 0) ? (requested - 256) : ((requested / 256) * 256); c >= 256; c -= 256) {
+        if (ok(c)) return c;
+    }
+    return 0;
+}
+
 }  // namespace strata::prefill::fit_out
