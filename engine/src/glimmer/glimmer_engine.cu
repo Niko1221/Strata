@@ -345,7 +345,7 @@ struct GlimmerEngine::Impl {
             }
         };
 
-        if (T <= 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        if (T >= 4 && T <= 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
@@ -868,13 +868,18 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     const double t_dec_start = now_sec();
+    const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
+    double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
     if (use_dflash) {
         while (static_cast<int>(generated.size()) < max_tokens &&
                tok != cfg.eos_id && tok != cfg.eot_id &&
                pos + impl_->model.df_cfg.block_size <= impl_->max_ctx) {
+            const double t0 = prof ? now_sec() : 0.0;
             auto draft_ids = impl_->draft_propose(tok, pos);
+            const double t1 = prof ? now_sec() : 0.0;
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
             auto verified = impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size);
+            const double t2 = prof ? now_sec() : 0.0;
 
             int accepted = 0;
             while (accepted < impl_->model.df_cfg.block_size - 1 &&
@@ -883,6 +888,14 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
             impl_->ingest_draft_taps(commit_n, pos);
+            if (prof) {
+                cudaSetDevice(impl_->model.draft_device);
+                cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream);
+                const double t3 = now_sec();
+                prof_draft_s += (t1 - t0);
+                prof_target_s += (t2 - t1);
+                prof_taps_s += (t3 - t2);
+            }
             pos += commit_n;
 
             std::vector<int32_t> step_tokens;
@@ -918,6 +931,12 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.tok_s = (stats.generated_tokens > 1 && stats.decode_s > 0.0)
                       ? static_cast<double>(stats.generated_tokens - 1) / stats.decode_s
                       : 0.0;
+
+    if (prof && stats.rounds > 1) {
+        const int r = stats.rounds - 1;
+        std::fprintf(stderr, "[PROFILE] rounds=%d avg_draft=%.2fms avg_target_t16=%.2fms avg_taps=%.2fms\n",
+                     r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
+    }
 
     impl_->cached_prompt = prompt_ids;
     impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
