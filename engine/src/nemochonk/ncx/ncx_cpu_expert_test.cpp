@@ -21,6 +21,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -217,7 +220,11 @@ int main(int argc, char** argv) {
     auto load = [&](const std::vector<size_t>& ids, std::vector<uint8_t*>& ptrs, uint64_t& total) {
         total = 0;
         for (size_t id : ids) total += (pk.experts[id].bytes + 63) & ~63ull;
+#if defined(_WIN32)
+        uint8_t* buf = (uint8_t*)_aligned_malloc((size_t)total, 64);
+#else
         uint8_t* buf = (uint8_t*)std::aligned_alloc(64, (size_t)total);
+#endif
         uint64_t o = 0;
         ptrs.clear();
         for (size_t id : ids) {
@@ -553,8 +560,13 @@ int main(int argc, char** argv) {
             }
         }
     }
+#if defined(_WIN32)
+    _aligned_free(acc_buf);
+    _aligned_free(bench_buf);
+#else
     std::free(acc_buf);
     std::free(bench_buf);
+#endif
     std::printf("\nRESULT: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

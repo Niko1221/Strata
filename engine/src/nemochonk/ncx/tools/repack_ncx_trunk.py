@@ -203,7 +203,7 @@ def quantize_sk_chunk(W_rot: torch.Tensor, bits: int) -> Tuple[bytes, float, flo
         best_clip = torch.where(better, cand, best_clip)
 
     # Stage B: 3-step alternating Lloyd-Max closed-form scale refinement
-    cur_s = torch.where(best_clip > 0.0, best_clip / half, torch.ones_like(best_clip))
+    cur_s = torch.where(best_clip > 0.0, best_clip / half, torch.zeros_like(best_clip))
     for _ in range(3):
         inv = torch.where(cur_s > 0.0, 1.0 / cur_s, torch.zeros_like(cur_s)).unsqueeze(-1)
         qf = torch.clamp(torch.floor(W_sb * inv + half + 0.5), 0.0, float(levels - 1)) - half
