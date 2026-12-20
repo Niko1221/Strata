@@ -1726,16 +1726,17 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     ck(cudaSetDevice(cb_[0]->dev), "set");
     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
     std::string err;
-    static const bool timed = env_flag("STRATA_DF2_TIMING");
-    double before[2]{};
-    if(timed && B.lanes()==2)for(int lane=0;lane<2;lane++)before[lane]=B.ms_gpu(lane);
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
-        const bool other = B.owner(r.lane)!=B.device();
-        ck(cudaSetDevice(B.owner(r.lane)),"split owner");
+        const float* window = df2_tapw_;
+#ifdef STRATA_SPLIT_LANE_HEAD
+        const int c = B.owner(r.lane);
+        ck(cudaSetDevice(cb_[c]->dev), "draft lane owner");
+        window = B.tap_window(c, df2_tapw_);
+#endif
         df2_catch_up(r.lane, r.pos0);
-        const float* src = (other?B.second_taps():df2_tapw_) + (size_t) r.row0 * rowf;
+        const float* src = window + (size_t) r.row0 * rowf;
         int n = r.used;
         long p0 = r.pos0;
         if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring
@@ -1749,12 +1750,10 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     }
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err)) throw std::runtime_error("dflash2: " + err);
-    ck(cudaSetDevice(B.device()),"split restore");
+#ifdef STRATA_SPLIT_LANE_HEAD
+    ck(cudaSetDevice(B.device()), "restore draft owner");
+#endif
     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if(timed && B.lanes()==2 && reqs.size()==2)
-        std::fprintf(stderr,"LANE_TIME %.6f %.6f %.6f\n",B.ms_gpu(0)-before[0],B.ms_gpu(1)-before[1],last_df2_ms);
-    static const bool d22=env_flag("FNX_DF2_LANE_TIMING");
-    if(d22){int mask=0;for(const auto& r:reqs)mask|=1<<r.lane;std::fprintf(stderr,"split call %d %.5f\n",mask,last_df2_ms);}
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
         static double ms[MAXT + 1] = {};

@@ -1,7 +1,6 @@
+// Project selected Q8_0 rows where the split target stores them. Only the
+// local top-16 packets return to the lane owner after the startup check.
 #include "lane_head.hpp"
-#include "lane_head.hpp"
-// The draft vocabulary is not sorted. Compute only its selected rows on the
-// owning cards; send compact columns back, then restore draft slot order locally.
 #include "df2_bridge.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include <cuda_fp16.h>
@@ -13,7 +12,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include <algorithm>
 #include <cmath>
-#include <numeric>
+#include <climits>
 namespace fnx::df2 {
 namespace {
 constexpr int blocks = kNEmbd / 32;
@@ -63,25 +62,41 @@ __global__ void scatter(const float* x, float* out, const Entry* ids, int count,
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count * cols) out[(i / count) * pitch + ids[i % count].slot] = x[i];
 }
-// Each shard's entries are in original draft-slot order, including ties.
-// One warp per draft column. Select by logit then absolute draft slot, NOT token ID.
-__global__ void finish32(const float* a, const float* b, const Entry* ia, const Entry* ib,
-                         int cols, const int* vocab, float* values, int* tokens) {
-    int t=threadIdx.x, j=blockIdx.x, at=j*16+(t&15);
-    const float* p=t<16?a:b;
-    int k=reinterpret_cast<const int*>(p+cols*16)[at];
-    float v=p[at]; int slot=k<0?0x7fffffff:(t<16?ia:ib)[k].slot;
-    int rank=0;
-#pragma unroll
-    for(int i=0;i<32;++i){
-        float u=__shfl_sync(0xffffffff,v,i); int ix=__shfl_sync(0xffffffff,slot,i);
-        rank+=int(u>v || (u==v && ix<slot));
+// All pointers here live on the lane's GPU. Preserve the original slot even
+// when swapping the local shard to index zero or when IDs repeat.
+struct Packets {
+    const float* data[lane_head::max_cards];
+    const Entry* ids[lane_head::max_cards];
+    int count[lane_head::max_cards];
+};
+__global__ void finish(Packets packets, int cols, const int* vocab, float* values, int* tokens) {
+    constexpr int K = lane_head::top;
+    __shared__ float scores[K * lane_head::max_cards];
+    __shared__ int slots[K * lane_head::max_cards];
+    const int t = threadIdx.x, shard = t / K, j = blockIdx.x, at = j * K + t % K;
+    const float* p = packets.data[shard];
+    const int k = reinterpret_cast<const int*>(p + cols * K)[at];
+    const int slot = k >= 0 && k < packets.count[shard] ? packets.ids[shard][k].slot : INT_MAX;
+    const float v = slot == INT_MAX ? -INFINITY : p[at];
+    scores[t] = v;
+    slots[t] = slot;
+    __syncthreads();
+    int rank = 0;
+    for (int i = 0; i < (int) blockDim.x; ++i)
+        rank += lane_head::before(scores[i], slots[i], i, v, slot, t);
+    if (rank < K) {
+        values[j * K + rank] = v;
+        tokens[j * K + rank] = slot == INT_MAX ? 0 : (vocab ? vocab[slot] : slot);
     }
-    if(rank<16){values[j*16+rank]=v;tokens[j*16+rank]=slot==0x7fffffff?0:(vocab?vocab[slot]:slot);}
 }
 
 void check(cudaError_t rc) {
     if (rc != cudaSuccess) throw std::runtime_error(std::string("DFlash2 shared head: ") + cudaGetErrorString(rc));
+}
+void alloc_host(void** p, size_t bytes) {
+    const auto rc = cudaHostAlloc(p, bytes, cudaHostAllocPortable);
+    if (rc == cudaErrorMemoryAllocation) { cudaGetLastError(); throw std::bad_alloc(); }
+    check(rc);
 }
 struct Restore {
     int dev;
@@ -121,14 +136,15 @@ struct Part {
 struct Projection {
     int rows, cards;
     bool prune = false;
-    Part part[2];
+    Part part[lane_head::max_cards];
+    Packets packets{};
     cudaEvent_t ready = nullptr;
     ~Projection() { if (ready) { cudaSetDevice(part[0].shard.device); cudaEventDestroy(ready); } }
     void run(const void* x,float* out,int cols,cudaStream_t s,lane_head::Outputs* outputs=nullptr) {
         if (cols < 1 || cols > kDrafts) throw std::runtime_error("unexpected split draft width");
         Restore restore;
         if (restore.dev != part[0].shard.device) throw std::runtime_error("wrong draft device");
-        // Per-lane staging, two devices, capture on the home stream. Neither GPU
+        // One input copy per lane, shared read-only by all remote streams. Neither GPU
         // loads or stores the other device's memory. DMA endpoints are host pages.
         check(cudaMemcpyAsync(part[1].host_input, x, cols * blocks * sizeof(Q81), cudaMemcpyDeviceToHost, s));
         check(cudaEventRecord(ready, s));
@@ -141,7 +157,7 @@ struct Projection {
             if (i) {
                 check(cudaStreamWaitEvent(st, ready, 0));
                 const int words = cols * blocks * sizeof(Q81) / 4;
-                check(cudaMemcpyAsync(p.input.p, p.host_input, words * 4, cudaMemcpyHostToDevice, st));
+                check(cudaMemcpyAsync(p.input.p, part[1].host_input, words * 4, cudaMemcpyHostToDevice, st));
                 check(cudaGetLastError());
             }
             bool packed=i || prune;
@@ -164,8 +180,13 @@ struct Projection {
             auto& p = part[i];
             check(cudaStreamWaitEvent(s, p.done, 0));
             check(cudaMemcpyAsync(p.landing.p, p.host_result, cols * (prune ? 32 : p.count) * 4, cudaMemcpyHostToDevice, s));
-            if (prune) finish32<<<cols,32,0,s>>>((const float*)part[0].packet.p,(const float*)p.landing.p,(const Entry*)part[0].ids.p,(const Entry*)p.slots.p,cols,outputs->vocab,outputs->values,outputs->tokens);
-            else scatter<<<(cols*p.count+255)/256,256,0,s>>>((const float*)p.landing.p, out, (const Entry*)p.slots.p, p.count, rows, cols);
+            if (!prune) {
+                scatter<<<(cols*p.count+255)/256,256,0,s>>>((const float*)p.landing.p, out, (const Entry*)p.slots.p, p.count, rows, cols);
+                check(cudaGetLastError());
+            }
+        }
+        if (prune) {
+            finish<<<cols, cards * lane_head::top, 0, s>>>(packets, cols, outputs->vocab, outputs->values, outputs->tokens);
             check(cudaGetLastError());
         }
     }
@@ -176,23 +197,28 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
                  const void* packed, void* opaque, size_t& local_bytes) {
     auto stream = (cudaStream_t)opaque;
     Restore restore;
-    if (shards.size() != 2 || !packed || vocab.empty()) return {};
-    std::vector<Entry> groups[2];
-    int end = 0;
-    for (const auto& w : shards) {
-        if (!w.q || !w.d || w.first != end || w.last <= w.first) return {};
+    if (shards.size() < 2 || shards.size() > lane_head::max_cards || !packed || vocab.empty()) return {};
+    std::vector<std::vector<Entry>> groups(shards.size());
+    int end = 0, home_index = -1;
+    for (int i = 0; i < (int) shards.size(); ++i) {
+        const auto& w = shards[i];
+        if (!w.q || !w.d || w.first != end || w.last <= w.first || w.device != i) return {};
+        if (w.device == restore.dev) home_index = i;
         end = w.last;
     }
-    for (int i = 0; i < int(vocab.size()); ++i) {
-        int token = vocab[i];
+    if (home_index < 0) return {};
+    for (int i = 0; i < (int) vocab.size(); ++i) {
+        const int token = vocab[i];
         if (token < 0 || token >= end) return {};
         int c = 0;
         while (token >= shards[c].last) ++c;
         groups[c].push_back({token - shards[c].first, i});
     }
-    auto order=shards;
-    if(restore.dev==shards[1].device){std::swap(order[0],order[1]);std::swap(groups[0],groups[1]);}
-    if(order[0].device!=restore.dev)throw std::runtime_error("split invalid head home");
+    // Logit-sized staging buffers must also fit a packet: top scores plus top indices.
+    for (const auto& group : groups) if (group.size() < 2 * lane_head::top) return {};
+    auto order = shards;
+    std::swap(order[0], order[home_index]);
+    if (home_index != 0) std::swap(groups[0], groups[home_index]);
     auto op = std::make_shared<Projection>();
     op->rows = int(vocab.size());
     op->cards = int(shards.size());
@@ -206,17 +232,19 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
         Part& p = op->part[i];
         p.shard = order[i];
         p.count = int(groups[i].size());
-        if (p.count < 32) return {};
+        op->packets.count[i] = p.count;
         size_t indices = p.count * sizeof(Entry), logits = p.count * kDrafts * sizeof(float);
         check(cudaSetDevice(p.shard.device));
         local_bytes += p.ids.alloc(indices, groups[i].data());
         if (!i) {
             local_bytes += p.packet.alloc(kDrafts*32*4);
             local_bytes += p.scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);
+            op->packets.data[0] = (const float*) p.packet.p;
+            op->packets.ids[0] = (const Entry*) p.ids.p;
             continue;
         }
-        check(cudaHostAlloc(&p.host_input, input_bytes, cudaHostAllocPortable));
-        check(cudaHostAlloc(&p.host_result, logits, cudaHostAllocPortable));
+        if (i == 1) alloc_host(&p.host_input, input_bytes);
+        alloc_host(&p.host_result, logits);
         local_bytes += p.input.alloc(input_bytes);
         local_bytes += p.partial.alloc(logits);
         local_bytes += p.packet.alloc(kDrafts*32*4);
@@ -226,6 +254,8 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
         check(cudaSetDevice(home));
         local_bytes += p.slots.alloc(indices, groups[i].data());
         local_bytes += p.landing.alloc(logits);
+        op->packets.data[i] = (const float*) p.landing.p;
+        op->packets.ids[i] = (const Entry*) p.slots.p;
         traffic += input_bytes + (kDrafts*32*4);
     }
     // Gate the handover on every logit, not just the selected token. The packed
@@ -234,12 +264,15 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
     const size_t bytes = vocab.size() * kDrafts * sizeof(float);
     std::vector<float> input(kNEmbd*kDrafts), ref(vocab.size()*kDrafts), got(ref.size());
     for (size_t i = 0; i < input.size(); ++i) input[i] = (int((i * 137 + i/101) % 509) - 254) / 128.f;
-    Memory f, q, y;
+    // One temporary reference at a time, independent of the number of lanes.
+    Memory f, q, y, reference, map;
+    reference.alloc(vocab.size() * blocks * 34, packed);
+    map.alloc(vocab.size() * sizeof(int32_t), vocab.data());
     f.alloc(input.size()*sizeof(float), input.data());
     q.alloc(input_bytes);
     y.alloc(bytes);
     native_quantize_q8_1((float*)f.p, q.p, kNEmbd, kDrafts, stream);
-    native_mmvq(8, packed, q.p, (float*)y.p, kNEmbd, op->rows, kDrafts, stream);
+    native_mmvq(8, reference.p, q.p, (float*)y.p, kNEmbd, op->rows, kDrafts, stream);
     check(cudaStreamSynchronize(stream));
     check(cudaMemcpy(ref.data(), y.p, bytes, cudaMemcpyDeviceToHost));
     check(cudaMemsetAsync(y.p, 0xff, bytes, stream));
@@ -248,23 +281,26 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
     check(cudaMemcpy(got.data(), y.p, bytes, cudaMemcpyDeviceToHost));
     if (std::memcmp(got.data(), ref.data(), bytes)) return {};
     op->prune = true;
-    if(op->prune){
-        Memory vt, rr, scratch;
-        vt.alloc(32*kDrafts*4);rr.alloc(32*kDrafts*4); scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);
-        for (int n=1;n<=kDrafts;++n){
-            native_mmvq(8,packed,q.p,(float*)y.p,kNEmbd,op->rows,n,stream);
-            df2_topk((float*)y.p,op->rows,nullptr,n,(uint32_t*)scratch.p,(float*)rr.p,(int*)rr.p+16*n,stream);
-            lane_head::Outputs out{stream,(float*)vt.p,(int*)vt.p+16*n,nullptr};
-            op->run(q.p,(float*)y.p,n,stream,&out);
-            check(cudaStreamSynchronize(stream));
-            std::vector<uint32_t> v(32*n), r(32*n);
-            check(cudaMemcpy(v.data(),vt.p,n*32*4,cudaMemcpyDeviceToHost));
-            check(cudaMemcpy(r.data(),rr.p,n*32*4,cudaMemcpyDeviceToHost));
-            if (v!=r) {std::fprintf(stderr,"split merge mismatch width=%d\n",n);return {};}
-        }
+    Memory vt, rr, scratch;
+    vt.alloc(32 * kDrafts * 4);
+    rr.alloc(32 * kDrafts * 4);
+    scratch.alloc(kDrafts * strata::kernels::kDf2TopBlocks * 32 * 4);
+    for (int n = 1; n <= kDrafts; ++n) {
+        native_mmvq(8, reference.p, q.p, (float*) y.p, kNEmbd, op->rows, n, stream);
+        df2_topk((float*) y.p, op->rows, (int32_t*) map.p, n, (uint32_t*) scratch.p, (float*) rr.p, (int*) rr.p + 16*n, stream);
+        lane_head::Outputs out{stream, (float*) vt.p, (int*) vt.p + 16*n, (int32_t*) map.p};
+        op->run(q.p, (float*) y.p, n, stream, &out);
+        check(cudaStreamSynchronize(stream));
+        std::vector<uint32_t> v(32*n), r(32*n);
+        check(cudaMemcpy(v.data(), vt.p, n*32*4, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(r.data(), rr.p, n*32*4, cudaMemcpyDeviceToHost));
+        if (v != r) return {};
     }
     std::fprintf(stderr, "fnx: pinned-host DMA shared DFlash2 head: %d cards, %zu bitwise logits, %zu payload bytes per full block, no replicated head weights\n",
                  op->cards, ref.size(), traffic);
-    return [op](const void* x,float* out,int n,void* st){auto a=(lane_head::Outputs*)st;op->run(x,out,n,(cudaStream_t)a->stream,a);};
+    return [op](const void* x, float* out, int n, void* st) {
+        auto* a = static_cast<lane_head::Outputs*>(st);
+        op->run(x, out, n, (cudaStream_t) a->stream, a);
+    };
 }
 } // namespace fnx::df2
