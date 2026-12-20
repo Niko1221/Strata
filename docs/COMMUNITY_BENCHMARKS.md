@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-20: NVIDIA RTX 4090 48 GB, Xeon Gold 6148, 62.5 GiB RAM, Ubuntu 24.04](bench-results/2026-12-20-community-rtx-4090-nemochonk-nano/README.md):
+  source build (Strata `0.2.35`, `1503ce9f`, engine ncx-serve-0 `0.1.85`), `NemoChonk-Nano-95B-A7B` Compact with the DMTP5 drafter at 512K context; `strata bench run` standard-v1 (reported in #10430 by `@xiaoyun461`). DMTP5 fits only with the Compact variant on this card: at 512K the Compact expert set fits VRAM (FULL mode, ~4.8 GiB headroom) so the ~1 GiB DMTP5 drafter loads, while Ultra never fits its experts and the DMTP5 `cudaMalloc` OOMs at both 512K and 1M. Chat decode 123.2 tok/s short; prefill 8,896.5 / 7,193.5 tok/s at 4K / 16K.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

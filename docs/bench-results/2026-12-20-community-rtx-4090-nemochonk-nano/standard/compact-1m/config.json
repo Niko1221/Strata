@@ -1,0 +1,25 @@
+{
+  "engine_options": {
+    "--model": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "--ctx": "1048576",
+    "--vision": "NemoChonk-Nano-95B-A7B-Vision.strata",
+    "--vision-mode": "cpu",
+    "--ram-gib": "20.92"
+  },
+  "other_engine_options": {
+    "--model": "NemoChonk-Nano-95B-A7B-Compact.strata",
+    "--ctx": "1048576",
+    "--vision": "NemoChonk-Nano-95B-A7B-Vision.strata",
+    "--vision-mode": "cpu",
+    "--ram-gib": "20.92"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 1048576,
+  "source": "effective engine arguments of the profile"
+}
