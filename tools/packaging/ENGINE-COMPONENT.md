@@ -172,3 +172,6 @@ holds the choice; `tools/test_vision_reader.py` the tests.
 ## NemoChonk-Nano-95B-A7B engine (`strata-nemochonk`, shape `nemochonk`)
 
 The engine of Mistral 5 NemoChonk-Nano-95B-A7B is a shape component like Hy4-Flash, Inkling-2-Mini and Ling-3.2-Air: id `strata-nemochonk`, `"shape": "nemochonk"`, entrypoint `strata-nemochonk[.exe]`, folder `<components>/shapes/nemochonk/engine/<version>-<platform>-<backend>[-<variant>]/`. Its package holds the program, the GPU runtime libraries it imports, BUILD.json and licenses/ (and on a Mac the `*.metal` kernel sources); never a model or tokenizer file. Build, package and check it with `tools/packaging/nemochonk/build.py` (`--dry-run` shows the exact cmake line and the manifest words per backend and platform: CUDA 13 / CUDA 12 on Windows and Linux x86_64, the DGX Spark on linux-aarch64, HIP, SYCL, Metal) and `tools/packaging/nemochonk/verify_pkg.py`. What the engine must print and how it must be linked is in phaseA-tests/notes-nc-control.md, section packaging.
+
+Linux HIP packages are one per card family: `python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>` (also `rx7900`, `rx6000`) builds `engine/src/nemochonk/hip`.
+It needs `patchelf` and the ROCm wheels of that card family; it stops when the ROCm has no rocBLAS kernels for the cards.
