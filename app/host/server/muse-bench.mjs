@@ -1,0 +1,32 @@
+import { execFile } from 'node:child_process';
+import { isAbsolute } from 'node:path';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
+let running = false;
+
+// Only the local operator can configure paths. HTTP clients select a preset.
+export function presets(env = process.env) {
+  if (![env.STRATA_MUSE_PYTHON, env.STRATA_MUSE_SCRIPT, env.STRATA_MUSE_ENGINE].every(p => p && isAbsolute(p))) return [];
+  return ['dense', 'moe4'].filter(key => isAbsolute(env['STRATA_MUSE_' + key.toUpperCase()] || ''));
+}
+
+export async function benchmark(key, prompt = '', env = process.env, launch = execute) {
+  if (!presets(env).includes(key)) throw new Error('Unknown Muse-Glimmer preset');
+  if (running) throw new Error('Muse-Glimmer benchmark already running');
+  const args = ['-I', env.STRATA_MUSE_SCRIPT, '--engine', env.STRATA_MUSE_ENGINE,
+    '--model-path', env['STRATA_MUSE_' + key.toUpperCase()]];
+  for (const flag of ['device', 'vram-budget-mib', 'ram-budget-mib', 'nvme-dir']) {
+    const value = env['STRATA_MUSE_' + flag.replaceAll('-', '_').toUpperCase()];
+    if (value) args.push('--' + flag, value);
+  }
+  if (typeof prompt !== 'string' || prompt.length > 512 || prompt.includes('\0')) throw new Error('Invalid prompt');
+  if (prompt) args.push('--prompt-env');
+  running = true;
+  try {
+    const {stdout} = await launch(env.STRATA_MUSE_PYTHON, args, { windowsHide: true, env: {...process.env, STRATA_MUSE_INPUT: prompt} });
+    return JSON.parse(stdout);
+  } finally {
+    running = false;
+  }
+}

@@ -1,4 +1,10 @@
-# Hakua / Strata 0.13.0
+# Hakua / Strata
+
+## Run Muse-Glimmer locally
+
+[Benchmark Dense and MoE-4 or complete text](docs/MUSE_MOE4.md) from the source app or Terminal. The original Q4_K file is 15.69 GB. The 45.50 GB conversion uses four F16 experts per layer and runs all four for every token. Choose Dense for the smaller file. Use MoE-4 to test weight placement across memory tiers.
+
+## Published Windows builds
 
 > **Hakua 0.13.0 is published as an unsigned Windows x64 manual release, and so is the 0.13.0a All-Engines all-in-one package.**
 

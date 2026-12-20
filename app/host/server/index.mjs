@@ -228,6 +228,7 @@ if (control) {
   };
 }
 const fileDownloads=createDownloads({control});
+import * as museBench from './muse-bench.mjs';
 import * as benchmarks from './benchmarks.mjs';
 // Control verifies process identity and the lost owner. Never stop another live desktop or CLI runtime.
 const startupRelease = control && process.env.STRATA_PACKAGED === '1'
@@ -1625,6 +1626,13 @@ async function api(req, res, path, method, url) {
     } catch (e) {
       return error(res, 400, e.message ?? 'Workspace search failed.');
     }
+  }
+  if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets());
+  if(path==='/api/benchmarks/muse' && method==='POST'){
+    const {key,prompt}=await readBody(req);
+    if(!museBench.presets().includes(key)) return json(res,400,{error:'Unknown Muse-Glimmer preset'});
+    try { return json(res,200,await museBench.benchmark(key,prompt)); }
+    catch { return json(res,500,{error:'Muse-Glimmer benchmark failed. Check the local paths and memory budgets.'}); }
   }
   if(path==='/api/benchmarks'&&method==='GET'){
     try{const r=benchmarks.listBenchmarks(store.MODELS_DIR);return json(res,200,r)}

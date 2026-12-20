@@ -358,6 +358,8 @@ def parser() -> argparse.ArgumentParser:
                               help="require the candidate run-config bytes shown in a restart recipe plan")
     bench = sp.add_parser("bench", help="explicit serving benchmark with local JSON evidence")
     bench_sp = bench.add_subparsers(dest="bench_command", required=True)
+    from strata_cli import muse_bench
+    muse_bench.configure(bench_sp.add_parser("muse", help="run four greedy tokens on a local Muse-Glimmer GGUF"))
     bench_run = bench_sp.add_parser("run", help="the standard benchmark (docs/BENCHMARK_PROTOCOL.md), or a serving suite")
     bench_source = bench_run.add_mutually_exclusive_group(required=True)
     bench_source.add_argument("--profile", help="saved serving profile or installed run config")
@@ -1353,6 +1355,9 @@ def _calibration(a: argparse.Namespace) -> int:
 
 
 def _bench(a: argparse.Namespace) -> int:
+    if a.bench_command == "muse":
+        from strata_cli import muse_bench
+        return muse_bench.run(a)
     from strata_cli import bench
     machine = a.output == "json"
     if a.bench_command in ("report", "compare") and a.out and a.output != "markdown":
