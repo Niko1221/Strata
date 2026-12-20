@@ -375,6 +375,11 @@ decoding a little: use it to compare, not to measure speed. `STRATA_LOOKAHEAD_ST
 prediction every 100 windows and costs CPU. `terminal/tools/replay_cache_policy.py` replays a `--dump-routing` trace through the
 adaptive tier's swap policy offline.
 
+In the GPU stages report, `layer entry to hc0 down` runs from the start of the layer to the start of its first
+HC down projection. On layer 1 this can include PLE work and the wait for its input. Where the report lists
+`hc1 read to down`, that interval starts at the second HC read. If a kernel fuses normalization with a projection,
+some normalization work happens after the start of that projection.
+
 In the serial serve loop the timing line lists the wall-time parts in the order they run: `adapt wait + verify +
 commit/emit + draft + adapt join + other`. `other` is the decode time minus the named parts, not a step of its own.
 The times are host wall times, averaged over every decode window, and the bracketed parts of verify are already inside
