@@ -1735,7 +1735,8 @@ __global__ void k_gdp_conv1d_silu_qkv(
     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,
     const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_out, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w, int dv,
-    int T, __nv_bfloat16* __restrict__ q_hist, __nv_bfloat16* __restrict__ k_hist, __nv_bfloat16* __restrict__ v_hist) {
+    int T, __nv_bfloat16* __restrict__ q_hist, __nv_bfloat16* __restrict__ k_hist, __nv_bfloat16* __restrict__ v_hist,
+    const int32_t* __restrict__ parent) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     const __nv_bfloat16* in;
     __nv_bfloat16* out;
@@ -1765,6 +1766,13 @@ __global__ void k_gdp_conv1d_silu_qkv(
     float s2 = nc_bf16_to_f32_dev(st[2]);
 
     for (int t = 0; t < T; ++t) {
+        // Tree verify: row t continues the path of its parent row, not of row t - 1 (a parent precedes its children).
+        if (parent != nullptr && t > 0) {
+            const __nv_bfloat16* hs = conv_hist + ((int64_t)parent[t] * C + c) * 3;
+            s0 = nc_bf16_to_f32_dev(hs[0]);
+            s1 = nc_bf16_to_f32_dev(hs[1]);
+            s2 = nc_bf16_to_f32_dev(hs[2]);
+        }
         float x = nc_bf16_to_f32_dev(in[(int64_t)t * C + c]);
         float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
         out[(int64_t)t * C + c] = nc_f32_to_bf16_dev(d_silu(y));
@@ -1859,7 +1867,8 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
-                            __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist) {
+                            __nv_bfloat16* q_hist, __nv_bfloat16* k_hist, __nv_bfloat16* v_hist,
+                            const int32_t* parent) {
     int tot = dq + dk + dv;
     if (T >= 32 && q_hist == nullptr && k_hist == nullptr && v_hist == nullptr &&
         q_in != q_out && k_in != k_out && v_in != v_out) {
@@ -1876,7 +1885,7 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
         q_in, q_out, q_st, q_w, dq,
         k_in, k_out, k_st, k_w, dk,
         v_in, v_out, v_st, v_w, dv,
-        T, q_hist, k_hist, v_hist);
+        T, q_hist, k_hist, v_hist, parent);
 }
 
 
@@ -1892,7 +1901,8 @@ __global__ void k_gdp_recurrence_128x8(
     float* __restrict__ ssm_state,                // [H, 64, 128]
     __nv_bfloat16* __restrict__ out,              // [T, H, 64]
     int T, int H, int n_hh, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer,
+    const int32_t* __restrict__ parent) {
 
     const int h       = blockIdx.x;
     const int dv_base = blockIdx.y * 8;
@@ -1916,6 +1926,12 @@ __global__ void k_gdp_recurrence_128x8(
     const float q_scale   = rsqrtf(128.0f);
 
     for (int t = 0; t < T; ++t) {
+        // Tree verify: row t continues from the state its parent row left (a parent precedes its children).
+        if (parent != nullptr && t > 0) {
+            const float* hs = ssm_hist + ((int64_t)parent[t] * H + h) * 64 * 128;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) s[r] = hs[(int64_t)(dv_base + r) * 128 + dk];
+        }
         float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
         float g_log = fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound);
         float decay_f = expf(g_log);
@@ -1995,7 +2011,8 @@ __global__ void k_gdp_recurrence_warp128x8(
     float* __restrict__ ssm_state,                // [H, dv, 128]
     __nv_bfloat16* __restrict__ out,              // [T, H, dv]
     int T, int H, int dv, int n_hh, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer,
+    const int32_t* __restrict__ parent) {
 
     const int h    = blockIdx.x;
     const int wid  = threadIdx.x >> 5;   // 0..3: 4 warps/block x 2 dv rows = 8 dv rows/block
@@ -2011,6 +2028,12 @@ __global__ void k_gdp_recurrence_warp128x8(
     const float q_scale   = rsqrtf(128.0f);
 
     for (int t = 0; t < T; ++t) {
+        // Tree verify: row t continues from the state its parent row left; this thread wrote that slot itself.
+        if (parent != nullptr && t > 0) {
+            const float4* hs4 = reinterpret_cast<const float4*>(ssm_hist + ((int64_t)parent[t] * H + h) * dv * 128);
+            s0 = hs4[(int64_t)dv0 * 32 + lane];
+            s1 = hs4[(int64_t)(dv0 + 1) * 32 + lane];
+        }
         const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
         const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
         s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
@@ -2229,7 +2252,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer,
-                       void* prep_ws, size_t prep_ws_bytes) {
+                       void* prep_ws, size_t prep_ws_bytes, const int32_t* parent) {
     const bool aligned =
         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
@@ -2251,12 +2274,12 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
     if (dk == 128 && (dv & 7) == 0 && aligned) {
         k_gdp_recurrence_warp128x8<<<grid, 128, 0, stream>>>(
             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
+            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, parent);
         return;
     }
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
-        decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
+        decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, parent);
 }
 
 // ============================================================================
@@ -3158,11 +3181,31 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     }
 }
 
+// Tree verify helpers (anc_mask[t] = bit j set when in-batch row j is row t or one of its ancestors).
+__global__ void k_dsa_tree_mask_scores(float* __restrict__ scores, int score_stride, int pos_start, int T,
+                                        const uint32_t* __restrict__ anc_mask) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j <= t; j += blockDim.x) {
+        if (((anc_mask[t] >> j) & 1u) == 0u) scores[(int64_t)t * score_stride + pos_start + j] = -FLT_MAX;
+    }
+}
+
+__global__ void k_dsa_tree_topk_clean(int32_t* __restrict__ topk_out, int topk, int pos_start,
+                                       const uint32_t* __restrict__ anc_mask) {
+    const int t = blockIdx.x;
+    int32_t* row = topk_out + (int64_t)t * topk;
+    for (int i = threadIdx.x; i < topk; i += blockDim.x) {
+        const int32_t p = row[i];
+        if (p >= pos_start && p < pos_start + 32 && (((anc_mask[t] >> (p - pos_start)) & 1u) == 0u)) row[i] = -1;
+    }
+}
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc) {
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc,
+                         const uint32_t* anc_mask) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 #if !defined(STRATA_USE_HIP)
@@ -3178,6 +3221,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         dim3 grid((max_kv + 7) / 8, T);
         k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
+    }
+
+    // Tree verify: a row may only select the keys of its ancestors among the in-batch rows.
+    if (anc_mask != nullptr) {
+        k_dsa_tree_mask_scores<<<T, 32, 0, stream>>>(score_scratch, max_kv, pos_start, T, anc_mask);
     }
 
     // Decode (T == 1) and MTP / lookup verify steps (T <= 6): select one row at a time with the multi-block kernels. The
@@ -3201,6 +3249,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
+    }
+    // A masked key still comes out when a row has fewer than topk unmasked keys, or when the context is short
+    // enough that the top-k keeps every key: drop it here so attention never sees it.
+    if (anc_mask != nullptr) {
+        k_dsa_tree_topk_clean<<<T, 256, 0, stream>>>(topk_out, topk, pos_start, anc_mask);
     }
 }
 
@@ -3259,7 +3312,8 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
                  __nv_bfloat16* __restrict__ direct_out,
                  float* __restrict__ partial_out,
                  float* __restrict__ partial_ml,
-                 int pos_start, int n_heads, int n_splits) {
+                 int pos_start, int n_heads, int n_splits,
+                 const int32_t* __restrict__ inbatch, int inbatch_n) {
     const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
     const int t    = blockIdx.x / n_hg;
     const int hg   = blockIdx.x % n_hg;
@@ -3270,7 +3324,9 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     const int h    = hg * 16 + wid;
     const int th   = t * n_heads + h;
 
-    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
+    // Tree verify: rows after pos_start are the ancestors of row t (inbatch[t * inbatch_n + j], -1 = none),
+    // not rows 0..t.
+    const int kv_len = sparse_idx ? topk : (pos_start + (inbatch != nullptr ? inbatch_n : t + 1));
     const int chunk  = (kv_len + n_splits - 1) / n_splits;
     const int i0     = sp * chunk;
     const int i1     = min(i0 + chunk, kv_len);
@@ -3310,7 +3366,10 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
         const int cnt = min(8, i1 - base);
         int kv_pos = -1;
         if (ld_tk < cnt) {
-            kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
+            kv_pos = sp_row ? __ldg(sp_row + base + ld_tk)
+                   : ((inbatch != nullptr && base + ld_tk >= pos_start)
+                          ? inbatch[t * inbatch_n + (base + ld_tk - pos_start)]
+                          : (base + ld_tk));
         }
         if (!is_v_loader && ld_d8 == 0) {
             s_pos[ld_tk] = kv_pos;
@@ -3662,12 +3721,13 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
                       NcKvType kv_type,
-                      bool use_tc) {
+                      bool use_tc,
+                      const int32_t* inbatch_pos, int inbatch_n) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
     if (use_tc && kv_type == NcKvType::BF16 && head_dim == 256 && (n_heads & 15) == 0 &&
-        T > 6 && out_act_q8 == nullptr) {
+        T > 6 && out_act_q8 == nullptr && inbatch_pos == nullptr) {   // the tiled path is causal, not tree
         {
             static uint32_t s_mqa_carveout_mask = 0u;
             int cur_dev = 0;
@@ -3721,19 +3781,19 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         if (kv_type == NcKvType::BF16) {
             k_mqa_attn_mqa16<NcKvType::BF16><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, inbatch_pos, inbatch_n);
         } else if (kv_type == NcKvType::Q8_0) {
             k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, inbatch_pos, inbatch_n);
         } else if (kv_type == NcKvType::Q5_0) {
             k_mqa_attn_mqa16<NcKvType::Q5_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, inbatch_pos, inbatch_n);
         } else {
             k_mqa_attn_mqa16<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, inbatch_pos, inbatch_n);
         }
         if (n_splits > 1) {
             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
