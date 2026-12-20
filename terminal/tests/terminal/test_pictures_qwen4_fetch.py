@@ -78,21 +78,5 @@ class TheGgufReaderIsTheMmprojOfTheSection(unittest.TestCase):
                     self.assertEqual(fetched.call_count, 0)
 
 
-class TheStartDropsWhatTheEngineCannotRead(unittest.TestCase):
-    """with the reader fetched and `--vision <Vision.strata>` in the run config, a .strata tier on cuda / hip starts without the flag (the standalone engine takes none yet): pictures ticked never stops a load"""
-
-    def test_the_standalone_host_gets_no_vision_flag(self):
-        for backend in ("cuda", "hip"):
-            for build in F.BUILDS:
-                with self.subTest(backend=backend, build=build):
-                    cfg = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": F.model_key(build), "backend": backend, "drafting": "off",
-                           "args": ["--model", f"C:/m/{F.build_file(build)}", "--ple-gguf", "C:/m/ple.gguf", "--max-ctx", "32768", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata"]}
-                    with mock.patch("builtins.print"):
-                        args = K.strata_engine_args(cfg, None, announce=True)
-                    self.assertNotIn("--vision", args)
-                    self.assertNotIn("C:/m/Qwen4-35B-A3B-Vision.strata", args)
-                    self.assertEqual(args[args.index("--max-ctx") + 1], "32768", "the rest of the start is untouched")
-
-
 if __name__ == "__main__":
     unittest.main()

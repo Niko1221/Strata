@@ -167,9 +167,11 @@ class WhoMoves(Fixture):
         with declares():
             self.assertIsNone(self.info())
 
-    def test_amd_and_mac_are_not_moved_and_intel_moves_with_its_pictures_off(self):
+    def test_amd_moves_the_mac_is_not_moved_and_intel_moves_with_its_pictures_off(self):
         with declares(*TIER_ENGINE):
-            self.assertIsNone(self.info(self.config(backend="hip")))
+            amd = self.info(self.config(backend="hip"))                 # 0.2.34: AMD moves too (no package holds strata-q4-lite), with its pictures (the main route reads them on AMD)
+            self.assertIsNotNone(amd)
+            self.assertEqual((amd["needed"], amd["ok"], amd["pictures"], amd["pictures_dropped"]), (True, True, True, False))
             self.assertIsNone(self.info(self.config(backend="metal")))
             got = self.info(self.config(backend="sycl"))        # Intel Arc: no q4-lite left in its package, the main route has no picture reader yet (MAIN_ROUTE_PICTURES): the move drops the pictures and says so
         self.assertIsNotNone(got)
@@ -182,7 +184,7 @@ class WhoMoves(Fixture):
         with declares(*TIER_ENGINE):
             self.assertIsNone(self.info(main))
             self.assertIsNotNone(self.info(self.config(parallel=2)))          # several requests at once run on the main route on NVIDIA (ONE-ENG/PAR): they move like one
-            self.assertIsNone(self.info(self.config(parallel=2, backend="hip")))      # AMD keeps strata-q4-lite for several
+            self.assertIsNotNone(self.info(self.config(parallel=2, backend="hip")))   # AMD too since 0.2.34: several requests move like one
             self.assertIsNotNone(self.info(env={F.QWEN4_ON_MAIN_ENV: "0"}))     # the switch cannot keep a tier on a q4-lite that the package no longer has
             self.assertIsNone(self.info(self.config(own_gguf_dir=str(self.folder))))
             self.strata.write_bytes(V3_BYTES)                       # a v3 file of a tier that fits the card: moves too (no fit rule any more)
@@ -391,18 +393,21 @@ class TheMove(Fixture):
         self.assertEqual(self.cfg_path.read_bytes(), moved)
         self.assertEqual(self.prepared, [])
 
-    def test_an_engine_without_the_word_and_amd_configs_are_left_alone(self):
+    def test_an_engine_without_the_word_is_left_alone_and_an_amd_config_moves(self):
         before = self.cfg_path.read_bytes()
         with self.fake_prepare():
             with declares():
                 self.assertFalse(self.move()["needed"])
-            with declares(*TIER_ENGINE):
-                for be in ("hip",):
-                    self.write(self.config(backend=be))
-                    one = self.cfg_path.read_bytes()
-                    self.assertFalse(self.move()["needed"], be)
-                    self.assertEqual(self.cfg_path.read_bytes(), one, be)
         self.assertEqual(self.prepared, [])
+        with self.fake_prepare():
+            with declares(*TIER_ENGINE):
+                self.write(self.config(backend="hip", parallel=4))
+                one = self.cfg_path.read_bytes()
+                res = self.move()
+                self.assertTrue(res["needed"])                                  # 0.2.34: an AMD config (several requests too) moves to the main engine
+                self.assertNotEqual(self.cfg_path.read_bytes(), one)
+                self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")).get("parallel"), 4)       # the several-requests choice is kept
+        self.assertNotEqual(self.prepared, [])
         self.assertNotEqual(before, b"")
 
     def test_an_unreadable_config_is_a_failed_result(self):

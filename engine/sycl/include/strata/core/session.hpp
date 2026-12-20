@@ -18,9 +18,11 @@
 #include <dpct/dpct.hpp>
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -89,6 +91,9 @@ struct SessionState {
 
     // Set by the engine for its selected unsplit, unbatched BMG queue before sizing the prompt loan.
     bool bmg_window_device = false;
+    /// S10 Shared Paged KV Pool: binding shared across all QSA layers of this session.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    bool borrowed_scratch = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -99,10 +104,10 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

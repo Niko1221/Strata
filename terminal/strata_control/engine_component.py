@@ -964,6 +964,24 @@ def narrow_archs(archs: list[str], devices) -> list[str]:
     return picked or list(archs)
 
 
+def cuda_archs_of(devices) -> list[str] | None:
+    """``sm_XX`` of the named NVIDIA cards (numbers as nvidia-smi gives them), read with each card's own index (#9718): cuda_archs_present() leaves out
+    a card whose capability nvidia-smi gives as ``[N/A]``, so a position in its list is not a card number once one row is missing.
+    None when it cannot say: nvidia-smi does not answer, none of the numbers is a card of this PC, or a named card's capability is not given
+    (the caller then keeps every card, as before; nothing is judged from a row that cannot be read)."""
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        if not index.strip().isdigit():
+            continue
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        table[int(index.strip())] = f"sm_{match.group(1)}{match.group(2)}" if match else None
+    named = [i for i in (devices or []) if isinstance(i, int) and not isinstance(i, bool) and i in table]
+    if not named or any(table[i] is None for i in named):
+        return None
+    return [table[i] for i in named]
+
+
 def cuda_devices_of_config(cfg) -> list[int] | None:
     """The NVIDIA cards (numbers as nvidia-smi gives them) a run config runs its model on: its "gpu" (one card or a layer split), else its saved card roles (Main / Helper; Off cards left out).
     None when it names none: the engine then takes its own default card, which is not known here (#8520)."""
@@ -1277,6 +1295,20 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
     return _gfx_base(best["arch"])
 
 
+def hip_environ(devices, environ=None):
+    """The environment `hip_main_arch` reads for a start whose run config names its cards (`devices`, the config's "gpu"): the first named card as
+    HIP_VISIBLE_DEVICES, the same way the install's and the launch's package step tell the package choice which card (QA34-AMD-d).  A person's own
+    HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES still wins; None (= os.environ) when the config names no card (RC34-X5-03: with the RX 6000 and
+    the RX 7000 build of one version installed, a start on the 6700 XT ran the 7900 XT's build)."""
+    env = os.environ if environ is None else environ
+    if any(str(env.get(name) or "").strip() for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")):
+        return None if environ is None else environ
+    first = next(iter(devices or ()), None)
+    if first is None or not str(first).strip().isdigit():
+        return None if environ is None else environ
+    return {**env, "HIP_VISIBLE_DEVICES": str(int(str(first).strip()))}
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1327,7 +1359,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"

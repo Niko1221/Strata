@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -3068,7 +3069,8 @@ bool df2_attn_split_opt_on() {
 bool df2_kv_fuse_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_KV_FUSE");
-        return e != nullptr && e[0] == '1';
+        if (e != nullptr && e[0] != '\0') return e[0] == '1';
+        return strata::core::kqp_cuda_active();
     }();
     return on;
 }

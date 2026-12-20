@@ -109,7 +109,7 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
     const int l16_wt_swz = W64 ? (l16 & 7) : ((l16 >> 1) & 3);
     const int ar0 = 32 * wm + l16, ar1 = ar0 + 16;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
+    constexpr bool KQD256 = !GU && (WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
 
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -136,16 +136,18 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
                 uint32_t q[8];
                 float s0, s1;
                 convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
-                const float mn = has_min(WT) ? s1 : 0.0f;
+                const float m0 = has_min16(WT) ? q2k_min0<WT>(raw) : (has_min(WT) ? s1 : 0.0f);
+                const float m1 = has_min16(WT) ? q2k_min1<WT>(raw) : (has_min(WT) ? s1 : 0.0f);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const float sc = (K16 && k >= 4) ? s1 : s0;
+                    const float mn = (has_min16(WT) && k >= 4) ? m1 : m0;
                     const uint32_t u = q[k];
                     const float f0 = (float) (int8_t) (u & 0xffu);
                     const float f1 = (float) (int8_t) ((u >> 8) & 0xffu);
                     const float f2 = (float) (int8_t) ((u >> 16) & 0xffu);
                     const float f3 = (float) (int8_t) ((u >> 24) & 0xffu);
-                    if constexpr (has_min(WT)) {
+                    if constexpr (has_min(WT) || has_min16(WT)) {
                         hw[2 * k]     = nh_pack(f0 * sc + mn, f1 * sc + mn);
                         hw[2 * k + 1] = nh_pack(f2 * sc + mn, f3 * sc + mn);
                     } else {
@@ -164,8 +166,9 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
             convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
             const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
             const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
-            const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
-            const nh_h2 mn2 = {mh, mh};
+            const _Float16 m0h = (_Float16) (has_min16(WT) ? q2k_min0<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+            const _Float16 m1h = (_Float16) (has_min16(WT) ? q2k_min1<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+            const nh_h2 mna = {m0h, m0h}, mnb = {m1h, m1h};
             const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
@@ -173,6 +176,7 @@ native_h12p_bk32_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
                 const uint32_t lo_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
                 const uint32_t hi_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
                 const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+                const nh_h2 mn2 = (has_min16(WT) && k >= 4) ? mnb : mna;
                 const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo_p) + off, a1 = __builtin_bit_cast(nh_h2, hi_p) + off;
                 hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
                 hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
@@ -458,7 +462,7 @@ native_h12p_t64_kernel(const Batch b, const NativeGeom geo, const Tables tb, con
     const int l16_swz = l16 & 7;
     const int ar0 = 32 * wm + l16, ar1 = ar0 + 16;
     const int b_row0 = 32 * wn + l16, b_row1 = b_row0 + 16;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
+    constexpr bool KQD256 = !GU && (WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
 
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -484,8 +488,9 @@ native_h12p_t64_kernel(const Batch b, const NativeGeom geo, const Tables tb, con
                 convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
                 const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
                 const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
-                const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
-                const nh_h2 mn2 = {mh, mh};
+                const _Float16 m0h = (_Float16) (has_min16(WT) ? q2k_min0<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+                const _Float16 m1h = (_Float16) (has_min16(WT) ? q2k_min1<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+                const nh_h2 mna = {m0h, m0h}, mnb = {m1h, m1h};
                 const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
@@ -493,6 +498,7 @@ native_h12p_t64_kernel(const Batch b, const NativeGeom geo, const Tables tb, con
                     const uint32_t lo_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
                     const uint32_t hi_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
                     const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+                    const nh_h2 mn2 = (has_min16(WT) && k >= 4) ? mnb : mna;
                     const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo_p) + off, a1 = __builtin_bit_cast(nh_h2, hi_p) + off;
                     hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
                     hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
@@ -724,7 +730,7 @@ native_h12p_dirb_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
     const int l16_swz = l16 & 7;
     const int ar0 = 32 * wm + l16, ar1 = ar0 + 16;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
+    constexpr bool KQD256 = !GU && (WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
 
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -756,8 +762,9 @@ native_h12p_dirb_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
                 convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
                 const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
                 const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
-                const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
-                const nh_h2 mn2 = {mh, mh};
+                const _Float16 m0h = (_Float16) (has_min16(WT) ? q2k_min0<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+                const _Float16 m1h = (_Float16) (has_min16(WT) ? q2k_min1<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+                const nh_h2 mna = {m0h, m0h}, mnb = {m1h, m1h};
                 const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
@@ -765,6 +772,7 @@ native_h12p_dirb_kernel(const Batch b, const NativeGeom geo, const Tables tb, co
                     const uint32_t lo_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
                     const uint32_t hi_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
                     const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+                    const nh_h2 mn2 = (has_min16(WT) && k >= 4) ? mnb : mna;
                     const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo_p) + off, a1 = __builtin_bit_cast(nh_h2, hi_p) + off;
                     hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
                     hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
@@ -999,7 +1007,7 @@ native_h12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     const int ur = tid >> 1, uj = tid & 1;
     const int ur_swz = ur & 7;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
+    constexpr bool KQD256 = !GU && (WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
@@ -1049,8 +1057,9 @@ native_h12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
             const nh_h2 sa = {(_Float16) s0, (_Float16) s0};
             const nh_h2 sb = {(_Float16) (K16 ? s1 : s0), (_Float16) (K16 ? s1 : s0)};
-            const _Float16 mh = (_Float16) (has_min(WT) ? s1 : 0.0f);
-            const nh_h2 mn2 = {mh, mh};
+            const _Float16 m0h = (_Float16) (has_min16(WT) ? q2k_min0<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+            const _Float16 m1h = (_Float16) (has_min16(WT) ? q2k_min1<WT>(raw) : (has_min(WT) ? s1 : 0.0f));
+            const nh_h2 mna = {m0h, m0h}, mnb = {m1h, m1h};
             const nh_h2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
             uint32_t hw[16];
 #pragma unroll
@@ -1059,6 +1068,7 @@ native_h12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                 const uint32_t lo_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
                 const uint32_t hi_p = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
                 const nh_h2 sc = (K16 && k >= 4) ? sb : sa;
+                const nh_h2 mn2 = (has_min16(WT) && k >= 4) ? mnb : mna;
                 const nh_h2 a0 = __builtin_bit_cast(nh_h2, lo_p) + off, a1 = __builtin_bit_cast(nh_h2, hi_p) + off;
                 hw[2 * k] = __builtin_bit_cast(uint32_t, a0 * sc + mn2);
                 hw[2 * k + 1] = __builtin_bit_cast(uint32_t, a1 * sc + mn2);
@@ -1216,7 +1226,8 @@ native_w12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
             uint8_t wt[NW_ROWS][64];    //  8,192 B
             uint8_t bt[TP][64];         //  8,192 B
             float   ws[NW_ROWS][4];     //  2,048 B
-        } m;                            // 18,432 B
+            float   wm[has_min16(WT) ? NW_ROWS : 1][4];   // Q2_K per-16 mins (+2,048 B only for Q2_K)
+        } m;                            // 18,432 B (20,480 B for Q2_K -> still 2 CTAs/CU)
         float hs[kTileRows][65];        // 16,640 B (fits inside m!)
     };
     __shared__ __align__(32) SmemW12P sm;
@@ -1256,7 +1267,7 @@ native_w12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
     const int rb0 = 32 * wm, rb1 = 32 * wm + 16;
     const int ar0 = rb0 + l16, ar1 = rb1 + l16;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
+    constexpr bool KQD256 = !GU && (WT == T_Q2_K || WT == T_Q3_K || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || WT == T_IQ1_M || iq_down_format(WT)) && (D_ROWS_K % 256 == 0);
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
 
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
@@ -1288,6 +1299,9 @@ native_w12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
             *reinterpret_cast<uint2*>(&sm.m.wt[ur][((c0 + 2) ^ ur_swz) * 8]) = make_uint2(q[4], q[5]);
             *reinterpret_cast<uint2*>(&sm.m.wt[ur][((c0 + 3) ^ ur_swz) * 8]) = make_uint2(q[6], q[7]);
             *reinterpret_cast<float2*>(&sm.m.ws[ur][2 * uj]) = make_float2(s0, s1);
+            if constexpr (has_min16(WT)) {
+                *reinterpret_cast<float2*>(&sm.m.wm[ur][2 * uj]) = make_float2(q2k_min0<WT>(raw), q2k_min1<WT>(raw));
+            }
         };
         auto store_bt = [&](uint4 b0, uint4 b1, float2 bx, float2 bs) {
             const int c0 = 4 * uj;
@@ -1363,6 +1377,16 @@ native_w12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
                         w0_0[i] = sw0.x; w1_0[i] = sw0.y;
                         w0_1[i] = sw1.x; w1_1[i] = sw1.y;
                     }
+                    float wm0_0[8], wm1_0[8], wm0_1[8], wm1_1[8];
+                    if constexpr (has_min16(WT)) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float2 sm0 = *reinterpret_cast<const float2*>(&sm.m.wm[rb0 + NW_DROW(i, hi)][2 * h]);
+                            const float2 sm1 = *reinterpret_cast<const float2*>(&sm.m.wm[rb1 + NW_DROW(i, hi)][2 * h]);
+                            wm0_0[i] = sm0.x; wm1_0[i] = sm0.y;
+                            wm0_1[i] = sm1.x; wm1_1[i] = sm1.y;
+                        }
+                    }
                     auto do_nt = [&](int nt) {
                         const int br = br_base + 16 * nt;
                         const nw_ab B0 = nw_v(*reinterpret_cast<const uint2*>(&sm.m.bt[br][k0]));
@@ -1373,10 +1397,25 @@ native_w12p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const u
                         if constexpr (K16) {
                             const nw_i8 d0_0 = nw_wmma(A0_0, B0, magic_v), d1_0 = nw_wmma(A1_0, B1, magic_v);
                             const nw_i8 d0_1 = nw_wmma(A0_1, B0, magic_v), d1_1 = nw_wmma(A1_1, B1, magic_v);
+                            float bu0 = 0.0f, bu1 = 0.0f;
+                            if constexpr (has_min16(WT)) {
+                                int s0i = __dp4a(B0[0], 0x01010101, __dp4a(B0[1], 0x01010101, 0));
+                                int s1i = __dp4a(B1[0], 0x01010101, __dp4a(B1[1], 0x01010101, 0));
+                                s0i += __shfl_xor_sync(0xffffffffu, s0i, 16);
+                                s1i += __shfl_xor_sync(0xffffffffu, s1i, 16);
+                                bu0 = (float) s0i;
+                                bu1 = (float) s1i;
+                            }
 #pragma unroll
                             for (int i = 0; i < 8; ++i) {
-                                acc[0][nt][i] = fmaf(dx, fmaf(w1_0[i], dotf(d1_0[i]), w0_0[i] * dotf(d0_0[i])), acc[0][nt][i]);
-                                acc[1][nt][i] = fmaf(dx, fmaf(w1_1[i], dotf(d1_1[i]), w0_1[i] * dotf(d0_1[i])), acc[1][nt][i]);
+                                float v0 = fmaf(w1_0[i], dotf(d1_0[i]), w0_0[i] * dotf(d0_0[i]));
+                                float v1 = fmaf(w1_1[i], dotf(d1_1[i]), w0_1[i] * dotf(d0_1[i]));
+                                if constexpr (has_min16(WT)) {
+                                    v0 = fmaf(wm1_0[i], bu1, fmaf(wm0_0[i], bu0, v0));
+                                    v1 = fmaf(wm1_1[i], bu1, fmaf(wm0_1[i], bu0, v1));
+                                }
+                                acc[0][nt][i] = fmaf(dx, v0, acc[0][nt][i]);
+                                acc[1][nt][i] = fmaf(dx, v1, acc[1][nt][i]);
                             }
                         } else {
                             const nw_i8 d0 = nw_wmma(A1_0, B1, nw_wmma(A0_0, B0, magic_v));

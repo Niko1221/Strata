@@ -444,7 +444,8 @@ split, the helper caches, `--peer-device` or the resident low-RAM mode.
 **Keep what the expert cache learned across restarts** (opt-in). `"expert_profile_save": "expert-profile-learned.bin"` saves
 the experts in VRAM, then the counted routing, then the shipped order, on a clean exit and every 10 minutes between
 requests (`"expert_profile_save_every": 5` for another interval, `0` for exit only). The next start begins from it when it
-is a profile of the same model. A relative path is in the Strata folder. The file is a fingerprint of what you used the model
+is a profile of the same model. The main `strata` engine also gets this check when the run config sets `--expert-profile-save` in `args`.
+A relative path is in the Strata folder. The file is a fingerprint of what you used the model
 for and stays on your PC. A profile learned from one kind of text speeds that kind up and can slow others, so keep one file
 per kind of work. Setup rewrites the config when run again, so add the key again then.
 
@@ -584,7 +585,10 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `<function:NAME>` or `<NAME>` instead of `<function=NAME>`) is read as the call when NAME is a declared tool.
 - **What the parser repairs, and what it leaves.** A string argument that quotes a whole tool call, or repeats its own
   `</parameter><parameter=NAME>`, stays exact (#4078). A call whose `</function>` was left out is read as the call (#4427), in the
-  answer and inside the thinking. An argument the tool declares as an array or an object, or declares nothing for, is read as
+  answer and inside the thinking. A call with no `</parameter>` at all (each value runs to the next parameter's opener on a line of its own, the
+  last one to `</tool_call>`) is read too, when the opener names a declared parameter that is not set yet (#10203). A call written inside
+  the thinking counts when its `<tool_call>` starts a line, or follows its prose directly on the same line (`...in the tests:<tool_call>`, #10174);
+  `I could run <tool_call>` (a word, a space, the tag) is a mention and stays reasoning. An argument the tool declares as an array or an object, or declares nothing for, is read as
   written when it has a slip in it: a trailing or doubled comma, single quotes or `True`/`False`/`None`, a bare string between two
   members of an object (`"status": "pending", "in_progress", "pending": false`), brackets left open at the end. The server window
   says `N tool call argument(s) repaired` and `/metrics/prometheus` counts them in `strata:tool_args_repaired_total`. Text that

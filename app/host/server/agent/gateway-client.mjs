@@ -12,6 +12,9 @@
  * No dependency is added to the host.
  */
 
+import { request } from 'node:http';
+import { json as readJson } from 'node:stream/consumers';
+
 export class GatewayError extends Error {
   constructor(message, { code = 'gateway/error', details } = {}) {
     super(message);
@@ -19,6 +22,30 @@ export class GatewayError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+const COMPACT_RPC_TIMEOUT_MS = 60 * 60 * 1000;
+
+async function gatewayBody(method, status, read) {
+  try { return await read(); }
+  catch { throw new GatewayError(`${method}: the agent returned a non-JSON answer (HTTP ${status})`, { code: 'gateway/bad-response' }); }
+}
+
+// The local Harness replies to /compact only when it finishes. Its cold prefill can outlast fetch's five-minute header timeout.
+function postCompact(url, headers, payload, signal) {
+  const deadline = AbortSignal.timeout(COMPACT_RPC_TIMEOUT_MS);
+  const body = Buffer.from(payload);
+  return new Promise((resolve, reject) => {
+    const req = request(url, {
+      method: 'POST', agent: false, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      headers: { ...headers, 'content-length': body.byteLength },
+    }, res => {
+      const status = res.statusCode;
+      gatewayBody('commands/execute', status, () => readJson(res)).then(body => resolve({ status, body }), reject);
+    });
+    req.once('error', reject);
+    req.end(body);
+  });
 }
 
 export class GatewayClient {
@@ -46,18 +73,21 @@ export class GatewayClient {
   async rpc(method, args = {}, { signal } = {}) {
     if (!this.#cookie) throw new GatewayError('not connected', { code: 'gateway/not-connected' });
     const rpcId = `h${++this.#rpcId}`;
-    const res = await fetch(`${this.#base}/api/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', cookie: this.#cookie },
-      body: JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } }),
-      signal,
-    });
-    let body;
-    try { body = await res.json(); } catch { throw new GatewayError(`${method}: the agent returned a non-JSON answer (HTTP ${res.status})`, { code: 'gateway/bad-response' }); }
+    const url = `${this.#base}/api/${method}`;
+    const headers = { 'content-type': 'application/json', cookie: this.#cookie };
+    const payload = JSON.stringify({ type: 'client-request', rpcId, method, payload: { args } });
+    let body, status;
+    if (method === 'commands/execute' && args?.line === '/compact') {
+      ({ body, status } = await postCompact(url, headers, payload, signal));
+    } else {
+      const res = await fetch(url, { method: 'POST', headers, body: payload, signal });
+      status = res.status;
+      body = await gatewayBody(method, status, () => res.json());
+    }
     const result = body?.result;
     if (!result?.ok) {
       const e = result?.error ?? {};
-      throw new GatewayError(`${method}: ${e.message ?? `HTTP ${res.status}`}`, { code: e.code ?? 'gateway/error', details: e.details });
+      throw new GatewayError(`${method}: ${e.message ?? `HTTP ${status}`}`, { code: e.code ?? 'gateway/error', details: e.details });
     }
     return result.value;
   }
