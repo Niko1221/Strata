@@ -1,4 +1,4 @@
-// ncx_vision_cpu.cpp - CPU (RAM + all cores) path of the Pixtral vision encoder (see ncx_vision.hpp).
+// ncx_vision_cpu.cpp - CPU path of the Pixtral vision encoder (see ncx_vision.hpp).
 // Numerics follow encode_images() of nemochonk_engine_v31.py: activations are rounded to bf16 at every point where
 // the reference stores a bf16 tensor; matmuls accumulate in fp32.
 #include "ncx_vision_cpu.hpp"
@@ -7,6 +7,7 @@
 #include "ncx_vision.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -508,15 +509,15 @@ static void attention(Pool& pool, const float* Q, const float* K, const float* V
     });
 }
 
-// Same attention through the packed GEMM (for many tokens): per head S = Q_h K_h^T (keys packed as a [n16, 128]
-// weight), row softmax into P [n, nk] (nk = n rounded up to 64, zero padded), O_h = P V_h (V_h^T packed as [128, nk]).
-static void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb,
-                           std::vector<float>& S, std::vector<float>& Pm, std::vector<float>& Oh, std::vector<float>& xs) {
+// Pack K and V once per head. Only the query rows are tiled: each softmax still spans all n keys.
+void attention_gemm(Pool& pool, const float* Q, const float* K, const float* V, int n, float* O, bool rb,
+                    std::vector<float>& S, std::vector<float>& Pm, std::vector<float>& Oh, std::vector<float>& xs) {
     const int n16 = (n + 15) / 16 * 16, nk = (n + 63) / 64 * 64;
     const float scale = 1.0f / std::sqrt(128.0f);
-    S.resize((size_t)n * n16);
-    Pm.resize((size_t)n * nk);
-    Oh.resize((size_t)n * 128);
+    const int rows = std::min(n, 384);  // multiple of both the 6- and 12-row CPU kernels
+    S.resize((size_t)rows * n16);
+    Pm.resize((size_t)rows * nk);
+    Oh.resize((size_t)rows * 128);
     CpuMat Kh, Vt;
     Kh.N = n16, Kh.K = Kh.Kp = 128, Kh.q8 = false;
     Kh.f.assign((size_t)n16 * 128, 0.f);
@@ -532,27 +533,30 @@ static void attention_gemm(Pool& pool, const float* Q, const float* K, const flo
                 for (int d = 0; d < 128; ++d) Vt.f[((size_t)(d / 16) * nk + j) * 16 + (d % 16)] = vr[d];
             }
         });
-        cpu_linear(pool, Kh, Q + h * 128, n, 2048, S.data(), xs);
-        pool.run(n, [&](int i, int) {
-            const float* s = S.data() + (size_t)i * n16;
-            float* p = Pm.data() + (size_t)i * nk;
-            float mx = -INFINITY;
-            for (int j = 0; j < n; ++j) mx = std::max(mx, s[j] * scale);
-            double l = 0;
-            for (int j = 0; j < n; ++j) {
-                p[j] = std::exp(s[j] * scale - mx);
-                l += p[j];
-            }
-            const float il = (float)(1.0 / l);
-            for (int j = 0; j < n; ++j) p[j] *= il;
-            for (int j = n; j < nk; ++j) p[j] = 0.f;
-        });
-        cpu_linear(pool, Vt, Pm.data(), n, (size_t)nk, Oh.data(), xs);
-        pool.run(n, [&](int i, int) {
-            float* o = O + (size_t)i * 2048 + h * 128;
-            const float* r = Oh.data() + (size_t)i * 128;
-            for (int d = 0; d < 128; ++d) o[d] = rnd(rb, r[d]);
-        });
+        for (int first = 0; first < n; first += rows) {
+            const int count = std::min(rows, n - first);
+            cpu_linear(pool, Kh, Q + (size_t)first * 2048 + h * 128, count, 2048, S.data(), xs);
+            pool.run(count, [&](int i, int) {
+                const float* s = S.data() + (size_t)i * n16;
+                float* p = Pm.data() + (size_t)i * nk;
+                float mx = -INFINITY;
+                for (int j = 0; j < n; ++j) mx = std::max(mx, s[j] * scale);
+                double l = 0;
+                for (int j = 0; j < n; ++j) {
+                    p[j] = std::exp(s[j] * scale - mx);
+                    l += p[j];
+                }
+                const float il = (float)(1.0 / l);
+                for (int j = 0; j < n; ++j) p[j] *= il;
+                for (int j = n; j < nk; ++j) p[j] = 0.f;
+            });
+            cpu_linear(pool, Vt, Pm.data(), count, (size_t)nk, Oh.data(), xs);
+            pool.run(count, [&](int i, int) {
+                float* o = O + (size_t)(first + i) * 2048 + h * 128;
+                const float* r = Oh.data() + (size_t)i * 128;
+                for (int d = 0; d < 128; ++d) o[d] = rnd(rb, r[d]);
+            });
+        }
     }
 }
 
@@ -572,9 +576,26 @@ static const ncx::Tensor* need(const ncx::Pack& pk, const std::string& name, int
     return t;
 }
 
+int cpu_vision_threads(int requested, const char* limit, unsigned hardware) {
+    if (requested > 0) return requested;
+    const int available = (int)std::max(1u, hardware);
+    if (!limit) return available;
+    const char* end = limit + std::strlen(limit);
+    int n = 0;
+    const auto result = std::from_chars(limit, end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n <= 0) return 0;
+    return std::min(n, available);
+}
+
 bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
-    const int nth = threads > 0 ? threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    const char* limit = std::getenv("NCXV_THREADS");
+    const int nth = cpu_vision_threads(threads, limit, std::thread::hardware_concurrency());
+    if (!nth) {
+        err = "NCXV_THREADS must be a positive integer";
+        return false;
+    }
     pool.reset(new Pool(nth));
+    if (limit && threads <= 0) std::fprintf(stderr, "[ncx] CPU vision: %d threads including caller\n", pool->size());
     if (const char* e = std::getenv("NCXV_ATTN_GEMM_MIN")) attn_gemm_min_n = std::atoi(e);
     auto f32 = [&](const std::string& name, std::vector<float>& v) {
         const ncx::Tensor* t = need(pk, name, ncx::C_F32, err);

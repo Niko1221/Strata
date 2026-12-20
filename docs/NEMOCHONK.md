@@ -163,6 +163,14 @@ In Peer-Direct the primary card runs every dense layer, holds the KV cache, take
 | Thunderbolt card first, `--peer-auto 1` (swapped) | 911-1,395 / 1,728-1,739 | 103.6-119.2 |
 | M.2 card | 902-1,417 / 1,723-1,738 | 104.3-123.0 |
 
+### 4. Limiting CPU threads for pictures
+
+For a NemoChonk `.strata` pack, set `NCXV_THREADS=8` before starting the engine to use at most eight
+threads for CPU vision, including the calling thread. The limit applies only to the CPU image encoder.
+An explicit thread count such as `ncx_vision_test --threads 2` takes precedence.
+With no explicit count, the encoder uses all hardware threads by default and caps the limit at that count.
+An invalid limit prevents the CPU encoder from loading. Use a positive integer or unset the variable.
+
 ---
 
 ## Verification & Quality Gates

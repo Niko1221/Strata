@@ -4,6 +4,7 @@
 //                   [--dump out.bin (bf16 [n_tokens, 3072])] [--dump-input in.f32 (float [3, H, W])]
 //   or --input-f32 in.f32 --size HxW to feed an already normalised image.
 #include "ncx_vision.hpp"
+#include "ncx_vision_cpu.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,20 @@ static float bf(uint16_t h) {
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+static int threads_test() {
+    using ncxv::cpu_vision_threads;
+    if (cpu_vision_threads(0, nullptr, 16) != 16 || cpu_vision_threads(0, nullptr, 0) != 1) return 1;
+    if (cpu_vision_threads(0, "8", 16) != 8 || cpu_vision_threads(0, "8", 4) != 4) return 1;
+    if (cpu_vision_threads(3, "1", 16) != 3 || cpu_vision_threads(3, "bad", 16) != 3) return 1;
+    for (const char* value : {"", "-1", "0", "4x", "1.5", "999999999999999"})
+        if (cpu_vision_threads(0, value, 16) != 0) return 1;
+    ncxv::Pool pool(cpu_vision_threads(0, "1", 16));
+    if (pool.size() != 1) return 1;
+    int calls = 0;
+    pool.run(5, [&](int, int) { ++calls; });
+    return calls == 5 ? 0 : 1;
 }
 
 // --cap-test: the image loader refuses a picture above the pixel cap from its header alone (no decode, no allocation) and still loads a small one
@@ -51,8 +66,33 @@ static int cap_test() {
     return (!big_ok && small_ok) ? 0 : 1;
 }
 
+// Only the last key and value are nonzero. Its softmax weight has a closed form for each query.
+// The grid crosses several query tiles and ends in a partial tile with both key strides padded.
+static int attention_test() {
+    constexpr int n = 1028;
+    ncxv::Pool pool(2);
+    std::vector<float> q(n * 2048), kv(n * 2048), out(n * 2048), s, p, oh, xs;
+    for (int h = 0; h < 16; ++h) {
+        kv[(n - 1) * 2048 + h * 128] = 1.f;
+        for (int i = 0; i < n; ++i) q[i * 2048 + h * 128] = float(i + h) / 10.f;
+    }
+    ncxv::attention_gemm(pool, q.data(), kv.data(), kv.data(), n, out.data(), false, s, p, oh, xs);
+    std::printf("[attention-test] %d patches, score and probability buffers %zu bytes\n", n, (s.size() + p.size()) * sizeof(float));
+    if (s.size() + p.size() >= size_t(n) * n) return 1;
+    for (int i = 0; i < n; ++i) {
+        for (int h = 0; h < 16; ++h) {
+            const int pos = i * 2048 + h * 128;
+            const float expected = 1.f / (1.f + (n - 1) * std::exp(-q[pos] / std::sqrt(128.f)));
+            if (!(std::abs(out[pos] - expected) < 1e-6f)) return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--threads-test") return threads_test();
     if (argc > 1 && std::string(argv[1]) == "--cap-test") return cap_test();
+    if (argc > 1 && std::string(argv[1]) == "--attention-test") return attention_test();
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
     bool fp32 = true, tf32 = false;
