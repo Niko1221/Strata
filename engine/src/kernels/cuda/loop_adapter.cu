@@ -1,5 +1,6 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -722,9 +724,47 @@ const char* target_suffix(LoopTarget t) {
     }
 }
 
+// The adapters were trained on the Hugging Face checkpoint, where a GDN layer's value heads are grouped by key head
+// (value head v reads key head v / R, R = HV / HK).  llama.cpp's converter (`_reorder_v_heads` in conversion/qwen.py)
+// stores them tiled in the GGUF, and the GDN kernels pair value head t with key head t % HK (docs/GDN_CONTRACT.md):
+// GGUF slot t = r * HK + k holds HF head k * R + r.  So the LoRAs that touch value heads are permuted the same way at
+// upload: the rows of qkv's V block, of z, a and b, and the input columns of out.  QSA, router and shared-expert
+// LoRAs need nothing.  STRATA_LOOP_VHEAD_ORDER=asis keeps the checkpoint's order (for A/B checks only).
+bool vhead_tile_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_LOOP_VHEAD_ORDER");
+        return !(e != nullptr && std::strcmp(e, "asis") == 0);
+    }();
+    return on;
+}
+
+/// Move value-head blocks of a row-major [rows, cols] matrix from HF to GGUF order: `dv` rows per head starting at
+/// row `row0` (by_rows), or `dv` columns per head starting at column 0.
+void vhead_reorder(std::vector<float>& m, int64_t rows, int64_t cols, bool by_rows, int64_t row0, int64_t hk,
+                   int64_t hv, int64_t dv) {
+    if (hk <= 0 || hv <= hk || hv % hk != 0 || dv <= 0) return;
+    const int64_t R = hv / hk;
+    const std::vector<float> src = m;
+    for (int64_t v = 0; v < hv; ++v) {
+        const int64_t t = (v % R) * hk + v / R;
+        if (by_rows) {
+            for (int64_t d = 0; d < dv; ++d)
+                std::copy_n(src.begin() + (row0 + v * dv + d) * cols, cols, m.begin() + (row0 + t * dv + d) * cols);
+        } else {
+            for (int64_t r = 0; r < rows; ++r)
+                std::copy_n(src.begin() + r * cols + v * dv, dv, m.begin() + r * cols + t * dv);
+        }
+    }
+}
+
+bool is_gdn_target(LoopTarget t) {
+    return t == LoopTarget::kGdnQkv || t == LoopTarget::kGdnZ || t == LoopTarget::kGdnA || t == LoopTarget::kGdnB ||
+           t == LoopTarget::kGdnOut;
+}
+
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
-                        const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        LoopLoraPair& dst, std::string& err) {
+                        const std::string& pfx, LoopTarget target, float lora_alpha, int p_idx, int rem_idx,
+                        bool per_pass, int max_slot, LoopLoraPair& dst, std::string& err) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
     if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
@@ -764,7 +804,34 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
                 tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
         }
     }
-    dst.a = st.upload_f32(ta.data, err);
+    std::vector<float> a_ord;  // out's A with its input columns in GGUF value-head order
+    if (vhead_tile_on() && is_gdn_target(target)) {
+        const core::ModelGeometry& g = core::kCompiledGeometry;
+        const int64_t HK = g.ssm_k_heads, HV = g.ssm_v_heads, DV = g.ssm_value_dim / g.ssm_v_heads;
+        const int64_t KD = g.ssm_k_heads * g.ssm_state_size;  // q and k blocks of qkv: key heads, untouched
+        const int64_t want = target == LoopTarget::kGdnQkv ? 2 * KD + HV * DV
+                           : target == LoopTarget::kGdnOut ? HV * DV
+                           : target == LoopTarget::kGdnZ   ? HV * DV
+                                                           : HV;
+        const int64_t got = target == LoopTarget::kGdnOut ? in_dim : out_dim;
+        if (got != want) {
+            err = "loop_adapter: " + pfx + " has " + std::to_string(got) + " value-head channels, the model has " +
+                  std::to_string(want);
+            return false;
+        }
+        switch (target) {
+            case LoopTarget::kGdnQkv: vhead_reorder(b_eff, out_dim, rank, true, 2 * KD, HK, HV, DV); break;
+            case LoopTarget::kGdnZ: vhead_reorder(b_eff, out_dim, rank, true, 0, HK, HV, DV); break;
+            case LoopTarget::kGdnA:
+            case LoopTarget::kGdnB: vhead_reorder(b_eff, out_dim, rank, true, 0, HK, HV, 1); break;
+            case LoopTarget::kGdnOut:
+                a_ord = ta.data;
+                vhead_reorder(a_ord, rank, in_dim, false, 0, HK, HV, DV);
+                break;
+            default: break;
+        }
+    }
+    dst.a = st.upload_f32(a_ord.empty() ? ta.data : a_ord, err);
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
@@ -1031,8 +1098,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
-                                        rem_idx, per_pass_cond, max_slot, dst, err)) {
+                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), (LoopTarget) t,
+                                        cfg.lora_alpha, p_idx, rem_idx, per_pass_cond, max_slot, dst, err)) {
                     st.reset();
                     return false;
                 }
@@ -1052,8 +1119,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
-                                    max_slot, dst, err)) {
+            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), (LoopTarget) t,
+                                    cfg.lora_alpha, -1, -1, false, max_slot, dst, err)) {
                 st.reset();
                 return false;
             }
@@ -1230,13 +1297,13 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 
     char buf[320];
     if (cfg.cd_thinking) {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_thinking=1(%d,%d)",
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_thinking=1(%d,%d) vheads=%s",
                       cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
-                      cfg.mode.c_str(), cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
+                      cfg.mode.c_str(), cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id, vhead_tile_on() ? "tiled" : "asis");
     } else {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f vheads=%s", cfg.num_passes,
                       cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                      cfg.cd_omega);
+                      cfg.cd_omega, vhead_tile_on() ? "tiled" : "asis");
     }
     summary = buf;
     return true;
