@@ -4,10 +4,34 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
 
 #include "../../ncx/ncx_pack.hpp"
 
 namespace ncsy {
+
+namespace sx = sycl::ext::oneapi::experimental;
+
+struct Engine::TrunkGraphs {
+    struct Slot {
+        bool captured = false;
+        std::vector<int> dsa_bi;
+        std::vector<sx::command_graph<sx::graph_state::executable>> segs;
+        float* end_cur = nullptr;
+        float* end_alt = nullptr;
+        float* end_stm = nullptr;
+    };
+    Slot slots[16];  // (n - 1) * 2 + rec_hist for n in [1..8]
+};
+
+Engine::Engine()
+    : q(sycl::gpu_selector_v, make_qprops()),
+      qc(q.get_context(), q.get_device(), make_qprops()),
+      tgraphs(std::make_unique<TrunkGraphs>()) {
+    trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
+}
+
+Engine::~Engine() = default;
 
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
@@ -542,7 +566,7 @@ void Engine::alloc_state() {
     }
     dpart = dalloc<float>(16 * 32 * 258);
     dsc = dalloc<float>(16 * 2048);
-    cur = st_a; alt = st_b;
+    cur = st_a; alt = st_b; st_m_base = st_m;
     std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d, BF16 KV, scores_rows %d)\n",
                  tracked_bytes / 1073741824.0, o.max_ctx, CH, scores_rows);
     reset();
@@ -957,12 +981,153 @@ void Engine::gather_embed(const int32_t* ids, int n, float* dst_emb) {
     if (te.fwht) fwht128(q, dst_emb, static_cast<size_t>(n) * (D / 128));
 }
 
+void Engine::run_block_pre_dsa(int bi, int Tn) {
+    const int lid = lids[bi];
+    const std::string pf = "layers." + std::to_string(lid) + ".";
+    float a[3], w[3], g[3];
+    coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
+    wide_read_rms(q, cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
+}
+
+void Engine::run_block_post_dsa(int bi, int Tn) {
+    const int lid = lids[bi];
+    const std::string pf = "layers." + std::to_string(lid) + ".";
+    float* pre = cur;
+    float a[3], w[3], g[3];
+    coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
+    wide_write(q, pre, um, st_m, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+    float* mid = st_m;
+    const bool has_ffn = has(pf + "ffn_norm.weight");
+    const bool has_moe = has_ffn && !has(pf + "ffn.ffn.w1.weight");
+    if (has_ffn) {
+        coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
+        wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
+        if (!has_moe) {
+            dense_ffn(lid, Tn);
+        } else {
+            float sa[3];
+            for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
+            wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+            moe_layer(lid, Tn);
+        }
+        wide_write(q, mid, uf, cur, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+    } else {
+        if (mid == st_m) std::swap(cur, st_m);
+    }
+}
+
+void Engine::run_readout_logits(int n, int nlog) {
+    float a[3];
+    for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
+    const int r0 = n - nlog;
+    if (mtp.loaded && hfin_raw) {
+        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, nlog, D, 1e-5f);
+        q.memcpy(hfin, hfin_raw, static_cast<size_t>(nlog) * D * 4);
+    } else {
+        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+    }
+    const Tensor& to = T("output.weight");
+    if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
+    mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
+}
+
+bool Engine::prefill_chunk_graphed(const int32_t* ids, int n) {
+    const bool rec = record_hist && mtp.loaded && n <= MtpState::HIST_SLOTS;
+    const int sidx = (n - 1) * 2 + (rec ? 1 : 0);
+    auto& sl = tgraphs->slots[sidx];
+
+    // Upload tiny input rows BEFORE graph replay (the graph decodes from emb_raw_d / ids_d)
+    const Tensor& te = T("tok_embeddings.weight");
+    if (te.dev) {
+        q.memcpy(ids_d, ids, static_cast<size_t>(n) * 4);
+    } else {
+        for (int i = 0; i < n; ++i) {
+            std::memcpy(emb_raw_h + static_cast<size_t>(i) * emb_row_bytes,
+                        te.host + static_cast<size_t>(ids[i]) * emb_row_bytes, emb_row_bytes);
+        }
+        q.memcpy(emb_raw_d, emb_raw_h, static_cast<size_t>(n) * emb_row_bytes);
+    }
+
+    if (!sl.captured) {
+        sl.dsa_bi.clear();
+        for (size_t bi = 0; bi < lids.size(); ++bi) {
+            const std::string pf = "layers." + std::to_string(lids[bi]) + ".";
+            if (has(pf + "attention_norm.weight") && !has(pf + "attention.w_gdp_in.weight")) {
+                sl.dsa_bi.push_back(static_cast<int>(bi));
+            }
+        }
+        const size_t nseg = sl.dsa_bi.size() + 1;
+        sl.segs.clear();
+        sl.segs.reserve(nseg);
+        try {
+            q.wait();
+            for (size_t s = 0; s < nseg; ++s) {
+                sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+                g.begin_recording(q);
+                if (s == 0) {
+                    if (te.dev) embed_rows(q, te.code, te.dev, ids_d, emb, n, D, e8p);
+                    else embed_rows(q, te.code, emb_raw_d, nullptr, emb, n, D, e8p);
+                    if (te.fwht) fwht128(q, emb, static_cast<size_t>(n) * (D / 128));
+                    spread3(q, emb, cur, n, D);
+                    const int bi_end = sl.dsa_bi.empty() ? static_cast<int>(lids.size()) : sl.dsa_bi[0];
+                    for (int bi = 0; bi < bi_end; ++bi) run_block(bi, n, past);
+                    if (!sl.dsa_bi.empty()) run_block_pre_dsa(sl.dsa_bi[0], n);
+                } else {
+                    const int prev_bi = sl.dsa_bi[s - 1];
+                    run_block_post_dsa(prev_bi, n);
+                    const int bi_end = (s < sl.dsa_bi.size()) ? sl.dsa_bi[s] : static_cast<int>(lids.size());
+                    for (int bi = prev_bi + 1; bi < bi_end; ++bi) run_block(bi, n, past);
+                    if (s < sl.dsa_bi.size()) run_block_pre_dsa(sl.dsa_bi[s], n);
+                }
+                if (s + 1 == nseg) run_readout_logits(n, n);
+                g.end_recording();
+                sl.segs.push_back(g.finalize());
+                if (s + 1 == nseg) launch_pending_promos();
+                q.ext_oneapi_graph(sl.segs.back());
+                if (s < sl.dsa_bi.size()) dsa_layer(lids[sl.dsa_bi[s]], n);
+            }
+            sl.end_cur = cur;
+            sl.end_alt = alt;
+            sl.end_stm = st_m;
+            sl.captured = true;
+            past += n;
+            return true;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[ncsy] trunk graph capture unavailable (%s); falling back to eager\n", ex.what());
+            sl.segs.clear();
+            trunk_graph_on = false;
+            return false;
+        }
+    }
+
+    const size_t nseg = sl.segs.size();
+    for (size_t s = 0; s < nseg; ++s) {
+        if (s + 1 == nseg) launch_pending_promos();
+        q.ext_oneapi_graph(sl.segs[s]);
+        if (s < sl.dsa_bi.size()) dsa_layer(lids[sl.dsa_bi[s]], n);
+    }
+    cur = sl.end_cur;
+    alt = sl.end_alt;
+    st_m = sl.end_stm;
+    past += n;
+    return true;
+}
+
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
     complete_active_promos();
     ++cache_tick;
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
+    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && want_logits && nlog == n && n >= 1 && n <= 8) {
+        if (prefill_chunk_graphed(ids, n)) return;
+        cur = st_a;
+        alt = st_b;
+        st_m = st_m_base;
+    }
     gather_embed(ids, n, emb);
     spread3(q, emb, cur, n, D);
-    static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
     if (trace) trace_state(*this, -1, n, "embed");
     for (size_t bi = 0; bi < lids.size(); ++bi) {
         run_block(static_cast<int>(bi), n, past);
@@ -988,18 +1153,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     }
     if (want_logits) {
         const double t0 = now_s();
-        float a[3];
-        for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
-        const int r0 = n - nlog;
-        if (mtp.loaded && hfin_raw) {
-            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, nlog, D, 1e-5f);
-            q.memcpy(hfin, hfin_raw, static_cast<size_t>(nlog) * D * 4);
-        } else {
-            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
-        }
-        const Tensor& to = T("output.weight");
-        if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
-        mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
+        run_readout_logits(n, nlog);
         tick("lm_head", t0);
     }
 }
@@ -1037,7 +1191,7 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     if (out) {
         out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
-    } else if (n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
+    } else if (n > 8) q.wait();  // prefill chunks wait for honest PP timing; decode & verify T=1..8 immediately follow with argmax_rows + pinned readback!
 }
 
 // expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss

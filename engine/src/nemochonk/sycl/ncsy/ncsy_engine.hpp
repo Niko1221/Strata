@@ -363,15 +363,25 @@ public:
     int scores_rows = 1;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
     float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
-    float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
+    float *st_a, *st_b, *st_m, *st_m_base = nullptr, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
+
+    // Position-independent Target Trunk SYCL command_graph cache (captures GDP+MoE+readout+lm_head segments between DSA layers for T=1..8!)
+    struct TrunkGraphs;
+    std::unique_ptr<TrunkGraphs> tgraphs;
+    bool trunk_graph_on = true;
+    void run_block_pre_dsa(int bi, int Tn);
+    void run_block_post_dsa(int bi, int Tn);
+    void run_readout_logits(int n, int nlog);
+    bool prefill_chunk_graphed(const int32_t* ids, int n);
 
     static sycl::property_list make_qprops() {
         // NEVER enable_profiling() in production (PR #10207: ~7.3x launch overhead on oneAPI + Level Zero V2)
         if (std::getenv("NCSY_NO_IMM_CL")) return sycl::property_list{sycl::property::queue::in_order()};
         return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
     }
-    Engine() : q(sycl::gpu_selector_v, make_qprops()), qc(q.get_context(), q.get_device(), make_qprops()) {}
+    Engine();
+    ~Engine();
 
     template <class T>
     T* dalloc(size_t n) {

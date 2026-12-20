@@ -232,7 +232,8 @@ inline void gemv_s8r_m1_launch(sycl::queue& q, const uint8_t* W, int N, int K, c
     });
 }
 
-// M activation rows (MB at a time), R output rows per sub-group (shares activation loads across R rows for fast verify M=2..4!)
+// M activation rows (MB at a time), R output rows per sub-group.
+// For MB <= 4: hoists xv[MB][16] once per step and unpacks each row's 16 int8 weights ONCE across all MB tokens (4x fewer unpacks, bit-exact to M=1!).
 template <int MB, int R = 1>
 inline void gemv_s8r_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M0, int Mcnt) {
     const size_t nsg = static_cast<size_t>(N) / R;
@@ -252,24 +253,70 @@ inline void gemv_s8r_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, c
 #pragma unroll
                 for (int m = 0; m < MB; ++m) acc[r][m] = 0.f;
             const int ns = K >> 8;
-            for (int s = 0; s < ns; ++s) {
-                const int k = (s << 8) + l * 16;
-                sycl::vec<uint32_t, 4> wv[R];
-                float sv[R];
+            if constexpr (MB <= 4) {
+                const float* xp_base[MB];
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + static_cast<size_t>(r) * K + k);
-                    sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
+                for (int m = 0; m < MB; ++m) xp_base[m] = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K;
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 8) + l * 16;
+                    float xv[MB][16];
+#pragma unroll
+                    for (int m = 0; m < MB; ++m) {
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xp_base[m] + k);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const sycl::vec<float, 4> t = xp[j];
+                            xv[m][4 * j] = t[0]; xv[m][4 * j + 1] = t[1]; xv[m][4 * j + 2] = t[2]; xv[m][4 * j + 3] = t[3];
+                        }
+                    }
+                    sycl::vec<uint32_t, 4> wv[R];
+                    float sv[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + static_cast<size_t>(r) * K + k);
+                        sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
+                    }
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        float wf[16];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t u = wv[r][j];
+                            wf[4 * j + 0] = static_cast<float>(static_cast<int32_t>(u << 24) >> 24);
+                            wf[4 * j + 1] = static_cast<float>(static_cast<int32_t>(u << 16) >> 24);
+                            wf[4 * j + 2] = static_cast<float>(static_cast<int32_t>(u << 8) >> 24);
+                            wf[4 * j + 3] = static_cast<float>(static_cast<int32_t>(u) >> 24);
+                        }
+                        const float svr = sv[r];
+#pragma unroll
+                        for (int m = 0; m < MB; ++m) {
+                            float p = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 16; ++j) p += wf[j] * xv[m][j];
+                            acc[r][m] += p * svr;
+                        }
+                    }
                 }
+            } else {
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 8) + l * 16;
+                    sycl::vec<uint32_t, 4> wv[R];
+                    float sv[R];
 #pragma unroll
-                for (int m = 0; m < MB; ++m) {
-                    const float* xr = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k;
-                    float xv[16];
-                    const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr);
+                    for (int r = 0; r < R; ++r) {
+                        wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + static_cast<size_t>(r) * K + k);
+                        sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
+                    }
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) { const sycl::vec<float, 4> t = xp[j]; xv[4 * j] = t[0]; xv[4 * j + 1] = t[1]; xv[4 * j + 2] = t[2]; xv[4 * j + 3] = t[3]; }
+                    for (int m = 0; m < MB; ++m) {
+                        const float* xr = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k;
+                        float xv[16];
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr);
 #pragma unroll
-                    for (int r = 0; r < R; ++r) acc[r][m] += s8_dot16(wv[r], xv) * sv[r];
+                        for (int j = 0; j < 4; ++j) { const sycl::vec<float, 4> t = xp[j]; xv[4 * j] = t[0]; xv[4 * j + 1] = t[1]; xv[4 * j + 2] = t[2]; xv[4 * j + 3] = t[3]; }
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[r][m] += s8_dot16(wv[r], xv) * sv[r];
+                    }
                 }
             }
 #pragma unroll
@@ -359,7 +406,7 @@ inline void gemv_bf16_m1_launch(sycl::queue& q, const uint8_t* W, int N, int K, 
     });
 }
 
-// Fast vectorized BF16 verify GEMV (M=2..8, R=4 rows/SG): reads 16B BF16 weights ONCE across MB tokens (100% bit-exact to M=1!)
+// Fast vectorized BF16 verify GEMV (M=2..8, R=4 rows/SG): hoists xv[MB][8] and unpacks each BF16 row ONCE across MB tokens (bit-exact to M=1!)
 template <int MB, int R = 4>
 inline void gemv_bf16_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M0, int Mcnt) {
     const size_t nsg = static_cast<size_t>(N) / R;
@@ -378,25 +425,62 @@ inline void gemv_bf16_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, 
 #pragma unroll
                 for (int m = 0; m < MB; ++m) acc[r][m] = 0.f;
             const int ns = K >> 7;
-            for (int s = 0; s < ns; ++s) {
-                const int k = (s << 7) + l * 8;
-                sycl::vec<uint32_t, 4> wv[R];
+            if constexpr (MB <= 4) {
+                const float* xp_base[MB];
 #pragma unroll
-                for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + (static_cast<size_t>(r) * K + k) * 2);
+                for (int m = 0; m < MB; ++m) xp_base[m] = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K;
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 7) + l * 8;
+                    float xv[MB][8];
 #pragma unroll
-                for (int m = 0; m < MB; ++m) {
-                    const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k);
-                    const sycl::vec<float, 4> xa = xp[0], xb = xp[1];
+                    for (int m = 0; m < MB; ++m) {
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xp_base[m] + k);
+                        const sycl::vec<float, 4> xa = xp[0], xb = xp[1];
+                        xv[m][0] = xa[0]; xv[m][1] = xa[1]; xv[m][2] = xa[2]; xv[m][3] = xa[3];
+                        xv[m][4] = xb[0]; xv[m][5] = xb[1]; xv[m][6] = xb[2]; xv[m][7] = xb[3];
+                    }
+                    sycl::vec<uint32_t, 4> wv[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + (static_cast<size_t>(r) * K + k) * 2);
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        float p = 0.f;
+                        float wf[8];
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const uint32_t u = wv[r][j];
-                            const float x0 = j < 2 ? xa[2 * j] : xb[2 * (j - 2)], x1 = j < 2 ? xa[2 * j + 1] : xb[2 * (j - 2) + 1];
-                            p += sycl::bit_cast<float>(u << 16) * x0 + sycl::bit_cast<float>(u & 0xFFFF0000u) * x1;
+                            wf[2 * j + 0] = sycl::bit_cast<float>(u << 16);
+                            wf[2 * j + 1] = sycl::bit_cast<float>(u & 0xFFFF0000u);
                         }
-                        acc[r][m] += p;
+#pragma unroll
+                        for (int m = 0; m < MB; ++m) {
+                            float p = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) p += wf[j] * xv[m][j];
+                            acc[r][m] += p;
+                        }
+                    }
+                }
+            } else {
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 7) + l * 8;
+                    sycl::vec<uint32_t, 4> wv[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + (static_cast<size_t>(r) * K + k) * 2);
+#pragma unroll
+                    for (int m = 0; m < MB; ++m) {
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k);
+                        const sycl::vec<float, 4> xa = xp[0], xb = xp[1];
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            float p = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const uint32_t u = wv[r][j];
+                                const float x0 = j < 2 ? xa[2 * j] : xb[2 * (j - 2)], x1 = j < 2 ? xa[2 * j + 1] : xb[2 * (j - 2) + 1];
+                                p += sycl::bit_cast<float>(u << 16) * x0 + sycl::bit_cast<float>(u & 0xFFFF0000u) * x1;
+                            }
+                            acc[r][m] += p;
+                        }
                     }
                 }
             }
@@ -504,7 +588,8 @@ inline void gemv_s4r_m1_launch(sycl::queue& q, const uint8_t* W, int N, int K, c
     });
 }
 
-// Row-invariant M activation rows (MB at a time), R output rows per sub-group (shares activation loads across R rows for fast verify M=2..4!)
+// Row-invariant M activation rows (MB at a time), R output rows per sub-group.
+// For MB <= 4: hoists xv[MB][16] + sx[MB] once and unpacks 16 4-bit weights ONCE per row across all MB tokens (4x fewer unpacks, bit-exact to M=1!).
 template <int MB, int R = 1>
 inline void gemv_s4r_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M0, int Mcnt) {
     const size_t nsg = static_cast<size_t>(N) / R;
@@ -525,29 +610,74 @@ inline void gemv_s4r_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, c
 #pragma unroll
                 for (int m = 0; m < MB; ++m) acc[r][m] = 0.f;
             const int ns = K >> 8;
-            for (int s = 0; s < ns; ++s) {
-                const int k = (s << 8) + l * 16;
-                uint64_t wv[R];
-                float sv[R];
+            if constexpr (MB <= 4) {
+                const float* xp_base[MB];
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    wv[r] = *reinterpret_cast<const uint64_t*>(wq + static_cast<size_t>(r) * halfK + (k >> 1));
-                    sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
-                }
+                for (int m = 0; m < MB; ++m) xp_base[m] = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K;
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 8) + l * 16;
+                    float xv[MB][16];
+                    float sx[MB];
 #pragma unroll
-                for (int m = 0; m < MB; ++m) {
-                    const float* xr = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k;
-                    float xv[16];
-                    const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr);
-                    float sx = 0.f;
+                    for (int m = 0; m < MB; ++m) {
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xp_base[m] + k);
+                        float sm = 0.f;
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const sycl::vec<float, 4> t = xp[j];
-                        xv[4 * j] = t[0]; xv[4 * j + 1] = t[1]; xv[4 * j + 2] = t[2]; xv[4 * j + 3] = t[3];
-                        sx += (t[0] + t[1]) + (t[2] + t[3]);
+                        for (int j = 0; j < 4; ++j) {
+                            const sycl::vec<float, 4> t = xp[j];
+                            xv[m][4 * j] = t[0]; xv[m][4 * j + 1] = t[1]; xv[m][4 * j + 2] = t[2]; xv[m][4 * j + 3] = t[3];
+                            sm += (t[0] + t[1]) + (t[2] + t[3]);
+                        }
+                        sx[m] = sm;
+                    }
+                    uint64_t wv[R];
+                    float sv[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        wv[r] = *reinterpret_cast<const uint64_t*>(wq + static_cast<size_t>(r) * halfK + (k >> 1));
+                        sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
                     }
 #pragma unroll
-                    for (int r = 0; r < R; ++r) acc[r][m] += s4_dot16(wv[r], xv, sx) * sv[r];
+                    for (int r = 0; r < R; ++r) {
+                        float wf[16];
+                        const uint64_t w64 = wv[r];
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) wf[j] = static_cast<float>(static_cast<uint32_t>(w64 >> (4 * j)) & 15u);
+                        const float svr = sv[r];
+#pragma unroll
+                        for (int m = 0; m < MB; ++m) {
+                            float p = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 16; ++j) p += wf[j] * xv[m][j];
+                            acc[r][m] += (2.0f * p - 15.0f * sx[m]) * svr;
+                        }
+                    }
+                }
+            } else {
+                for (int s = 0; s < ns; ++s) {
+                    const int k = (s << 8) + l * 16;
+                    uint64_t wv[R];
+                    float sv[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        wv[r] = *reinterpret_cast<const uint64_t*>(wq + static_cast<size_t>(r) * halfK + (k >> 1));
+                        sv[r] = static_cast<float>(sc[static_cast<size_t>(r) * (K >> 6) + (k >> 6)]);
+                    }
+#pragma unroll
+                    for (int m = 0; m < MB; ++m) {
+                        const float* xr = X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k;
+                        float xv[16];
+                        const sycl::vec<float, 4>* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr);
+                        float sx = 0.f;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const sycl::vec<float, 4> t = xp[j];
+                            xv[4 * j] = t[0]; xv[4 * j + 1] = t[1]; xv[4 * j + 2] = t[2]; xv[4 * j + 3] = t[3];
+                            sx += (t[0] + t[1]) + (t[2] + t[3]);
+                        }
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[r][m] += s4_dot16(wv[r], xv, sx) * sv[r];
+                    }
                 }
             }
 #pragma unroll
@@ -1179,11 +1309,14 @@ struct BatchMultiItem {
     int32_t cnt;  // 1..4
 };
 
-template <int CODE>
-inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float* const* xp, int cnt, int l, const uint8_t* e8p, float* acc) {
+// Fast zero-spill multi-row expert verify helper: hoists xp[0..CNT-1] once, unpacks each row's weights ONCE across
+// all CNT tokens with only one xv[16] live at a time (0 register spills, 100% bit-exact to M=1!).
+template <int CODE, int CNT>
+inline void dot_lc_batch_row_c(const uint8_t* W, int N, int K, int n, const float* const* xp_in, int l, const uint8_t* e8p, float* acc) {
     const int nsb = K >> 8;
+    const float* xp[CNT];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) acc[c] = 0.f;
+    for (int c = 0; c < CNT; ++c) { xp[c] = xp_in[c]; acc[c] = 0.f; }
     if constexpr (CODE == C_MXFP4) {
         const uint8_t* wr = W + static_cast<size_t>(n) * (K >> 1);
         const uint8_t* sr = W + static_cast<size_t>(N) * (K >> 1) + static_cast<size_t>(n) * (K >> 5);
@@ -1198,7 +1331,8 @@ inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float*
                 const uint16_t hb = static_cast<uint16_t>(((nb & 7u) << 9) | ((nb & 8u) << 12));
                 w[j] = static_cast<float>(sycl::bit_cast<sycl::half>(hb));
             }
-            for (int c = 0; c < cnt; ++c) {
+#pragma unroll
+            for (int c = 0; c < CNT; ++c) {
                 float xv[16];
                 ld_x16(xp[c] + k, xv);
                 float s = 0.f;
@@ -1210,6 +1344,7 @@ inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float*
     } else if constexpr (CODE == C_E8P) {
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 70;
         for (int i = 0; i < nsb; ++i) {
+            const int k = (i << 8) + 16 * l;
             const uint8_t* bp = rp + static_cast<size_t>(i) * 70;
             const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
             const uint32_t b0 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l), b1 = *reinterpret_cast<const uint16_t*>(bp + 6 + 4 * l + 2);
@@ -1217,18 +1352,19 @@ inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float*
             const uint32_t s0 = b0 >> 8, s1 = b1 >> 8;
             float w[16];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                w[k] = xsign(static_cast<float>(static_cast<uint32_t>(m0 >> (8 * k)) & 255u), (s0 >> k) & 1u);
-                w[8 + k] = xsign(static_cast<float>(static_cast<uint32_t>(m1 >> (8 * k)) & 255u), (s1 >> k) & 1u);
+            for (int j = 0; j < 8; ++j) {
+                w[j] = xsign(static_cast<float>(static_cast<uint32_t>(m0 >> (8 * j)) & 255u), (s0 >> j) & 1u);
+                w[8 + j] = xsign(static_cast<float>(static_cast<uint32_t>(m1 >> (8 * j)) & 255u), (s1 >> j) & 1u);
             }
-            for (int c = 0; c < cnt; ++c) {
+#pragma unroll
+            for (int c = 0; c < CNT; ++c) {
                 float xv[16];
-                ld_x16(xp[c] + (i << 8) + 16 * l, xv);
+                ld_x16(xp[c] + k, xv);
                 float s = 0.f;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    s += w[k] * xv[k];
-                    s += w[8 + k] * xv[8 + k];
+                for (int j = 0; j < 8; ++j) {
+                    s += w[j] * xv[j];
+                    s += w[8 + j] * xv[8 + j];
                 }
                 acc[c] += s * eff;
             }
@@ -1236,6 +1372,7 @@ inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float*
     } else if constexpr (CODE == C_S3K) {
         const uint8_t* rp = W + static_cast<size_t>(n) * nsb * 102;
         for (int i = 0; i < nsb; ++i) {
+            const int k = (i << 8) + 16 * l;
             const uint8_t* bp = rp + static_cast<size_t>(i) * 102;
             const float eff = ld_f16(bp) * (div255(bp[2 + (l >> 2)]));
             const uint8_t* pl = bp + 6;
@@ -1243,30 +1380,55 @@ inline void dot_lc_batch_row(const uint8_t* W, int N, int K, int n, const float*
             const uint32_t H = *reinterpret_cast<const uint16_t*>(pl + 64 + 2 * l);
             float w[16];
 #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                const uint32_t q = ((L >> (2 * m)) & 3u) | (((H >> m) & 1u) << 2);
-                w[m] = static_cast<float>(q);
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t q = ((L >> (2 * j)) & 3u) | (((H >> j) & 1u) << 2);
+                w[j] = static_cast<float>(q);
             }
-            for (int c = 0; c < cnt; ++c) {
+#pragma unroll
+            for (int c = 0; c < CNT; ++c) {
                 float xv[16];
-                ld_x16(xp[c] + (i << 8) + 16 * l, xv);
+                ld_x16(xp[c] + k, xv);
                 float s = 0.f, sx = 0.f;
 #pragma unroll
-                for (int m = 0; m < 16; ++m) {
-                    s += w[m] * xv[m];
-                    sx += xv[m];
+                for (int j = 0; j < 16; ++j) {
+                    s += w[j] * xv[j];
+                    sx += xv[j];
                 }
                 acc[c] += (s - 3.5f * sx) * eff;
             }
         }
-    } else {
-        for (int c = 0; c < cnt; ++c) acc[c] = dot_row1<CODE>(W, N, K, n, xp[c], l, e8p, 0, 1);
     }
 }
 
-inline void gemv_multi_batch(sycl::queue& q, const BatchMultiItem* it_, int max_items, const int32_t* d_nitems, int N, int K, const uint8_t* e8p) {
-    if (max_items <= 0) return;
-    constexpr int R = 4;
+template <int CNT, int R>
+inline void gemv_multi_batch_emit(sycl::sub_group sg, const BatchMultiItem& m, int N, int K, int n0, int l, const uint8_t* e8p) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float acc[CNT];
+        if (m.code == C_MXFP4) dot_lc_batch_row_c<C_MXFP4, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
+        else if (m.code == C_E8P) dot_lc_batch_row_c<C_E8P, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
+        else if (m.code == C_S3K) dot_lc_batch_row_c<C_S3K, CNT>(m.W, N, K, n0 + r, m.x, l, e8p, acc);
+        else {
+            for (int c = 0; c < CNT; ++c) {
+                switch (m.code) {
+                    case C_S2K: acc[c] = dot_row1<C_S2K>(m.W, N, K, n0 + r, m.x[c], l, e8p, 0, 1); break;
+                    case C_S4K: acc[c] = dot_row1<C_S4K>(m.W, N, K, n0 + r, m.x[c], l, e8p, 0, 1); break;
+                    case C_S5K: acc[c] = dot_row1<C_S5K>(m.W, N, K, n0 + r, m.x[c], l, e8p, 0, 1); break;
+                    case C_S6K: acc[c] = dot_row1<C_S6K>(m.W, N, K, n0 + r, m.x[c], l, e8p, 0, 1); break;
+                    default: acc[c] = dot_row1<C_S8K>(m.W, N, K, n0 + r, m.x[c], l, e8p, 0, 1); break;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < CNT; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (l == 0) m.y[c][n0 + r] = s;
+        }
+    }
+}
+
+template <int R>
+inline void gemv_multi_batch_launch(sycl::queue& q, const BatchMultiItem* it_, int max_items, const int32_t* d_nitems, int N, int K, const uint8_t* e8p) {
     const size_t groups_per_item = static_cast<size_t>(N) / R;
     const size_t ngroups = static_cast<size_t>(max_items) * groups_per_item;
     const size_t gsz = (ngroups * 16 + 63) / 64 * 64;
@@ -1303,27 +1465,20 @@ inline void gemv_multi_batch(sycl::queue& q, const BatchMultiItem* it_, int max_
                     const float s = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
                     if (l == 0) m.y[0][n0 + r] = s;
                 }
+            } else if (m.cnt == 2) {
+                gemv_multi_batch_emit<2, R>(sg, m, N, K, n0, l, e8p);
+            } else if (m.cnt == 3) {
+                gemv_multi_batch_emit<3, R>(sg, m, N, K, n0, l, e8p);
             } else {
-                for (int r = 0; r < R; ++r) {
-                    float acc[4];
-                    switch (m.code) {
-                        case C_E8P: dot_lc_batch_row<C_E8P>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_S3K: dot_lc_batch_row<C_S3K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_MXFP4: dot_lc_batch_row<C_MXFP4>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_S2K: dot_lc_batch_row<C_S2K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_S4K: dot_lc_batch_row<C_S4K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_S5K: dot_lc_batch_row<C_S5K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        case C_S6K: dot_lc_batch_row<C_S6K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                        default: dot_lc_batch_row<C_S8K>(m.W, N, K, n0 + r, m.x, m.cnt, l, e8p, acc); break;
-                    }
-                    for (int c = 0; c < m.cnt; ++c) {
-                        const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                        if (l == 0) m.y[c][n0 + r] = s;
-                    }
-                }
+                gemv_multi_batch_emit<4, R>(sg, m, N, K, n0, l, e8p);
             }
         });
     });
+}
+
+inline void gemv_multi_batch(sycl::queue& q, const BatchMultiItem* it_, int max_items, const int32_t* d_nitems, int N, int K, const uint8_t* e8p) {
+    if (max_items <= 0) return;
+    gemv_multi_batch_launch<4>(q, it_, max_items, d_nitems, N, K, e8p);
 }
 
 // per-expert device table of the no-sync decode path: where the slab is (VRAM or pinned host RAM) and what is in it
