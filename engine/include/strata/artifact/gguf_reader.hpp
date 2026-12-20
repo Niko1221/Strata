@@ -473,7 +473,9 @@ public:
     void drop_pages() const {
 #ifndef _WIN32
         if (base_ && size_ > 0) ::madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
+#if defined(POSIX_FADV_DONTNEED)
         if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
 #endif
     }
 
