@@ -161,7 +161,7 @@ Set STRATA_MUSE_VRAM_ONLY=1 for a local user or pass --vram-only to the Terminal
 
 This mode requires CUDA and enough VRAM. Two cards need direct peer access. Unsupported pairs fail before the layers load. An adjacent QSA index runs on CUDA. Positive RAM budgets, NVMe spill and dynamic CPU routing are incompatible with this mode. File mapping, initial weight upload, token input and final logits still involve host memory. This is not direct storage-to-GPU I/O.
 
-## Build both Windows CUDA runners
+## Build one Windows CUDA engine
 
 From the repository root, use a CUDA 13.5 developer shell. This example targets the RTX 3080 and RTX 5060 Ti.
 
@@ -169,9 +169,9 @@ From the repository root, use a CUDA 13.5 developer shell. This example targets 
 cmake -S engine -B build-hakua -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON '-DCMAKE_CUDA_ARCHITECTURES=86;120' -DSTRATA_ENABLE_Q38=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_HY4_FLASH=ON -DSTRATA_BUILD_DSV41=ON
 cmake --build build-hakua --target strata --parallel 5
 & .\build-hakua\strata.exe --families
-$env:STRATA_DSV41_EXE = (Resolve-Path .\build-hakua\dsv41\strata-dsv41.exe).Path
-& $env:STRATA_DSV41_EXE --version
+$env:STRATA_DSV41_EXE = (Resolve-Path .\build-hakua\strata.exe).Path
+& $env:STRATA_DSV41_EXE --dsv41 --version
 python terminal/strata.py launch --family deepseek41 --model IQ2_XXS-1214 --plan
 ```
 
-The common executable lists the families it dispatches directly. DeepSeek-V4.1-Flash-1214 uses the separate DSV41 runner and local model files. Check the pack metadata with `strata-dsv41.exe --pack <directory> --pack-info` before loading weights.
+Check that `--families` includes both `muse-glimmer` and `deepseek41`. Use this same executable for `STRATA_MUSE_ENGINE` and `STRATA_DSV41_EXE`. DeepSeek-V4.1-Flash-1214 uses local files. Check the metadata with `strata.exe --dsv41 --pack <directory> --pack-info`. Existing Control calls that supply a pack containing `ds4.txt` select the same built-in runner. The optional `strata-dsv41` target remains available for older packages.

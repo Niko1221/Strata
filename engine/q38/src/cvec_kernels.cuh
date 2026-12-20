@@ -17,7 +17,8 @@
 
 namespace strata::qwen38 {
 namespace cvec_detail {
-__global__ void cvec_apply_kernel(float* __restrict__ x, int T, int hidden,
+// Q38 and DSV41 include this header in the same executable.
+static __global__ void cvec_apply_kernel(float* __restrict__ x, int T, int hidden,
                                   const float* __restrict__ dir, float s,
                                   int layer, int mode) {
     const int tok = blockIdx.x;

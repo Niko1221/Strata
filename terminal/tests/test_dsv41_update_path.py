@@ -19,11 +19,23 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strata_control import dsv41_paths, engine_component as ec, runtime, signing, updater  # noqa: E402
 from tests import test_dsv41_upgrade as _up  # noqa: E402
 
 EXE = dsv41_paths.exe_name()
+
+
+class SharedEngine(unittest.TestCase):
+    def test_version_selector(self):
+        from strata_control import dsv41_engine
+        for probe in (dsv41_paths.test_start, dsv41_engine._test_start):
+            for name, flags in (("strata.exe", ["--dsv41", "--version"]), ("strata-dsv41.exe", ["--version"])):
+                exe = Path(name).resolve()
+                with mock.patch("subprocess.run", return_value=mock.Mock(
+                        stdout="strata-dsv41 0.12.6", stderr="", returncode=0)) as run:
+                    self.assertTrue(probe(exe)[0])
+                    self.assertEqual(run.call_args.args[0], [str(exe), *flags])
 
 
 class UpdatePath(_up.Upgrade):
@@ -197,7 +209,7 @@ class UpdatePath(_up.Upgrade):
     def test_the_start_side_modules_do_not_reach_the_updater_the_feed_or_the_launch_upgrade(self):
         import ast
         for name in ("runtime.py", "dsv41_paths.py"):
-            tree = ast.parse((Path(__file__).resolve().parents[2] / "strata_control" / name).read_text(encoding="utf-8"))
+            tree = ast.parse((Path(__file__).resolve().parents[1] / "strata_control" / name).read_text(encoding="utf-8"))
             imported = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

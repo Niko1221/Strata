@@ -1,10 +1,10 @@
 # Hakua / Strata
 
-## Run Muse-Glimmer locally
+## Local Windows CUDA build
 
-> Local weight verification failed on a repeat read. Do not distribute these candidates. [Test results](docs/MUSE_RESEARCH.ja.md)
+[Build one engine](docs/MUSE_MOE4.md#build-one-windows-cuda-engine) for Muse-Glimmer and DeepSeek-V4.1-Flash-1214. Check `strata.exe --families` for `muse-glimmer` and `deepseek41`. For a local DeepSeek pack, use `strata.exe --dsv41 --pack <directory> --pack-info`. This reads the pack description without loading weights.
 
-[Run Muse-Glimmer](docs/MUSE_MOE4.md) from the development app or Terminal. The compact Q4_K file uses 15.99 GB. [Julietta](docs/MUSE_MOE4.md#julietta-top-3) trains a sparse router and down projection for layer zero. Its CUDA path runs three of four experts there. Full-model accuracy and speed remain unverified.
+[Run Muse-Glimmer](docs/MUSE_MOE4.md) from the development app or Terminal. The 15.99 GB compact Q4_K model keeps four experts active. On an RTX 3080 and RTX 5060 Ti, the local CUDA build with QSA matched Dense logits at all 56 tested positions. [Julietta top-3](docs/MUSE_MOE4.md#julietta-top-3) changes the layer-zero projection and produced different logits. [Measurements and file checks](docs/MUSE_RESEARCH.ja.md) cover these local candidates. Avoid distributing the damaged originals.
 
 ## Published Windows builds
 

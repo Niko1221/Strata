@@ -16,6 +16,12 @@ test('dedicated DeepSeek availability requires its own regular executable and ho
   const cfg={arch:'deepseek41',exe:'strata-dsv41.exe'};
   assert.equal(deepseekRuntime(cfg,configPath).available,false);
   mkdirSync(exe);assert.equal(deepseekRuntime(cfg,configPath).available,false);rmSync(exe,{recursive:true});
+  const common=join(root,'strata.exe');
+  writeFileSync(common,'fixture only');
+  const shared={...cfg,exe:common};
+  assert.equal(deepseekRuntime(shared,configPath,{engine:exe}).available,false);
+  assert.equal(deepseekRuntime(shared,configPath,{engine:common}).available,true);
+  assert.equal(deepseekRuntime(shared,configPath,{engine:common,missing:[{part:'engine',status:'invalid'}]}).available,false);
   writeFileSync(exe,'fixture only');
   assert.equal(deepseekRuntime(cfg,configPath).available,true);
   assert.equal(deepseekRuntime(cfg,configPath).executionCompatibility,'unverified');

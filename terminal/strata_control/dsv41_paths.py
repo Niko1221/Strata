@@ -265,7 +265,8 @@ def test_start(exe, timeout: float = 120.0) -> tuple[bool, str]:
     if dirs:
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env,
+        selector = ["--dsv41"] if Path(exe).name.lower() in ("strata", "strata.exe") else []
+        done = subprocess.run([str(exe), *selector, "--version"], capture_output=True, text=True, errors="replace", timeout=timeout, cwd=str(Path(exe).parent), env=env,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"it could not be started ({exc})"

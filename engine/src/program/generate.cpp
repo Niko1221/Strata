@@ -227,6 +227,9 @@
 #if defined(STRATA_HAVE_NEMOCHONK)
 #include "strata/nemochonk/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_DSV41)
+int strata_dsv41_run(int argc, char** argv);
+#endif
 #if defined(STRATA_HAVE_MUSE_GLIMMER)
 // src/muse_glimmer/forward.hpp declares the family's entry point; the module has no public header yet.
 namespace strata::muse_glimmer {
@@ -4314,6 +4317,19 @@ static int engine_main(int argc, char** argv) {   // main() is at the end of thi
 #else
 int main(int argc, char** argv) {
 #endif
+#if defined(STRATA_HAVE_DSV41)
+    // Older Control versions pass a DSV41 pack directly. Other families
+    // also use --pack, so require a DSV41 descriptor or an explicit selector.
+    if (argc > 1 && std::strcmp(argv[1], "--dsv41") == 0)
+        return strata_dsv41_run(argc - 1, argv + 1);
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--pack") != 0) continue;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(argv[i + 1]) / "ds4.txt", ec))
+            return strata_dsv41_run(argc, argv);
+        break;
+    }
+#endif
 #if defined(STRATA_HAVE_QWEN35)
     // A capability query never opens a model or initialises a GPU. Older releases
     // already accept --help, but do not emit this structured capability marker.
@@ -4396,6 +4412,9 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_HAVE_MUSE_GLIMMER)
             std::printf(" muse-glimmer");
+#endif
+#if defined(STRATA_HAVE_DSV41)
+            std::printf(" deepseek41");
 #endif
             std::printf("\n");
             return 0;

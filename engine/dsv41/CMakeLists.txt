@@ -31,7 +31,10 @@ set(STRATA_DSV41_SOURCES
   "${CMAKE_SOURCE_DIR}/src/platform/io_priority.cpp"
 )
 
-add_executable(strata-dsv41 ${STRATA_DSV41_SOURCES})
+add_library(strata_dsv41 STATIC ${STRATA_DSV41_SOURCES})
+add_executable(strata-dsv41 EXCLUDE_FROM_ALL "${DS4_SRC}/ds4_cli.cpp")
+target_link_libraries(strata-dsv41 PRIVATE strata_dsv41)
+target_compile_features(strata-dsv41 PRIVATE cxx_std_20)
 
 set_source_files_properties(
   "${DS4_SRC}/ds4_gg_cpu.cpp"
@@ -61,7 +64,7 @@ endif()
 
 option(STRATA_PORTABLE_CUDA_ARCHS "Build portable CUDA 13.5 multi-arch SASS (sm_75..sm_107 Vera Rubin..sm_120) + PTX" ON)
 if(STRATA_PORTABLE_CUDA_ARCHS AND NOT CMAKE_CUDA_ARCHITECTURES)
-  set_target_properties(strata-dsv41 PROPERTIES
+  set_target_properties(strata_dsv41 PROPERTIES
     CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;103-real;107-real;107-virtual;120-real;120-virtual"
   )
 endif()
@@ -83,7 +86,7 @@ set_source_files_properties(
   PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\";STRATA_VERSION=\"0.12.6\""
 )
 
-target_include_directories(strata-dsv41 PRIVATE
+target_include_directories(strata_dsv41 PRIVATE
   "${CMAKE_SOURCE_DIR}/q38/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${DS4_SRC}"
@@ -92,21 +95,21 @@ target_include_directories(strata-dsv41 PRIVATE
   "${CMAKE_SOURCE_DIR}/third_party/ggml"
 )
 
-set_target_properties(strata-dsv41 PROPERTIES
+set_target_properties(strata_dsv41 PROPERTIES
   CXX_STANDARD 20
   CUDA_STANDARD 20
   CUDA_SEPARABLE_COMPILATION OFF
 )
 
 if(MSVC)
-  target_compile_options(strata-dsv41 PRIVATE
+  target_compile_options(strata_dsv41 PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/O2;/Ob3;/Oi;/Ot;/Gw;/Gy;/GS;/guard:cf;/wd4819;/wd4244;/wd4267>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;--extra-device-vectorization;-Xptxas=-O3;-Xcompiler=/O2,/Ob3,/Oi,/Ot,/Gw,/Gy,/GS,/guard:cf,/wd4819>
   )
   target_link_options(strata-dsv41 PRIVATE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
 endif()
 
-target_link_libraries(strata-dsv41 PRIVATE
+target_link_libraries(strata_dsv41 PRIVATE
   strata_quant
   strata_kernels_cpu
   CUDA::cudart
@@ -114,5 +117,5 @@ target_link_libraries(strata-dsv41 PRIVATE
   CUDA::cuda_driver
 )
 if(WIN32)
-  target_link_libraries(strata-dsv41 PRIVATE psapi)
+  target_link_libraries(strata_dsv41 PRIVATE psapi)
 endif()
