@@ -26,6 +26,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/sycl_batch_indirect.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -590,5 +591,83 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
+}
+
+void qsa_indexer_append_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots, int qi, int n_qsa,
+                                       const SyclBatchMeta& meta, int max_groups, const float* raw,
+                                       const int32_t* steps, int step_stride, const int32_t* commitb,
+                                       int64_t commit_stride, bool use_commit_pos, const float* gamma,
+                                       float epsilon, const QsaShapes& s, const RopeScaling& scaling,
+                                       void* stream) {
+    if (max_groups <= 0) return;
+    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
+        !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+        throw std::invalid_argument("qsa_indexer_append_batch_indirect: invalid arguments");
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    auto launch = [&](auto use_tab_tag) {
+        constexpr bool USE_TAB = decltype(use_tab_tag)::value;
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->submit([&](sycl::handler &cgh) {
+                auto mtab = mrope_table();
+                cgh.parallel_for<dpct_kernel_name<class qsa_idx_append_batch_ind_k, dpct_kernel_scalar<USE_TAB>>>(
+                    sycl::nd_range<3>(sycl::range(1, (unsigned) max_groups, THREADS),
+                                      sycl::range(1, 1, THREADS)),
+                    exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int gi = (int) item_ct1.get_group(1);
+                        if (gi >= *meta.n_groups) return;
+                        const int slot = meta.grp_slot[gi];
+                        const int first = meta.grp_first[gi];
+                        const int ntok = meta.grp_ntok[gi];
+                        if (slot < 0 || slot >= n_slots || ntok <= 0) return;
+                        const SyclQsaSlotDesc& d = qsa_slots[(size_t) slot * (size_t) n_qsa + (size_t) qi];
+                        if (use_commit_pos) {
+                            const int32_t* pos_ptr = commitb + (size_t) slot * (size_t) commit_stride + 2;
+                            const int n_keep = commitb[(size_t) slot * (size_t) commit_stride];
+                            if (n_keep <= 0) return;
+                            append<USE_TAB>(raw + (size_t) first * D, pos_ptr, 1, n_keep, 0,
+                                            gamma, epsilon, d.idx_tail, d.idx_dead, d.idx_pooled,
+                                            d.idx_block_pos, d.max_cells, theta_scale,
+                                            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+                                            k.attn_factor, mtab, rt);
+                        } else {
+                            const int32_t* pos_ptr = steps + (size_t) first * step_stride + kStepPos;
+                            append<USE_TAB>(raw + (size_t) first * D, pos_ptr, step_stride, ntok, 0,
+                                            gamma, epsilon, d.idx_tail, d.idx_dead, d.idx_pooled,
+                                            d.idx_block_pos, d.max_cells, theta_scale,
+                                            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+                                            k.attn_factor, mtab, rt);
+                        }
+                    });
+            });
+    };
+    if (rt.cos != nullptr) launch(std::true_type{});
+    else launch(std::false_type{});
+}
+
+void qsa_tail_copy_batch_indirect(const SyclQsaSlotDesc* qsa_slots, int n_slots, int qi, int n_qsa,
+                                  const SyclBatchMeta& meta, int max_groups, float* tail_snap_base,
+                                  int64_t tail_floats, bool restore, void* stream) {
+    if (max_groups <= 0 || tail_floats <= 0) return;
+    const unsigned blocks_x = (unsigned) ((tail_floats + 255) / 256);
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<dpct_kernel_name<class qsa_tail_copy_batch_ind_k>>(
+            sycl::nd_range<3>(sycl::range(1, (unsigned) max_groups, blocks_x * 256),
+                              sycl::range(1, 1, 256)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                const int gi = (int) item_ct1.get_group(1);
+                if (gi >= *meta.n_groups) return;
+                const int slot = meta.grp_slot[gi];
+                if (slot < 0 || slot >= n_slots) return;
+                const int64_t idx = (int64_t) item_ct1.get_group(2) * 256 + (int64_t) item_ct1.get_local_id(2);
+                if (idx >= tail_floats) return;
+                const SyclQsaSlotDesc& d = qsa_slots[(size_t) slot * (size_t) n_qsa + (size_t) qi];
+                float* snap = tail_snap_base + ((size_t) slot * (size_t) n_qsa + (size_t) qi) * (size_t) tail_floats;
+                if (restore) d.idx_tail[idx] = snap[idx];
+                else snap[idx] = d.idx_tail[idx];
+            });
 }
 } // namespace strata::kernels

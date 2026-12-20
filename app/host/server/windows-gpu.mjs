@@ -38,6 +38,8 @@ export function parseDxAdapters(raw) {
 }
 
 const norm = text => String(text ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const ZERO_LUID = luidName(0);
+const hasLuid = adapter => adapter.luid && adapter.luid !== ZERO_LUID;
 const VIRTUAL = /virtual|remote|indirect|mirror|basic render|meta |parsec|displaylink|idd/i;
 
 /**
@@ -45,16 +47,29 @@ const VIRTUAL = /virtual|remote|indirect|mirror|basic render|meta |parsec|displa
  * a display driver for a virtual monitor (no size, no known maker) is not a graphics card and is dropped.
  */
 export function windowsOtherGpus(videoRows, dx) {
-  const used = new Set();
+  const used = new Set(), usedLuids = new Set();
   const out = [];
   for (const row of videoRows) {
     if (!row?.Name) continue;
-    const match = dx.find((a, i) => !used.has(i) && !a.software && norm(a.description) === norm(row.Name));
-    if (match) used.add(dx.indexOf(match));
+    const name = norm(row.Name);
+    const matches = dx.filter(a => !a.software && norm(a.description) === name);
+    const available = matches.filter(a => !used.has(a));
+    const preferred = available.find(a => hasLuid(a) && !usedLuids.has(a.luid));
+    const match = preferred ?? available[0];
+    if (match) used.add(match);
+    const luid = preferred?.luid ?? null;
+    if (luid) usedLuids.add(luid);
     const vendor = /amd|radeon/i.test(row.Name) ? 'amd' : /intel/i.test(row.Name) ? 'intel' : 'unknown';
-    const vramGb = match?.bytes ? Math.round(match.bytes / 1024 ** 3 * 10) / 10 : 0;
+    const bytes = match?.bytes || available.find(a => a.bytes)?.bytes || 0;
+    const vramGb = Math.round(bytes / 1024 ** 3 * 10) / 10;
     if (vendor === 'unknown' && (!vramGb || VIRTUAL.test(row.Name))) continue;
-    out.push({ id: String(row.PNPDeviceID), vendor, name: row.Name, vramGb, luid: match?.luid ?? null });
+    const card = { id: String(row.PNPDeviceID), vendor, name: row.Name, vramGb, luid };
+    // Driver upgrades can also leave a nonzero LUID behind. The counter sampler can try the other matching keys.
+    if (luid && matches.length > 1) {
+      const alternateLuids = [...new Set(matches.filter(a => hasLuid(a) && a.luid !== luid).map(a => a.luid))];
+      if (alternateLuids.length) card.alternateLuids = alternateLuids;
+    }
+    out.push(card);
   }
   return out;
 }

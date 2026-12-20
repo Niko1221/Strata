@@ -129,6 +129,37 @@ class VisionCacheLifetime(unittest.TestCase):
                 svc.drop_embeddings()
                 self.assert_idle(svc, v)
 
+    def test_tool_preflight_reuses_cache_and_retains_files_through_copy(self):
+        with self.service() as (svc, v, pipe):
+            for size, expected in ((80, 80), (81, 17), (81, 17)):
+                with self.subTest(size=size, expected=expected):
+                    parts = [{"type": "image", "source": str(i)} for i in range(size)]
+                    messages = [{"role": "tool", "tool_call_id": "pages", "content": parts}]
+                    before = pipe.calls
+                    svc.prepare(messages, None, {"enable_thinking": False})
+                    self.assertEqual(svc.embeddings.path.read_bytes(), b"".join(record(picture(i)) for i in range(size)))
+                    svc.drop_embeddings()
+                    self.assert_idle(svc, v)
+                    self.assertEqual(pipe.calls - before, expected)
+
+    def test_tool_preflight_cancel_trims_retained_images(self):
+        with self.service() as (svc, v, pipe):
+            cancel = threading.Event()
+            write = pipe.write
+
+            def send(line):
+                write(line)
+                if pipe.calls == 65:
+                    cancel.set()
+
+            parts = [{"type": "image", "source": str(i)} for i in range(80)]
+            messages = [{"role": "tool", "tool_call_id": "pages", "content": parts}]
+            with mock.patch.object(pipe, "write", side_effect=send), self.assertRaises(server.ClientGone):
+                svc.prepare(messages, None, {"enable_thinking": False}, cancel=cancel)
+            self.assertEqual(pipe.calls, 65)
+            self.assertEqual(len(v.cache), 64)
+            self.assert_idle(svc, v)
+
     def test_repeated_images_encode_once_and_preserve_order(self):
         with self.service() as (svc, v, pipe):
             values = [0] * 70

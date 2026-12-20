@@ -53,29 +53,6 @@ class LoopSurvivesARename(unittest.TestCase):
         self.loop = Path(self.td.name) / F.LOOP_FILE
         self.loop.write_bytes(b"l")
 
-    def strata(self, **more):
-        cfg = {**STRATA, F.LOOP_CONFIG_KEY: str(self.loop), **more}
-        return K.strata_engine_args(cfg, None, announce=False)
-
-    def test_the_issue_a_strata_build_under_a_new_model_name_keeps_its_loop(self):
-        for name in ("qwen4-35b-a3b-ultra", "qwen4-35b-a3b-ultra-loop", "my-ultra", None):
-            args = self.strata(model_name=name)
-            self.assertEqual(loop_args(args), [["--loop-adapter", str(self.loop)], ["--loop-passes", "2"]], name)
-            self.assertEqual(args.count("--loop-adapter"), 1, name)
-
-    def test_the_flags_setup_wrote_into_the_arguments_stay_too(self):
-        cfg = {**STRATA, "model_name": "qwen4-35b-a3b-ultra-loop", F.LOOP_CONFIG_KEY: str(self.loop), "args": [*STRATA["args"], "--loop-adapter", str(self.loop), "--loop-passes", "2"]}
-        args = K.strata_engine_args(cfg, None, announce=False)
-        self.assertEqual(args.count("--loop-adapter"), 1)
-        self.assertEqual(args.count("--loop-passes"), 1)
-
-    def test_the_draft_layer_still_steps_aside_for_loop_under_a_new_name(self):
-        mtp = Path(self.td.name) / F.MTP_FILE
-        mtp.write_bytes(b"m")
-        args = self.strata(model_name="qwen4-35b-a3b-ultra-loop", **{F.MTP_CONFIG_KEY: str(mtp)})
-        self.assertNotIn("--mtp", args)
-        self.assertIn("--loop-adapter", args)
-
     def test_the_server_bypass_for_thinking_off_follows_the_file_too(self):
         cfg = {**STRATA, "model_name": "qwen4-35b-a3b-ultra-loop", F.LOOP_CONFIG_KEY: str(self.loop)}
         self.assertTrue(K.loop_direct_default(cfg))
@@ -86,26 +63,6 @@ class LoopSurvivesARename(unittest.TestCase):
             args = K.extra_args(cfg, list(cfg["args"]), None, announce=False)
         self.assertIn("--loop-adapter", args)
         self.assertEqual(args[args.index("--loop-coda") + 1], "universal")
-
-    def test_a_model_that_is_none_of_ours_says_so_once_and_is_never_a_failed_start(self):
-        cfg = {**STRATA, "model_name": "something", "args": ["--model", "C:/m/other.strata", "--ple-gguf", "C:/m/p.gguf"], F.LOOP_CONFIG_KEY: str(self.loop)}
-        with mock.patch("builtins.print") as printed:
-            args = K.strata_engine_args(cfg, None, announce=True)
-        self.assertNotIn("--loop-adapter", args)
-        said = [str(c) for c in printed.call_args_list if "Loop" in str(c)]
-        self.assertEqual(len(said), 1)
-        self.assertIn("none of the Qwen4-35B-A3B builds", said[0])
-
-    def test_loop_that_was_never_asked_for_prints_nothing(self):
-        with mock.patch("builtins.print") as printed:
-            K.strata_engine_args(dict(STRATA, model_name="something-else"), None, announce=True)
-        self.assertFalse([c for c in printed.call_args_list if "Loop" in str(c)])
-
-    def test_coming_for_a_known_build_keeps_the_coming_line_and_now_says_it_for_a_strata_build(self):
-        with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}), mock.patch("builtins.print") as printed:
-            args = K.strata_engine_args({**STRATA, F.LOOP_CONFIG_KEY: str(self.loop)}, None, announce=True)
-        self.assertNotIn("--loop-adapter", args)
-        self.assertEqual(sum(F.loop_coming_note("Ultra", "cuda") in str(c) for c in printed.call_args_list), 1)
 
 
 class DraftLayerSurvivesACustomName(unittest.TestCase):

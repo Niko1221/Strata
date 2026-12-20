@@ -16,6 +16,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_math.hpp"
 #include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/geometry.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -58,6 +59,11 @@
 #include <cmath>
 
 namespace strata::kernels {
+bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
+                            int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                            int64_t up_off, int64_t down_off, float* out0, float* out1);
 namespace {
 
 // Four adjacent two-bit codes become four signed bytes {-1,0,1,2}.
@@ -2892,6 +2898,8 @@ template <int TY> struct KqSplitFromSplit : Split<TY> { static constexpr bool ha
 template <> struct KqSplit<147> : KqSplitFromSplit<147> {};
 template <> struct KqSplit<148> : KqSplitFromSplit<148> {};
 template <> struct KqSplit<149> : KqSplitFromSplit<149> {};
+template <> struct KqSplit<10> : KqSplitFromSplit<10> {};
+template <> struct KqSplit<11> : KqSplitFromSplit<11> {};
 template <> struct KqSplit<23> : KqSplitFromSplit<23> {};
 template <> struct KqSplit<12> : KqSplitFromSplit<12> {};
 template <> struct KqSplit<13> : KqSplitFromSplit<13> {};
@@ -6616,6 +6624,23 @@ bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long lo
     }
 }
 
+// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
+// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
+bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
+int g_kqp_b70_force = -1;  // -1 = follow STRATA_KQP_B70 env, 0 = force off, 1 = force on (parity test hook)
+inline bool kqp_b70_active(const sycl::device& d) {
+    if (g_kqp_b70_force >= 0) return g_kqp_b70_force != 0;
+    return strata::kqp_b70::enabled(d);
+}
+inline bool kqp_b70_sub(const sycl::device& d, const char* override_env) {
+    if (!kqp_b70_active(d)) return false;
+    if (override_env != nullptr) {
+        const char* v = std::getenv(override_env);
+        if (v != nullptr && v[0] == '0') return false;
+    }
+    return true;
+}
+
 template <int TG, int LN, bool KM = true>
 void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
@@ -6693,15 +6718,66 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
             native_gu_kernel<TG, LN, false, false, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         });
 }
-// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
-// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
-bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
+// ================================ STRATA_KQP_B70=1: 0-ULP ESIMD INT8 XMX Grouped MoE ================================
+// Implemented in pure-ESIMD TU src/kernels/cuda/b70_xmx_esimd.dp.cpp for clean Xe2 AOT SPIR-V splitting.
+namespace b70_moe_xmx {
+
+static int g_xmx_moe_override = -1;
+
+inline bool enabled(const sycl::device& dev) {
+    if (g_xmx_moe_override >= 0) return g_xmx_moe_override != 0;
+    static const bool env_ok = [] {
+        const char* e = std::getenv("STRATA_KQP_B70_XMX_MOE");
+        // Default OFF: stock gu_port_km / down_port_km already hits ~92% of B70 GDDR6 BW at 0-ULP;
+        // opt-in STRATA_KQP_B70_XMX_MOE=1 enables 0-ULP ESIMD XMX for IQ4_XS / Q3_K (used by b70_xmx_parity).
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return env_ok && kqp_b70_active(dev);
+}
+
+inline int min_groups_thresh() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_KQP_B70_XMX_MOE_MIN_G");
+        return (e != nullptr && std::atoi(e) > 0) ? std::atoi(e) : 32;
+    }();
+    return v;
+}
+
+template <int TY, int LN, bool IS_DOWN>
+bool try_launch(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_idx, const block_q8_1* xq,
+                const NativeExpertLayout& L, float* out0, float* out1) {
+    if constexpr ((TY == 23 || TY == 12 || TY == 11 || TY == 10) && (LN == 8 || LN == 16)) {
+        const int n_in = IS_DOWN ? (int) L.n_ff : (int) L.n_embd;
+        const int n_out = IS_DOWN ? (int) L.n_embd : (int) L.n_ff;
+        if ((TY != 23 && TY != 11) || !enabled(s->get_device()) || L.tail_off != 0 || (int) groups < min_groups_thresh()) return false;
+        if ((n_in % 512) != 0 || (n_out % 16) != 0) return false;
+        return b70_esimd_moe_dispatch(TY, LN, IS_DOWN, groups, static_cast<void*>(s),
+                                      grp_ptr, grp_start, n_groups, ent_idx, static_cast<const void*>(xq),
+                                      (int64_t) L.n_embd, (int64_t) L.n_ff, (int64_t) L.gu_row, (int64_t) L.d_row,
+                                      (int64_t) L.up_off, (int64_t) L.down_off, out0, out1);
+    }
+    return false;
+}
+}  // namespace b70_moe_xmx
+
 template <int TG, int LN>
 void gu_port_km(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                 const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X, const NativeExpertLayout &L,
                 float *gate, float *up, bool bounded = false) {
     if constexpr (KqSplit<TG>::has) {
-        if (!g_kq_split) { launch_gu_port<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded); return; }
+        if (g_kq_split && !bounded &&
+            b70_moe_xmx::try_launch<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up))
+            return;
+        if constexpr (TG == 10 || TG == 11) {
+            if (!g_kq_split || !kqp_b70_active(s->get_device())) {
+                launch_gu_port<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded);
+                return;
+            }
+        } else if (!g_kq_split) {
+            launch_gu_port<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded);
+            return;
+        }
         if constexpr (TG == 23) {
             static const bool logged = [] {
                 std::fprintf(stderr, "strata: IQ4_XS exact multi-entry decode reuse enabled\n");
@@ -6716,8 +6792,8 @@ template <int TG>
 void launch_gu_lanes(dpct::dim3 grid, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                      const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
                      const NativeExpertLayout &L, float *gate, float *up, bool bounded = false) {
-    // IQ4_XS retains its original lane selection and reduction tree.
-    switch ((KqSplit<TG>::has && TG != 23) ? kq_gu_lanes() : gu_lanes()) {
+    // IQ4_XS, Q2_K and Q3_K retain their original gu_lanes() (8) selection and reduction tree.
+    switch ((KqSplit<TG>::has && TG != 23 && TG != 10 && TG != 11) ? kq_gu_lanes() : gu_lanes()) {
         case 4: gu_port_km<TG, 4>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded); break;
         case 16: gu_port_km<TG, 16>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded); break;
         case 32: gu_port_km<TG, 32>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded); break;
@@ -6759,7 +6835,18 @@ void down_port_km(unsigned groups, dpct::queue_ptr s, const unsigned long long *
                   const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq, const NativeExpertLayout &L,
                   float *out) {
     if constexpr (KqSplit<TD>::has) {
-        if (!g_kq_split) { launch_down_port<TD, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); return; }
+        if (g_kq_split &&
+            b70_moe_xmx::try_launch<TD, LN, true>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr))
+            return;
+        if constexpr (TD == 10 || TD == 11) {
+            if (!g_kq_split || !kqp_b70_active(s->get_device())) {
+                launch_down_port<TD, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        } else if (!g_kq_split) {
+            launch_down_port<TD, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
     }
     launch_down_port<TD, LN, true>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
@@ -6907,6 +6994,8 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 void native_expert_set_kq_split(bool on) { g_kq_split = on; }
+void native_expert_set_kqp_b70(int mode) { g_kqp_b70_force = mode; }
+void b70_set_xmx_moe_override(int mode) { b70_moe_xmx::g_xmx_moe_override = mode; }
 // native_grouped_parity --iq: the STRATA_IQ_DECODE_FAST kernels on (1) or off (0) whatever the environment says, -1 the environment's
 void native_expert_set_iq_decode_fast(int on) { g_iq_fast_force = on; }
 bool iq_old_kernels() { return g_old_kernels; }
@@ -8539,6 +8628,211 @@ bool gu_fused_sycl_type_ok(int t) noexcept {
            t == 8 || t == 23 || t == 18 || t == 40 || t == 21 || t == 22 || t == 6;
 }
 
+// STRATA_KQP_B70=1: SG16 exact E4/E2 fused Gate+Up+SwiGLU+Q8_1 kernel for GSQ-RCO kquant types
+// {Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, IQ4_XS=23, Q2_0=42}. Bit-identical to unfused
+// native_gu_port (LN=8) + swiglu_entries_kernel + native_quantize_q8_1.
+// Per-format SG16 dispatch measured on Arc Pro B70 (--kqp-bench, 2048x512, 0-bit diff):
+//   - Q2_K (10), IQ4_XS (23), Q2_0 (42): SG16 wins +6-10% across T=1..8
+//   - Q3_K (11): SG32 + KqSplit<11> wins 1.24x (T=4) / 1.50x (T=8) (SG16 spills in Q3_K unpack)
+//   - Q4_K (12), Q5_K (13): stock SG32 KqSplit<12/13> already hits ~405 GB/s
+constexpr bool kqp_b70_gu_type_ok(int t) noexcept {
+    return t == 10 || t == 23 || t == 42;
+}
+constexpr bool kqp_b70_down_type_ok(int t) noexcept {
+    return t == 10 || t == 23 || t == 42;
+}
+
+template <int TG, int LN>
+__dpct_inline__ void native_gu_kqp_b70_sg16_kernel(
+    const unsigned long long *__restrict__ grp_ptr,
+    const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
+    const int32_t *__restrict__ ent_tok, const block_q8_1 *__restrict__ xq,
+    NativeExpertLayout L, block_q8_1 *__restrict__ hq,
+    uint32_t *s_x_words, float (*res)[64], float *ep_xi) {
+#pragma clang fp contract(off)
+    static_assert(LN == 8 || LN == 16, "kqp_b70 SG16 fused GU supports LN=8 or LN=16");
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto sg = item.get_sub_group();
+    const int ng = *n_groups;
+    if ((int) item.get_group(1) >= ng) return;
+    const int tid = (int) item.get_local_id(2);
+    constexpr int ROWS_PER_PASS = 256 / LN;       // 32 for LN=8, 16 for LN=16
+    constexpr int PASSES = 32 / ROWS_PER_PASS;    // 1 for LN=8, 2 for LN=16
+    const int rib0 = tid / LN, sub = tid % LN;
+    const int warp = tid >> 5, lane32 = tid & 31; // 8 logical 32-lane warps for epilogue
+    const int r0 = (int) item.get_group(2) * 32;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk);
+    const int xb = (int) (L.n_embd / 32);
+    const int hb = (int) (L.n_ff / 32);
+    const bool use_slm = (xb <= kSyclFusedMaxXb);
+    const block_q8_1* s_x = reinterpret_cast<const block_q8_1*>(s_x_words);
+    const bool has_tail = (L.tail_off != 0);
+
+    for (int g = (int) item.get_group(1); g < ng; g += (int) item.get_group_range(1)) {
+        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        const float s_gate = has_tail ? reinterpret_cast<const float*>(blob + L.tail_off)[0] : 1.0f;
+        const float s_up   = has_tail ? reinterpret_cast<const float*>(blob + L.tail_off)[1] : 1.0f;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+
+        for (int c0 = e0; c0 < e1; c0 += kSyclFusedNt) {
+            const int cn = sycl::min(kSyclFusedNt, e1 - c0);
+            if (use_slm) {
+                item.barrier(sycl::access::fence_space::local_space);
+                for (int j = 0; j < cn; ++j) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[c0 + j] * xb);
+                    for (int i = tid; i < xb * 9; i += 256) s_x_words[j * xb * 9 + i] = src[i];
+                }
+                item.barrier(sycl::access::fence_space::local_space);
+            } else {
+                item.barrier(sycl::access::fence_space::local_space);
+            }
+#pragma unroll
+            for (int pass = 0; pass < PASSES; ++pass) {
+                const int rib = pass * ROWS_PER_PASS + rib0;
+                const int r = r0 + rib;
+                if (r < L.n_ff) {
+                    const uint8_t* wg = blob + (size_t) r * L.gu_row;
+                    const uint8_t* wu = blob + L.up_off + (size_t) r * L.gu_row;
+                    auto act_of = [&](int j) -> const block_q8_1* {
+                        return use_slm ? (s_x + (size_t) j * xb) : (xq + (size_t) ent_tok[c0 + j] * xb);
+                    };
+                    auto compute_pair = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        const block_q8_1* xs[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) xs[j] = act_of(j);
+                        float og[NTC], ou[NTC];
+                        if constexpr (NTC == 1) {
+                            og[0] = row_dot_lanes<TG, LN>(wg, xs[0], nb, sub);
+                            ou[0] = row_dot_lanes<TG, LN>(wu, xs[0], nb, sub);
+                        } else if constexpr (NTC == 3) {
+                            row_dot_multi<TG, LN, 2>(wg, xs, nb, sub, og);
+                            og[2] = row_dot_lanes<TG, LN>(wg, xs[2], nb, sub);
+                            row_dot_multi<TG, LN, 2>(wu, xs, nb, sub, ou);
+                            ou[2] = row_dot_lanes<TG, LN>(wu, xs[2], nb, sub);
+                        } else {
+                            row_dot_multi<TG, LN, NTC>(wg, xs, nb, sub, og);
+                            row_dot_multi<TG, LN, NTC>(wu, xs, nb, sub, ou);
+                        }
+                        if (sub == 0) {
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                res[j][rib]      = has_tail ? og[j] * s_gate : og[j];
+                                res[j][32 + rib] = has_tail ? ou[j] * s_up   : ou[j];
+                            }
+                        }
+                    };
+                    if (cn == 1) compute_pair(std::integral_constant<int, 1>{});
+                    else if (cn == 2) compute_pair(std::integral_constant<int, 2>{});
+                    else if (cn == 3) compute_pair(std::integral_constant<int, 3>{});
+                    else compute_pair(std::integral_constant<int, 4>{});
+                }
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+            float xi = 0.0f;
+            if (warp < cn) {
+                const float gg = res[warp][lane32];
+                const float uu = res[warp][32 + lane32];
+                xi = (gg / (1.0f + sycl::native::exp(-gg))) * uu;
+                ep_xi[warp * 32 + lane32] = xi;
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+            if (warp < cn) {
+                const float other = ep_xi[warp * 32 + (lane32 ^ 16)];
+                float amax = sycl::fmax(sycl::fabs(xi), sycl::fabs(other));
+                float sum = xi + other;
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    amax = sycl::fmax(amax, dpct::experimental::permute_sub_group_by_xor(0xffffu, sg, amax, o));
+                    sum += dpct::experimental::permute_sub_group_by_xor(0xffffu, sg, sum, o);
+                }
+                const float d = q8_1_finite(amax / 127.0f);
+                const int8_t q = q8_1_quant(xi, d, amax);
+                block_q8_1* y = hq + (size_t) (c0 + warp) * hb + item.get_group(2);
+                y->qs[lane32] = q;
+                if (lane32 == 0) y->ds = q8_1_ds(d, sum);
+            }
+        }
+    }
+}
+
+template <int TG, int LN>
+void launch_gu_kqp_b70_sg16_ln(unsigned gy, dpct::queue_ptr s,
+                               const unsigned long long *grp_ptr, const int32_t *grp_start,
+                               const int32_t *n_groups, const int32_t *ent_tok,
+                               const block_q8_1 *X, const NativeExpertLayout &L, block_q8_1 *hq) {
+    const unsigned gx = (unsigned) (L.n_ff / 32);
+    const int xb = (int) (L.n_embd / 32);
+    const size_t sx_words = (xb <= kSyclFusedMaxXb) ? (size_t) kSyclFusedNt * (size_t) xb * 9 : 4;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
+        sycl::local_accessor<uint32_t, 1> s_x_acc(sycl::range<1>(sx_words), cgh);
+        sycl::local_accessor<float, 1> res_acc(sycl::range<1>(kSyclFusedNt * 64), cgh);
+        sycl::local_accessor<float, 1> ep_acc(sycl::range<1>(kSyclFusedNt * 32), cgh);
+        cgh.parallel_for<dpct_kernel_name<class native_gu_kqp_b70_sg16, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>>>(
+            sycl::nd_range<3>(sycl::range<3>(1, gy, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+            [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                uint32_t* sxp = s_x_acc.template get_multi_ptr<sycl::access::decorated::no>().get();
+                auto* rp = reinterpret_cast<float (*)[64]>(res_acc.template get_multi_ptr<sycl::access::decorated::no>().get());
+                float* epp = ep_acc.template get_multi_ptr<sycl::access::decorated::no>().get();
+                native_gu_kqp_b70_sg16_kernel<TG, LN>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sxp, rp, epp);
+            });
+    });
+}
+
+template <int TG>
+void launch_gu_kqp_b70_sg16(unsigned gy, dpct::queue_ptr s,
+                            const unsigned long long *grp_ptr, const int32_t *grp_start,
+                            const int32_t *n_groups, const int32_t *ent_tok,
+                            const block_q8_1 *X, const NativeExpertLayout &L, block_q8_1 *hq) {
+    // Match stock launch_gu_lanes<TG> lane split so reduction order is 100% bitwise identical to stock.
+    const int ln = (KqSplit<TG>::has && TG != 23 && TG != 10 && TG != 11) ? kq_gu_lanes() : gu_lanes();
+    if (ln == 16) launch_gu_kqp_b70_sg16_ln<TG, 16>(gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+    else launch_gu_kqp_b70_sg16_ln<TG, 8>(gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+}
+
+template <int TG, int LN>
+void launch_gu_kqp_b70_unfused_sg16_ln(unsigned gy, dpct::queue_ptr s,
+                                       const unsigned long long *grp_ptr, const int32_t *grp_start,
+                                       const int32_t *n_groups, const int32_t *ent_tok,
+                                       const block_q8_1 *X, const NativeExpertLayout &L,
+                                       float *gate, float *up) {
+    constexpr int ROWS = 256 / LN;
+    const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+        dpct_kernel_name<class native_gu_kqp_b70_unfused_sg16, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>>>(
+        sycl::nd_range<3>(sycl::range<3>(1, gy, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+            native_gu_kernel<TG, LN, true>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        });
+}
+
+template <int TG>
+void launch_gu_kqp_b70_unfused_sg16(unsigned gy, dpct::queue_ptr s,
+                                    const unsigned long long *grp_ptr, const int32_t *grp_start,
+                                    const int32_t *n_groups, const int32_t *ent_tok,
+                                    const block_q8_1 *X, const NativeExpertLayout &L,
+                                    float *gate, float *up) {
+    const int ln = (KqSplit<TG>::has && TG != 23 && TG != 10 && TG != 11) ? kq_gu_lanes() : gu_lanes();
+    if (ln == 16) launch_gu_kqp_b70_unfused_sg16_ln<TG, 16>(gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    else launch_gu_kqp_b70_unfused_sg16_ln<TG, 8>(gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+}
+
+template <int TD>
+void launch_down_kqp_b70_sg16(unsigned gy, dpct::queue_ptr s,
+                              const unsigned long long *grp_ptr, const int32_t *grp_start,
+                              const int32_t *n_groups, const int32_t *ent_dst,
+                              const block_q8_1 *hq, const NativeExpertLayout &L, float *out) {
+    constexpr int LN = 8;
+    constexpr int ROWS = 256 / LN;
+    constexpr bool Q2_EXP = (TD == 42);
+    const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_kqp_b70_sg16, dpct_kernel_scalar<TD>>>(
+        sycl::nd_range<3>(sycl::range<3>(1, gy, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+            native_down_kernel<TD, LN, true, Q2_EXP>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        });
+}
+
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE (default 0; 8 = fused GU+SwiGLU+q8_1)
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : 0; }();
@@ -8589,10 +8883,30 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dpct::dim3 ggu((unsigned)((2 * L.n_ff + kExpertRows - 1) / kExpertRows),
                          (unsigned)gy);
     const int em0 = exp_mode();
-    const bool fused_gu_sycl = (em0 == 8) && !v1 && L.had_block == 0 && (L.n_ff % 32 == 0) &&
+    const int kqp_gu_ln = ((L.gu_type == 12 || L.gu_type == 13) ? kq_gu_lanes() : gu_lanes());
+    // SLM-fused GU regressed vs zero-SLM unfused SG16 on Arc Pro B70 (--kqbench: 114 vs 82 us on Q4_K);
+    // keep unfused SG16 as the active STRATA_KQP_B70 path for {Q2_K, IQ4_XS, Q2_0}.
+    const bool kqp_fused_gu = false;
+    const bool kqp_unfused_sg16_gu = !v1 &&
+                                     !g_old_kernels && !g_split_multi && g_kq_split &&
+                                     (kqp_gu_ln == 8 || kqp_gu_ln == 16) &&
+                                     g_exp_phase != 2 && g_exp_phase != 3 && kqp_b70_gu_type_ok(L.gu_type) &&
+                                     kqp_b70_sub(s->get_device(), "STRATA_KQP_B70_SG16_GU");
+    const bool fused_gu_sycl = !kqp_fused_gu && !kqp_unfused_sg16_gu && (em0 == 8) && !v1 && L.had_block == 0 && (L.n_ff % 32 == 0) &&
                                !g_old_kernels && !g_split_multi && g_kq_split && gu_lanes() == 8 &&
                                g_exp_phase != 2 && g_exp_phase != 3 && gu_fused_sycl_type_ok(L.gu_type);
-    if (fused_gu_sycl) {
+    if (kqp_fused_gu) {
+        switch (L.gu_type) {
+            case 10: launch_gu_kqp_b70_sg16<10>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 11: launch_gu_kqp_b70_sg16<11>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 12: launch_gu_kqp_b70_sg16<12>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 13: launch_gu_kqp_b70_sg16<13>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 23: launch_gu_kqp_b70_sg16<23>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 42: launch_gu_kqp_b70_sg16<42>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            default: break;
+        }
+        check("native_expert_grouped/gu kqp_b70_sg16");
+    } else if (fused_gu_sycl) {
         switch (L.gu_type) {
             case 12: launch_gu_fused_sycl<12>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 13: launch_gu_fused_sycl<13>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -8610,7 +8924,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
         check("native_expert_grouped/gu fused");
     }
-    if (g_exp_phase != 2 && !fused_gu_sycl) {
+    if (g_exp_phase != 2 && !fused_gu_sycl && !kqp_fused_gu) {
 #if defined(STRATA_HIP_GFX906)
     const bool lds_gu = (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
@@ -8664,6 +8978,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
        gu_lanes()==8 && grid_groups==0 && cap_groups==cap_entries && (cap_entries==20 || cap_entries==40) &&
        ps_enabled(s->get_device()) && grid64_enabled()) {
         launch_grid64<false,GuGrid64Kernel>(unsigned(gy),s,grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up);
+    } else
+    if (kqp_unfused_sg16_gu) {
+        switch (L.gu_type) {
+            case 10: launch_gu_kqp_b70_unfused_sg16<10>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 11: launch_gu_kqp_b70_unfused_sg16<11>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 12: launch_gu_kqp_b70_unfused_sg16<12>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 13: launch_gu_kqp_b70_unfused_sg16<13>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 23: launch_gu_kqp_b70_unfused_sg16<23>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            case 42: launch_gu_kqp_b70_unfused_sg16<42>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            default: break;
+        }
     } else
     switch (L.gu_type) {
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, cap_entries <= 80); break;
@@ -8757,6 +9082,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     } else
 #undef STRATA_D_AMD
 #endif
+    const bool kqp_down_sg16 = !v1 && !g_old_kernels && !g_split_multi && g_kq_split && down_lanes() == 8 &&
+                               kqp_b70_down_type_ok(L.d_type) &&
+                               kqp_b70_sub(s->get_device(), "STRATA_KQP_B70_SG16_DOWN");
+    if (kqp_down_sg16) {
+        switch (L.d_type) {
+            case 10: launch_down_kqp_b70_sg16<10>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 11: launch_down_kqp_b70_sg16<11>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 12: launch_down_kqp_b70_sg16<12>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 13: launch_down_kqp_b70_sg16<13>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 23: launch_down_kqp_b70_sg16<23>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 42: launch_down_kqp_b70_sg16<42>((unsigned) gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            default: break;
+        }
+        check("native_expert_grouped/down kqp_b70_sg16");
+        return;
+    }
     switch (L.d_type) {
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         STRATA_D_FMTS(STRATA_DOWN)
@@ -9159,6 +9500,11 @@ bool xmx_gemm_iq(int ty, const void* gate, const void* up, int64_t K, int n_out,
 }  // namespace strata::kernels
 
 namespace strata::kernels {
+bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
+                            int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                            int64_t up_off, int64_t down_off, float* out0, float* out1);
 namespace {
 constexpr int kExpertStageMaxGroups = 16;
 class ExpertStagePlan;

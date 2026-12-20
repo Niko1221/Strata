@@ -418,6 +418,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    if (max_t > strata::kernels::kFusedGrMaxT) { err = "mtp: the draft layer keeps at most 8 rows (a wider window is caught up by draft_long)"; return false; }
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -2155,6 +2156,31 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
+// The CUDA engine's MtpDrafter::draft_long (src/core/mtp.cpp), for the wide lookup windows of STRATA_KQP_B70=1.  The
+// drafter keeps at most kVerifyNarrowT rows (its graphs and its hyper-connection argument arrays are built for 8); a
+// window with more rows is caught up in parts.  Up to max_t() rows nothing differs from draft().
+bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                            float* probs, float min_p, int* n_drafts) {
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
+        err = "mtp: draft arguments out of range";
+        return false;
+    }
+    if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts);
+    // the window's rows: the bound buffer, or the rows draft() would stage from
+    const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    // rows 0..a-1 at cells p..p+a-1 (what the round's catch-up writes); synchronous here, so the staged input records
+    // are consumed before this call returns
+    if (!prefill(rows, tokens, a, p, err, true)) return false;
+    // row a as a one-row round: stage_source_R copies its residual row into the bound buffer's row 0 (row a >= max_t
+    // of the same buffer: the two never overlap), after the catch-up above has read row 0 on the same stream
+    const float* saved = src_R_;
+    src_R_ = rows + (size_t) a * (size_t) (g_->hc * g_->n_embd);
+    const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts);
+    src_R_ = saved;
+    return ok;
+}
+
 bool MtpDrafter::stage_source_R(int T, std::string &err) try {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     /*
@@ -2417,6 +2443,7 @@ bool MtpDrafter::draft_first(int T, const float *R_row, int32_t token,
                              int64_t cell, int32_t *drafts, std::string &err,
                              float *probs, float min_p, int *n_drafts) try {
     const OnDevice on_device(device_);
+    T = std::min(T, max_t_);   // the drafter keeps at most max_t_ (<= kVerifyNarrowT) rows; a wider lookup window (KQP_B70) only needs row 0 here
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
