@@ -295,6 +295,35 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
 
 
+class LoopAdapterSetup(unittest.TestCase):
+    """#10126: a launch naming --loop on while the installed run config has no Loop adapter runs setup again (setup is the only place that fetches
+    the adapter); the "already installed with these choices" skip must not swallow it. (--loop off and --ple are handled by the base / by #10130.)"""
+
+    def test_loop_on_without_adapter_runs_setup_again(self):
+        with mock.patch.dict(F.LOOP_READY, ALL_READY):                                             # the engine supports Loop: the behaviour of the switch on
+            base = {"model_name": "qwen4-35b-a3b-balanced", "args": [], "backend": "cuda"}
+            self.assertTrue(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM, loop="on")))     # installed off, launch asks on
+            self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM, loop="off")))   # not asked: nothing to fetch
+            self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family=FAM)))                # no word: the installed adapter stays
+            on = {**base, F.LOOP_CONFIG_KEY: "/x/Qwen4-35B-A3B-Loop.gguf"}
+            self.assertFalse(R.qwen4_loop_adapter_missing(on, S.LaunchSettings(family=FAM, loop="on")))        # adapter already installed
+
+    def test_other_families_never_match(self):
+        base = {"model_name": "qwen4-35b-a3b-balanced", "args": [], "backend": "cuda"}
+        self.assertFalse(R.qwen4_loop_adapter_missing(base, S.LaunchSettings(family="hy4-flash", loop="on")))   # not Qwen4-35B-A3B
+
+    def test_cached_adapter_beside_the_pack_is_reused(self):
+        # MarrasFederico's edge case: a properly-sized adapter already beside the installed pack, no Loop key in the saved config.
+        # build_config activates it (find_file), so setup must NOT run again; only a missing adapter needs setup.
+        with mock.patch.dict(F.LOOP_READY, ALL_READY):
+            pack = {"model_name": "qwen4-35b-a3b-compact", "args": ["--model", "/x/Qwen4-35B-A3B-Compact.strata"], "backend": "cuda"}
+            ask = S.LaunchSettings(family=FAM, loop="on")
+            with mock.patch.object(F, "find_file", return_value=Path("/x/Qwen4-35B-A3B-Loop.safetensors")):
+                self.assertFalse(R.qwen4_loop_adapter_missing(pack, ask))      # adapter beside the pack: reused, no setup
+            with mock.patch.object(F, "find_file", return_value=None):
+                self.assertTrue(R.qwen4_loop_adapter_missing(pack, ask))       # adapter missing: setup fetches it
+
+
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
 

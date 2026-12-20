@@ -287,6 +287,23 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     return True
 
 
+def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
+    """Does this launch name --loop on while the installed run config has no Loop adapter? setup is the only place that fetches the adapter, so a
+    launch that skips setup keeps Loop off and says "already installed with these choices" (#10126).  True = run setup again, which fetches the adapter.
+    (--loop off and --ple are already handled by the base launcher / by #10130, so this branch stays on --loop on.)"""
+    from strata_control import qwen4_family as q4
+    if s.family != q4.FAMILY:
+        return False
+    if s.loop != "on":
+        return False
+    build = q4.build_of_config(cfg)
+    if cfg.get(q4.LOOP_CONFIG_KEY):
+        return False                                          # the adapter is already installed
+    if not q4.loop_ready(build, cfg.get("backend")):
+        return False                                          # a Loop this build / backend cannot run stays as it is (setup would only warn)
+    return q4.find_file(q4.LOOP_FILE, q4.model_arg(cfg.get("args"))) is None   # a properly-sized adapter beside the pack is reused (build_config activates it): only a missing one needs setup
+
+
 def _inside(path: Path, folder: Path) -> bool:
     a, b = os.path.normcase(str(path)), os.path.normcase(str(folder))
     return a == b or a.startswith(b.rstrip("\\/") + os.sep)
@@ -2139,6 +2156,17 @@ class Runner:
         """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
         return engine_backend()                              # (the module had no `engine_component` name here: the NameError was swallowed and every computer counted as cuda)
 
+    def qwen4_loop_adapter_needed(self, path: Path) -> bool:
+        """Did this launch name --loop on while the installed run config has no Loop adapter? setup is the only place that fetches the adapter, so a
+        launch that would skip setup keeps Loop off and says "already installed with these choices" (#10126).  True = run setup again."""
+        if not self.is_qwen4():
+            return False
+        try:
+            cfg = read_config(path)
+        except Exception:                                    # noqa: BLE001  a config this cannot read is setup's to report: leave it as it is
+            return False
+        return qwen4_loop_adapter_missing(cfg, self.s)
+
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
         copy is not in a folder setup itself takes model files from (setup.data_folder_for keeps the remembered data folder and Strata's own
@@ -2274,7 +2302,8 @@ class Runner:
             installed = None                                    # setup can recreate an unreadable saved config
         if (path is not None and desc is not None and isinstance(installed, dict) and desc_matches(desc, s, arch=installed.get("arch"))
                 and not files_present(installed) and not self.layer_back(path) and not getattr(self, "_layer_fetch", False)
-                and not getattr(self, "_qwen4_mtp_repair", False)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
+                and not getattr(self, "_qwen4_mtp_repair", False)
+                and not self.qwen4_loop_adapter_needed(path)):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
