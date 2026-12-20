@@ -45498,6 +45498,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_REUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1012,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1012,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:304"
+   ],
+   "first_commit": "ad96225bad",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "ad96225bad",
+   "last_date": "2026-12-20",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "[reviewed] Retain full GDN verify states for single-sequence Metal windows to avoid replay on full acceptance. Extra GDN state buffer per layer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_SCAN",
    "backends": [
     "metal"
