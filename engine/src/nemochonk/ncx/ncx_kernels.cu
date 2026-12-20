@@ -830,6 +830,18 @@ void dm_init_slots(cudaStream_t second_st) {
     sm86q::g_dm_stream1 = second_st;
     (void)0;
 }
+void dm_init_slots_dev1(cudaStream_t s1) {  // NCX_SPLIT: plane scratch of the dp4a trunk GEMV on card 1
+    if (sm86q::g_dm_slot[2].xh) { sm86q::g_dm_stream_d1 = s1; return; }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaSetDevice(1);
+    sm86q::DmSlot& s = sm86q::g_dm_slot[2];
+    cudaMalloc(&s.xh, (size_t)8 * 6144);
+    cudaMalloc(&s.xl, (size_t)8 * 6144);
+    cudaMalloc(&s.xsc, (size_t)8 * 48 * sizeof(float));
+    cudaSetDevice(dev);
+    sm86q::g_dm_stream_d1 = s1;
+}
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144); }
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                          cudaStream_t st) {

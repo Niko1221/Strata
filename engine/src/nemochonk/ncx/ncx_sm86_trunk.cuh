@@ -90,10 +90,13 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
 template <int KT, int MT, bool ACT, typename OutT>
 static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const size_t bytes = (size_t)MT * KT * 2 + (size_t)MT * (KT / 128) * 4;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static unsigned char attr_set[16] = {};
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    if (cur_dev < 0 || cur_dev >= 16) cur_dev = 0;
+    if (!attr_set[cur_dev]) {  // kernel attributes are per device: card 1 needs its own cudaFuncSetAttribute
         cudaFuncSetAttribute(k_gemv_q8dm<KT, MT, ACT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
-        attr_set = true;
+        attr_set[cur_dev] = 1;
     }
     ncpdl::launch(k_gemv_q8dm<KT, MT, ACT, OutT>, dim3((N + 7) / 8), dim3(256), bytes, st, q, sc, x, M, N, fwht ? 1 : 0, cs, y);
 }
@@ -186,14 +189,17 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg(const int8_t* __restrict__ q,
 
 // plane scratch: one slot per stream that runs trunk GEMVs (the mixer branch runs on a second stream beside the routed branch)
 struct DmSlot { int8_t* xh = nullptr; int8_t* xl = nullptr; float* xsc = nullptr; };
-static DmSlot g_dm_slot[2];
+static DmSlot g_dm_slot[4];  // [0],[1] = card 0 (default + second stream); [2] = card 1 stream (NCX_SPLIT / NCX_KV_PEER)
 static cudaStream_t g_dm_stream1 = nullptr;
+static cudaStream_t g_dm_stream_d1 = nullptr;
 static bool g_dm_global = true;
 static DmSlot& dm_slot_for(cudaStream_t st) {
+    if (g_dm_stream_d1 && st == g_dm_stream_d1) return g_dm_slot[2];
     DmSlot& s = (st == g_dm_stream1 && g_dm_stream1) ? g_dm_slot[1] : g_dm_slot[0];
     return s;
 }
 static bool dm_slots_ready() { return g_dm_slot[0].xh && g_dm_slot[1].xh; }
+static bool dm_slots_ready_dev(int dev) { return dev == 0 ? dm_slots_ready() : (g_dm_slot[2].xh != nullptr); }
 
 template <int KT, bool ACT, typename OutT>
 static void launch_dg_k(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
@@ -208,7 +214,10 @@ static void launch_dg_k(const int8_t* q, const float* sc, const __nv_bfloat16* x
 
 template <bool ACT, typename OutT>
 static void launch_dm(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
-    if (g_dm_global && dm_slots_ready() && M >= 1 && M <= 8) {
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    // global plane slots exist per card: [0],[1] on card 0, [2] on card 1 (initialized by dm_init_slots_dev1)
+    if (g_dm_global && dm_slots_ready_dev(cur_dev) && M >= 1 && M <= 8) {
         switch (K) {
             case 1536: launch_dg_k<1536, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;
             case 3072: launch_dg_k<3072, ACT, OutT>(q, sc, x, M, N, fwht, cs, y, st); return;

@@ -72,6 +72,7 @@ struct WrArgs {
 };
 void launch_gemv_q8f_write(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, const WrArgs& wr, cudaStream_t st);
 void dm_init_slots(cudaStream_t second_st);  // sp-trunk: plane scratch of the dp4a trunk GEMV
+void dm_init_slots_dev1(cudaStream_t s1);     // NCX_SPLIT: same slots on card 1 (stk1)
 void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SMEM=1: false keeps the shared-memory kernel
 // sp-pp-trunk: INT8 tensor-core prefill GEMM of the S8_K trunk (M >= 32 rows, sm_80+). Needs pp_trunk_init once (plane scratch for max_rows x max_k).
 bool pp_trunk_init(int max_rows, int max_k, int x16);

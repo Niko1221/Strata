@@ -153,6 +153,10 @@ struct QLin {
     int8_t* q = nullptr;
     float* sc = nullptr;
     bf16* bf = nullptr;
+    // NCX_SPLIT: decode GEMV split over both cards; rows [n1, N) mirrored on card 1 (q1/sc1)
+    int n1 = 0;
+    int8_t* q1 = nullptr;
+    float* sc1 = nullptr;
 };
 
 struct Gdp {
@@ -224,6 +228,17 @@ struct Engine {
     ncx::KvArena kv_arena;      // elastic KV (NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     bool kv_elastic = false;
     size_t kv_logged = 0;
+    // NCX_KV_PEER=1 (experimental, CUDA): kc/vc live on card 1 and the DSA attention runs there; card 0 keeps the indexer keys (ikc)
+    bool kv_dev1 = false;
+    cudaStream_t stk1 = nullptr;
+    cudaEvent_t ev_kv01 = nullptr, ev_kv10 = nullptr;
+    bf16 *d_q1 = nullptr, *d_o1 = nullptr;
+    int32_t* d_sp1 = nullptr;
+    float *d_split_o1 = nullptr, *d_split_ml1 = nullptr;
+    bool split_peer = false;      // NCX_SPLIT (default on with NCX_KV_PEER): big decode GEMVs split over card 1
+    cudaEvent_t ev_sp01 = nullptr, ev_sp10 = nullptr;
+    bf16* d_x1 = nullptr;         // card-1 copy of the GEMV input row
+    void* d_y1 = nullptr;         // card-1 partial GEMV output
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;  // nc-fastmtp: second stream of a decode window (ShortcutMoE overlap)
     cudaStream_t st3 = nullptr;  // sp-mega: third stream of a decode window: the latent down projection runs beside the router gate + top-k
@@ -676,6 +691,7 @@ struct Engine {
     }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+        if (split_peer && w.n1 > 0 && M == 1 && !w.bf && !sub_cb && ncx::gemv_dm_supported(w.K)) { qlin_peer(w, x, y, nullptr, false); return; }
         if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
         if (use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
@@ -694,6 +710,7 @@ struct Engine {
     }
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
+        if (split_peer && w.n1 > 0 && M == 1 && !w.bf && !sub_cb && ncx::gemv_dm_supported(w.K)) { qlin_peer(w, x, y, nullptr, true); return; }
         if (!w.bf && use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
         if (!w.bf && M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
@@ -733,6 +750,7 @@ struct Engine {
     }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
+        if (split_peer && w.n1 > 0 && M == 1 && !w.bf && !sub_cb && ncx::gemv_dm_supported(w.K)) { qlin_peer(w, x, nullptr, y, false); return; }
         if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
         static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
@@ -765,6 +783,55 @@ struct Engine {
         }
     }
 
+    // NCX_SPLIT: decode (M == 1) GEMV split over both cards: rows [0, n1) on card 0, rows [n1, N) on card 1 (mirrored weights)
+    void qlin_peer(const QLin& w, const bf16* x, bf16* y, float* yf, bool act) {
+        cudaStream_t s0 = st;
+        const int n0 = w.n1, n1 = w.N - w.n1;
+        CK(cudaEventRecord(ev_sp01, s0));
+        CK(cudaSetDevice(1));
+        CK(cudaStreamWaitEvent(stk1, ev_sp01, 0));
+        CK(cudaMemcpyPeerAsync(d_x1, 1, x, 0, (size_t)w.K * 2, stk1));
+        if (yf) ncx::launch_gemv_dm_f32(w.q1, w.sc1, d_x1, 1, n1, w.K, w.fwht, (float*)d_y1, stk1);
+        else ncx::launch_gemv_dm_bf16(w.q1, w.sc1, d_x1, 1, n1, w.K, w.fwht, act, CLAMP, (bf16*)d_y1, stk1);
+        if (yf) CK(cudaMemcpyPeerAsync(yf + n0, 0, d_y1, 1, (size_t)n1 * 4, stk1));
+        else CK(cudaMemcpyPeerAsync(y + n0, 0, d_y1, 1, (size_t)n1 * 2, stk1));
+        CK(cudaEventRecord(ev_sp10, stk1));
+        CK(cudaSetDevice(0));
+        if (yf) ncx::launch_gemv_dm_f32(w.q, w.sc, x, 1, n0, w.K, w.fwht, yf, s0);
+        else ncx::launch_gemv_dm_bf16(w.q, w.sc, x, 1, n0, w.K, w.fwht, act, CLAMP, y, s0);
+        CK(cudaStreamWaitEvent(s0, ev_sp10, 0));
+    }
+    // NCX_SPLIT_ALL bit 0: also split the shared experts (measured: slower — two more handshakes per matrix cost more than the bandwidth saved)
+    int split_shared = (std::getenv("NCX_SPLIT_ALL") ? std::atoi(std::getenv("NCX_SPLIT_ALL")) : 0);
+    void prepare_split_peer() {
+        size_t tot = 0;
+        auto prep = [&](QLin& w) {
+            if (w.bf || !w.q || w.n1 > 0 || w.N < 1024) return;
+            if (!ncx::gemv_dm_supported(w.K)) return;
+            const int n1 = w.N / 2;
+            const size_t qb = (size_t)(w.N - n1) * (size_t)w.K;
+            const size_t sb = (size_t)(w.N - n1) * (size_t)(w.K / 64) * 4;
+            cudaSetDevice(1);
+            const bool ok = cudaMalloc(&w.q1, qb) == cudaSuccess && cudaMalloc(&w.sc1, sb) == cudaSuccess;
+            cudaSetDevice(0);
+            if (!ok) { std::fprintf(stderr, "[ncx] SPLIT: card 1 out of memory for a %.1f MiB half (N=%d K=%d); dropped\n", qb / 1048576.0, w.N, w.K); return; }
+            cudaMemcpyPeer(w.q1, 1, w.q + (size_t)n1 * (size_t)w.K, 0, qb);
+            cudaMemcpyPeer(w.sc1, 1, w.sc + (size_t)n1 * (size_t)(w.K / 64), 0, sb);
+            w.n1 = n1;
+            tot += qb + sb;
+        };
+        if (lm_head.q) prep(lm_head);
+        for (auto& l : L) {
+            if (l.mixer == 1) prep(l.gdp.w_in);
+            if ((split_shared & 1) && l.ffn == 2) { prep(l.sh_w1); prep(l.sh_w2); }
+        }
+        size_t fb1 = 0, tb1 = 0;
+        cudaSetDevice(1);
+        ncx_mem_info(&fb1, &tb1);
+        cudaSetDevice(0);
+        std::fprintf(stderr, "[ncx] SPLIT: %.2f GiB of trunk weight halves mirrored on card 1; card 1 free %.2f GiB of %.2f GiB\n", tot / 1073741824.0,
+                     fb1 / 1073741824.0, tb1 / 1073741824.0);
+    }
     void embed_rows(const int* ids, int T) {
         for (int t = 0; t < T; ++t) std::memcpy(h_emb_raw + (size_t)t * emb_row_bytes, emb_host.data() + (size_t)ids[t] * emb_row_bytes, emb_row_bytes);
         CK(cudaMemcpyAsync(d_emb_raw, h_emb_raw, (size_t)T * emb_row_bytes, cudaMemcpyHostToDevice, st));
@@ -806,7 +873,10 @@ struct Engine {
         }
         if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
-        if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
+        if (!std::getenv("NCX_ELASTIC_KV")) {
+            if (kv_dev1) state += ndsa * (double)max_ctx * IDX_HD * 2;  // KV-PEER: kc/vc on card 1, only the indexer keys stay on card 0
+            else state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
+        }
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -902,7 +972,28 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tmax = tmax;
     double t0 = now_s();
     std::string err;
-    if (std::getenv("NCX_ELASTIC_KV")) {
+    {
+        const char* kp = std::getenv("NCX_KV_PEER");
+        kv_dev1 = kp != nullptr && std::atoi(kp) != 0;
+        if (kv_dev1) {
+            int nd = 0;
+            if (cudaGetDeviceCount(&nd) != cudaSuccess || nd < 2) {
+                std::fprintf(stderr, "[ncx] KV-PEER off: only %d CUDA device(s)\n", nd);
+                kv_dev1 = false;
+            }
+        }
+#if defined(STRATA_USE_HIP)
+        kv_dev1 = false;  // the KV-PEER / SPLIT paths use CUDA peer copies and two CUDA devices; HIP builds keep card 0
+#endif
+        if (kv_dev1 && std::getenv("NCX_ELASTIC_KV")) {
+            std::fprintf(stderr, "[ncx] KV-PEER: NCX_ELASTIC_KV ignored\n");
+        }
+        {
+            const char* sp = std::getenv("NCX_SPLIT");
+            split_peer = kv_dev1 && (sp == nullptr || std::atoi(sp) != 0);
+        }
+    }
+    if (std::getenv("NCX_ELASTIC_KV") && !kv_dev1) {
         CK(cudaSetDevice(0));
         kv_elastic = kv_arena.init(0, (size_t)ctx);
         std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB)\n", kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
@@ -955,6 +1046,20 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&st3, cudaStreamNonBlocking));
+    if (kv_dev1) {
+        CK(cudaEventCreateWithFlags(&ev_kv01, cudaEventDisableTiming));  // recorded on card-0 stream st
+        CK(cudaSetDevice(1));
+        CK(cudaStreamCreateWithFlags(&stk1, cudaStreamNonBlocking));
+        ncx::dm_init_slots_dev1(stk1);
+        CK(cudaEventCreateWithFlags(&ev_kv10, cudaEventDisableTiming));  // recorded on card-1 stream stk1 (events are bound to the device that created them)
+        if (split_peer) {
+            CK(cudaEventCreateWithFlags(&ev_sp10, cudaEventDisableTiming));
+            CK(cudaMalloc(&d_x1, (size_t)12288 * 2));
+            CK(cudaMalloc(&d_y1, (size_t)2 << 20));
+        }
+        CK(cudaSetDevice(0));
+        if (split_peer) CK(cudaEventCreateWithFlags(&ev_sp01, cudaEventDisableTiming));
+    }
     CK(cudaEventCreateWithFlags(&ev_da, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_db, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
@@ -1037,7 +1142,20 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
-                if (kv_elastic) {
+                if (kv_dev1) {
+                    auto a1 = [](size_t bytes) -> bf16* {
+                        void* q = nullptr;
+                        cudaSetDevice(1);
+                        cudaError_t e = cudaMalloc(&q, bytes);
+                        cudaSetDevice(0);
+                        if (e != cudaSuccess) { std::fprintf(stderr, "[ncx] KV-PEER: cudaMalloc %.2f MiB on card 1 failed: %s\n", bytes / 1048576.0, cudaGetErrorString(e)); return nullptr; }
+                        return (bf16*)q;
+                    };
+                    d.kc = a1((size_t)max_ctx * ATT_HD * 2);
+                    d.vc = a1((size_t)max_ctx * ATT_HD * 2);
+                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    if (!d.kc || !d.vc || !d.ikc) return false;
+                } else if (kv_elastic) {
                     d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -1092,6 +1210,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
         return false;
     }
+    if (split_peer) prepare_split_peer();
     pack.release_sec1();
     double t1 = now_s();
     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
@@ -1099,6 +1218,20 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     // ---------------- scratch ----------------
     alloc_row_scratch((size_t)Tmax);
     Tcap = Tmax;
+    if (kv_dev1 && !d_q1) {
+        const size_t rows = (size_t)Tmax > (size_t)pp_max ? (size_t)Tmax : (size_t)pp_max;
+        cudaSetDevice(1);
+        CK(cudaMalloc(&d_q1, rows * ATT_HEADS * ATT_HD * 2));
+        CK(cudaMalloc(&d_o1, rows * ATT_HEADS * ATT_HD * 2));
+        CK(cudaMalloc(&d_sp1, rows * DSA_TOPK * 4));
+        CK(cudaMalloc(&d_split_o1, (size_t)256 * ATT_HEADS * ATT_HD * 4));
+        CK(cudaMalloc(&d_split_ml1, (size_t)256 * ATT_HEADS * 2 * 4));
+        size_t fb1 = 0, tb1 = 0;
+        ncx_mem_info(&fb1, &tb1);
+        cudaSetDevice(0);
+        std::fprintf(stderr, "[ncx] KV-PEER: kc/vc + attention on card 1; card 1 free after KV and buffers: %.2f GiB of %.2f GiB\n",
+                     fb1 / 1073741824.0, tb1 / 1073741824.0);
+    }
     gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
     CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
     d_idx_scores = dalloc<float>((size_t)std::min(Tmax, IDX_TILE) * (size_t)max_ctx);
@@ -2041,7 +2174,18 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
     nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
+    if (kv_dev1) {
+        // NCX_KV_PEER: append the new K/V rows to card 1 (host-staged peer copy ordered after the projections on st)
+        cudaStream_t s0 = st;
+        CK(cudaEventRecord(ev_kv01, s0));
+        CK(cudaSetDevice(1));
+        CK(cudaStreamWaitEvent(stk1, ev_kv01, 0));
+        CK(cudaMemcpyPeerAsync(d.kc + (size_t)p0 * ATT_HD, 1, d_dsa_k, 0, (size_t)T * ATT_HD * 2, stk1));
+        CK(cudaMemcpyPeerAsync(d.vc + (size_t)p0 * ATT_HD, 1, d_dsa_v, 0, (size_t)T * ATT_HD * 2, stk1));
+        CK(cudaSetDevice(0));
+    } else {
+        nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
+    }
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
@@ -2061,8 +2205,25 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         sparse = d_idx_topk;
     }
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
-    nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                     NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+    if (!kv_dev1) {
+        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+                         NcKvType::BF16, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+    } else {
+        // NCX_KV_PEER: run the attention on card 1 where kc/vc live (q, top-k ids and out are the only PCIe traffic)
+        cudaStream_t s0 = st;
+        CK(cudaEventRecord(ev_kv01, s0));
+        CK(cudaSetDevice(1));
+        CK(cudaStreamWaitEvent(stk1, ev_kv01, 0));
+        const size_t qbytes = (size_t)T * ATT_HEADS * ATT_HD * 2;
+        CK(cudaMemcpyPeerAsync(d_q1, 1, d_dsa_q, 0, qbytes, stk1));
+        if (sparse) CK(cudaMemcpyPeerAsync(d_sp1, 1, sparse, 0, (size_t)T * DSA_TOPK * 4, stk1));
+        nc_mqa_attention(d_q1, d.kc, d.vc, sparse ? d_sp1 : nullptr, DSA_TOPK, d_o1, d_split_o1, d_split_ml1, p0, T, ATT_HEADS, ATT_HD, stk1, nullptr,
+                         NcKvType::BF16, nc_device_sm_version(0) >= 80);
+        CK(cudaMemcpyPeerAsync(d_dsa_o, 0, d_o1, 1, qbytes, stk1));
+        CK(cudaEventRecord(ev_kv10, stk1));
+        CK(cudaSetDevice(0));
+        CK(cudaStreamWaitEvent(s0, ev_kv10, 0));
+    }
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
     if (skip_wo) return;
     qlin(d.wo, d_dsa_o, T, d_mixer);
