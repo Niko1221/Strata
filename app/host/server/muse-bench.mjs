@@ -20,6 +20,9 @@ export async function benchmark(key, prompt = '', env = process.env, launch = ex
     const value = env['STRATA_MUSE_' + flag.replaceAll('-', '_').toUpperCase()];
     if (value) args.push('--' + flag, value);
   }
+  if (key === 'moe4' && env.STRATA_MUSE_JULIETTA_LAYER0) {
+    args.push('--julietta-layer0', env.STRATA_MUSE_JULIETTA_LAYER0);
+  }
   if (env.STRATA_MUSE_VRAM_ONLY === '1') args.push('--vram-only');
   if (typeof prompt !== 'string' || prompt.length > 12000 || prompt.includes('\0')) throw new Error('Invalid prompt');
   if (prompt) args.push('--prompt-env');

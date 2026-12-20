@@ -12,7 +12,7 @@ __global__ void k_pack_down(const unsigned* src, unsigned* dst, unsigned* invali
     for (int i = threadIdx.x; i < 80 * words; i += blockDim.x) {
         const int e = i / (20 * words);
         const int local = i % (20 * words);
-        unsigned value = src[(e * 6656 + blockIdx.x) * (20 * words) + local];
+        unsigned value = src[(e * gridDim.x + blockIdx.x) * (20 * words) + local];
         if (e >= 2 && local >= 19 * words) {
             if (value) atomicExch(invalid, 1u);
             continue;

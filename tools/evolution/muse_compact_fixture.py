@@ -1,0 +1,79 @@
+"""Exercise the 78-block Q4_K layout end-to-end on synthetic weights."""
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+
+import numpy as np
+
+from dense_to_moe_gguf import GgufHeader, _set_int_kv, _encode_string, _align_up, ggml_nbytes
+from muse_compare import measure
+from muse_q4_experts import _convert
+
+
+def fixture(template, output):
+    src = GgufHeader(template)
+    records = list(src.records)
+    for key, value in (("embedding_length", 256), ("feed_forward_length", 19968)):
+        _set_int_kv(records, "muse-glimmer." + key, value)
+    header = bytearray(b"GGUF" + struct.pack("<IQQ", src.version, len(src.tensors), len(records)))
+    for _, record in records:
+        header.extend(record)
+    offset = 0
+    for t in src.tensors:
+        if ".ffn_" in t.name and len(t.dims) == 2:
+            t.type_id = 12
+            t.dims = [19968, 256] if "down" in t.name else [256, 19968]
+        elif len(t.dims) == 2:
+            t.dims[1 if "attn_output" in t.name else 0] = 256
+        elif t.dims == [8]:
+            t.dims = [256]
+        header.extend(_encode_string(t.name))
+        header.extend(struct.pack("<I" + "Q"*len(t.dims) + "IQ", len(t.dims), *t.dims, t.type_id, offset))
+        offset = _align_up(offset + ggml_nbytes(t.type_id, t.dims), src.alignment)
+    rng = np.random.default_rng(9)
+    with output.open("xb") as stream:
+        stream.write(header)
+        for t in src.tensors:
+            stream.write(bytes(_align_up(stream.tell(), src.alignment)-stream.tell()))
+            if t.type_id == 12:
+                for i in range(0, t.nbytes()//144, 1024):
+                    n = min(1024, t.nbytes()//144-i)
+                    raw = rng.integers(0, 256, (n, 144), dtype=np.uint8)
+                    raw[:, :4].view("<f2")[:] = [0.000125, 0.0009375]
+                    stream.write(raw.tobytes())
+            elif len(t.dims) == 1:
+                stream.write(np.ones(t.dims, dtype="<f4").tobytes())
+            else:
+                stream.write(rng.normal(0, 0.05, t.dims).astype("<f4").tobytes())
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("test_binary", type=Path)
+    ap.add_argument("engine", type=Path)
+    ap.add_argument("output", type=Path)
+    ap.add_argument("--devices", nargs="+", type=int, default=[0])
+    args = ap.parse_args()
+    out = args.output
+    out.mkdir(parents=True, exist_ok=False)
+    template = out / "template.gguf"
+    dense = out / "dense.gguf"
+    moe = out / "moe.gguf"
+    subprocess.run([str(args.test_binary.resolve()), "--emit-model", str(template)], check=True)
+    fixture(template, dense)
+    _convert(dense, moe, False, layers=8, embedding=256)
+    passed = True
+    for device in args.devices:
+        directory = out / f"gpu-{device}"
+        flags = ["--device", str(device), "--qsa-index", "off", "--vram-only"]
+        result = measure(args.engine, dense, moe, flags, directory, vocab=8,
+                         prompts=((1, 2), (3, 1, 2), (1, 2, 5, 3)), bench=(1, 2)*16, count=8)
+        for name in ("candidate", "candidate-forced"):
+            if "compact Q4_K reduction for 8 layers" not in (directory / (name+".log")).read_text():
+                raise RuntimeError("compact kernel did not run on all layers")
+        logits = np.fromfile(directory / "dense-forced.f32", dtype="<f4").reshape(-1, 8)
+        if len(np.unique(logits, axis=0)) < 2:
+            raise ValueError("constant fixture logits")
+        passed &= result["exact"]
+    raise SystemExit(0 if passed else 1)

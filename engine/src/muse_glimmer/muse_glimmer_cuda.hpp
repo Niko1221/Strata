@@ -17,6 +17,7 @@ namespace strata::muse_glimmer {
 /// NVMe spill file with a 64-bit seek index; the plan is ms/GiB-priced (placement.hpp).
 struct PlacementOptions {
     std::string qsa_path;
+    std::string julietta_layer0;
     int64_t vram_budget_mib = -1;   ///< the weights' VRAM; < 0: the card's free memory
     int64_t reserve_mib = -1;       ///< kept free beside the weights; < 0: 1024 when a budget is given
     int64_t ram_budget_mib = -1;    ///< host RAM for streamed weights (a quarter pinned, the rest pageable); < 0: none

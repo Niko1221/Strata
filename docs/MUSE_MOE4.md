@@ -10,8 +10,25 @@ This source build runs a short benchmark or completes a piece of text. It loads 
 |---|---:|---|---|
 | Original INT4 | 15,686,273,440 | Q4_K | Dense |
 | Mechanical MoE-4 | 45,496,213,376 | F16 | 4 of 4 |
+| Compact MoE-4 | 15,990,857,600 | Q4_K | 4 of 4 |
 
-Each of the 52 layers splits 19,968 intermediate channels into four groups of 4,992. All four router weights are 0.25. Multiplying each down projection by four cancels the averaging in exact arithmetic. The CUDA path requantizes the F16 expert matrices to Q8_0 on load. Both the conversion and the reduction order can change logits. This is a placement experiment. It does not train a sparse router or promise faster generation.
+The compact GGUF splits each FFN into groups of 20, 20, 19 and 19 Q4_K blocks. The final two groups have zero padding. The F16 variant uses four groups of 4,992 channels and requantizes them to Q8_0 on CUDA. The mechanical router weights are 0.25. The compact CUDA path folds these weights into the down projection on the GPU.
+
+## Julietta top-3
+
+Julietta 0.2.0 trained a sparse router and the output projection for layer zero. The CUDA runner reads only the selected three experts during that layer's forward pass. The other 51 layers keep all four experts. This experiment requires a separate full-model evaluation. It is excluded from the baseline upload.
+
+With Python, NumPy, requests, gguf and julietta==0.2.0 installed, use a new data directory on healthy storage. Training uses host memory. Run training on a suitable machine.
+
+```powershell
+python tools/evolution/muse_julietta_layer0.py data pilot.npy --fetch
+python tools/evolution/muse_julietta_router.py data routed.npz
+python tools/evolution/muse_julietta_router.py data routed.npz --check
+python tools/evolution/export_muse_julietta.py routed.npz layer0.mgjt
+python tools/evolution/muse_julietta_reference.py data/layer.bin layer0.mgjt reference
+```
+
+Pass `--julietta-layer0 layer0.mgjt` to the native runner or Terminal benchmark with a verified compact MoE-4. Set `STRATA_MUSE_JULIETTA_LAYER0` to its absolute sidecar path for the desktop MoE preset. Dense ignores this desktop setting. The sidecar adds about 532 MB of FP32 parameters. It requires VRAM for the layer-zero gate and up matrices. Confirm that the runner logs `Julietta top-3 active on layer 0`.
 
 Use the original GGUF or one complete converted GGUF. The unfinished part00, part01 and part02 byte ranges are not independently loadable GGUF shards.
 
@@ -80,11 +97,14 @@ CUDA discovers the adjacent muse.qsa automatically. The Terminal accepts --qsa-i
 Create a new output on a volume with enough space. Keep the original intact.
 
 ```powershell
-python tools/evolution/dense_to_moe_gguf.py $env:STRATA_MUSE_DENSE --experts 4 --ffn-type f16 --out new-moe4.gguf
-python tools/evolution/publish_muse_moe4.py new-moe4.gguf
+python tools/evolution/muse_q4_experts.py $env:STRATA_MUSE_DENSE new-moe4.gguf
+python tools/evolution/publish_muse_moe4.py new-moe4.gguf --dense $env:STRATA_MUSE_DENSE --engine $env:STRATA_MUSE_ENGINE --device 1 --evidence baseline
+python tools/evolution/muse_compare.py $env:STRATA_MUSE_DENSE new-moe4.gguf --engine $env:STRATA_MUSE_ENGINE --device 1 --evidence routed --julietta-layer0 layer0.mgjt
 ```
 
-The validator checks the tensor directory, all expert shapes and all router values. It only uploads with an explicit reviewed SHA-256 supplied to `--publish-sha256`. Confirm redistribution terms for the exact input before publishing. The target is [the existing model repository](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF). The uploader checks the remote size and LFS digest and refuses to replace a different file.
+Choose the device using `--list-devices`. Use fresh evidence directories. QSA is disabled in these checks unless requested. The upload tool without `--publish-sha256` is local only. Publication additionally needs a reviewed model digest, successful validation, bit-identical full-vocabulary logits on matched prefixes, matching generated tokens and median prefill/decode of at least 3,000/250 tokens per second without regression against Dense. Tests use a 512-token prompt and 32 generated tokens, one warmup and three timed runs. These checks cover the measured examples only.
+
+Confirm redistribution terms for the exact input before publishing. The target is [the existing model repository](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF). The uploader checks the remote size and LFS digest and refuses to replace a different file.
 
 ## Local model provenance
 

@@ -13,6 +13,7 @@ def configure(parser):
     device = parser.add_mutually_exclusive_group()
     device.add_argument("--device", type=int)
     device.add_argument("--gpus", help="two CUDA indices, e.g. 0,1 (auto-detect by default)")
+    parser.add_argument("--julietta-layer0", type=Path, help="research top-3 sidecar for compact MoE-4")
     parser.add_argument("--qsa-index", help="custom packed index or off (default: adjacent muse.qsa)")
     parser.add_argument("--vram-only", action="store_true", help="no weight streaming or CPU hidden-state relay after load")
     parser.add_argument("--vram-budget-mib", type=int)
@@ -74,7 +75,7 @@ def run(args):
             cmd.append("--vram-only")
         elif flags and args.ram_budget_mib is None:
             cmd.extend(["--ram-budget-mib", "12288"])
-        for key in ("qsa_index", "vram_budget_mib", "ram_budget_mib", "nvme_dir"):
+        for key in ("julietta_layer0", "qsa_index", "vram_budget_mib", "ram_budget_mib", "nvme_dir"):
             value = getattr(args, key)
             if value is not None:
                 cmd.extend(["--" + key.replace("_", "-"), str(value)])

@@ -438,6 +438,7 @@ void usage() {
                 "  keeps N MiB free beside them (default 1024), --ram-budget-mib N is the host RAM for the\n"
                 "  streamed weights (a quarter pinned, the rest pageable) and --nvme-dir DIR holds the overflow\n"
                 "  spill file.  --print-placement prints the decision table and exits without serving.\n"
+                "  --julietta-layer0 FILE uses a research top-3 router and learned output projection in layer 0\n"
                 "  --vram-only keeps weights and hidden states on GPU after loading, requires P2P for two GPUs\n"
                 "  --serve speaks the engine line protocol (READY, then GEN requests answered with PP / T / DONE;\n"
                 "  STOP cancels), the same one the NemoChonk runner speaks; --ctx caps its context.\n");
@@ -501,6 +502,10 @@ int run(int argc, char** argv) {
                 std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices\n");
                 return 2;
             }
+        } else if (a == "--julietta-layer0") {
+            placement.julietta_layer0 = next("--julietta-layer0");
+            if (placement.julietta_layer0.empty()) return 2;
+            placement_flags = true;
         } else if (a == "--qsa-index") {
             placement.qsa_path = next("--qsa-index");
         } else if (a == "--vram-budget-mib") {
@@ -551,6 +556,10 @@ int run(int argc, char** argv) {
         return 2;
     }
     try {
+        if (!placement.julietta_layer0.empty() && (device < 0 || placement.print_placement)) {
+            std::fprintf(stderr, "--julietta-layer0 requires CUDA execution\n");
+            return 2;
+        }
         if (device < 0 && !placement.qsa_path.empty() && placement.qsa_path != "off") {
             std::fprintf(stderr, "--qsa-index needs a CUDA device\n");
             return 2;

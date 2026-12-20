@@ -4,7 +4,7 @@
 
 > Local weight verification failed on a repeat read. Do not distribute these candidates. [Test results](docs/MUSE_RESEARCH.ja.md)
 
-[Benchmark Dense and MoE-4 or complete text](docs/MUSE_MOE4.md) from the source app or Terminal. The original Q4_K file is 15.69 GB. The 45.50 GB conversion uses four F16 experts per layer and runs all four for every token. Choose Dense for the smaller file. Use MoE-4 to test weight placement across memory tiers.
+[Run Muse-Glimmer](docs/MUSE_MOE4.md) from the development app or Terminal. The compact Q4_K file uses 15.99 GB. [Julietta](docs/MUSE_MOE4.md#julietta-top-3) trains a sparse router and down projection for layer zero. Its CUDA path runs three of four experts there. Full-model accuracy and speed remain unverified.
 
 ## Published Windows builds
 

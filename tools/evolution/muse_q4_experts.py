@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from dense_to_moe_gguf import (GgufHeader, _plan, _set_int_kv, _write, _estimate_bytes,
-                               _copy_range, GGML_TYPES, CHUNK_BYTES)
+                               _copy_range, GGML_TYPES)
 
 BLOCKS = (20, 20, 19, 19)
 
@@ -19,28 +19,51 @@ def write_stack(src, dst, data_start, t, chunk):
             dst.write(bytes((t.stack_ff - size) * row))
         return
     # In Q4_K only d and dmin need scaling. Keep the packed scales and codes.
+    # Write a bounded stripe to each expert. The GGUF layout is expert-major.
     src.seek(base)
-    raw = np.frombuffer(bytearray(src.read(t.dense.nbytes())), dtype=np.uint8).reshape(t.n_embd, sum(BLOCKS), 144)
-    scales = raw[:, :, :4].view("<f2")
-    with np.errstate(over="raise", invalid="raise"):
-        scales *= 4
-    if not np.isfinite(scales).all():
-        raise ValueError("non-finite down projection scale")
-    start = 0
-    for blocks in BLOCKS:
-        out = np.zeros((t.n_embd, max(BLOCKS), 144), dtype=np.uint8)
-        out[:, :blocks] = raw[:, start:start+blocks]
-        dst.write(out.tobytes())
-        start += blocks
+    first = dst.tell()
+    stride = max(BLOCKS) * 144
+    rows = max(1, min(64, chunk // (sum(BLOCKS) * 144)))
+    for row in range(0, t.n_embd, rows):
+        count = min(rows, t.n_embd - row)
+        size = count * sum(BLOCKS) * 144
+        buf = bytearray(src.read(size))
+        if len(buf) != size:
+            raise EOFError("truncated down projection")
+        raw = np.frombuffer(buf, dtype=np.uint8).reshape(count, sum(BLOCKS), 144)
+        scales = raw[:, :, :4].view("<f2")
+        with np.errstate(over="raise", invalid="raise"):
+            scales *= 4
+        if not np.isfinite(scales).all():
+            raise ValueError("non-finite down projection scale")
+        start = 0
+        for expert, blocks in enumerate(BLOCKS):
+            out = np.zeros((count, max(BLOCKS), 144), dtype=np.uint8)
+            out[:, :blocks] = raw[:, start:start+blocks]
+            dst.seek(first + (expert * t.n_embd + row) * stride)
+            dst.write(out.tobytes())
+            start += blocks
+    dst.seek(first + len(BLOCKS) * t.n_embd * stride)
 
 
 def convert(source, output, dry_run=False):
+    if not dry_run:
+        from muse_compare import DENSE_SHA, digest
+        if digest(source) != DENSE_SHA:
+            raise ValueError("source differs from pinned Muse-Glimmer Q4_K")
+    _convert(source, output, dry_run, layers=52, embedding=6656)
+    if not dry_run:
+        from verify_muse_q4 import verify
+        verify(source, output, DENSE_SHA)
+
+
+def _convert(source, output, dry_run, *, layers, embedding):
     src = GgufHeader(source)
     if src.values.get("general.architecture") != "muse-glimmer":
         raise ValueError("expected Muse-Glimmer")
     planned, geometry = _plan(src, 4, 1)
-    if set(geometry) != set(range(52)) or any(g[:2] != (6656, 19968) for g in geometry.values()):
-        raise ValueError("expected 52 layers of 6656 x 19968")
+    if set(geometry) != set(range(layers)) or any(g[:2] != (embedding, 19968) for g in geometry.values()):
+        raise ValueError(f"expected {layers} layers of {embedding} x 19968")
     width = max(BLOCKS) * 256
     for t in planned:
         if t.dense is None:
@@ -61,7 +84,7 @@ def convert(source, output, dry_run=False):
         return
     if output.exists() or output.with_name(output.name + ".tmp").exists():
         raise FileExistsError(output)
-    _write(source, output, src, records, planned, CHUNK_BYTES, stack_writer=write_stack)
+    _write(source, output, src, records, planned, 1 << 20, stack_writer=write_stack)
     if output.stat().st_size != size:
         raise ValueError("output size mismatch")
     GgufHeader(output)

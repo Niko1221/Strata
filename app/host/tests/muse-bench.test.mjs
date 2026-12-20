@@ -38,3 +38,14 @@ test('VRAM-only preset propagates to the Terminal', async () => {
     return {stdout: '{}'};
   });
 });
+
+test('Julietta applies only to the MoE preset', async () => {
+  const local = {...env, STRATA_MUSE_DENSE: resolve('dense.gguf'), STRATA_MUSE_JULIETTA_LAYER0: resolve('layer0.mgjt')};
+  for (const key of ['dense', 'moe4']) {
+    await benchmark(key, '', local, async (_, args) => {
+      assert.equal(args.includes('--julietta-layer0'), key === 'moe4');
+      assert.equal(args.includes(local.STRATA_MUSE_JULIETTA_LAYER0), key === 'moe4');
+      return {stdout: '{}'};
+    });
+  }
+});

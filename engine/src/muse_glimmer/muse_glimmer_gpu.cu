@@ -25,6 +25,7 @@
 #include "placement.hpp"
 #include "muse_index.hpp"
 #include "muse_compact.cuh"
+#include "muse_julietta.cuh"
 
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -318,6 +319,10 @@ public:
         if (strict && (!placement->qsa_path.empty() || std::getenv("STRATA_MUSE_EXPERT_PROBE") ||
                        std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
             throw std::runtime_error("VRAM-only inference excludes CPU QSA and diagnostic readback");
+        const bool routed = placement && !placement->julietta_layer0.empty();
+        if (routed && (N != 6656 || FF != 5120 || g.n_layers != 52 ||
+                       g.n_expert != 4 || g.n_expert_used != 4))
+            throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K MoE-4 layout");
         if (placement && !placement->qsa_path.empty()) load_index(placement->qsa_path);
         if (placement != nullptr) plan(*placement, w);
         if (!first_) emb_ = make_tiered(w, "token_embd.weight", V, N);
@@ -359,8 +364,16 @@ public:
                     L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
                 L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
                 L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
+                if (l == 0 && routed) {
+                    if (L.fixed_route.experts.empty() || L.gate_exps.tier != Tier::kVram ||
+                        L.up_exps.tier != Tier::kVram || L.gate_exps.type != 12 || L.up_exps.type != 12)
+                        throw std::runtime_error("Julietta requires resident Q4_K gate/up and a mechanical router");
+                    load_julietta(placement->julietta_layer0);
+                    L.julietta = true;
+                    continue;
+                }
                 const auto dn = t("ffn_down_exps.weight");
-                if (!L.fixed_route.experts.empty() && N == 6656 && FF == 5120 &&
+                if (!L.fixed_route.experts.empty() && N <= 6656 && FF == 5120 &&
                     !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
                     L.compact = compact_down(w, dn, L.down_exps);
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
@@ -377,12 +390,13 @@ public:
             for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo}) stream_order_.push_back(m);
             if (L.moe) {
                 if (L.fixed_route.experts.empty()) stream_order_.push_back(&L.router);
-                for (TieredMat* m : {&L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
+                if (!L.julietta)
+                    for (TieredMat* m : {&L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
             } else
                 for (TieredMat* m : {&L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
         }
         const auto fused = std::count_if(layers_.begin(), layers_.end(),
-            [](const Layer& l) { return !l.fixed_route.experts.empty(); });
+            [](const Layer& l) { return !l.julietta && !l.fixed_route.experts.empty(); });
         if (fused) {
             std::fprintf(stderr, "CUDA %d Muse fused gate/up for %lld all-active layers\n", dev_, (long long) fused);
             moe_up_ = alloc((size_t) (4 * FF));
@@ -513,7 +527,11 @@ public:
                 k_add<<<blocks_of(N), kThreads>>>(x_, aout_, (int) N);
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.fn, N, 1);
-                if (L.compact) {
+                if (L.julietta) {
+                    jt_forward(h_, jt_weights_, jt_route_, L.gate_exps.resident.raw, L.up_exps.resident.raw,
+                               jt_weights_ + 4 * N, moe_fg_, fd_, true);
+                    cuda_check(cudaGetLastError(), "Julietta top-3 dispatch");
+                } else if (L.compact) {
                     gemv_t(L.gate_exps, h_, moe_fg_);
                     gemv_t(L.up_exps, h_, moe_up_);
                     k_compact_swiglu<<<blocks_of(19968), kThreads>>>(moe_fg_, moe_up_, compact_fg_);
@@ -618,6 +636,31 @@ private:
     DevPtr page_mask_;
     size_t mask_capacity_ = 0;
 
+    float* jt_weights_ = nullptr;
+    JuliettaRoute* jt_route_ = nullptr;
+
+    void load_julietta(const std::string& path) {
+        constexpr size_t bytes = 6656ULL * (4 + 19968) * sizeof(float);
+        std::ifstream stream(path, std::ios::binary | std::ios::ate);
+        char tag[8];
+        if (!stream || stream.tellg() != bytes + 8 || !stream.seekg(bytes).read(tag, 8) ||
+            std::memcmp(tag, "MGJT0001", 8))
+            throw std::runtime_error("invalid Julietta layer-zero weights");
+        stream.seekg(0);
+        jt_weights_ = alloc(bytes / sizeof(float));
+        jt_route_ = static_cast<JuliettaRoute*>(alloc_bytes(sizeof(JuliettaRoute)));
+        std::vector<float> stripe(1 << 18);
+        for (size_t off = 0; off < bytes / sizeof(float); off += stripe.size()) {
+            const size_t n = std::min(stripe.size(), bytes / sizeof(float) - off);
+            if (!stream.read((char*)stripe.data(), n * sizeof(float)) ||
+                !std::all_of(stripe.begin(), stripe.begin()+n, [](float x) { return std::isfinite(x); }))
+                throw std::runtime_error("invalid Julietta coefficient");
+            cuda_check(cudaMemcpy(jt_weights_ + off, stripe.data(), n * sizeof(float),
+                                  cudaMemcpyHostToDevice), "Julietta weight upload");
+        }
+        std::fprintf(stderr, "CUDA %d Julietta top-3 active on layer 0 (research)\n", dev_);
+    }
+
     void load_index(const std::string& path) {
         constexpr size_t weights = 640 * 6656;
         constexpr size_t stride = weights + 256;
@@ -670,6 +713,7 @@ private:
         float* fn = nullptr;
         bool moe = false;
         bool compact = false;
+        bool julietta = false;
         Routing fixed_route;   // mechanical four-way split only
         TieredMat fg, fu, fd;            // the dense FFN
         TieredMat router, gate_exps, up_exps, down_exps;   // the expertified FFN
@@ -954,7 +998,8 @@ private:
         const auto it = plan_index_.find(name);
         if (it != plan_index_.end() && plan_.mats[it->second].tier != Tier::kVram) return false;
         const Mat m = w.mat(name);
-        constexpr size_t n = 6656, block = 144, row = 78 * block;
+        const size_t n = (size_t) cfg_.g.n_embd;
+        constexpr size_t block = 144, row = 78 * block;
         if (!m || !m.raw || m.raw_type != 12 || m.rows != 4 * n ||
             m.cols != 5120 || m.raw_row_bytes != 20 * block) return false;
         size_t free_bytes = 0, total = 0;
