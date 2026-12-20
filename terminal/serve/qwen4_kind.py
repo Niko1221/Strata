@@ -431,6 +431,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
                                                  main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)
+            # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
+            if gguf and "--batch-mtp" not in args:
+                from strata_control import user_args
+                if "--batch-mtp" in user_args.capture(cfg):
+                    args.append("--batch-mtp")
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)

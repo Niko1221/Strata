@@ -98,6 +98,21 @@ class Sidecars(unittest.TestCase):
                 self.assertEqual(args[args.index("--spec") + 1], depth)
                 self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
 
+    def test_gguf_batch_mtp_follows_the_active_sidecar(self):
+        (self.td / "dense.bin").touch()
+        for drafting, mode, flags, expected in (
+            ("off", "on", ["--batch-mtp"], 1),
+            ("mtp", "on", ["--batch-mtp"], 1),
+            ("off", "on", [], 0),
+            ("off", "off", ["--batch-mtp"], 0),
+        ):
+            with self.subTest(drafting=drafting, mode=mode, flags=flags), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(qwen4_mtp=str(self.td), qwen4_mtp_mode=mode, drafting=drafting,
+                               parallel=2, user_args=flags)
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertEqual("--mtp" in args, mode == "on")
+                self.assertEqual(args.count("--batch-mtp"), expected)
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
