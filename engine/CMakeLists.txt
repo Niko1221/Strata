@@ -1249,7 +1249,7 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
   add_subdirectory(src/nemochonk nemochonk)
 endif()
 
-option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine" ON)
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine" OFF)
 if(STRATA_BUILD_GLIMMER AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
   add_subdirectory(src/glimmer glimmer)
 endif()

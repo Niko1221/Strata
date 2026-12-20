@@ -303,6 +303,10 @@ struct GlimmerVision::Impl {
             return RawTensor{};
         }
         const auto& ti = it->second;
+        if (data_offset > file_buf.size() || ti.offset > file_buf.size() - data_offset) {
+            throw std::runtime_error("mmproj tensor out of bounds: " + name);
+        }
+        const size_t avail = file_buf.size() - data_offset - ti.offset;
         RawTensor r;
         r.data = file_buf.data() + data_offset + ti.offset;
         r.type = ti.type;
@@ -314,11 +318,33 @@ struct GlimmerVision::Impl {
             r.n_out = static_cast<int>(ti.dims[1]);
         }
         r.row_bytes = ggml_row_bytes(r.type, r.n_in);
+        if (r.n_in <= 0 || r.n_out <= 0) {
+            throw std::runtime_error("mmproj tensor has invalid shape: " + name);
+        }
+        if (ti.dims.size() <= 2) {
+            if (r.row_bytes == 0 || static_cast<size_t>(r.n_out) > avail / r.row_bytes) {
+                throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
+            }
+        } else if (r.type == 0) {
+            size_t total = 1;
+            for (int64_t d : ti.dims) total *= static_cast<size_t>(d);
+            if (total > avail / sizeof(float)) {
+                throw std::runtime_error("mmproj F32 tensor exceeds file bounds: " + name);
+            }
+        }
         return r;
     }
 
+    static const float* as_f32(const RawTensor& t, const std::string& label) {
+        if (!t.data || t.type != 0) {
+            throw std::runtime_error("mmproj expected F32 tensor for " + label +
+                                     " (got type " + std::to_string(t.type) + ")");
+        }
+        return reinterpret_cast<const float*>(t.data);
+    }
+
     const float* get_f32(const std::string& name) const {
-        return reinterpret_cast<const float*>(get_tensor(name).data);
+        return as_f32(get_tensor(name), name);
     }
 };
 
@@ -534,8 +560,8 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 
     // Patch embedding: [n_patches, H]
     const int patch_k = 3 * P * P;
-    const float* pw0 = reinterpret_cast<const float*>(impl_->patch_w0.data);
-    const float* pw1 = impl_->patch_w1.data ? reinterpret_cast<const float*>(impl_->patch_w1.data) : nullptr;
+    const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
+    const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
     std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
     std::vector<float> patch_buf(static_cast<size_t>(patch_k));
 
@@ -565,7 +591,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     // Add learned position embeddings (bilinearly interpolated from 32x32 if grid != 32)
     const int pos_n = impl_->pos_embd.n_out;
     const int pos_g = static_cast<int>(std::round(std::sqrt(static_cast<double>(pos_n))));
-    const float* pe = reinterpret_cast<const float*>(impl_->pos_embd.data);
+    const float* pe = Impl::as_f32(impl_->pos_embd, "pos_embd");
     for (int py = 0; py < grid; ++py) {
         const float sy = (static_cast<float>(py) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid) - 0.5f;
         const int y0 = std::max(0, std::min(pos_g - 1, static_cast<int>(std::floor(sy))));
@@ -598,19 +624,19 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     std::vector<float> branch(static_cast<size_t>(n_patches) * H);
     std::vector<float> ffn(static_cast<size_t>(n_patches) * I);
 
-    layer_norm_batch(x.data(), reinterpret_cast<const float*>(impl_->pre_ln_w.data),
-                     reinterpret_cast<const float*>(impl_->pre_ln_b.data),
+    layer_norm_batch(x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
+                     Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     for (int l = 0; l < impl_->n_layers; ++l) {
         const auto& lw = impl_->layers[l];
-        layer_norm_batch(x.data(), reinterpret_cast<const float*>(lw.ln1_w.data),
-                         reinterpret_cast<const float*>(lw.ln1_b.data),
+        layer_norm_batch(x.data(), Impl::as_f32(lw.ln1_w, "ln1_w"),
+                         Impl::as_f32(lw.ln1_b, "ln1_b"),
                          norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.q_w, reinterpret_cast<const float*>(lw.q_b.data), norm.data(), q.data(), n_patches, n_threads);
-        linear_batch(lw.k_w, reinterpret_cast<const float*>(lw.k_b.data), norm.data(), k.data(), n_patches, n_threads);
-        linear_batch(lw.v_w, reinterpret_cast<const float*>(lw.v_b.data), norm.data(), v.data(), n_patches, n_threads);
+        linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads);
+        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads);
+        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads);
 
         // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
         const int half_d = head_dim >> 1;
@@ -682,21 +708,21 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         }
         for (auto& th : pool) th.join();
 
-        linear_batch(lw.out_w, reinterpret_cast<const float*>(lw.out_b.data), attn_out.data(), branch.data(), n_patches, n_threads);
+        linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
 
-        layer_norm_batch(x.data(), reinterpret_cast<const float*>(lw.ln2_w.data),
-                         reinterpret_cast<const float*>(lw.ln2_b.data),
+        layer_norm_batch(x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
+                         Impl::as_f32(lw.ln2_b, "ln2_b"),
                          norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.ffn_up_w, reinterpret_cast<const float*>(lw.ffn_up_b.data), norm.data(), ffn.data(), n_patches, n_threads);
+        linear_batch(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, n_threads);
         for (float& val : ffn) val = gelu_f32(val);
-        linear_batch(lw.ffn_down_w, reinterpret_cast<const float*>(lw.ffn_down_b.data), ffn.data(), branch.data(), n_patches, n_threads);
+        linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads);
         for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
     }
 
     // Post-LN
-    layer_norm_batch(x.data(), reinterpret_cast<const float*>(impl_->post_ln_w.data),
-                     reinterpret_cast<const float*>(impl_->post_ln_b.data),
+    layer_norm_batch(x.data(), Impl::as_f32(impl_->post_ln_w, "post_ln_w"),
+                     Impl::as_f32(impl_->post_ln_b, "post_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
 
     // 2x2 pixel-shuffle downsample -> [nx * ny, H * 4] CHANNEL-OUTER: out[c*(ds*ds)+s]

@@ -284,6 +284,7 @@ struct GlimmerEngine::Impl {
     float* h_stage_xnorm = nullptr;
     bool p2p_ok = false;
     cudaEvent_t ev_tap = nullptr;
+    cudaEvent_t ev_tap_done = nullptr;
     cudaGraphExec_t graph_t1 = nullptr;
     bool graph_t1_tried = false;
     cudaGraphExec_t graph_t16 = nullptr;
@@ -308,6 +309,14 @@ struct GlimmerEngine::Impl {
         model.load(target_gguf, draft_gguf, gpus);
 
         const auto& cfg = model.cfg;
+        if (cfg.head_dim != 128) {
+            throw std::runtime_error("strata-glimmer requires head_dim == 128 (got " +
+                                     std::to_string(cfg.head_dim) + ")");
+        }
+        if (model.df_cfg.enabled && model.df_cfg.head_dim != 128) {
+            throw std::runtime_error("strata-glimmer requires draft head_dim == 128 (got " +
+                                     std::to_string(model.df_cfg.head_dim) + ")");
+        }
         const int H = cfg.n_embd;
         const int I = cfg.n_ff;
         const int max_k = std::max(I, cfg.n_embd * 5);
@@ -328,6 +337,9 @@ struct GlimmerEngine::Impl {
             }
             cudaSetDevice(0);
             GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(&ev_tap, cudaEventDisableTiming));
+            cudaSetDevice(model.draft_device);
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(&ev_tap_done, cudaEventDisableTiming));
+            cudaSetDevice(0);
             GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_stage_res, static_cast<size_t>(kMaxChunk) * H * sizeof(float), cudaHostAllocPortable));
             GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_stage_xnorm, static_cast<size_t>(kMaxChunk) * H * sizeof(float), cudaHostAllocPortable));
         }
@@ -451,6 +463,7 @@ struct GlimmerEngine::Impl {
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
         if (ev_tap) { cudaSetDevice(0); cudaEventDestroy(ev_tap); ev_tap = nullptr; }
+        if (ev_tap_done) { cudaSetDevice(model.draft_device); cudaEventDestroy(ev_tap_done); ev_tap_done = nullptr; }
         if (h_stage_res) cudaFreeHost(h_stage_res);
         if (h_stage_xnorm) cudaFreeHost(h_stage_xnorm);
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
@@ -578,7 +591,13 @@ struct GlimmerEngine::Impl {
                         return;
                     }
                 }
-                if (static_cast<size_t>(N) * K <= w.nc_deq_elems) {
+                const bool has_bf16_tc = strata::nemochonk::nc_device_has_bf16_tc(w.dev);
+                const bool fp32_pf = strata::nemochonk::nc_use_fp32_prefill(w.dev);
+                const size_t deq_need = has_bf16_tc
+                    ? static_cast<size_t>(N) * K
+                    : (fp32_pf ? 2u * (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N))
+                               : (static_cast<size_t>(N) * K + static_cast<size_t>(T) * (static_cast<size_t>(K) + N)));
+                if (deq_need <= w.nc_deq_elems) {
                     auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
                     strata::nemochonk::NcLinearWeight nc_w;
                     nc_w.qtype = nc_qt;
@@ -609,9 +628,11 @@ struct GlimmerEngine::Impl {
             }
             if (is_iq_type(mat.ggml_type)) {
                 strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
                 return;
             }
             strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
             return;
         }
         if (native_ok && T <= 16) {
@@ -629,6 +650,7 @@ struct GlimmerEngine::Impl {
                 } else {
                     strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
                 }
+                GLIMMER_CUDA_CHECK(cudaGetLastError());
             }
             return;
         }
@@ -684,6 +706,7 @@ struct GlimmerEngine::Impl {
             } else {
                 strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
             }
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
         }
     }
 
@@ -826,6 +849,9 @@ struct GlimmerEngine::Impl {
                         w.res, static_cast<size_t>(H) * sizeof(float),
                         static_cast<size_t>(H) * sizeof(float), T,
                         cudaMemcpyDefault, tw.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap_done, tw.stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done, 0));
                 }
                 ++tap_idx;
             }
@@ -874,7 +900,13 @@ struct GlimmerEngine::Impl {
                 graph_t1_tried = true;
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(ws[0].stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    forward_target_body(1, true, false);
+                    try {
+                        forward_target_body(1, true, false);
+                    } catch (...) {
+                        cudaStreamEndCapture(ws[0].stream, &g);
+                        if (g) cudaGraphDestroy(g);
+                        throw;
+                    }
                     if (cudaStreamEndCapture(ws[0].stream, &g) == cudaSuccess && g) {
                         cudaGraphInstantiate(&graph_t1, g, nullptr, nullptr, 0);
                         cudaGraphDestroy(g);
@@ -894,7 +926,13 @@ struct GlimmerEngine::Impl {
                 graph_t16_tried = true;
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(ws[0].stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    forward_target_body(16, true, true);
+                    try {
+                        forward_target_body(16, true, true);
+                    } catch (...) {
+                        cudaStreamEndCapture(ws[0].stream, &g);
+                        if (g) cudaGraphDestroy(g);
+                        throw;
+                    }
                     if (cudaStreamEndCapture(ws[0].stream, &g) == cudaSuccess && g) {
                         cudaGraphInstantiate(&graph_t16, g, nullptr, nullptr, 0);
                         cudaGraphDestroy(g);
@@ -1155,6 +1193,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens exceeds max_context");
     }
+    impl_->cached_prompt.clear();
+    impl_->oldest_swa = 0;
     impl_->ensure_kv_mapped(pos0 + T);
     for (int off = 0; off < T; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, T - off);
@@ -1170,6 +1210,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings exceeds max_context");
     }
+    impl_->cached_prompt.clear();
+    impl_->oldest_swa = 0;
     impl_->ensure_kv_mapped(pos0 + T);
     for (int off = 0; off < T; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, T - off);
@@ -1195,7 +1237,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
-    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens);
+    const bool use_dflash = impl_->model.df_cfg.enabled;
+    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {
@@ -1216,7 +1259,6 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.setup_s = t_setup_done - t_start;
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (computing logits only on the last token)
-    const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
@@ -1260,10 +1302,14 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.rounds = 1;
 
     if (on_delta && !on_delta({tok})) {
-        impl_->cached_prompt = prompt_ids;
-        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end());
-        if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
-            impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+        if (pos0_override < 0) {
+            impl_->cached_prompt = prompt_ids;
+            if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
+                impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+            }
+        } else {
+            impl_->cached_prompt.clear();
+            impl_->oldest_swa = 0;
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
@@ -1279,6 +1325,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             const double t0 = prof ? now_sec() : 0.0;
             auto draft_ids = impl_->draft_propose(tok, pos);
             const double t1 = prof ? now_sec() : 0.0;
+            impl_->ensure_kv_mapped(pos + impl_->model.df_cfg.block_size);
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
             auto verified = (opts.temperature <= 0.0f)
                                 ? impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size)
@@ -1342,10 +1389,15 @@ std::vector<int32_t> GlimmerEngine::generate(
                      r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
     }
 
-    impl_->cached_prompt = prompt_ids;
-    impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
-    if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
-        impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+    if (pos0_override < 0) {
+        impl_->cached_prompt = prompt_ids;
+        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
+            impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+        }
+    } else {
+        impl_->cached_prompt.clear();
+        impl_->oldest_swa = 0;
     }
     return generated;
 }

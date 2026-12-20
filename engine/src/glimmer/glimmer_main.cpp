@@ -416,9 +416,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             std::fflush(stdout);
             continue;
         }
-        if (static_cast<int64_t>(r.ids.size()) + r.max_new > capacity) {
-            std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n",
-                        r.max_new, static_cast<int>(r.ids.size()) + r.max_new, capacity);
+        const int req_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
+        if (static_cast<int64_t>(req_pos0) + static_cast<int64_t>(r.ids.size()) + r.max_new > capacity) {
+            std::printf("ERR the prompt and its %d new tokens need %lld of %d context positions\n",
+                        r.max_new,
+                        static_cast<long long>(req_pos0) + static_cast<long long>(r.ids.size()) + r.max_new,
+                        capacity);
             std::fflush(stdout);
             continue;
         }
@@ -495,6 +498,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             }
             gen_ids = std::move(seg);
             gen_pos0 = cur_pos;
+            if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
+                std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
+                            r.max_new,
+                            static_cast<long long>(gen_pos0) + static_cast<long long>(gen_ids.size()) + r.max_new,
+                            capacity);
+                std::fflush(stdout);
+                continue;
+            }
         }
         engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
             [&](const std::vector<int32_t>& delta) -> bool {
@@ -589,6 +600,10 @@ int main(int argc, char** argv) {
         int max_tokens = 128;
         bool serve_line_proto = false;
         bool serve_stdio = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--serve") serve_line_proto = true;
+        }
+        std::vector<std::string> unknown_args;
         std::string kv_arg = "fp16";
         bool elastic = false;
         int kv_init_tokens = 4096;
@@ -626,10 +641,17 @@ int main(int argc, char** argv) {
                 print_usage();
                 return 0;
             } else {
-                std::cerr << "Unknown argument: " << a << "\n";
-                print_usage();
-                return 2;
+                if (serve_line_proto) {
+                    unknown_args.push_back(a);
+                } else {
+                    std::cerr << "Unknown argument: " << a << "\n";
+                    print_usage();
+                    return 2;
+                }
             }
+        }
+        for (const auto& ua : unknown_args) {
+            std::fprintf(stderr, "[glimmer] ignoring unknown argument in --serve mode: %s\n", ua.c_str());
         }
 
         if (model_path.empty()) {
