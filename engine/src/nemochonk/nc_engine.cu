@@ -6588,6 +6588,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (!opts.mmproj_path.empty()) {
         if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
         impl_->mmproj.set_keep_weights(opts.mmproj_keep_weights);
+        impl_->mmproj.set_vision_cpu(opts.mmproj_vision_cpu);
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";

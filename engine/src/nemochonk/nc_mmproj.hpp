@@ -15,7 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <thread>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -382,6 +387,8 @@ public:
     // twice their BF16 size: ~2.7 s per image on PCIe 3.0, most of it CPU. Costs the projector's BF16 size in
     // pinned RAM (3.4 GB for NemoChonk-Nano); VRAM use is unchanged.
     void set_keep_weights(bool on) { keep_weights_ = on; if (!on) free_weight_cache(); }
+    // --vision-cpu 0|1: run the Pixtral tower on the host CPU (fp32, no CUDA, no VRAM).
+    void set_vision_cpu(bool on) { vision_cpu_ = on; }
     // Whether the last encode had to shrink the picture because GPU memory was short (its tokens then depend on
     // that moment's free VRAM, so a persistent cache must not keep them).
     bool last_encode_shrunk() const { return last_shrunk_; }
@@ -437,6 +444,10 @@ public:
     // than is free next to the language model; then the photo is encoded again at a smaller size instead of failing.
     bool encode_rgb(const uint8_t* rgb, int src_w, int src_h,
                     std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
+        if (vision_cpu_) {
+            last_shrunk_ = false;
+            return encode_rgb_capped_cpu(rgb, src_w, src_h, cfg_.image_size, out_bf16, out_tokens, err);
+        }
         const int unit = std::max(1, cfg_.patch_size * cfg_.spatial_merge_size);
         int cap = cfg_.image_size;
         last_shrunk_ = false;
@@ -1107,10 +1118,345 @@ private:
         return out;
     }
 
+
+    // ---------------------------------------------------------------- CPU (host) encoder
+    // Same math as the host branch of encode_rgb_capped(), with multithreaded fp32 GEMMs and the
+    // transformer weights read layer-by-layer from the GGUF / .strata vision file (no CUDA, no VRAM).
+    void vision_cpu_for(int n, const std::function<void(int, int)>& fn) const {
+        const int nt = (int)std::max(1u, std::thread::hardware_concurrency());
+        if (nt <= 1 || n < 8) { fn(0, n); return; }
+        std::vector<std::thread> th;
+        const int chunk = (n + nt - 1) / nt;
+        for (int t = 0; t < nt; ++t) {
+            const int a = t * chunk, b = std::min(n, a + chunk);
+            if (a < b) th.emplace_back(fn, a, b);
+        }
+        for (auto& t : th) t.join();
+    }
+
+    bool read_linear_f32_any(const std::string& tname, int out_d, int in_d,
+                             std::vector<float>& out_w, std::string& err) const {
+        if (!is_strata_ && !cfg_.mistral_names) return gguf_.read_tensor_f32(tname, out_w, err);
+        std::string sname = tname;
+        if (tname == "mm.1.weight") sname = "vision_language_adapter.w_in.weight";
+        else if (tname == "mm.2.weight") sname = "vision_language_adapter.w_out.weight";
+        else if (tname.rfind("v.blk.", 0) == 0) {
+            size_t dot = tname.find('.', 6);
+            std::string idx = tname.substr(6, dot - 6);
+            std::string tail = tname.substr(dot + 1);
+            std::string pref = "vision_encoder.transformer.layers." + idx + ".";
+            if (tail == "attn_q.weight") sname = pref + "attention.wq.weight";
+            else if (tail == "attn_k.weight") sname = pref + "attention.wk.weight";
+            else if (tail == "attn_v.weight") sname = pref + "attention.wv.weight";
+            else if (tail == "attn_out.weight") sname = pref + "attention.wo.weight";
+            else if (tail == "ffn_gate.weight") sname = pref + "feed_forward.w1.weight";
+            else if (tail == "ffn_down.weight") sname = pref + "feed_forward.w2.weight";
+            else if (tail == "ffn_up.weight") sname = pref + "feed_forward.w3.weight";
+        }
+        if (!is_strata_) return gguf_.read_tensor_f32(sname, out_w, err);
+        const auto* t = strata_.find_trunk(sname);
+        if (!t) { err = "missing .strata vision tensor: " + sname; return false; }
+        if (t->format == "S8_K") {
+            const size_t row_b = (size_t)(in_d / 256) * 262u;
+            std::vector<uint8_t> raw((size_t)out_d * row_b);
+            if (!strata_.read_trunk_raw(sname, raw.data(), raw.size(), err)) return false;
+            out_w.resize((size_t)out_d * (size_t)in_d);
+            for (int r = 0; r < out_d; ++r) {
+                float* dst = out_w.data() + (size_t)r * (size_t)in_d;
+                strata::quant::sk::dequant_sk_row(raw.data() + (size_t)r * row_b,
+                                                  strata::quant::sk::SkCode::S8_K, dst, (size_t)in_d);
+                if (t->fwht128) nc_fwht128_f32_cpu(dst, dst, (size_t)in_d);
+            }
+            return true;
+        }
+        return strata_.read_trunk_as_f32(sname, out_w, (size_t)out_d * (size_t)in_d, err);
+    }
+
+    // Tile kernels for the host GEMM (acc[r][0..out_d) += in[r][k] * wt[k][0..out_d)), scalar + AVX2.
+    static void vision_cpu_tile_scalar(const float* wt, const float* in, float* acc, int nr, int in_d, int out_d) {
+        for (int k = 0; k < in_d; ++k) {
+            const float* wk = wt + (size_t)k * out_d;
+            for (int r = 0; r < nr; ++r) {
+                const float a = in[(size_t)r * in_d + k];
+                if (a == 0.0f) continue;
+                float* ar = acc + (size_t)r * out_d;
+                for (int o = 0; o < out_d; ++o) ar[o] += a * wk[o];
+            }
+        }
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    __attribute__((target("avx2,fma")))
+    static void vision_cpu_tile_avx2(const float* wt, const float* in, float* acc, int nr, int in_d, int out_d) {
+        for (int k = 0; k < in_d; ++k) {
+            const float* wk = wt + (size_t)k * out_d;
+            for (int r = 0; r < nr; ++r) {
+                const float a = in[(size_t)r * in_d + k];
+                if (a == 0.0f) continue;
+                float* ar = acc + (size_t)r * out_d;
+                for (int o = 0; o < out_d; ++o) ar[o] += a * wk[o];
+            }
+        }
+    }
+#endif
+
+    // out[rows, out_d] = in[rows, in_d] * w[out_d, in_d]^T on the host CPU (w row-major, read from the GGUF/.strata).
+    bool vision_cpu_linear(const std::string& name, int rows, int in_d, int out_d,
+                           const std::vector<float>& in, std::vector<float>& out, std::string& err) const {
+        std::vector<float> w;
+        if (!read_linear_f32_any(name, out_d, in_d, w, err)) return false;
+        if ((int)w.size() != in_d * out_d) { err = "mmproj linear dim mismatch for " + name; return false; }
+        out.assign((size_t)rows * out_d, 0.0f);
+        // Transpose the weights once into [in_d, out_d] (32x32 tiles) so the kernel writes contiguous output rows.
+        std::vector<float> wt((size_t)in_d * out_d);
+        const int TB = 32;
+        const int nt_k = (in_d + TB - 1) / TB, nt_o = (out_d + TB - 1) / TB;
+        vision_cpu_for(nt_k * nt_o, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const int k0 = (t / nt_o) * TB, o0 = (t % nt_o) * TB;
+                const int ke = std::min(in_d, k0 + TB), oe = std::min(out_d, o0 + TB);
+                for (int o = o0; o < oe; ++o) {
+                    const float* src = w.data() + (size_t)o * in_d + k0;
+                    for (int k = 0; k < ke - k0; ++k) wt[(size_t)(k0 + k) * out_d + o] = src[k];
+                }
+            }
+        });
+        const int TR = 32;
+        const int n_tiles = (rows + TR - 1) / TR;
+#if defined(__x86_64__) || defined(__i386__)
+        const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+        vision_cpu_for(n_tiles, [&](int t0, int t1) {
+            std::vector<float> acc((size_t)TR * out_d);
+            for (int t = t0; t < t1; ++t) {
+                const int r0 = t * TR;
+                const int nr = std::min(TR, rows - r0);
+                std::fill(acc.begin(), acc.begin() + (size_t)nr * out_d, 0.0f);
+#if defined(__x86_64__) || defined(__i386__)
+                if (avx2) vision_cpu_tile_avx2(wt.data(), in.data() + (size_t)r0 * in_d, acc.data(), nr, in_d, out_d);
+                else vision_cpu_tile_scalar(wt.data(), in.data() + (size_t)r0 * in_d, acc.data(), nr, in_d, out_d);
+#else
+                vision_cpu_tile_scalar(wt.data(), in.data() + (size_t)r0 * in_d, acc.data(), nr, in_d, out_d);
+#endif
+                for (int r = 0; r < nr; ++r)
+                    std::memcpy(out.data() + (size_t)(r0 + r) * out_d, acc.data() + (size_t)r * out_d,
+                                sizeof(float) * (size_t)out_d);
+            }
+        });
+        return true;
+    }
+
+    bool encode_rgb_capped_cpu(const uint8_t* rgb, int src_w, int src_h, int cap,
+                               std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
+        if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
+        if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
+        if (cfg_.patch_size <= 0 || cfg_.spatial_merge_size <= 0) { err = "invalid patch geometry"; return false; }
+        const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
+        const double ratio = std::max(1.0, (double)std::max(src_w, src_h) / (double)std::max(1, cap));
+        auto align_up = [&](int n) {
+            int v = std::max(1, (int)std::nearbyint((double)n / ratio));
+            return (v + unit - 1) / unit * unit;
+        };
+        const int dst_w = align_up(src_w), dst_h = align_up(src_h);
+        struct Tap { int p[4]; float w[4]; };
+        auto taps = [](int n, int m) {
+            std::vector<Tap> t((size_t)m);
+            constexpr float A = -0.75f;
+            for (int i = 0; i < m; ++i) {
+                const double z = (i + 0.5) * ((double)n / m) - 0.5;
+                const int b0 = (int)std::floor(z);
+                const float x = (float)(z - b0), y = 1.0f - x;
+                for (int j = 0; j < 4; ++j) t[(size_t)i].p[j] = std::clamp(b0 + j - 1, 0, n - 1);
+                float* w = t[(size_t)i].w;
+                w[0] = A * x * y * y;
+                w[1] = ((A + 2) * x - (A + 3)) * x * x + 1;
+                w[2] = ((A + 2) * y - (A + 3)) * y * y + 1;
+                w[3] = 1 - w[0] - w[1] - w[2];
+            }
+            return t;
+        };
+        const auto TX = taps(src_w, dst_w), TY = taps(src_h, dst_h);
+        std::vector<float> img((size_t)3 * dst_h * dst_w);
+        for (int y = 0; y < dst_h; ++y) {
+            const Tap& ty = TY[(size_t)y];
+            for (int x = 0; x < dst_w; ++x) {
+                const Tap& tx = TX[(size_t)x];
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0.0f;
+                    for (int j = 0; j < 4; ++j)
+                        for (int i = 0; i < 4; ++i)
+                            v += (float)rgb[((size_t)ty.p[j] * src_w + tx.p[i]) * 3 + c] * (tx.w[i] * ty.w[j]);
+                    img[(size_t)c * dst_h * dst_w + (size_t)y * dst_w + x] =
+                        (v / 255.0f - cfg_.image_mean[c]) / cfg_.image_std[c];
+                }
+            }
+        }
+        const int ps = cfg_.patch_size;
+        const int nh = dst_h / ps, nw = dst_w / ps;
+        const int N = nh * nw;
+        const int H = cfg_.hidden_size;
+        const int F = cfg_.ffn_size;
+        const int n_heads = cfg_.head_count;
+        const int hd = H / n_heads;
+        const int P = cfg_.projection_dim;
+        const int patch_elems = 3 * ps * ps;
+        const int sm = cfg_.spatial_merge_size;
+        if (P <= 0 || F <= 0 || patch_embd_.size() != size_t(H) * patch_elems ||
+            mm_patch_merger_.size() != size_t(H) * H * sm * sm || pre_ln_.size() != size_t(H) ||
+            mm_input_norm_.size() != size_t(H)) {
+            err = "mmproj invalid dimensions"; return false;
+        }
+        for (int i = 0; i < cfg_.block_count; ++i)
+            if (ln1_[(size_t)i].size() != size_t(H) || ln2_[(size_t)i].size() != size_t(H)) {
+                err = "mmproj invalid norm"; return false;
+            }
+        std::vector<float> rope_cos((size_t)N * hd), rope_sin((size_t)N * hd);
+        build_2d_rope(nh, nw, hd, cfg_.rope_freq_base, rope_cos.data(), rope_sin.data());
+        std::vector<float> x((size_t)N * H, 0.0f);
+        vision_cpu_for(N, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const int py = t / nw, px = t % nw;
+                float* dst = x.data() + (size_t)t * H;
+                for (int oc = 0; oc < H; ++oc) {
+                    const float* w_oc = patch_embd_.data() + (size_t)oc * patch_elems;
+                    double acc = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        for (int ky = 0; ky < ps; ++ky) {
+                            const float* im_row = img.data() + ((size_t)c * dst_h + py * ps + ky) * dst_w + px * ps;
+                            const float* wk_row = w_oc + ((size_t)c * ps + ky) * ps;
+                            for (int kx = 0; kx < ps; ++kx) acc += (double)im_row[kx] * wk_row[kx];
+                        }
+                    }
+                    dst[oc] = (float)acc;
+                }
+            }
+        });
+        rmsnorm_inplace(x.data(), pre_ln_.data(), N, H, cfg_.norm_eps);
+
+        std::vector<float> hnorm((size_t)N * H), q, k, v, att, proj, gate, up, ff_in, ff_out;
+        bool ok = true;
+        for (int bi = 0; bi < cfg_.block_count && ok; ++bi) {
+            const std::string bp = "v.blk." + std::to_string(bi);
+            std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
+            rmsnorm_inplace(hnorm.data(), ln1_[(size_t)bi].data(), N, H, cfg_.norm_eps);
+            ok = vision_cpu_linear(bp + ".attn_q.weight", N, H, H, hnorm, q, err) &&
+                 vision_cpu_linear(bp + ".attn_k.weight", N, H, H, hnorm, k, err) &&
+                 vision_cpu_linear(bp + ".attn_v.weight", N, H, H, hnorm, v, err);
+            if (!ok) break;
+            apply_2d_rope(q.data(), N, n_heads, hd, rope_cos.data(), rope_sin.data());
+            apply_2d_rope(k.data(), N, n_heads, hd, rope_cos.data(), rope_sin.data());
+            att.assign((size_t)N * H, 0.0f);
+            const float inv_sqrt_d = 1.0f / std::sqrt((float)hd);
+            vision_cpu_for(n_heads, [&](int h0, int h1) {
+                std::vector<float> sc((size_t)N);
+                for (int h = h0; h < h1; ++h) {
+                    for (int i = 0; i < N; ++i) {
+                        const float* qr = q.data() + ((size_t)i * n_heads + h) * hd;
+                        float mx = -1e30f;
+                        for (int j = 0; j < N; ++j) {
+                            const float* kr = k.data() + ((size_t)j * n_heads + h) * hd;
+                            float sv = 0.0f;
+                            for (int d = 0; d < hd; ++d) sv += qr[d] * kr[d];
+                            sv *= inv_sqrt_d;
+                            sc[(size_t)j] = sv;
+                            if (sv > mx) mx = sv;
+                        }
+                        float se = 0.0f;
+                        for (int j = 0; j < N; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); se += sc[(size_t)j]; }
+                        const float isum = 1.0f / std::max(se, 1e-12f);
+                        float* orow = att.data() + ((size_t)i * n_heads + h) * hd;
+                        for (int j = 0; j < N; ++j) {
+                            const float pj = sc[(size_t)j] * isum;
+                            const float* vr = v.data() + ((size_t)j * n_heads + h) * hd;
+                            for (int d = 0; d < hd; ++d) orow[d] += pj * vr[d];
+                        }
+                    }
+                }
+            });
+            ok = vision_cpu_linear(bp + ".attn_out.weight", N, H, H, att, proj, err);
+            if (!ok) break;
+            for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+            std::memcpy(hnorm.data(), x.data(), (size_t)N * H * sizeof(float));
+            rmsnorm_inplace(hnorm.data(), ln2_[(size_t)bi].data(), N, H, cfg_.norm_eps);
+            ok = vision_cpu_linear(bp + ".ffn_gate.weight", N, H, F, hnorm, gate, err) &&
+                 vision_cpu_linear(bp + ".ffn_up.weight", N, H, F, hnorm, up, err);
+            if (!ok) break;
+            ff_in.resize((size_t)N * F);
+            for (size_t i = 0; i < ff_in.size(); ++i) {
+                const float g = gate[i];
+                ff_in[i] = (g / (1.0f + std::exp(-g))) * up[i];
+            }
+            ok = vision_cpu_linear(bp + ".ffn_down.weight", N, F, H, ff_in, ff_out, err);
+            if (!ok) break;
+            for (size_t i = 0; i < x.size(); ++i) x[i] += ff_out[i];
+        }
+        if (!ok) return false;
+
+        const int mh = nh / sm, mw = nw / sm;
+        const int M = mh * mw;
+        const int merge_in_dim = sm * sm * H;
+        std::vector<float> merged((size_t)M * H, 0.0f);
+        rmsnorm_inplace(x.data(), mm_input_norm_.data(), N, H, cfg_.norm_eps);
+        vision_cpu_for(M, [&](int m0, int m1) {
+            std::vector<float> cat((size_t)merge_in_dim);
+            for (int m = m0; m < m1; ++m) {
+                const int my = m / mw, mx = m % mw;
+                for (int c = 0; c < H; ++c)
+                    for (int dy = 0; dy < sm; ++dy)
+                        for (int dx = 0; dx < sm; ++dx)
+                            cat[(size_t)(c * sm * sm + dy * sm + dx)] =
+                                x[(size_t)((my * sm + dy) * nw + (mx * sm + dx)) * H + c];
+                float* dst = merged.data() + (size_t)m * H;
+                for (int o = 0; o < H; ++o) {
+                    const float* wrow = mm_patch_merger_.data() + (size_t)o * merge_in_dim;
+                    double acc = 0.0;
+                    for (int k_i = 0; k_i < merge_in_dim; ++k_i) acc += (double)cat[(size_t)k_i] * wrow[k_i];
+                    dst[o] = (float)acc;
+                }
+            }
+        });
+        std::vector<float> p1, p2;
+        if (!vision_cpu_linear("mm.1.weight", M, H, P, merged, p1, err)) return false;
+        if (cfg_.use_gelu_tanh) {
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            for (float& vi : p1)
+                vi = 0.5f * vi * (1.0f + std::tanh(kSqrt2OverPi * (vi + 0.044715f * vi * vi * vi)));
+        } else {
+            for (float& vi : p1)
+                vi = 0.5f * vi * (1.0f + std::erf(vi * 0.7071067811865475f));
+        }
+        if (!vision_cpu_linear("mm.2.weight", M, P, P, p1, p2, err)) return false;
+
+        const bool has_brk = !img_break_.empty() && (int)img_break_.size() == P;
+        out_tokens = has_brk ? (mh * mw + std::max(0, mh - 1)) : M;
+        out_bf16.resize((size_t)out_tokens * P);
+        size_t wpos = 0;
+        for (int my = 0; my < mh; ++my) {
+            for (int mx = 0; mx < mw; ++mx) {
+                const float* src = p2.data() + (size_t)(my * mw + mx) * P;
+                for (int d = 0; d < P; ++d) out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(src[d]);
+            }
+            if (has_brk && my + 1 < mh) {
+                for (int d = 0; d < P; ++d) out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(img_break_[(size_t)d]);
+            }
+        }
+        double sum2 = 0.0; int nans = 0;
+        for (float vi : p2) {
+            if (!std::isfinite(vi)) nans++;
+            else sum2 += (double)vi * vi;
+        }
+        for (uint16_t w : out_bf16) if ((w & 0x7f80u) == 0x7f80u) {
+            err = "nonfinite image embedding"; return false;
+        }
+        std::fprintf(stderr, "[mmproj-cpu] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
+                     dst_w, dst_h, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans);
+        return true;
+    }
+
     bool loaded_ = false;
     bool is_strata_ = false;
     int cuda_dev_ = 0;
     bool keep_weights_ = true;
+    bool vision_cpu_ = false;
     mutable bool last_shrunk_ = false;
     mutable std::vector<std::string> lin_order_;  // the linear layers in the order the last picture ran them
     struct CachedWeight { uint16_t* bf16 = nullptr; size_t count = 0; bool pinned = false; };
