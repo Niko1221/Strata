@@ -338,13 +338,31 @@ endif()
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 if(MSVC)
-  set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
+                                "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/clang:-mfma")
+  else()
+    set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  endif()
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  if(STRATA_CPU_OPT_ZNVER3)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                   PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
+    else()
+      set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                   PROPERTY COMPILE_OPTIONS "/favor:AMD64")
+    endif()
+  endif()
 else()
   # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
   set_source_files_properties(src/kernels/cpu/expert.cpp
                               PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(STRATA_CPU_OPT_ZNVER3)
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/hadamard.cpp APPEND
+                 PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
+  endif()
 endif()
 # AVX-VNNI (Alder Lake, Sapphire Rapids and later): the AVX-2 expert kernels' vpdpwssd / vpdpbusd copies (q2_avx2.cpp,
 # iq_avx2.cpp; *_rows.inl), taken at run time where cpu_avxvnni_ok().  GCC and Clang compile only those functions with
@@ -486,14 +504,32 @@ macro(strata_cpu_native_experts)
   endif()
   target_include_directories(strata_kernels_cpu PRIVATE third_party/ggml)
   if(MSVC)
-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
-                                PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
+                                  src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp
+                                  PROPERTIES COMPILE_OPTIONS
+                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2;/clang:-mf16c;/clang:-mfma")
+    else()
+      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
+                                  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    endif()
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(STRATA_CPU_OPT_ZNVER3)
+      if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
+                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
+                     PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c")
+      else()
+        set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
+                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
+                     PROPERTY COMPILE_OPTIONS "/favor:AMD64")
+      endif()
+    endif()
     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): 128-bit integer lanes,
@@ -511,6 +547,11 @@ macro(strata_cpu_native_experts)
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
     # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    if(STRATA_CPU_OPT_ZNVER3)
+      set_property(SOURCE src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
+                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp APPEND
+                   PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
+    endif()
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
