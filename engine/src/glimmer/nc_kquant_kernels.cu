@@ -2,6 +2,7 @@
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
 #include "nc_iq_tables.hpp"
+#include "glimmer_tc16.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
@@ -2099,6 +2100,29 @@ void launch_kquant_gemv_any(NcQuantType qt, const uint8_t* W, const uint8_t* act
     }
 }
 
+// Quantize BF16 [M, K] -> packed Q81Block [M, K/32] (36 B/block: half2(d, sum) + int8 qs[32]) for glimmer_tc16.cuh.
+__global__ void k_kq_bf16_to_q8_1_blk(const __nv_bfloat16* __restrict__ x,
+                                      strata::glimmer::tc16::Q81Block* __restrict__ out,
+                                      int total_blks) {
+    const int b = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= total_blks) return;
+    const float v = kq_bf16_to_f32(x[(size_t)b * 32 + lane]);
+    float amax = fabsf(v);
+    float sum = v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float d = amax / 127.0f;
+    const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = max(-127, min(127, q));
+    out[b].qs[lane] = (int8_t)q;
+    if (lane == 0) out[b].ds = __floats2half2_rn(d, sum);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2405,6 +2429,24 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     int dev = 0;
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+    // 2-stage cp.async/SMEM Tensor Core path for M in 7..16 (sm_80+, Q4_K/Q5_K/IQ3_XXS/IQ3_S/IQ2_S).
+    if (has_bf16_tc && M >= 7 && M <= 16 && (K & 255) == 0 && deq_scratch != nullptr) {
+        const bool tc16_qt = (W.qtype == NcQuantType::Q4_K || W.qtype == NcQuantType::Q5_K ||
+                              W.qtype == NcQuantType::IQ3_XXS || W.qtype == NcQuantType::IQ3_S ||
+                              W.qtype == NcQuantType::IQ2_S);
+        if (tc16_qt) {
+            const int total_blks = M * (K >> 5);
+            auto* q8_buf = reinterpret_cast<strata::glimmer::tc16::Q81Block*>(deq_scratch);
+            k_kq_bf16_to_q8_1_blk<<<(total_blks + 3) / 4, 128, 0, stream>>>(A, q8_buf, total_blks);
+            bool ok = false;
+            if (W.qtype == NcQuantType::Q4_K)         ok = strata::glimmer::tc16::launch_tc16_q4k(W.raw, q8_buf, C, K, N, M, stream);
+            else if (W.qtype == NcQuantType::Q5_K)    ok = strata::glimmer::tc16::launch_tc16_q5k(W.raw, q8_buf, C, K, N, M, stream);
+            else if (W.qtype == NcQuantType::IQ3_XXS) ok = strata::glimmer::tc16::launch_tc16_iq3(18, W.raw, q8_buf, C, K, N, M, stream);
+            else if (W.qtype == NcQuantType::IQ3_S)   ok = strata::glimmer::tc16::launch_tc16_iq3(21, W.raw, q8_buf, C, K, N, M, stream);
+            else if (W.qtype == NcQuantType::IQ2_S)   ok = strata::glimmer::tc16::launch_tc16_iq2s(W.raw, q8_buf, C, K, N, M, stream);
+            if (ok) return;
+        }
+    }
     const bool fp32_pf = nc_use_fp32_prefill(dev);
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K

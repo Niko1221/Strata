@@ -530,7 +530,16 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
     const int grid = S / P;
     const int n_patches = grid * grid;
-    const int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    if (const char* lim = std::getenv("NCXV_THREADS")) {
+        char* end = nullptr;
+        const long v = std::strtol(lim, &end, 10);
+        if (end == lim || *end != '\0' || v <= 0) {
+            err = "NCXV_THREADS must be a positive integer";
+            return false;
+        }
+        n_threads = std::min(n_threads, static_cast<int>(v));
+    }
 
     // Bilinear resize to S x S and normalize with (x/255 - mean) / std
     std::vector<float> pix(static_cast<size_t>(3) * S * S);

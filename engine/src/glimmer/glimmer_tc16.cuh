@@ -841,7 +841,7 @@ inline bool launch_tc16_iq2s(const void* weights, const void* x_q8_1, float* y,
 }
 
 // Coalesced cp.async BM=32, BN=64 prefill kernel for Q4_K (T > 16).
-__global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
+static __global__ void __launch_bounds__(256) k_tc_prefill_q4k_cpasync(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int T, int N, int K) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1179,7 +1179,7 @@ inline bool launch_tc_prefill_smem(int ggml_type, const void* weights, const voi
     return false;
 }
 
-__global__ void k_f32_to_fp8(const float* __restrict__ in, __nv_fp8_e4m3* __restrict__ out, int64_t n) {
+static __global__ void k_f32_to_fp8(const float* __restrict__ in, __nv_fp8_e4m3* __restrict__ out, int64_t n) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __nv_fp8_e4m3(in[i]);
 }
