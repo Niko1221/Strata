@@ -26402,13 +26402,16 @@ int main(int argc, char** argv) {
                         int64_t turn_at = -1;
                         for (int64_t i = n - 1; i > rd_from; --i)
                             if (ids[(size_t) i] == o.turn_token) { turn_at = i; break; }
-                        if (turn_at > 0 && o.tail_role_token >= 0)
-                            for (int64_t i = turn_at - 1; i > rd_from; --i)
+                        if (turn_at > 0 && o.tail_role_token >= 0) {
+                            // A restored checkpoint can be exactly at the start of the temporary turn.
+                            const int64_t first = from_ck ? rd_from : rd_from + 1;
+                            for (int64_t i = turn_at - 1; i >= first; --i)
                                 if (ids[(size_t) i] == o.turn_token) {
                                     if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
                                     break;
                                 }
-                        sl.rd_ck = turn_at;
+                        }
+                        if (turn_at > rd_from) sl.rd_ck = turn_at;  // at rd_from the slot kept it above
                     }
                     if (plk) {
                         // STRATA_PIPED_LOOKUP: the slot's lookup history - its tokens and the one its next window was to
@@ -30104,12 +30107,16 @@ int main(int argc, char** argv) {
             // #458 (opt-in): a short turn of --tail-role-token's role right before the new assistant turn (the
             // server's trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another
             // effort, or the next turn of the chat - finds the conversation without it
-            if (turn_at > 0 && o.tail_role_token >= 0)
-                for (int64_t i = turn_at - 1; i > resume; --i)
+            if (turn_at > 0 && o.tail_role_token >= 0) {
+                // On a retry the trailing turn itself can start at the restored checkpoint. Do not
+                // replace it with a checkpoint after the directive. A live append has no such save.
+                const int64_t first = resume > 0 && !from_live ? resume : resume + 1;
+                for (int64_t i = turn_at - 1; i >= first; --i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
                         break;
                     }
+            }
             // A prompt read from token 0 also stops at its FIRST turn boundary: the end of the system prompt (with
             // the tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root,
             // which the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.
