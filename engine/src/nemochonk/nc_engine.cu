@@ -39,6 +39,22 @@ static inline bool nc_tc_ok(int sm) {
 #endif
 }
 
+// The grouped MXFP4 TC kernels (k_mxfp4_w{1,2}_tc_grouped) additionally carry an fp16 WMMA branch that
+// compiles from sm_70 (Volta): BF16 WMMA needs sm_80+, but fp16 WMMA works there, so those two kernels
+// extend the TC expert path down to Volta. Everything else (bf16 WMMA strata/DSA kernels) stays sm_80+.
+// STRATA_NC_FP16_TC=0 forces the generic grouped path back on (kill switch / A-B baseline).
+static inline bool nc_fp16_tc_ok(int sm) {
+#if defined(STRATA_USE_HIP)
+    (void)sm; return false;
+#else
+    static const int env_fp16_tc = []() {
+        const char* e = std::getenv("STRATA_NC_FP16_TC");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    return env_fp16_tc != 0 && sm >= 70;
+#endif
+}
+
 // On HIP the grouped MXFP4 WMMA TC kernels are compiled out, but the generic grouped kernels run
 // groups of up to 8 tokens. That is enough to stream cold host-RAM MXFP4 experts over PCIe during
 // prefill (STRATA_PCIE_COLD_PREFILL=1); the K-quant grouped path stays CUDA-only.
@@ -4215,8 +4231,12 @@ struct NcEngine::Impl {
                                                                                     cfg.expert_latent_dim, cfg.expert_hidden_dim);
             const bool tc_shape = mxfp4_tc_shape || kq_tc_shape;
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && tc_shape) ? 64 : base_gpu_g;
+            const bool tc64_gpu  = (T >= 32) && ((tc_shape && nc_tc_ok(g.sm_version)) ||
+                                                 (mxfp4_tc_shape && nc_fp16_tc_ok(g.sm_version)));
+            const bool tc64_peer = (T >= 32 && peer.active()) && ((tc_shape && nc_tc_ok(peer.sm_version)) ||
+                                                 (mxfp4_tc_shape && nc_fp16_tc_ok(peer.sm_version)));
+            const size_t max_gpu_g  = tc64_gpu ? 64 : base_gpu_g;
+            const size_t max_peer_g = tc64_peer ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -4543,7 +4563,7 @@ struct NcEngine::Impl {
                             peer.d_latent_in, p_grps, plan.n_peer_groups,
                             p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                             L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                            (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                            (T >= 32 && nc_fp16_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
                             peer.d_moe_slot_out, p_slts, T, cfg.num_experts_per_tok);
                     }
                 }
@@ -4694,7 +4714,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                    (T >= 32 && nc_fp16_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
                     g.d_moe_slot_out, dg_slts, T, cfg.num_experts_per_tok);
             }
             }
@@ -4781,7 +4801,7 @@ struct NcEngine::Impl {
             const bool kq_tc = m.is_kquant && nc_tc_ok(g.sm_version) &&
                                nc_kquant_grouped_tc_supported(m.w1_qtype, m.w2_qtype, L, I);
             const size_t max_cg = m.is_kquant ? (kq_tc ? 64u : ((L > 1024) ? 4u : 8u))
-                                              : ((mxfp4_tc_shape && nc_tc_ok(g.sm_version)) ? 64u : 8u);
+                                              : ((mxfp4_tc_shape && nc_fp16_tc_ok(g.sm_version)) ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
@@ -4850,7 +4870,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_tc_ok(g.sm_version),
+                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape && nc_fp16_tc_ok(g.sm_version),
                         g.d_moe_slot_out, g.d_cold_slot[buf], T, cfg.num_experts_per_tok);
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);

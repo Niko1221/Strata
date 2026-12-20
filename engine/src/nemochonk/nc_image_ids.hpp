@@ -145,7 +145,9 @@ struct NcImageDiskCache {
         const fs::path r(root);
         fs::create_directories(r, ec);
         if (ec) return "image disk cache off: cannot create " + root + " (" + ec.message() + ")";
-        fs::permissions(r, fs::perms::owner_all, fs::perm_options::replace, ec);
+#ifndef _WIN32
+        fs::permissions(r, fs::perms::owner_all, fs::perm_options::replace, ec);   // POSIX dir bits; Windows maps ACLs, not these
+#endif
         const std::string id = hex16(ident);
         int stale = 0;
         for (const auto& e : fs::directory_iterator(r, ec)) {
@@ -159,7 +161,9 @@ struct NcImageDiskCache {
         const fs::path d = r / id;
         fs::create_directories(d, ec);
         if (ec) return "image disk cache off: cannot create " + d.string() + " (" + ec.message() + ")";
+#ifndef _WIN32
         fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec);
+#endif
         dir = d;
         cap = cap_bytes;
         dim = dim_;

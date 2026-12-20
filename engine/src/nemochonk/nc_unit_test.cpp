@@ -2135,8 +2135,8 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
-    if (!nc_device_has_bf16_tc(0)) {
-        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+    if (nc_device_sm_version(0) < 70) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_70, no fp16 WMMA branch)\n", nc_device_sm_version(0));
         return true;
     }
     const int T = 32, L = 768, I = 768;
@@ -4667,7 +4667,9 @@ static bool test_image_disk_cache() {
         NcImageDiskCache d;
         d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
         ok &= d.on();
-        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;
+#ifndef _WIN32
+        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;   // POSIX dir bits; Windows maps ACLs, not these
+#endif
         d.put(1, pic(1), toks);
         d.put(2, pic(2), toks);
         std::vector<uint16_t> got;
