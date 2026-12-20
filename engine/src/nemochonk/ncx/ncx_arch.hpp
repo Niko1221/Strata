@@ -175,6 +175,7 @@ inline ArchConfig arch_table(ArchClass c) {
             // 5080: tmax 512/1024/2048/4096 = prefill 316/380/427/458 tok/s but decode 67/66/65/59 (a bigger chunk takes pool slots) -> 1024.
             // NCX_PIN_FRAC experiment (LRU never evicts the top-prior slots) lowered the hit rate (5080 0.829 -> 0.677 at 90%): not kept.
             k.measured = true;
+            k.shortcut_overlap = true;  // A/B measured on RTX 5080 (BW-small): 120.6 -> 126.7 tok/s (+5.1%); runs mixer+shared on st2 beside routed experts + copies on st/stc
             k.default_tmax = 2048;  // sp-fleet 07:36 chunk sweep (5080 / 5060 Ti: prefill 32K +15%, decode -2%); cards of <= 12 GiB keep 1024 (arch_vram_rules)
             k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
