@@ -258,14 +258,15 @@ DEFAULT_DMTP5_METAL = True
 #: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
 #: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
 DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
-DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
-#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
-DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
+DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
+#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
+DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
 DRAFT_DEFAULT_MIN_VRAM_GIB = {
     "bw_big": 15.0,
     "bw_small": 15.0,   # 16 GB+ Blackwell (RTX 5080 / 5070 Ti / 5060 Ti 16G)
     "ada": 23.0,        # 24 GB+ Ada (RTX 4090 / RTX 6000 Ada)
     "ampere": 23.0,     # 24 GB+ Ampere (RTX 3090 / A6000)
+    "volta": 15.0,      # 16 GB+ Volta (V100 / Quadro GV100)
     "gb10": 0.0,        # DGX Spark unified pool
     "rdna4": 15.0,      # R9700 / RX 9070 XT 16 GB+
     "rdna3": 19.0,      # RX 7900 XT 20 GB / 7900 XTX 24 GB
@@ -282,7 +283,7 @@ DRAFT_HOLD_VISION_GIB = 1.9
 DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
                               "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
 #: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
-DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (supported on NVIDIA Ampere / Ada / Blackwell / DGX Spark, "
+DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (supported on NVIDIA Volta / Ampere / Ada / Blackwell / DGX Spark, "
                                 "AMD RDNA 3 / RDNA 4 / Strix Halo, Intel Arc B70 and Apple Silicon), so the 1 GiB drafter file is not loaded.")
 
 
@@ -350,6 +351,8 @@ def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
         return "ada"
     if cc in (80, 86) or (cc == 0 and any(n in name for n in ("rtx 30", "a6000", "a5000", "a4500", "a4000", "a100", "a40", "a10"))):
         return "ampere"
+    if cc == 70 or (cc == 0 and any(n in name for n in ("v100", "gv100", "titan v"))):
+        return "volta"
     return None
 
 
@@ -460,10 +463,11 @@ def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
         return None
     cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (owner rule 2026-12-18): a card of LESS than VISION_GPU_MIN_GIB reads pictures on the processor (the weights sit in RAM), a card of that size or more
-#: keeps them in video memory; a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more.  A person's own choice (`--vision gpu|cpu`, the config key, the environment) wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (0.2.36 policy): discrete cards under VISION_GPU_MIN_GIB (40 GB) read pictures on the processor
+#: (saving ~1.6-2.0 GiB VRAM = +700-900 hot experts on 20/24/32 GB cards and eliminating GPU-vision OOMs), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and 40-96 GB workstation cards
+#: default to GPU.  A person's own choice (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, config key `nemochonk_vision_device` / `vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE) always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 24.0
+VISION_GPU_MIN_GIB = 40.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start
@@ -663,8 +667,38 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
 SERVE_TOKENIZER_DIR = "tokenizer-serve"
 
 
-def serve_tokenizer_dir(model_path) -> Path:
-    return Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+def _dir_writable(path: Path) -> bool:
+    """True when `path` (or its nearest existing parent) can be created and written to (False on read-only Docker :ro mounts, #10337)."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    if not cur.is_dir():
+        return False
+    probe = cur / f".strata-tok-probe-{os.getpid()}"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def serve_tokenizer_dir(model_path, data_dir=None) -> Path:
+    """Where serve reads/writes the converted tokenizer (`tokenizer-serve`).
+    Uses `<model_path parent>/tokenizer-serve` when it already holds `vocab.json` or its parent is writable; falls back to a writable `--data-dir` (or STRATA_DATA_DIR / temp dir) when the model volume is read-only (:ro in Docker, #10337)."""
+    beside = Path(str(model_path)).parent / SERVE_TOKENIZER_DIR
+    if (beside / "vocab.json").is_file() or _dir_writable(beside):
+        return beside
+    import tempfile
+    base = data_dir or os.environ.get("STRATA_DATA_DIR") or os.environ.get("STRATA_HOME")
+    if base:
+        cand = Path(str(base)) / "models" / FAMILY / SERVE_TOKENIZER_DIR
+        if _dir_writable(cand):
+            return cand
+    return Path(tempfile.gettempdir()) / "strata" / FAMILY / SERVE_TOKENIZER_DIR
 
 
 def tokenizer_dir_of(model_path) -> Path | None:

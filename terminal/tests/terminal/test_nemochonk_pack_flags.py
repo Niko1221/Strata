@@ -51,7 +51,7 @@ class Sets(unittest.TestCase):
 class PackStarts(unittest.TestCase):
     def test_every_machine_ultra_and_compact(self):
         for build in ("Ultra", "Compact"):
-            for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "gpu"), (96.0, 128.0, "gpu")):
+            for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "cpu"), (32.0, 64.0, "cpu"), (96.0, 128.0, "gpu")):
                 for vision in (False, True):
                     for drafting in (False, True):
                         out = N.launch_plan(build, [draft_card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)
@@ -63,7 +63,7 @@ class PackStarts(unittest.TestCase):
                         self.assertEqual("--vision" in a, vision, tag)
                         if vision:
                             self.assertEqual(a[a.index("--vision") + 1], "/m/V")
-                            self.assertEqual(a[a.index("--vision-mode") + 1], device, tag)              # the owner rule: under 24 GB the processor, from 24 GB the card
+                            self.assertEqual(a[a.index("--vision-mode") + 1], device, tag)              # 0.2.36 policy: <40 GB discrete defaults CPU, 40 GB+ GPU
                         else:
                             self.assertNotIn("--vision-mode", a)
                         self.assertEqual("--dmtp5" in a, drafting, tag)

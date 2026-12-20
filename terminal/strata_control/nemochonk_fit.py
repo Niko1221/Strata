@@ -366,9 +366,9 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
 
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None) -> str:
-    """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE); with none: a unified-memory PC counts as 24 GB or more
-    (gpu), a card of 24 GiB or more is gpu, a smaller card (8 / 10 / 12 / 16 / 20 GB) and no card at all are cpu.  A 24 GB card reports about 23.5 GiB: the rule reads it with the same 1 GiB slack the other
-    24 GB rules of Strata use (VISION_SLACK_GIB)."""
+    """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and discrete cards of VISION_GPU_MIN_GIB (40 GiB) or more default to gpu; smaller discrete cards (8 / 12 / 16 / 20 / 24 / 32 GB)
+    default to cpu to keep ~2 GiB of VRAM for hot experts while remaining user-overridable to gpu anytime."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
@@ -461,7 +461,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         if room < kv_gib(MIN_CONTEXT * 2, kv, use_dmtp5) and use_dmtp5 and str(dmtp5).lower() not in ("on", "true", "1", "yes"):
             use_dmtp5 = False                     # no room for the drafter's extra KV layer: it is left out (unless the person asked for it)
             fixed = fixed_gib(slots, False, card_gib)
-    elastic = bool(discrete and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX)   # ncx CUDA elastic KV + VMM shrinkable pool (starts at 16K, grows to --ctx)
+    elastic = bool(discrete and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX
+                   and ((card_gib is not None and card_gib <= 24.5) or want_ctx > 131_072))   # ncx CUDA elastic KV + VMM shrinkable PoolArena (auto on <=24.5 GiB or ctx > 128K)
     kv_total = kv_gib(want_ctx, kv, use_dmtp5)
     kv_on_card = kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
@@ -498,7 +499,9 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     else:
         chosen = "vram" if ssd <= 0.0 and exp_ram <= 0.0 and exp_vram >= experts - 1e-9 else "hybrid" if ssd <= SSD_NOTICE_GIB else "nvme"
     resident_pct = 100.0 * exp_vram / experts if experts else 100.0
-    if auto_on and discrete and vram < fixed + kv_total + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB:
+    min_vram_req = (max(fixed + kv_on_card + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB, fixed + kv_total) if elastic
+                    else fixed + kv_total + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB)
+    if auto_on and discrete and vram < min_vram_req:
         # auto-drafting must never prevent a requested context from fitting when plain mode fits
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
@@ -513,7 +516,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     need_more = 0.0
     fits = True
     if discrete:
-        min_vram = fixed + kv_total + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB     # peak KV at requested ctx must fit alongside fixed + margin + minimum expert pool
+        min_vram = min_vram_req     # startup elastic KV + margin + min pool, and peak KV at requested ctx (VMM PoolArena shrinks tail hot slots dynamically)
         if vram < min_vram:
             fits, need_more = False, min_vram - vram
     elif unified:

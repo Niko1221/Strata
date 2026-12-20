@@ -177,10 +177,10 @@ class Install(unittest.TestCase):
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want_dmtp5, vram)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
-                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
+                self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 40.0 else "cpu", vram)
                 self.assertNotIn("--mmproj", args)
-                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 24.0 else "cpu", vram)          # the owner rule: under 24 GB pictures are read on the processor
-                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 24.0 else 1.62, vram)
+                self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu" if vram >= 40.0 else "cpu", vram)          # 0.2.36 policy: discrete cards <40 GB default Vision to CPU
+                self.assertEqual(cfg[F.VISION_RAM_KEY], 0.0 if vram >= 40.0 else 1.62, vram)
                 self.assertEqual(cfg[F.VISION_CONFIG_KEY], str(folder / F.VISION_FILE))
                 self.assertTrue(cfg["tokenizer"].endswith(F.SERVE_TOKENIZER_DIR))          # serve converts into its own folder, not into the download folder tokenizer/
                 for bad in ("--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--max-context", "--promote", "--elastic", "--gpus", "--kv"):

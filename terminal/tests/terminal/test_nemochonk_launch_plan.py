@@ -125,13 +125,23 @@ class Vision(unittest.TestCase):
         self.assertNotIn(F.VISION_DEVICE_KEY, off)
 
     def test_the_rule_by_computer(self):
-        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (24, False, "gpu"), (32, False, "gpu"), (0, True, "gpu")):
+        for gb, unified, want in ((8, False, "cpu"), (12, False, "cpu"), (16, False, "cpu"), (20, False, "cpu"), (24, False, "cpu"), (32, False, "cpu"), (48, False, "gpu"), (96, False, "gpu"), (0, True, "gpu")):
             r = runner_for("nemochonk")
             comp = mock.Mock(main_vram_gb=gb, usable_gpus=[{"vram_gb": gb, "unified_gb": 64.0 if unified else None}], gpus=[])
             r._catalog = mock.Mock()
             r._catalog.computer.return_value = comp
             with mock.patch.object(R.Runner, "catalog", new=r._catalog, create=True):
                 self.assertEqual(r.nemochonk_vision_device(), want, (gb, unified))
+
+    def test_vision_mode_cli_flag_overrides_default(self):
+        import argparse
+        from strata_cli.launch import cmd as C
+        ap = argparse.ArgumentParser()
+        C.add_parsers(ap.add_subparsers())
+        a = ap.parse_args(["launch", "--family", "nemochonk", "--model", "Compact", "--vision-mode", "gpu"])
+        self.assertEqual(a.vision_mode, "gpu")
+        a2 = ap.parse_args(["launch", "--family", "nemochonk", "--model", "Compact", "--vision-mode", "cpu"])
+        self.assertEqual(a2.vision_mode, "cpu")
 
     def test_nothing_chosen_resolves_to_the_rule_and_setup_is_told(self):
         r = runner_for("nemochonk", vision="on")
@@ -211,11 +221,11 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(value(a, "--ctx"), "65536")
         self.assertEqual(value(a, "--dmtp5"), str(self.dir / F.DMTP5_FILE))
         self.assertEqual(value(a, "--vision"), str(self.dir / F.VISION_FILE))
-        self.assertEqual(value(a, "--vision-mode"), "gpu")                    # a 24 GB card: the pictures are read on the card
+        self.assertEqual(value(a, "--vision-mode"), "cpu")                    # 24 GB discrete card: Vision defaults to CPU (<40 GB policy)
         for bad in ("--mtp", "--mmproj", "--gpus", "--promote", "--elastic"):
             self.assertNotIn(bad, a)
         self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(self.dir / F.DMTP5_FILE))
-        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("gpu", 0.0))      # a 24 GB card
+        self.assertEqual((cfg[F.VISION_DEVICE_KEY], cfg[F.VISION_RAM_KEY]), ("cpu", 1.62))      # 24 GB discrete card: CPU vision (1.62 GiB RAM)
         self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
 
@@ -501,6 +511,63 @@ class FamilyWithoutModel(unittest.TestCase):
         tight = self._run({"ram_gb": 64.0, "ram_available_gb": 20.0,
                            "gpus": [{"vendor": "nvidia", "vram_gb": 24.0, "usable": True}], "mac": False})
         self.assertEqual((tight.family, tight.model), ("nemochonk", "Compact"))
+
+
+class DraftingFlagAlias(unittest.TestCase):
+    """PR #10370: --drafting mtp (and Docker DRAFTING=mtp) / --drafting off control NemoChonk DMTP-5 just like --mtp on|off, while explicit --mtp still wins."""
+
+    def test_nemochonk_mtp_choice_maps_drafting(self):
+        self.assertEqual(S.nemochonk_mtp_choice(S.LaunchSettings(family="nemochonk", drafting="mtp")), "on")
+        self.assertEqual(S.nemochonk_mtp_choice(S.LaunchSettings(family="nemochonk", drafting="off")), "off")
+        self.assertEqual(S.nemochonk_mtp_choice(S.LaunchSettings(family="nemochonk", drafting="mtp", mtp="off")), "off")
+        self.assertEqual(S.nemochonk_mtp_choice(S.LaunchSettings(family="nemochonk", drafting="off", mtp="on")), "on")
+        self.assertIsNone(S.nemochonk_mtp_choice(S.LaunchSettings(family="nemochonk")))
+
+    def test_drafting_mtp_and_off_in_derive_config_and_setup_cmd(self):
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / F.MODEL_FILES["Ultra"]
+            pack.write_bytes(b"x")
+            with open(Path(td) / F.DMTP5_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.DMTP5_FILE][0])
+            base = {**BASE, "args": ["--model", str(pack), "--ctx", "131072"]}
+            base.pop(F.DMTP5_CONFIG_KEY, None)
+            cfg_on = R.derive_config(base, S.LaunchSettings(family="nemochonk", drafting="mtp", port=8123), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertEqual(value(cfg_on["args"], "--dmtp5"), str(Path(td) / F.DMTP5_FILE))
+            self.assertEqual(cfg_on.get(F.DMTP5_CONFIG_KEY), str(Path(td) / F.DMTP5_FILE))
+            self.assertNotEqual(cfg_on.get("drafting"), "on")
+            cfg_off = R.derive_config(cfg_on, S.LaunchSettings(family="nemochonk", drafting="off", port=8123), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertNotIn("--dmtp5", cfg_off["args"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg_off)
+            self.assertFalse(R.desc_matches({"context": 131072, "mtp": "off"}, S.LaunchSettings(family="nemochonk", drafting="mtp")))
+            self.assertTrue(R.desc_matches({"context": 131072, "mtp": "on"}, S.LaunchSettings(family="nemochonk", drafting="mtp")))
+        cat = mock.Mock()
+        cat.computer.return_value = mock.Mock(main_vram_gb=31.4, engine_vendor="nvidia", usable_gpus=[{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], gpus=[], ram_gb=128.0)
+        cat.is_mac.return_value = False
+        cat.row.return_value = None
+        cat.rows.return_value = []
+        for d, want in (("mtp", "on"), ("off", "off")):
+            r = runner_for("nemochonk", model="Compact", drafting=d)
+            r._catalog = cat
+            r.state_dir = Path(tempfile.gettempdir())
+            r.feed = None
+            r.move_data = False
+            with mock.patch.object(R.Runner, "existing_data_dir", return_value=None), mock.patch.object(R.Runner, "layer_back", return_value=False), \
+                    mock.patch.object(R.Runner, "intel_chosen", return_value=False):
+                cmd = r.setup_args()
+            self.assertEqual(cmd[cmd.index("--mtp") + 1], want, d)
+        # PR #10370: layer_back triggers setup again when --drafting mtp is given on an installed pack missing DMTP5
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / F.MODEL_FILES["Ultra"]
+            pack.write_bytes(b"x")
+            cfg_file = Path(td) / "run.json"
+            cfg_file.write_text(json.dumps({"arch": "nemochonk", "args": ["--model", str(pack)]}), encoding="utf-8")
+            r_need = runner_for("nemochonk", model="Ultra", drafting="mtp")
+            r_need._catalog = cat
+            self.assertTrue(r_need.layer_back(cfg_file))
+            r_off = runner_for("nemochonk", model="Ultra", drafting="off")
+            r_off._catalog = cat
+            self.assertFalse(r_off.layer_back(cfg_file))
 
 
 if __name__ == "__main__":

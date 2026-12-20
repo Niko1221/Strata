@@ -159,9 +159,14 @@ def _drop(args: list[str], flag: str) -> list[str]:
     return out
 
 
+def _vision_device_cfg(cfg: dict) -> str:
+    """The configured picture encoder device ("cpu" | "gpu" | ""), reading `nemochonk_vision_device` or the user override key `vision_device`."""
+    return str(cfg.get("nemochonk_vision_device") or cfg.get("vision_device") or "").strip().lower()
+
+
 def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
     """For one of our `.strata` packs (the ncx engine) the run config's keys are the truth about the drafter and the picture reader, not the flags written beside them: the app's drafting switch
-    and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` = cpu | gpu) and a key that is
+    and its picture-device choice edit the KEYS (`nemochonk_dmtp5` = the DMTP5 shard's path, `nemochonk_vision` = the Vision shard's path, `nemochonk_vision_device` / `vision_device` = cpu | gpu) and a key that is
     gone means off.  So `--dmtp5 FILE` and `--vision FILE [--vision-mode cpu|gpu]` are made from the keys at every start; one the person wrote by hand (user_args) stays as it is.  A community GGUF
     (the PR engine) is untouched.  `nemochonk_tier` is not a flag: ncx plans the tiers by itself (nemochonk_fit.PACK_ENGINE_FLAGS), the key is the plan's word for the app and the status."""
     model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
@@ -179,11 +184,13 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
         if isinstance(drafter, str) and drafter:
             args = [*args, "--dmtp5", drafter]
     shard = cfg.get("nemochonk_vision")
-    if "--vision" not in mine and "--vision-mode" not in mine:
-        args = _drop(_drop(args, "--vision"), "--vision-mode")
+    if "--vision" not in mine:
+        args = _drop(args, "--vision")
+        if "--vision-mode" not in mine:
+            args = _drop(args, "--vision-mode")
         if isinstance(shard, str) and shard:
-            device = str(cfg.get("nemochonk_vision_device") or "").lower()
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if device in ("cpu", "gpu") else [])]
+            device = _vision_device_cfg(cfg)
+            args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
     return args
 
 
@@ -331,7 +338,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
         if total > 0:
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
-            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if str(cfg.get("nemochonk_vision_device") or "").lower() == "cpu" else 0.0
+            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
             gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
@@ -343,7 +350,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
-    vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and str(cfg.get("nemochonk_vision_device") or "gpu").lower() != "cpu"
+    vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else (_plain_vision_hold(cfg, args, model, amd) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
     if (reserve_mib or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)

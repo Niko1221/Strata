@@ -181,5 +181,30 @@ class Engine(unittest.TestCase):
         self.assertEqual(updater._config_component_id({"args": ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"]}), "strata-nemochonk")
 
 
+    def test_serve_tokenizer_dir_falls_back_when_model_dir_is_read_only(self):
+        # #10337: when MODEL_PATH parent is read-only (:ro in Docker) and lacks tokenizer-serve/vocab.json, fall back to writable data_dir
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="strata-nc-ro-") as td:
+            root = Path(td)
+            ro_dir = root / "ro_models"
+            ro_dir.mkdir()
+            data_dir = root / "writable_data"
+            data_dir.mkdir()
+            pack = ro_dir / F.MODEL_FILES["Compact"]
+            # Writable case: beside the model
+            self.assertEqual(F.serve_tokenizer_dir(pack, data_dir=data_dir), ro_dir / F.SERVE_TOKENIZER_DIR)
+            # Read-only case: falls back into data_dir
+            real_w = F._dir_writable
+            with mock.patch.object(F, "_dir_writable", side_effect=lambda p: False if str(ro_dir) in str(p) else real_w(p)):
+                got = F.serve_tokenizer_dir(pack, data_dir=data_dir)
+                self.assertEqual(got, data_dir / "models" / F.FAMILY / F.SERVE_TOKENIZER_DIR)
+            # Pre-populated vocab.json inside read-only dir: still reused directly
+            (ro_dir / F.SERVE_TOKENIZER_DIR).mkdir()
+            (ro_dir / F.SERVE_TOKENIZER_DIR / "vocab.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(F, "_dir_writable", return_value=False):
+                self.assertEqual(F.serve_tokenizer_dir(pack, data_dir=data_dir), ro_dir / F.SERVE_TOKENIZER_DIR)
+
+
 if __name__ == "__main__":
     unittest.main()

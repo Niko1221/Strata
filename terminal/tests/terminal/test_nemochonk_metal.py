@@ -74,8 +74,8 @@ class Plan(unittest.TestCase):
         cuda = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
         self.assertIn("--dmtp5", cuda["args"])                                       # 0.2.35.1: an RTX 5090 (BW_BIG) drafts by default with ncx's --dmtp5, not --spec-pack
         self.assertNotIn("--spec-pack", cuda["args"])
-        other = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
-        self.assertNotIn("--dmtp5", other["args"])                                   # an Ampere card has no DMTP-5 chain: plain
+        other = N.launch_plan("Compact", [{"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], 64.0, backend="cuda", dmtp5_path="/m/D.strata")
+        self.assertNotIn("--dmtp5", other["args"])                                   # a Turing card has no DMTP-5 chain: plain
 
     def test_the_flags_are_the_metal_programs(self):
         for flag in N.METAL_ENGINE_FLAGS.values():

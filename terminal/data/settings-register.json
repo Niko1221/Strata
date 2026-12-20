@@ -93424,7 +93424,7 @@
    "family": "nemochonk",
    "status": "default",
    "default": "on",
-   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 24 GB, gpu from 24 GB, or --vision gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
+   "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 40 GB discrete, gpu on 40 GB+ and unified memory, or --vision gpu|cpu / --vision-mode gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
    "where": {
     "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
     "terminal/setup.py": "nemochonk_fetch_optional"
@@ -93435,8 +93435,8 @@
    "kind": "launcher-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "on on RTX 5090 / RTX PRO 6000 Blackwell (40 %+ resident) and Apple Silicon Mac; off elsewhere",
-   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): on by default on RTX 5090 / RTX PRO 6000 Blackwell when at least 40 % of experts stay in VRAM and on Apple Silicon Mac (--spec-pack); opt-in via --mtp on on AMD RDNA4 (RX 9070 / R9700); refused on cards whose engine does not draft with DMTP-5; off omits --dmtp5",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB VRAM) and Apple Silicon Mac; off elsewhere",
+   "note": "the DMTP5 drafter shard (1.00 GiB, NemoChonk-Nano-95B-A7B-DMTP5.strata): Fast Partial-MTP (0.35 GiB) is on by default on bw_big, bw_small (16 GB+), ada (24 GB+), ampere (24 GB+), volta (16 GB+), rdna4, rdna3 (20 GB+), rdna35 Strix Halo, sycl Arc Pro B70, gb10 DGX Spark, and Apple Silicon Mac (--spec-pack); refused on unsupported cards; explicit --mtp on|off or --drafting mtp|off always wins",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "dmtp5_wanted",
     "terminal/strata_cli/launch/runner.py": "NemoChonk-Nano-95B-A7B"
@@ -93469,8 +93469,8 @@
    "kind": "engine-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "off for ncx .strata packs",
-   "note": "PR #10138 engine (legacy safetensors/GGUF): CUDA VMM elastic KV/expert borrowing; never emitted for ncx .strata packs (ncx allocates the full requested KV up front)",
+   "default": "auto in CUDA ncx (<=24.5 GiB or ctx > 128K)",
+   "note": "PR #10138 engine (legacy safetensors/GGUF): CUDA VMM elastic KV/expert borrowing; CUDA ncx auto-enables elastic KV + VMM shrinkable PoolArena on <=24.5 GiB cards or ctx > 128K without needing this CLI flag",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"elastic\": \"--elastic\""
    }
@@ -93491,8 +93491,8 @@
    "kind": "engine-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "RTX 5090 / RTX PRO 6000 Blackwell (40 %+ resident); opt-in on RDNA4; off elsewhere",
-   "note": "ncx (the runtime of our .strata packs): the DMTP5 drafter shard; written by default on BW_BIG (RTX 5090 / RTX PRO 6000 Blackwell) when at least 40 % of experts fit in VRAM, on `--mtp on` on AMD RDNA4, and only when the shard is on disk",
+   "default": "on on verified Fast Partial-MTP classes (0.35 GiB); off elsewhere",
+   "note": "ncx/ncsy (the runtime of our .strata packs): the DMTP5 drafter shard (0.35 GiB Fast Partial-MTP); written by default on verified winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+, volta 16 GB+, rdna4, rdna3 20 GB+, rdna35, sycl B70, gb10) when the shard is on disk",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"dmtp5\": \"--dmtp5\""
    }
@@ -93502,8 +93502,8 @@
    "kind": "engine-flag",
    "family": "nemochonk",
    "status": "default",
-   "default": "cpu under 24 GB, gpu from 24 GB",
-   "note": "ncx: the Vision shard and where its encoder runs (the owner rule; `--vision gpu|cpu` of the launcher or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
+   "default": "cpu under 40 GB discrete, gpu on 40 GB+ and unified memory",
+   "note": "ncx/ncsy: the Vision shard and where its encoder runs (discrete cards <40 GB default to cpu to save ~2 GiB VRAM for hot experts; `--vision gpu|cpu`, `--vision-mode gpu|cpu`, config `nemochonk_vision_device`/`vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"vision_mode\": \"--vision-mode\""
    }

@@ -302,6 +302,23 @@ class DraftingDefaultNote(unittest.TestCase):
         hand, _ = self.args({"args": list(self.PACK_ARGS), "user_args": ["--dmtp5", "MY"]}, self.RTX2080, 11.0)
         self.assertIn("--dmtp5", hand)                                                     # the person's own flag stays
 
+    def test_vision_device_override_and_metal_no_vision(self):
+        # Config `vision_device` override and user_args `--vision-mode` both work cleanly on ncx/ncsy; Metal strips vision cleanly
+        vis_cfg = {"args": list(self.PACK_ARGS), "nemochonk_vision": "C:/m/V.strata", "vision_device": "gpu"}
+        got, _ = self.args(vis_cfg, self.RTX5090, 31.4)
+        self.assertEqual(got[got.index("--vision") + 1], "C:/m/V.strata")
+        self.assertEqual(got[got.index("--vision-mode") + 1], "gpu")
+        # user_args --vision-mode gpu still emits --vision from nemochonk_vision
+        ua_cfg = {"args": list(self.PACK_ARGS), "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "cpu", "user_args": ["--vision-mode", "gpu"]}
+        got_ua, _ = self.args(ua_cfg, self.RTX5090, 31.4)
+        self.assertEqual(got_ua[got_ua.index("--vision") + 1], "C:/m/V.strata")
+        self.assertEqual(got_ua[got_ua.index("--vision-mode") + 1], "gpu")
+        # Metal strips --vision / --vision-mode without crashing
+        metal_cfg = {"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"], "backend": "metal", "nemochonk_vision": "C:/m/V.strata"}
+        got_m = K.engine_args(metal_cfg, announce=False)
+        self.assertNotIn("--vision", got_m)
+        self.assertNotIn("--vision-mode", got_m)
+
     def test_layer_split_of_is_always_false_for_nemochonk(self):
         from serve.server_parts.engines import layer_split_of
         self.assertFalse(layer_split_of({"arch": "nemochonk", "gpu": [0, 1], "args": list(self.PACK_ARGS)}))
