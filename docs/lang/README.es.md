@@ -30,6 +30,22 @@
 Recomendamos **primero ISTA-DASLab**, después **Unsloth** y otros proveedores, siempre que haya un modelo compatible que quepa en tu memoria.
 
 <details>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral 5 Nano</summary>
+
+| Paquete | Tamaño | Pensado para |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | Máxima calidad (47 GiB VRAM + RAM) |
+| **Strata Compact** | 35.53 GiB | Equipos más pequeños (40 GiB VRAM + RAM) |
+
+Archivos opcionales: **borrador DMTP-5** (1.00 GiB) y **Vision** (1.62 GiB).
+
+Arranca desde una tarjeta gráfica de 8 GiB con desbordamiento a RAM o SSD, y funciona más rápido con más memoria.
+
+[Paquetes de Strata en Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Guía del motor](../NEMOCHONK.md)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | Paquete | Tamaño | Pensado para |
@@ -72,6 +88,21 @@ Todos los paquetes arrancan con una tarjeta gráfica de 6 GiB o un Mac con 16 Gi
 El número del nombre indica la memoria RAM para la que está pensado el paquete.
 
 [Paquetes de Hy4-Flash en Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+
+</details>
+
+<details>
+<summary><b>Ling-3.2-Air</b> · inclusionAI</summary>
+
+| Paquete | Tamaño | Pensado para |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB+ de RAM o 128 GiB de memoria unificada |
+
+Archivos opcionales: **borrador MTP** (0.92 GiB) y **Vision** (0.81 GiB).
+
+Un solo paquete funciona en cualquier ordenador compatible, repartiendo los expertos entre la tarjeta gráfica, la RAM o el SSD según haga falta.
+
+[Paquetes de Ling-3.2-Air en Hugging Face](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
 
 </details>
 
@@ -168,13 +199,14 @@ Sigue las indicaciones para descargar e iniciar un modelo. [Guía del Terminal](
 
 | Hardware compatible | Guía |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** | [Instalación en NVIDIA](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [Instalación en AMD](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [Instalación en RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Instalación en Intel](../INTEL_ARC.md) |
-| **Apple Silicon · M1 o posterior** | [Instalación en Mac](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Instalación en Strix Halo](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [Instalación en DGX Spark](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** · Windows y Linux | [Instalación en NVIDIA](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows y Linux | [GPUs NVIDIA anteriores](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 y AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows y Linux | [Instalación en AMD](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows y Linux | [Instalación en RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows y Linux | [Instalación en Strix Halo](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / Serie B** · Windows y Linux | [Instalación en Intel](../INTEL_ARC.md) |
+| **Apple Silicon · M1 o posterior** · macOS | [Instalación en Mac](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [Instalación en DGX Spark](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
