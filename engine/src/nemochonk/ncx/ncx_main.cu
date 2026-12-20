@@ -3954,7 +3954,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             if (!did_fast_idx) {
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                    smv >= 80, det_topk);
+                                    smv >= 80, nullptr, det_topk);
             }
             if (det_topk) {
                 if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);

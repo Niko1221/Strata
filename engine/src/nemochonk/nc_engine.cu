@@ -4236,7 +4236,6 @@ struct NcEngine::Impl {
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const bool kq_tc_shape = m.is_kquant && nc_kquant_grouped_tc_supported(m.w1_qtype, m.w2_qtype,
                                                                                     cfg.expert_latent_dim, cfg.expert_hidden_dim);
-            const bool tc_shape = mxfp4_tc_shape || kq_tc_shape;
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             const bool tc64_gpu  = (T >= 32) && ((kq_tc_shape && nc_tc_ok(g.sm_version)) ||
                                                  (mxfp4_tc_shape && nc_fp16_tc_ok(g.sm_version)));
