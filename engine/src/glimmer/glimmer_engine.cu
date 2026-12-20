@@ -150,9 +150,11 @@ struct DeviceWorkspace {
     float* df_x = nullptr;      // [16, H]
     float* df_norm = nullptr;   // [16, H]
     float* df_gate = nullptr;   // [15, 256]
-    float* df_scores = nullptr; // [15, 256]
     kernels::DraftCand* df_cands = nullptr; // [15, 16]
+    float* df_cand_q = nullptr; // [15, 16] softmax proposal probs
     int32_t* df_ids = nullptr;  // [16]
+    int32_t* df_accept = nullptr; // [16] Leviathan accept flags
+    int32_t* df_anchor = nullptr; // [1] device anchor for graph_draft
     int* df_d_kv_len = nullptr; // [1] total KV len for non-causal draft attention
 
     // KV caches per layer on this device
@@ -480,9 +482,11 @@ struct GlimmerEngine::Impl {
                     w.df_x     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * H);
                     w.df_norm  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * H);
                     w.df_gate  = w.alloc<float>(15 * dc.selector_rank);
-                    w.df_scores = w.alloc<float>(15 * 256);
                     w.df_cands = w.alloc<kernels::DraftCand>(15 * 16);
+                    w.df_cand_q = w.alloc<float>(15 * 16);
                     w.df_ids   = w.alloc<int32_t>(kMaxDraft);
+                    w.df_accept = w.alloc<int32_t>(kMaxDraft);
+                    w.df_anchor = w.alloc<int32_t>(1);
                     w.df_d_kv_len = w.alloc<int>(1);
                     w.df_cache_k.resize(dc.n_layers, nullptr);
                     w.df_cache_v.resize(dc.n_layers, nullptr);
@@ -881,9 +885,26 @@ struct GlimmerEngine::Impl {
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
                 if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                    static const bool pf_q8tile =
+                        (std::getenv("GLIMMER_PF_Q8TILE") == nullptr ||
+                         std::atoi(std::getenv("GLIMMER_PF_Q8TILE")) != 0);
+                    if (pf_q8tile) {
+                        static bool smem_cfg_done = false;
+                        if (!smem_cfg_done) {
+                            cudaFuncSetAttribute(
+                                kernels::k_gqa_flash_tc_prefill_q8t_async,
+                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared);
+                            smem_cfg_done = true;
+                        }
+                        kernels::k_gqa_flash_tc_prefill_q8t_async<<<dim3((T + 7) / 8, cfg.n_kv), 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                    } else {
+                        kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                    }
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
@@ -1105,32 +1126,28 @@ struct GlimmerEngine::Impl {
         return out;
     }
 
-    std::vector<int32_t> verify_tokens_sampled(int count, const SampleOptions& opts, std::mt19937_64& rng) {
+    std::vector<int32_t> verify_tokens_leviathan(int count, const SampleOptions& opts,
+                                                 std::mt19937_64& rng, uint32_t step_idx,
+                                                 int& out_accepted) {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         const int vocab = model.cfg.vocab_size;
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        // Zero-copy GPU path when only temperature / min_p are active.
-        if (opts.top_k <= 0 && opts.top_p >= 1.0f) {
-            const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-            const uint64_t step_seed = rng();
-            kernels::k_sample_logits<<<count, 256, 0, w.stream>>>(
-                w.logits, w.argmax_ids, vocab, inv_temp, opts.min_p, step_seed);
-            std::vector<int32_t> out(count);
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
-                                               cudaMemcpyDeviceToHost, w.stream));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            return out;
-        }
-        // Exact host parity when top_k or top_p filtering is requested (matches next_token()).
-        std::vector<float> rows(static_cast<size_t>(count) * vocab);
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(rows.data(), w.logits, rows.size() * sizeof(float),
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        const uint64_t step_seed = rng();
+        kernels::k_verify_leviathan<<<count, 256, 0, w.stream>>>(
+            w.logits, w.df_ids, w.df_cands, w.df_cand_q,
+            w.argmax_ids, w.df_accept, vocab, inv_temp,
+            opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx);
+        std::vector<int32_t> out(count);
+        std::vector<int32_t> acc(count, 0);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(acc.data(), w.df_accept, count * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        std::vector<int32_t> out(count);
-        for (int i = 0; i < count; ++i) {
-            out[i] = sample_from_logits(rows.data() + static_cast<size_t>(i) * vocab, vocab, opts, rng);
-        }
+        out_accepted = 0;
+        while (out_accepted < count - 1 && acc[out_accepted]) ++out_accepted;
         return out;
     }
 
@@ -1233,7 +1250,13 @@ struct GlimmerEngine::Impl {
 
             kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
+            kernels::k_dflash_selector_chain15<<<1, 512, 0, w.stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
+                w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank);
         };
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, &anchor_id, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
 
         if (!graph_draft_tried) {
             graph_draft_tried = true;
@@ -1267,11 +1290,6 @@ struct GlimmerEngine::Impl {
         } else {
             draft_propose_body();
         }
-        kernels::k_dflash_pairs<<<dim3(32, 15), 256, 0, w.stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
-            w.df_cands, w.df_gate, w.df_scores, anchor_id, dc.selector_rank);
-        kernels::k_dflash_choose<<<1, 32, 0, w.stream>>>(w.df_cands, w.df_scores, w.df_ids, anchor_id);
 
         std::vector<int32_t> out(M);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
@@ -1490,16 +1508,19 @@ std::vector<int32_t> GlimmerEngine::generate(
             const double t1 = prof ? now_sec() : 0.0;
             impl_->ensure_kv_mapped(pos + impl_->model.df_cfg.block_size);
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
-            auto verified = (opts.temperature <= 0.0f)
-                                ? impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size)
-                                : impl_->verify_tokens_sampled(impl_->model.df_cfg.block_size, opts, rng);
-            const double t2 = prof ? now_sec() : 0.0;
-
             int accepted = 0;
-            while (accepted < impl_->model.df_cfg.block_size - 1 &&
-                   verified[accepted] == draft_ids[accepted + 1]) {
-                ++accepted;
+            std::vector<int32_t> verified;
+            if (opts.temperature <= 0.0f) {
+                verified = impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size);
+                while (accepted < impl_->model.df_cfg.block_size - 1 &&
+                       verified[accepted] == draft_ids[accepted + 1]) {
+                    ++accepted;
+                }
+            } else {
+                verified = impl_->verify_tokens_leviathan(
+                    impl_->model.df_cfg.block_size, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
             }
+            const double t2 = prof ? now_sec() : 0.0;
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
             impl_->ingest_draft_taps(commit_n, pos);
             if (prof) {

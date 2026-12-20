@@ -2224,4 +2224,504 @@ __global__ void k_dflash_choose(const DraftCand* __restrict__ cand, const float*
     }
 }
 
+// Inline Philox-4x32-10 PRNG (zero extra headers).
+__device__ __forceinline__ uint4 philox4x32_10(uint4 ctr, uint2 key) {
+    constexpr uint32_t M0 = 0xD2511F53u, M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u, W1 = 0xBB67AE85u;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint32_t hi0 = __umulhi(M0, ctr.x), lo0 = M0 * ctr.x;
+        const uint32_t hi1 = __umulhi(M1, ctr.z), lo1 = M1 * ctr.z;
+        ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+        key.x += W0; key.y += W1;
+    }
+    return ctr;
+}
+
+__device__ __forceinline__ float u01_from_u32(uint32_t x) {
+    return static_cast<float>(x >> 8) * (1.0f / 16777216.0f); // [0, 1)
+}
+
+// Exact GPU top_k/top_p/min_p + Leviathan speculative verify kernel (eliminates 12.9 MB D2H copy).
+// Grid: (count), Block: 256, Dynamic SMEM: 0.
+__global__ void k_verify_leviathan(
+    const float* __restrict__ logits,       // [count, vocab]
+    const int32_t* __restrict__ draft_ids,  // [count]
+    const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
+    const float* __restrict__ cand_q,       // [15, 16] or nullptr
+    int32_t* __restrict__ out_ids,          // [count]
+    int32_t* __restrict__ out_accept,       // [count]
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint32_t step_idx) {
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    __shared__ float s_buf[8];
+    __shared__ int32_t s_q_id[16];
+    __shared__ float s_q_val[16];
+    __shared__ int s_done;
+    __shared__ float s_acc;
+
+    const bool has_draft = (draft_ids != nullptr && cand_ids != nullptr &&
+                            cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
+    if (tid < 16) {
+        s_q_id[tid]  = has_draft ? cand_ids[row * 16 + tid].id : -1;
+        s_q_val[tid] = has_draft ? cand_q[row * 16 + tid]      : 0.0f;
+    }
+
+    float mx = -1e30f;
+    for (int i = tid; i < vocab; i += blockDim.x) mx = fmaxf(mx, lr[i]);
+    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    if (lane == 0) s_buf[warp] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float fm = s_buf[0];
+        for (int w = 1; w < 8; ++w) fm = fmaxf(fm, s_buf[w]);
+        s_buf[0] = fm;
+    }
+    __syncthreads();
+    const float row_max = s_buf[0];
+    float cutoff = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
+
+    auto reduce_sum = [&](float val) {
+        for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
+        if (lane == 0) s_buf[warp] = val;
+        __syncthreads();
+        if (tid == 0) {
+            float t = 0.0f;
+            for (int w = 0; w < 8; ++w) t += s_buf[w];
+            s_buf[0] = t;
+        }
+        __syncthreads();
+        return s_buf[0];
+    };
+
+    auto count_above = [&](float c, bool strict_gt) {
+        int cnt = 0;
+        for (int i = tid; i < vocab; i += blockDim.x)
+            cnt += strict_gt ? (lr[i] > c) : (lr[i] >= c);
+        for (int d = 16; d > 0; d >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, d);
+        if (lane == 0) s_buf[warp] = static_cast<float>(cnt);
+        __syncthreads();
+        if (tid == 0) {
+            int t = 0;
+            for (int w = 0; w < 8; ++w) t += static_cast<int>(s_buf[w]);
+            s_buf[0] = static_cast<float>(t);
+        }
+        __syncthreads();
+        return static_cast<int>(s_buf[0]);
+    };
+
+    int k_eq_cap = vocab;
+    if (top_k > 0 && top_k < vocab) {
+        float lo = cutoff, hi = row_max;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (count_above(mid, false) >= top_k) lo = mid; else hi = mid;
+        }
+        cutoff = lo;
+        const int n_gt = count_above(cutoff, true);
+        k_eq_cap = max(0, top_k - n_gt);
+    }
+
+    auto sum_filtered = [&](float c) {
+        float s = 0.0f;
+        int eq_used = 0;
+        for (int i = tid; i < vocab; i += blockDim.x) {
+            const float v = lr[i];
+            if (v > c) s += expf((v - row_max) * inv_temp);
+            else if (v == c && eq_used < k_eq_cap) {
+                s += expf((v - row_max) * inv_temp);
+                ++eq_used;
+            }
+        }
+        return reduce_sum(s);
+    };
+    float z = sum_filtered(cutoff);
+    if (top_p < 1.0f && z > 0.0f) {
+        const float target_p = fmaxf(1e-6f, top_p) * z;
+        float lo = cutoff, hi = row_max;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (sum_filtered(mid) >= target_p) lo = mid; else hi = mid;
+        }
+        cutoff = lo;
+        k_eq_cap = vocab;
+        z = sum_filtered(cutoff);
+    }
+    const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+
+    const uint4 r4 = philox4x32_10(
+        make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
+        make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)));
+    const float u_acc = u01_from_u32(r4.x);
+    const float u_res = u01_from_u32(r4.y);
+
+    auto lookup_q = [&](int32_t tok) {
+        if (!has_draft) return 0.0f;
+        for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
+        return 0.0f;
+    };
+    const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+    const float q_x = has_draft ? lookup_q(x) : 0.0f;
+    const float p_x = (has_draft && x >= 0 && lr[x] >= cutoff)
+        ? (expf((lr[x] - row_max) * inv_temp) * inv_z) : 0.0f;
+    const bool accepted = (has_draft && q_x > 0.0f && u_acc * q_x <= p_x);
+    if (tid == 0 && out_accept) out_accept[row] = accepted ? 1 : 0;
+    if (accepted) { if (tid == 0) out_ids[row] = x; return; }
+
+    auto token_p = [&](int i) {
+        const float v = lr[i];
+        return (v >= cutoff) ? (expf((v - row_max) * inv_temp) * inv_z) : 0.0f;
+    };
+    float res_local = 0.0f;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float pv = token_p(i);
+        res_local += has_draft ? fmaxf(0.0f, pv - lookup_q(i)) : pv;
+    }
+    const float z_res = reduce_sum(res_local);
+    const bool use_res = (has_draft && z_res > 1e-12f);
+    const float target = u_res * (use_res ? z_res : 1.0f);
+
+    if (tid == 0) { s_done = 0; s_acc = 0.0f; }
+    __syncthreads();
+    for (int base = 0; base < vocab; base += 256) {
+        const int i = base + tid;
+        float w = 0.0f;
+        if (i < vocab) {
+            const float pv = token_p(i);
+            w = use_res ? fmaxf(0.0f, pv - lookup_q(i)) : pv;
+        }
+        float wp = w;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float n = __shfl_up_sync(0xffffffffu, wp, off);
+            if (lane >= off) wp += n;
+        }
+        if (lane == 31) s_buf[warp] = wp;
+        __syncthreads();
+        if (warp == 0) {
+            float ws = (lane < 8) ? s_buf[lane] : 0.0f;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const float n = __shfl_up_sync(0xffffffffu, ws, off);
+                if (lane >= off) ws += n;
+            }
+            if (lane < 8) s_buf[lane] = ws;
+        }
+        __syncthreads();
+        const float tile_sum = s_buf[7];
+        const float prev_acc = s_acc;
+        if (prev_acc + tile_sum >= target) {
+            const float my_inc = prev_acc + ((warp > 0) ? s_buf[warp - 1] : 0.0f) + wp;
+            const float my_exc = my_inc - w;
+            if (i < vocab && w > 0.0f && my_exc < target && my_inc >= target) {
+                out_ids[row] = i;
+                s_done = 1;
+            }
+        }
+        __syncthreads();
+        if (s_done) return;
+        if (tid == 0) s_acc = prev_acc + tile_sum;
+        __syncthreads();
+    }
+    if (tid == 0) out_ids[row] = has_draft ? s_q_id[0] : 0;
+}
+
+// Single-launch 15-position fused selector (replaces k_dflash_pairs + k_dflash_choose).
+// Launch: <<<1, 512, 0, w.stream>>> (16 warps, 1 warp per candidate c=0..15).
+// Reads anchor from device pointer d_anchor so it stays inside CUDA Graph graph_draft.
+__global__ void k_dflash_selector_chain15(
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const DraftCand* __restrict__ cand,
+    const float* __restrict__ gate,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_cand_q,
+    const int32_t* __restrict__ d_anchor,
+    int rank) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float s_scores[16];
+    __shared__ int32_t s_next_id;
+
+    int32_t pred_id = *d_anchor;
+    if (warp == 0 && lane == 0) out_ids[0] = pred_id;
+    for (int r = 0; r < 15; ++r) {
+        const DraftCand succ = cand[r * 16 + warp];
+        float v = 0.0f;
+        for (int k = lane; k < rank; k += 32) {
+            const float a = __bfloat162float(pred_cb[static_cast<size_t>(pred_id) * rank + k]) * gate[r * rank + k];
+            v += a * __bfloat162float(succ_cb[static_cast<size_t>(succ.id) * rank + k]);
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (lane == 0) s_scores[warp] = succ.score + v;
+        __syncthreads();
+
+        if (warp == 0) {
+            float bv = (lane < 16) ? s_scores[lane] : -1e30f;
+            int bi = (lane < 16) ? lane : 0;
+            int bid = (lane < 16) ? cand[r * 16 + lane].id : 0x7fffffff;
+            float smax = bv;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int oid = __shfl_xor_sync(0xffffffffu, bid, off);
+                smax = fmaxf(smax, __shfl_xor_sync(0xffffffffu, smax, off));
+                if (ov > bv || (ov == bv && oid < bid)) { bv = ov; bi = oi; bid = oid; }
+            }
+            if (out_cand_q) {
+                float e = (lane < 16) ? expf(s_scores[lane] - smax) : 0.0f;
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
+                if (lane < 16) out_cand_q[r * 16 + lane] = expf(s_scores[lane] - smax) / fmaxf(e, 1e-12f);
+            }
+            if (lane == 0) { out_ids[r + 1] = bid; s_next_id = bid; }
+        }
+        __syncthreads();
+        pred_id = s_next_id;
+    }
+}
+
+// Double-buffered cp.async + Q_TILE=8 FlashAttention-2 prefill (FP16 KV).
+__device__ __forceinline__ void cp_async_cg_16b(void* smem_ptr, const void* gmem_ptr, bool pred) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    const uint32_t src_bytes = pred ? 16u : 0u;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+#else
+    (void)smem_ptr; (void)gmem_ptr; (void)pred;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait_group() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2) k_gqa_flash_tc_prefill_q8t_async(
+    const float* __restrict__ q,
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int Q_TILE = 8;
+    constexpr int K_TILE = 32;
+    constexpr int D_PAD  = 136;
+
+    const int pos0 = *d_pos;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int tig  = lane & 3;
+
+    const int row_base = static_cast<int>(blockIdx.x) * Q_TILE;
+    const int kv_h     = static_cast<int>(blockIdx.y);
+    const int h_base   = kv_h * 16;
+    const int row      = row_base + warp;
+    const bool row_ok  = (row < T);
+
+    uint32_t qa[8][4] = {};
+    if (row_ok) {
+        const float* q0_ptr = q + (static_cast<size_t>(row) * n_head + (h_base + g)) * head_dim;
+        const float* q1_ptr = q + (static_cast<size_t>(row) * n_head + (h_base + g + 8)) * head_dim;
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int d0 = kc * 16 + tig * 2;
+            const int d1 = d0 + 8;
+            qa[kc][0] = pack_h2(q0_ptr[d0], q0_ptr[d0 + 1]);
+            qa[kc][1] = pack_h2(q1_ptr[d0], q1_ptr[d0 + 1]);
+            qa[kc][2] = pack_h2(q0_ptr[d1], q0_ptr[d1 + 1]);
+            qa[kc][3] = pack_h2(q1_ptr[d1], q1_ptr[d1 + 1]);
+        }
+    }
+
+    float o_acc[16][4];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    const int q_pos    = pos0 + row;
+    const int my_k_end = q_pos + 1;
+    const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
+
+    const int tile_k_end = pos0 + min(T - 1, row_base + (Q_TILE - 1)) + 1;
+    const int min_q_pos  = pos0 + row_base + 1;
+    const int tile_k_beg = (sw_win > 0 && min_q_pos > sw_win) ? (min_q_pos - sw_win) : 0;
+    const int num_tiles  = (tile_k_end > tile_k_beg) ? ((tile_k_end - tile_k_beg + K_TILE - 1) / K_TILE) : 0;
+
+    __shared__ __align__(16) __half s_k[2][K_TILE][D_PAD];
+    __shared__ __align__(16) __half s_v[2][K_TILE][D_PAD];
+
+    auto issue_kv_tile = [&](int stage, int kt0, int kt_len) {
+#pragma unroll
+        for (int idx = tid; idx < K_TILE * 16; idx += 256) {
+            const int lt    = idx >> 4;
+            const int lc    = idx & 15;
+            const bool pred = (lt < kt_len);
+            const int t_abs = kt0 + lt;
+            const int slot  = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const size_t kv_off = pred
+                ? ((static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + lc * 8)
+                : 0u;
+            cp_async_cg_16b(&s_k[stage][lt][lc * 8], cache_k + kv_off, pred);
+            cp_async_cg_16b(&s_v[stage][lt][lc * 8], cache_v + kv_off, pred);
+        }
+        cp_async_commit();
+    };
+
+    if (num_tiles > 0) {
+        issue_kv_tile(0, tile_k_beg, min(K_TILE, tile_k_end - tile_k_beg));
+    }
+
+    for (int t = 0; t < num_tiles; ++t) {
+        const int cur    = t & 1;
+        const int nxt    = cur ^ 1;
+        const int kt0    = tile_k_beg + t * K_TILE;
+        const int kt_len = min(K_TILE, tile_k_end - kt0);
+
+        const bool has_nxt = (t + 1 < num_tiles);
+        if (has_nxt) {
+            const int kt0_nxt = kt0 + K_TILE;
+            issue_kv_tile(nxt, kt0_nxt, min(K_TILE, tile_k_end - kt0_nxt));
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            float s_tile[4][4];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s_tile[nt][0] = s_tile[nt][1] = s_tile[nt][2] = s_tile[nt][3] = 0.0f;
+                const int kt_tok = nt * 8 + g;
+                const bool kt_valid = (kt_tok < kt_len);
+#pragma unroll
+                for (int kc = 0; kc < 8; ++kc) {
+                    const int d0 = kc * 16 + tig * 2;
+                    const int d1 = d0 + 8;
+                    const uint32_t b0 = kt_valid ? *reinterpret_cast<const uint32_t*>(&s_k[cur][kt_tok][d0]) : 0u;
+                    const uint32_t b1 = kt_valid ? *reinterpret_cast<const uint32_t*>(&s_k[cur][kt_tok][d1]) : 0u;
+                    mma_f16_m16n8k16(s_tile[nt], qa[kc][0], qa[kc][1], qa[kc][2], qa[kc][3], b0, b1);
+                }
+            }
+
+            float tile_m0 = -1e30f, tile_m1 = -1e30f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int t0_abs = kt0 + nt * 8 + tig * 2;
+                const int t1_abs = t0_abs + 1;
+                const bool ok0 = (nt * 8 + tig * 2 < kt_len) && (t0_abs >= my_k_beg) && (t0_abs < my_k_end);
+                const bool ok1 = (nt * 8 + tig * 2 + 1 < kt_len) && (t1_abs >= my_k_beg) && (t1_abs < my_k_end);
+                s_tile[nt][0] = ok0 ? (s_tile[nt][0] * scale) : -1e30f;
+                s_tile[nt][1] = ok1 ? (s_tile[nt][1] * scale) : -1e30f;
+                s_tile[nt][2] = ok0 ? (s_tile[nt][2] * scale) : -1e30f;
+                s_tile[nt][3] = ok1 ? (s_tile[nt][3] * scale) : -1e30f;
+                tile_m0 = fmaxf(tile_m0, fmaxf(s_tile[nt][0], s_tile[nt][1]));
+                tile_m1 = fmaxf(tile_m1, fmaxf(s_tile[nt][2], s_tile[nt][3]));
+            }
+            tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 1));
+            tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 2));
+            tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 1));
+            tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 2));
+
+            const float m0_new = fmaxf(m0, tile_m0);
+            const float m1_new = fmaxf(m1, tile_m1);
+            const float alpha0 = (m0_new > -1e20f) ? expf(m0 - m0_new) : 0.0f;
+            const float alpha1 = (m1_new > -1e20f) ? expf(m1 - m1_new) : 0.0f;
+
+            float tile_l0 = 0.0f, tile_l1 = 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s_tile[nt][0] = (s_tile[nt][0] > -1e20f) ? expf(s_tile[nt][0] - m0_new) : 0.0f;
+                s_tile[nt][1] = (s_tile[nt][1] > -1e20f) ? expf(s_tile[nt][1] - m0_new) : 0.0f;
+                s_tile[nt][2] = (s_tile[nt][2] > -1e20f) ? expf(s_tile[nt][2] - m1_new) : 0.0f;
+                s_tile[nt][3] = (s_tile[nt][3] > -1e20f) ? expf(s_tile[nt][3] - m1_new) : 0.0f;
+                tile_l0 += s_tile[nt][0] + s_tile[nt][1];
+                tile_l1 += s_tile[nt][2] + s_tile[nt][3];
+            }
+            tile_l0 += __shfl_xor_sync(0xffffffffu, tile_l0, 1);
+            tile_l0 += __shfl_xor_sync(0xffffffffu, tile_l0, 2);
+            tile_l1 += __shfl_xor_sync(0xffffffffu, tile_l1, 1);
+            tile_l1 += __shfl_xor_sync(0xffffffffu, tile_l1, 2);
+
+            l0 = l0 * alpha0 + tile_l0;
+            l1 = l1 * alpha1 + tile_l1;
+            m0 = m0_new;
+            m1 = m1_new;
+
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                o_acc[dt][0] *= alpha0;
+                o_acc[dt][1] *= alpha0;
+                o_acc[dt][2] *= alpha1;
+                o_acc[dt][3] *= alpha1;
+            }
+
+#pragma unroll
+            for (int kc = 0; kc < 2; ++kc) {
+                const int k_base = kc * 16;
+                if (k_base >= kt_len) break;
+                const uint32_t pa0 = pack_h2(s_tile[kc * 2 + 0][0], s_tile[kc * 2 + 0][1]);
+                const uint32_t pa1 = pack_h2(s_tile[kc * 2 + 0][2], s_tile[kc * 2 + 0][3]);
+                const uint32_t pa2 = pack_h2(s_tile[kc * 2 + 1][0], s_tile[kc * 2 + 1][1]);
+                const uint32_t pa3 = pack_h2(s_tile[kc * 2 + 1][2], s_tile[kc * 2 + 1][3]);
+                const int kv0 = k_base + tig * 2;
+                const int kv1 = kv0 + 8;
+                const bool ok_kv0 = (kv0 + 1 < kt_len);
+                const bool ok_kv0_single = (kv0 < kt_len);
+                const bool ok_kv1 = (kv1 + 1 < kt_len);
+                const bool ok_kv1_single = (kv1 < kt_len);
+                const __half zero_h = __float2half(0.0f);
+#pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    const int d_col = dt * 8 + g;
+                    const uint32_t b0 = ok_kv0
+                        ? pack_h2_raw(s_v[cur][kv0][d_col], s_v[cur][kv0 + 1][d_col])
+                        : (ok_kv0_single ? pack_h2_raw(s_v[cur][kv0][d_col], zero_h) : 0u);
+                    const uint32_t b1 = ok_kv1
+                        ? pack_h2_raw(s_v[cur][kv1][d_col], s_v[cur][kv1 + 1][d_col])
+                        : (ok_kv1_single ? pack_h2_raw(s_v[cur][kv1][d_col], zero_h) : 0u);
+                    mma_f16_m16n8k16(o_acc[dt], pa0, pa1, pa2, pa3, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        float* out0 = out + (static_cast<size_t>(row) * n_head + (h_base + g)) * head_dim;
+        float* out1 = out + (static_cast<size_t>(row) * n_head + (h_base + g + 8)) * head_dim;
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            const int d_col = dt * 8 + tig * 2;
+            out0[d_col]     = o_acc[dt][0] * inv0;
+            out0[d_col + 1] = o_acc[dt][1] * inv0;
+            out1[d_col]     = o_acc[dt][2] * inv1;
+            out1[d_col + 1] = o_acc[dt][3] * inv1;
+        }
+    }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
+    (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)scale;
+#endif
+}
+
 } // namespace strata::glimmer::kernels
