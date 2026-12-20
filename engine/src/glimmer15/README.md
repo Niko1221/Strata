@@ -19,7 +19,7 @@ Requires Linux x86-64, CUDA 13.x toolkit (`nvcc`), C++20 compiler with OpenMP, C
 ### 1. Build for `sm_89` (or `86` for RTX 3090)
 
 ```bash
-git clone --single-branch --branch muse-glimmer15-sm89 https://github.com/javanoo6/Strata.git
+git clone https://github.com/Niko1221/Strata.git
 cd Strata/engine/src/glimmer15
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
