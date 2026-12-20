@@ -513,6 +513,10 @@ private:
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
+    // Experimental single-sequence verify: write the final recurrent state
+    // here, then swap the buffer values into gst_ when the whole window is kept.
+    std::vector<mtl::Buffer> gst_spec_;
+    long long gdn_full_reuses_ = 0;
     // --batch N: every one of those is a view of set 0 in a bigger buffer holding all N + 1 sets (the slots' running states side
     // by side), so ONE dispatch can address any slot (rinfo_: the strides and each row's slot / cell / history parity)
     bool bigs_ok_ = false;
@@ -1006,6 +1010,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
     const size_t NGS = gdn_slots().size();   // G_NGDN, plus the looped core's extra passes
+    if (g_slot_cap == 0 && std::getenv("STRATA_METAL_GDN_REUSE") && std::string(std::getenv("STRATA_METAL_GDN_REUSE")) == "1") {
+        gst_spec_.reserve(NGS);
+        for (size_t i = 0; i < NGS; ++i) gst_spec_.push_back(A(GST_B));
+        std::fprintf(stderr, "strata metal: retain full GDN verify states (%.1f MiB)\n", double(NGS * GST_B) / (1 << 20));
+    }
     qkvL_ = A(4 * NGS * MAXT * G_CONV); alL_ = A(4 * NGS * MAXT * G_HV); beL_ = A(4 * NGS * MAXT * G_HV);
     zL_ = A(4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
@@ -1425,10 +1434,11 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     r_live_ = false;
     if (l % G_QI != G_QI - 1) {
         const int gi = loop_gi(l);
-        // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
-        // from the inputs kept per layer (qkvL_ ...)
+        // A one-token window commits in place. A longer one preserves the
+        // input state for replay, optionally retaining its completed state.
         const bool self_commit = ntok == 1;
-        const uint32_t cm = self_commit ? 1u : 0u;
+        const bool snapshot = !rows_ && ntok > 1 && !gst_spec_.empty();
+        const uint32_t cm = self_commit || snapshot ? 1u : 0u;
         const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4, o_z = (size_t) gi * MAXT * G_ZV * 4;
         gemv(ds, T(b + "attn_qkv.weight"), XA_, qkvL_, G_CONV, ntok, o_qkv);
         nb_ = true;
@@ -1471,6 +1481,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                   mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, T(b + "ssm_a").offset),
                   mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset), mtl::Arg::B(fuse_ ? XY_.b : yg_), mtl::Arg::V(a),
                   mtl::Arg::B(ghist_[1 - hp][(size_t) gi])};
+        if (snapshot) {
+            d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok).b(35, true)), x16k("gdn_step#snapshot#" + std::to_string(ntok)));
+            // Buffer indices 13 and 14 are inactive batch arguments in this specialization.
+            d.args.push_back(mtl::Arg::B(gst_[(size_t) gi]));
+            d.args.push_back(mtl::Arg::B(gst_[(size_t) gi]));
+            d.args.push_back(mtl::Arg::B(gst_spec_[(size_t) gi]));
+        }
         d.grid[0] = G_HV;
         d.tg[0] = 512;
         push(ds, d);
@@ -2668,6 +2685,7 @@ void Window::print_prof(bool periodic) {
     }
     line("commit", cprof_);
     line("draft", dprof_);
+    if (!gst_spec_.empty()) std::fprintf(stderr, "strata metal profile: GDN full windows reused %lld\n", gdn_full_reuses_);
 }
 
 bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0) {
@@ -3095,7 +3113,13 @@ bool Window::commit(int n_keep, std::string& err) {
         static const bool lazy = !(std::getenv("STRATA_METAL_LAZY_FOLD") && std::string(std::getenv("STRATA_METAL_LAZY_FOLD")) == "0");
         int nf = n_keep;
         if (nf > 0) {
-            if (lazy) {
+            if (!gst_spec_.empty() && !rows_ && nf == last_T_) {
+                // The graph is finished. Its cached dispatch arguments point
+                // to these Buffer objects, so exchanging their values retains
+                // the original bindings and avoids another recurrence or copy.
+                for (size_t gi = 0; gi < gst_.size(); ++gi) std::swap(gst_[gi], gst_spec_[gi]);
+                ++gdn_full_reuses_;
+            } else if (lazy) {
                 pend_fold_ = nf;   // folded at the start of the next window (from the history parity before the turn)
             } else {
                 std::vector<mtl::Dispatch> ds;
