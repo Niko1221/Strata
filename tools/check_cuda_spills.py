@@ -83,6 +83,9 @@ ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_75": (400, 0), "sm_86": (384, 0)},
     # pre75 64-slot mirror of attn_chunk_kernel_pre75 (8 B stack on sm_75<3,2,false>, 0 on sm_86/89/120)
     "strata::kernels::{anonymous}::attn_chunk_slots64_pre75_kernel": {"sm_75": (8, 0)},
+    # NQ = 2 only: spill 20 / 20 at 80 registers (sm_86), 8 / 8 at 96 (sm_120, sm_121) under __launch_bounds__(DX_T = 128),
+    # no local array; measured with CUDA 13.2 once STRATA_SELECT_LONG's kernels were built for every CUDA card (SM60 build only before)
+    "strata::kernels::{anonymous}::block_scores_dx_kernel": {"sm_120": (8, 0), "sm_121": (8, 0), "sm_86": (24, 0)},
     # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32 = 256); its qr[NQ][IDX_HEADS] /
     # qv[IDX_HEADS][8] stay in registers
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_120": (8, 0)},
