@@ -742,8 +742,8 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse: --model is required\n");
         return 2;
     }
-    if (ctx < 256 || chunk < 1) {
-        std::fprintf(stderr, "strata-muse: bad --max-context / --chunk\n");
+    if (ctx < 256 || chunk < 1 || chunk > ctx) {
+        std::fprintf(stderr, "strata-muse: bad --max-context / --chunk (chunk must be 1..max-context)\n");
         return 2;
     }
     Model m;

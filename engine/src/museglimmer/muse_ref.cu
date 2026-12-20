@@ -17,7 +17,6 @@
 //   logits = W_output (rms(x) * output_norm) * logit_scale;  logits = 20 * tanh(logits / 20)
 //
 // Usage: strata-muse-ref --model Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf --tokens 1,2,3 [--n 64] [--ctx 4096]
-//                         [--dump-logits F]
 #include "muse_impl.cuh"
 
 namespace strata::museglimmer {
@@ -38,7 +37,10 @@ int ref_main(int argc, char** argv) {
         else if (a == "--tokens") tokens_s = next();
         else if (a == "--n") n = std::atoi(next());
         else if (a == "--ctx") ctx = std::atoi(next());
-        else if (a == "--dump-logits") { /* not a reference-path feature yet */ next(); }
+        else if (a == "--dump-logits") {
+            std::fprintf(stderr, "muse-ref: --dump-logits is not implemented by the reference path\n");
+            return 2;
+        }
         else {
             std::fprintf(stderr, "muse-ref: unknown option %s\n", a.c_str());
             return 2;
@@ -72,6 +74,7 @@ int ref_main(int argc, char** argv) {
                  (double) total_b / (1 << 30));
     State s;
     s.ctx = std::min(ctx, 65536);
+    if (ctx > s.ctx) std::fprintf(stderr, "muse-ref: --ctx %d exceeds the reference cap; using %d positions\n", ctx, s.ctx);
     init_state(m, s);
     std::vector<int> ids = parse_ids(tokens_s);
     if (ids.empty()) {
@@ -83,8 +86,10 @@ int ref_main(int argc, char** argv) {
             std::fprintf(stderr, "muse-ref: token %d is outside the vocabulary (%d)\n", id, (int) m.n_vocab);
             return 2;
         }
-    for (int t : ids)
-        if (s.pos < s.ctx) forward(m, s, t);
+    size_t fed = 0;
+    while (fed < ids.size() && s.pos < s.ctx) forward(m, s, ids[fed++]);
+    if (fed < ids.size())
+        std::fprintf(stderr, "muse-ref: prompt truncated to %zu of %zu tokens by --ctx %d\n", fed, ids.size(), s.ctx);
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int> gen;
     for (int g = 0; g < n && s.pos < s.ctx; ++g) {
@@ -106,7 +111,7 @@ int ref_main(int argc, char** argv) {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
-    std::printf("\n%.2f t/s (%d tokens)\n", n / secs, n);
+    std::printf("\n%.2f t/s (%zu tokens)\n", (double) gen.size() / secs, gen.size());
     return 0;
 }
 
