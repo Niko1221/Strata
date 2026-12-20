@@ -258,6 +258,11 @@ class HyOutputParser(OutputParser):
         return out + super().finish(reason)
 
     @property
+    def has_tool_markup_to_finalize(self) -> bool:
+        # A call can still be in the translator, for example while it collects the name.
+        return self.hy.state != "text" or (not self.hy.held and super().has_tool_markup_to_finalize)
+
+    @property
     def clean(self) -> bool:
         """No marker is held back anywhere: a clean point to stop the thinking at."""
         return not self.buf and not self.hy.held
