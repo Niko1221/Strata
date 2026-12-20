@@ -1081,9 +1081,9 @@ int main(int argc,char** argv){
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
-            require(capacity>=32&&capacity<=65536,
-                    "capacity must be in [32,65536]; TP1 default global KV uses 4160 bytes/token "
-                    "plus 8519680 bytes per 256-token attention split (512 prefill rows)");
+            require(capacity>=32&&capacity<=524288,
+                    "capacity must be in [32,524288]; TP1 default global KV uses 4160 bytes/token "
+                    "plus 8519680 bytes per attention split (512 prefill rows; use GLIMMER_CHUNK=1024 for >64k)");
             require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
                     &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for stdio");
             if(devices>1)setenv("GLIMMER_DRAFT_TP","2",0);
