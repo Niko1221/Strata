@@ -32055,6 +32055,15 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                // STRATA_PLE_BONUS_EARLY=1: the bonus token's PLE rows depend only on committed tokens, so issue
+                // them before the draft (~2.6 ms earlier); the read-ahead after the draft deduplicates the key.
+                static const bool ple_bonus_early = [] { const char* v = std::getenv("STRATA_PLE_BONUS_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
+                if (ple_bonus_early && ss.ple.ready() && ss.ple.table != nullptr) {
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&outv[(size_t) a_], prev, 1, ss.ple.consts, rows16);
+                    ss.ple.table->prefetch_rows(rows16);
+                }
                 const Clock::time_point tb1_0 = Clock::now();
                 int mtp_got = 0;
                 int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
