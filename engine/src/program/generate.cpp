@@ -1,4 +1,5 @@
 #include "../prefill/terminal.hpp"
+#include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -10424,9 +10425,10 @@ int main(int argc, char** argv) {
     {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr;
         if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && ::strata::program::RuntimeConfig::value("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
-            std::error_code fec1, fec2;
-            const uint64_t layer_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", fec1) +
-                                     (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", fec2);
+            uint64_t dense_b = 0, experts_b = 0;   // what the files stand for: a map (pack_file.hpp) is far smaller than its weights
+            const bool fec1 = !strata::PackFile::size_of(o.mtp + "/dense.bin", dense_b);
+            const bool fec2 = !strata::PackFile::size_of(o.mtp + "/experts.bin", experts_b);
+            const uint64_t layer_b = dense_b + experts_b;
             const strata::core::WeightRef* wo_mtp = wt.find("output.weight");
             const uint64_t head_b = (!o.native_head_gguf.empty() && wo_mtp != nullptr)
                                         ? (uint64_t) wo_mtp->ne1 * (uint64_t) (g.n_embd / 256) * 176ull : 0;   // Q5_K: 176 bytes per 256 values
