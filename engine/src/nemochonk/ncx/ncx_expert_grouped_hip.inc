@@ -18,6 +18,7 @@ static int g_grouped_i8 = 0;
 // routes small experts (<=16 pairs) -> bucket 0 (NT_M=1), medium (17..32) -> bucket 1 (NT_M=2),
 // and large (>32, split in chunks of 64 with tail routed to its tightest bucket) -> bucket 2 (NT_M=4).
 __global__ void k_group_pairs_bucket_hip(
+    const ExpDesc* __restrict__ tab,
     const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ order,
     int* __restrict__ wl_e, int* __restrict__ wl_s, int* __restrict__ wl_c,
@@ -26,7 +27,10 @@ __global__ void k_group_pairs_bucket_hip(
     const int tid = threadIdx.x;
     for (int e = tid; e < 512; e += blockDim.x) { cnt[e] = 0; fill[e] = 0; }
     __syncthreads();
-    for (int i = tid; i < np; i += blockDim.x) atomicAdd(&cnt[ids[pl ? pl[i] : i]], 1);
+    for (int i = tid; i < np; i += blockDim.x) {
+        const int e = ids[pl ? pl[i] : i];
+        if (tab[e].base != nullptr) atomicAdd(&cnt[e], 1);
+    }
     __syncthreads();
     if (tid == 0) {
         int s = 0;
@@ -59,7 +63,7 @@ __global__ void k_group_pairs_bucket_hip(
     for (int i = tid; i < np; i += blockDim.x) {
         const int p = pl ? pl[i] : i;
         const int e = ids[p];
-        order[start[e] + atomicAdd(&fill[e], 1)] = p;
+        if (tab[e].base != nullptr) order[start[e] + atomicAdd(&fill[e], 1)] = p;
     }
 }
 

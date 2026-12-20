@@ -437,7 +437,19 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     keep = F.ram_reserve_gib(profile, ram, ram_reserve_gib)                  # the RAM the system keeps (the person's number, else 2 GiB, else a fifth of the RAM)
     free_ram = F.free_ram_gib(ram, ram_available_gib)
     if unified:
-        pool = pool_gib(ram, mac, reserve_gib=keep, available_gib=ram_available_gib)
+        # Windows UMA BIOS carveout (e.g. Strix Halo 96 GB carveout + 31.6 GB OS RAM): OS-visible ram_gib excludes the
+        # carved-out VRAM slice. Size the shared pool from total unified memory instead of OS-visible ram_gib alone.
+        uma_vram = max((used_cards[0] if used_cards else 0.0), _vram_gib(card) if isinstance(card, dict) else 0.0)
+        uma_ded = float(card.get("dedicated_gb") or 0.0) if isinstance(card, dict) else 0.0
+        eff_ram = ram
+        eff_avail = ram_available_gib
+        if not mac and (uma_vram > 0.0 or uma_ded > 0.0):
+            total_uma = max(uma_vram, ram + uma_ded) if uma_ded > 0.0 else max(ram, uma_vram)
+            if total_uma > eff_ram:
+                eff_ram = total_uma
+                eff_avail = None
+        keep = F.ram_reserve_gib(profile, eff_ram, ram_reserve_gib)
+        pool = pool_gib(eff_ram, mac, reserve_gib=keep, available_gib=eff_avail)
         vram = pool
         discrete = False
     else:
@@ -593,7 +605,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                 "ram_needed_gb": round(p["vram_use_gib"], 1), "ram_ok": float(ram_gib or 0) >= p["vram_use_gib"] * 0.9, "dmtp5": use, "dmtp5_planned": want, "mtp": use, "promote": 0}
     cards = [] if unified else [_vram_gib(g) for g in (gpus or [])]
     reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
-    lead = card if isinstance(card, dict) else (max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None) if not unified else None)      # `card`: the lead card when the plan has no card list (a unified pool)
+    lead = card if isinstance(card, dict) else max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)      # `card`: the lead card (also carries UMA dedicated_gb / vram_gb)
     p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
              profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead)
     chosen_gpus = list(gpus or [])

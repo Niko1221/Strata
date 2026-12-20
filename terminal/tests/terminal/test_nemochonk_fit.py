@@ -418,6 +418,14 @@ class DraftingDefault(unittest.TestCase):
         self.assertTrue(N.default_drafting("Ultra", [R9700], 128.0, backend="hip"))
         self.assertTrue(N.default_drafting("Compact", [RTX3090], 128.0))
         self.assertTrue(N.default_drafting("Compact", [RTX4090], 128.0))
+
+    def test_windows_uma_bios_carveout_uses_total_unified_memory(self):
+        strix_carved = {"name": "AMD Radeon(TM) 8060S Graphics", "vendor": "amd", "arch": "gfx1151", "vram_gb": 96.0, "dedicated_gb": 96.0, "uma": True}
+        p = N.launch_plan("Ultra", [strix_carved], 31.6, backend="hip", unified=True, ram_available_gib=24.0)
+        self.assertTrue(p["fits"])
+        self.assertEqual(p["tier"], "vram")
+        self.assertEqual(p["ssd_gib"], 0.0)
+        self.assertEqual(N.recommend([96.0], 31.6, unified=True, ram_available_gib=24.0), "Ultra")
         self.assertTrue(N.default_drafting("Compact", [RTX5080], 128.0))
         self.assertTrue(N.default_drafting("Compact", [RX9070_16], 128.0, backend="hip"))
         self.assertTrue(N.default_drafting("Compact", [RX7900_XT], 128.0, backend="hip"))

@@ -1978,8 +1978,8 @@ class Runner:
                 args.append("--set-default-data-dir")
         if s.model_path:
             p = Path(s.model_path)
-            if (fam == "inkling-2-mini" or s.custom_label) and p.is_file():
-                args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
+            if (fam in ("inkling-2-mini", "nemochonk") or s.custom_label) and p.is_file():
+                args += ["--gguf-dir", str(p)]                # a custom or NemoChonk file build names its one file (the folder may hold Compact and Ultra together)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
         elif self.is_qwen4():

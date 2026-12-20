@@ -371,7 +371,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             int* b_e = gs.wl;
             int* b_s = gs.wl + 3 * stride;
             int* b_c = gs.wl + 6 * stride;
-            k_group_pairs_bucket_hip<<<1, 1024, 0, st>>>(d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+            k_group_pairs_bucket_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
             const int g0 = std::min(512, np);
             const int g1 = std::min(512, np / 17 + 1);
             const int g2 = np / 33 + 1;

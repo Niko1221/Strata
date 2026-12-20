@@ -129,18 +129,25 @@ static double ncx_host_avail_bytes() {
         return true;
     };
     uint64_t lim = 0, cur = 0;
-    bool have_cg = read_u64("/sys/fs/cgroup/memory.max", lim) && read_u64("/sys/fs/cgroup/memory.current", cur);
-    if (!have_cg) have_cg = read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim) && read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur);
-    if (have_cg && lim > 0 && lim < (1ull << 60)) {
+    const bool cg_v2 = read_u64("/sys/fs/cgroup/memory.max", lim) && read_u64("/sys/fs/cgroup/memory.current", cur);
+    const bool cg_v1 = !cg_v2 && read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim) && read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur);
+    if ((cg_v2 || cg_v1) && lim > 0 && lim < (1ull << 60)) {
         // Reclaimable file page cache inside the cgroup can be evicted; subtract only anonymous usage when available.
-        uint64_t inactive_file = 0;
+        uint64_t reclaimable = 0;
         {
-            std::ifstream st("/sys/fs/cgroup/memory.stat");
+            std::ifstream st(cg_v2 ? "/sys/fs/cgroup/memory.stat" : "/sys/fs/cgroup/memory/memory.stat");
             std::string k;
             uint64_t v = 0;
-            while (st >> k >> v) if (k == "inactive_file" || k == "file") inactive_file = std::max(inactive_file, v);
+            while (st >> k >> v) {
+                if (cg_v2) {
+                    if (k == "inactive_file" || k == "file") reclaimable = std::max(reclaimable, v);
+                } else {
+                    if (k == "total_cache" || k == "cache" || k == "total_inactive_file" || k == "inactive_file")
+                        reclaimable = std::max(reclaimable, v);
+                }
+            }
         }
-        const uint64_t eff_used = cur > inactive_file ? cur - inactive_file : 0;
+        const uint64_t eff_used = cur > reclaimable ? cur - reclaimable : 0;
         const double cg_avail = lim > eff_used ? (double)(lim - eff_used) : 0.0;
         if (avail <= 0.0 || cg_avail < avail) avail = cg_avail;
     }
@@ -421,6 +428,15 @@ static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
+    ~Engine() {
+        if (cpool) cpool.reset();
+        if (pp_read_pool) pp_read_pool.reset();
+        if (stc) (void)cudaStreamSynchronize(stc);
+        if (st2) (void)cudaStreamSynchronize(st2);
+        if (st3) (void)cudaStreamSynchronize(st3);
+        if (st) (void)cudaStreamSynchronize(st);
+        if (arch_ready) (void)cudaDeviceSynchronize();
+    }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
@@ -1333,9 +1349,11 @@ struct Engine {
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
     bool spec_allow_cpu_experts() const {
         if (const char* v = std::getenv("NCX_SPEC_CPU")) return std::atoi(v) != 0;
-        // Keep calibrated CPU miss compute alive during spec2/serve on slow-PCIe or tight-VRAM pool cards
-        // (cpool is already reset on fast-PCIe cards where GPU H2D beats CPU compute).
-        return cpool != nullptr && (cpu_max_pinned > 0 || cpu_max_pageable > 0);
+        // Enable CPU miss compute during spec2/serve ONLY when PCIe H2D is actually slow
+        // (on fast-PCIe 12 GB cards like RTX 5070 ~28 GB/s, GPU-only verify is +30% faster and 100% bit-exact).
+        if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
+        const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
+        return link_gbs > 0.0 && link_gbs < link_cut;
     }
     std::function<void(const char*, const void*, size_t)> sub_cb;  // debug (ncx ident): named intermediates of a layer, device pointer + bytes for all rows
     struct Mtp {
@@ -2277,6 +2295,20 @@ void Engine::setup_experts() {
             else {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
+            }
+#elif defined(STRATA_USE_HIP)
+            // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+            // Cap auto pinned RAM to 85% of that limit so hipHostMalloc never stalls on Linux AMD hosts (overflow uses pageable RAM).
+            {
+                std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
+                uint64_t pages = 0;
+                if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
+                    const double ttm_cap_gib = 0.85 * (double)pages * 4096.0 / 1073741824.0;
+                    if (ram_budget_gib > ttm_cap_gib) {
+                        std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping auto pinned RAM %.2f -> %.2f GiB\n", ram_budget_gib, ttm_cap_gib);
+                        ram_budget_gib = ttm_cap_gib;
+                    }
+                }
             }
 #endif
         }
@@ -4533,7 +4565,11 @@ int main(int argc, char** argv) {
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
+#if defined(STRATA_USE_HIP)
+        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, HIP)\n", NCX_VERSION);
+#else
         std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
+#endif
         return 0;
     }
     int arg_start = 2;
@@ -4616,7 +4652,7 @@ int main(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)10 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)10 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
@@ -4746,13 +4782,14 @@ int main(int argc, char** argv) {
         e.img_next = 0;
         e.img_active = true;
         e.reset();
-        std::vector<float> row(VOCAB);
+        const int img_chunk = std::max(1, e.Tmax);
         double t0 = now_s();
-        for (size_t o = 0; o < ids.size(); o += (size_t)tmax) {
-            int T = (int)std::min<size_t>((size_t)tmax, ids.size() - o);
+        for (size_t o = 0; o < ids.size(); o += (size_t)img_chunk) {
+            int T = (int)std::min<size_t>((size_t)img_chunk, ids.size() - o);
             e.forward(ids.data() + o, T);
             if (o + T == ids.size()) e.logits(T - 1, 1);
         }
+        e.img_active = false;
         int last = e.argmax_row0();
         std::printf("prefill %zu tokens %.3fs\nIMGGEN:", ids.size(), now_s() - t0);
         for (int g = 0; g < gen; ++g) {
@@ -4763,6 +4800,8 @@ int main(int argc, char** argv) {
             last = e.argmax_row0();
         }
         std::printf("\n");
+        std::fflush(stdout);
+        std::fflush(stderr);
         return 0;
     }
     if (cmd == "tkbench") return cmd_tkbench(e);

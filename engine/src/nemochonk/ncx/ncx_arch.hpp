@@ -262,6 +262,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_70 has native __dp4a)
             k.expert_i8 = 2;       // sp-fleet 05:15 (V100): decode +14%, prefill +54%, golden 92.09 / 0.0839
             k.cpu_on_pool_frac = 0.40;
+            k.cpu_off_pool_frac = 0.35;  // 32 GB V100 Compact: turning off CPU experts at >= 35% VRAM pool coverage jumps 109.3 -> 125.1 tok/s (+15%, 5/5 bit-identical)
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.35f;

@@ -750,13 +750,21 @@ def community_size(path) -> str | None:
     return m.group(1) if m else "GGUF"
 
 
-def local_model_in(folder) -> Path | None:
-    """The one model a folder of the person's own holds: one of our packs, else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
+def local_model_in(folder, build: str | None = None) -> Path | None:
+    """The one model a folder of the person's own holds: an explicit model file (even when Ultra and Compact live together), one of our packs (disambiguated by `build` when both live in one folder), else a GGUF (the first shard of a split one), else the folder itself when it is the original safetensors folder."""
     d = Path(str(folder))
     try:
+        if d.is_file():
+            if (is_nemochonk_model_path(d) or is_nemochonk_path(d)) and not is_companion_path(d):
+                return d
+            return None
         packs = [q for q in sorted(d.glob("*.strata")) if is_nemochonk_model_path(q) and not is_companion_path(q)]
         if len(packs) == 1:
             return packs[0]
+        if len(packs) > 1 and build:
+            matched = [q for q in packs if build_of_file(q) == build]
+            if len(matched) == 1:
+                return matched[0]
         ggufs = [q for q in sorted(d.glob("*.gguf")) if is_nemochonk_path(q)]
         if ggufs:
             firsts = [q for q in ggufs if "-00001-of-" in q.name.lower()]

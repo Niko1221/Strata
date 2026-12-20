@@ -74,6 +74,21 @@ class Pins(unittest.TestCase):
             self.assertEqual(F.community_size(d), F.SAFETENSORS_SIZE)
             self.assertEqual(F.local_model_in(d), Path(d))
 
+    def test_explicit_model_path_coexists_when_compact_and_ultra_share_a_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / F.MODEL_FILES["Compact"]
+            u = Path(d) / F.MODEL_FILES["Ultra"]
+            v = Path(d) / F.VISION_FILE
+            c.write_bytes(b"STRP")
+            u.write_bytes(b"STRP")
+            v.write_bytes(b"STRP")
+            self.assertEqual(F.local_model_in(c), c)
+            self.assertEqual(F.local_model_in(u), u)
+            self.assertIsNone(F.local_model_in(v))
+            self.assertIsNone(F.local_model_in(d))
+            self.assertEqual(F.local_model_in(d, build="Compact"), c)
+            self.assertEqual(F.local_model_in(d, build="Ultra"), u)
+
 
 class Tokens(unittest.TestCase):
     """The ids come from the model's own tekken.json: the integration pack's text puts [THINK] at 32/33, the file has [ARGS] 32, [CALL_ID] 33, [THINK] 34, [/THINK] 35."""
