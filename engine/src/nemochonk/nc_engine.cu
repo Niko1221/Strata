@@ -4860,7 +4860,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         auto target_dist = [&](int i, NcSamplingDist& dist) -> bool {
             const float* row_d = gl.d_logits + (size_t)i * V;
             nc_filter_logits_f32(row_d, V, sp->temp, sp->min_p, gl.d_argmax_val,
-                                 gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+                                 gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream, sp->top_k);
             cudaError_t ce = cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)INLINE_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_id, gl.d_cand_id, (size_t)INLINE_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);

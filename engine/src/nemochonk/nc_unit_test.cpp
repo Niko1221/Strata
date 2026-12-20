@@ -2522,7 +2522,7 @@ static bool test_gpu_filtered_spec_sampling() {
     auto check_case = [&](const char* label, const std::vector<float>& h_logits,
                           const NcSamplingParams& sp, double tol) -> bool {
         cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
-        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr, sp.top_k);
         int32_t cnt = 0;
         cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
         NcSamplingDist d_ref, d_gpu;
@@ -2576,10 +2576,16 @@ static bool test_gpu_filtered_spec_sampling() {
         for (int i = 0; i < 2000; ++i) lg[i] = 5.0f - 0.001f * i;
         ok &= check_case("overflow_topk20", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
     }
+    // Case 5: P0-11 tail mass (min_p=0, top_k=0, top_p=1, temp=1): must fall back instead of dropping tail below 1e-6
+    {
+        std::vector<float> lg(V, -14.0f);
+        lg[0] = 0.0f;
+        ok &= check_case("p0_11_minp0_tail", lg, NcSamplingParams{1.0f, 1.0f, 0.0f, 0}, 1e-12);
+    }
 
     cudaFree(d_logits); cudaFree(d_max_val);
     cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
-    std::printf("[%s] GPU-filtered MTP speculative sampling parity (4 cases, V=%d): %s\n",
+    std::printf("[%s] GPU-filtered MTP speculative sampling parity (5 cases, V=%d): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", V, ok ? "OK" : "FAIL");
     return ok;
 }
