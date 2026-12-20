@@ -7,6 +7,7 @@
 #include "ncsy_kernels.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
+#include "ncsy_cpu_moe.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -26,8 +27,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #else
@@ -99,6 +104,7 @@ struct MappedFile {
         fstat(fd, &st);
         size = static_cast<uint64_t>(st.st_size);
         void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
         if (m == MAP_FAILED) return false;
         p = static_cast<const uint8_t*>(m);
         return true;
@@ -244,10 +250,80 @@ public:
     unsigned long long* cnt_d = nullptr;
     bool async_ok = false;
     void fold_counters();
-    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
-    int n_ram = 0;
-    std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
+    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0, page_bytes = 0;
+    int n_ram = 0, n_page = 0;
+    std::vector<uint8_t*> exp_host;  // Tier 1: pinned RAM copy or null
+    std::vector<uint8_t*> exp_page;  // Tier 2: pageable RAM copy or null
+    std::vector<uint8_t*> page_chunks;
     int n_resident = 0;
+
+    // Dynamic size-class LRU/freq VRAM cache + async promotion overlapped with lm_head
+    struct VramSlot {
+        uint8_t* ptr = nullptr;
+        int owner = -1;
+        uint64_t last_use = 0;
+        uint32_t hits = 0;
+    };
+    struct PromoReq {
+        int cand = -1;
+        uint32_t cls_key = 0;
+    };
+    struct ActivePromo {
+        int cand = -1;
+        int victim = -1;
+        uint32_t cls_key = 0;
+        int slot_idx = -1;
+        sycl::event ev;
+    };
+    std::unordered_map<uint32_t, std::vector<VramSlot>> vram_classes;
+    std::unordered_map<uint32_t, size_t> vram_clock;
+    std::vector<int> exp_slot_idx;
+    std::vector<uint32_t> exp_miss_cnt;
+    std::vector<uint8_t> exp_in_promo;
+    std::vector<PromoReq> pending_promos;
+    std::vector<ActivePromo> active_promos;
+    uint64_t cache_tick = 1;
+    bool dyn_cache = true;
+    long n_promotions = 0;
+    uint32_t slab_class(int i) const { return static_cast<uint32_t>((ents[i].body_bytes + 15u) & ~15u); }
+    const uint8_t* expert_host_ptr(int i, int* tier_out = nullptr) const {
+        if (exp_host[i]) { if (tier_out) *tier_out = 1; return exp_host[i]; }
+        if (exp_page[i]) { if (tier_out) *tier_out = 2; return exp_page[i]; }
+        if (tier_out) *tier_out = 3;
+        return sec4 + ents[i].body_off;
+    }
+    void touch_vram_expert(int i);
+    void record_miss_expert(int i);
+    void launch_pending_promos();
+    void complete_active_promos();
+
+    // Concurrent CPU miss compute + persistent pinned host staging buffers
+    CpuMoePool* cpu_moe = nullptr;
+    bool cpu_moe_on = true;
+    float* xsc = nullptr;           // [3072] device buffer for early ShortcutMoE norm output
+    int32_t* idx_h = nullptr;       // pinned host [CH * 10]
+    float* zin_h = nullptr;         // pinned host [768]
+    float* eo_cpu_h = nullptr;      // pinned host [10 * 768]
+    int32_t* rows_h = nullptr;      // pinned host [CH * 10]
+    int32_t* pos_h = nullptr;       // pinned host [CH * 10]
+    uint8_t* rf1_h = nullptr;       // pinned host [CH * 10]
+    uint8_t* rf2_h = nullptr;       // pinned host [CH * 10]
+    int32_t* am_h = nullptr;        // pinned host [16]
+    ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+
+    // Early ShortcutMoE state for overlapped CPU miss compute during mixer+shared
+    struct EarlyMoeState {
+        bool active = false;
+        int slot = 0;
+        int nh = 0, nm = 0;
+        int order[10]{};
+        int miss_j[10]{};
+        int eidx[10]{};
+        CpuMoeJob jobs[10]{};
+        alignas(32) float z_rot[768]{};
+    } early_moe;
+    void moe_early_start(int lid);
+    void moe_early_finish(int lid);
 
     // state
     int past = 0;
@@ -261,7 +337,12 @@ public:
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
-    Engine() : q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}), qc(q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}) {}
+    static sycl::property_list make_qprops() {
+        // NEVER enable_profiling() in production (PR #10207: ~7.3x launch overhead on oneAPI + Level Zero V2)
+        if (std::getenv("NCSY_NO_IMM_CL")) return sycl::property_list{sycl::property::queue::in_order()};
+        return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
+    }
+    Engine() : q(sycl::gpu_selector_v, make_qprops()), qc(q.get_context(), q.get_device(), make_qprops()) {}
 
     template <class T>
     T* dalloc(size_t n) {

@@ -164,7 +164,8 @@ inline void gemm_i8_launch(sycl::queue& q, const uint8_t* W, int N, int K, const
 
 
 inline void gemm_i8(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t* Xq, const float* Sx, float* Y, int M) {
-    if (M >= 96) gemm_i8_launch<8>(q, W, N, K, Xq, Sx, Y, M); else gemm_i8_launch<4>(q, W, N, K, Xq, Sx, Y, M);
+    // MT=4 (32 rows/sub-group): zero register spills and 2x Xe2 occupancy vs MT=8
+    gemm_i8_launch<4>(q, W, N, K, Xq, Sx, Y, M);
 }
 
 
@@ -290,29 +291,43 @@ inline void xmx_tile_i8(sycl::sub_group sg, const uint8_t* W, int N, int K, int 
         }
 }
 
-// grouped: tiles of up to 32 rows (one expert matrix each, codec 7 / 3 / 9 only); Xq / Sx hold the quantized activation rows (row0 indexes them)
-inline void gemm_grouped_i8(sycl::queue& q, const Tile* tiles, int ntiles, int N, int K, const int8_t* Xq, const float* Sx, float* Y, const int32_t* ymap, const uint8_t* tab) {
+// grouped: tiles of up to 8*MT rows (one expert matrix each, codec 7 / 3 / 9 only); Xq / Sx hold the quantized activation rows (row0 indexes them).
+// Caches the 4608-byte E8P/MXFP4 lookup table in work-group SLM once per group to eliminate global table traffic in the inner K loop.
+template <int MT>
+inline void gemm_grouped_i8_mt(sycl::queue& q, const Tile* tiles, int ntiles, int N, int K, const int8_t* Xq, const float* Sx, float* Y, const int32_t* ymap, const uint8_t* tab) {
     if (ntiles <= 0) return;
     const int ntile = N / 16;
     const size_t g1 = ((static_cast<size_t>(ntile) + 3) / 4 * 4) * 16;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> sb(sycl::range<1>(4 * 256), h);
         sycl::local_accessor<int32_t, 1> sc(sycl::range<1>(4 * 128), h);
+        sycl::local_accessor<uint32_t, 1> stab(sycl::range<1>(4608 / 4), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(ntiles), g1), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
             auto sg = it.get_sub_group();
+            const int tid = static_cast<int>(it.get_local_id(1));
+            const uint32_t* tab32 = reinterpret_cast<const uint32_t*>(tab);
+            for (int i = tid; i < 4608 / 4; i += 64) stab[i] = tab32[i];
+            sycl::group_barrier(it.get_group());
             const Tile tl = tiles[it.get_group(0)];
-            const int sgi = static_cast<int>(it.get_local_id(1)) >> 4;
+            const int sgi = tid >> 4;
             const int nt = static_cast<int>(it.get_group(1)) * 4 + sgi;
             if (nt >= ntile) return;
             uint32_t* b32 = sb.get_multi_ptr<sycl::access::decorated::no>().get() + sgi * 256;
             int32_t* c32 = sc.get_multi_ptr<sycl::access::decorated::no>().get() + sgi * 128;
+            const uint8_t* ltab = reinterpret_cast<const uint8_t*>(stab.get_multi_ptr<sycl::access::decorated::no>().get());
             switch (tl.code) {
-                case C_E8P: xmx_tile_i8<C_E8P, 8>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, tab, b32, c32); break;
-                case C_S3K: xmx_tile_i8<C_S3K, 8>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, tab, b32, c32); break;
-                default: xmx_tile_i8<C_MXFP4, 8>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, tab, b32, c32); break;
+                case C_E8P: xmx_tile_i8<C_E8P, MT>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, b32, c32); break;
+                case C_S3K: xmx_tile_i8<C_S3K, MT>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, b32, c32); break;
+                default: xmx_tile_i8<C_MXFP4, MT>(sg, tl.W, N, K, nt * 16, Xq, Sx, tl.row0, tl.nrows, Y, ymap, N, ltab, b32, c32); break;
             }
         });
     });
+}
+
+inline void gemm_grouped_i8(sycl::queue& q, const Tile* tiles, int ntiles, int N, int K, const int8_t* Xq, const float* Sx, float* Y, const int32_t* ymap, const uint8_t* tab, int tile_rows = 32) {
+    (void)tile_rows;
+    // MT=4 (32-row tiles): zero register spills and better load balance across MoE experts
+    gemm_grouped_i8_mt<4>(q, tiles, ntiles, N, K, Xq, Sx, Y, ymap, tab);
 }
 
 }  // namespace ncsy
