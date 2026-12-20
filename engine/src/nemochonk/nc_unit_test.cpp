@@ -5073,6 +5073,146 @@ static bool test_bf16_gemv_r2_and_ksplit_parity() {
     return ok;
 }
 
+static bool test_decode_row_invariance() {
+    bool ok = true;
+    size_t gemv_diff_bits = 0;
+    size_t mqa_diff_bits = 0;
+
+    // 1. BF16 GEMV row-invariance across M=1 vs M=2,4,6,8 for every launch_bf16_gemv_small dispatch bucket
+    struct Shape { int N; int K; const char* tag; };
+    const Shape shapes[] = {
+        {128,  3072, "ksplit8"},
+        {512,  3072, "ksplit4"},
+        {3072, 768,  "m1_r2_vs_m"},
+        {4096, 3072, "m1_vs_m"},
+    };
+    std::mt19937 rng(64337);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    for (const auto& sh : shapes) {
+        const int N = sh.N, K = sh.K, maxM = 8;
+        std::vector<uint16_t> hA((size_t)maxM * K), hW((size_t)N * K);
+        for (auto& v : hA) v = f32_to_bf16(dist(rng));
+        for (auto& v : hW) v = f32_to_bf16(dist(rng));
+
+        __nv_bfloat16 *dA = nullptr, *dW = nullptr, *dCb = nullptr;
+        float* dCf = nullptr;
+        cudaMalloc(&dA, hA.size() * 2);
+        cudaMalloc(&dW, hW.size() * 2);
+        cudaMalloc(&dCb, (size_t)maxM * N * 2);
+        cudaMalloc(&dCf, (size_t)maxM * N * 4);
+        cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dW, hW.data(), hW.size() * 2, cudaMemcpyHostToDevice);
+
+        std::vector<uint16_t> ref_bf16((size_t)maxM * N);
+        std::vector<float>    ref_f32((size_t)maxM * N);
+        for (int m = 0; m < maxM; ++m) {
+            nc_bf16_linear(nullptr, dA + (size_t)m * K, dW, dCb, 1, N, K, nullptr);
+            nc_bf16_linear_f32(nullptr, dA + (size_t)m * K, dW, dCf, 1, N, K, nullptr);
+            cudaDeviceSynchronize();
+            cudaMemcpy(ref_bf16.data() + (size_t)m * N, dCb, (size_t)N * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ref_f32.data() + (size_t)m * N,  dCf, (size_t)N * 4, cudaMemcpyDeviceToHost);
+        }
+
+        for (int M : {2, 4, 6, 8}) {
+            std::vector<uint16_t> got_bf16((size_t)M * N);
+            std::vector<float>    got_f32((size_t)M * N);
+            nc_bf16_linear(nullptr, dA, dW, dCb, M, N, K, nullptr);
+            nc_bf16_linear_f32(nullptr, dA, dW, dCf, M, N, K, nullptr);
+            cudaDeviceSynchronize();
+            cudaMemcpy(got_bf16.data(), dCb, got_bf16.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(got_f32.data(),  dCf, got_f32.size() * 4,  cudaMemcpyDeviceToHost);
+            size_t db = 0, df = 0;
+            for (size_t i = 0; i < (size_t)M * N; ++i) {
+                db += (got_bf16[i] != ref_bf16[i]);
+                df += (std::memcmp(&got_f32[i], &ref_f32[i], 4) != 0);
+            }
+            if (db || df) {
+                std::printf("[FAIL] bf16_gemv row-invariance (%s M=%d N=%d K=%d): bf16_diff=%zu f32_diff=%zu\n",
+                            sh.tag, M, N, K, db, df);
+                ok = false;
+            }
+            gemv_diff_bits += db + df;
+        }
+        cudaFree(dA); cudaFree(dW); cudaFree(dCb); cudaFree(dCf);
+    }
+
+    // 2. MQA attention row-invariance across T=1 vs T=4,8 (dense across kv=128 boundary + sparse topk=2048, BF16 & Q8_0)
+    const int H = 16, D = 256, maxT = 8, kv_total = 2600, topk = 2048;
+    std::vector<uint16_t> hq((size_t)maxT * H * D), hk((size_t)kv_total * D), hv((size_t)kv_total * D);
+    for (auto& v : hq) v = f32_to_bf16(dist(rng));
+    for (auto& v : hk) v = f32_to_bf16(dist(rng));
+    for (auto& v : hv) v = f32_to_bf16(dist(rng));
+
+    __nv_bfloat16 *dq = nullptr, *dk_in = nullptr, *dv_in = nullptr, *dout = nullptr;
+    void *dk_bf = nullptr, *dv_bf = nullptr, *dk_q8 = nullptr, *dv_q8 = nullptr;
+    float *dso = nullptr, *dsml = nullptr;
+    int32_t* dsp = nullptr;
+    cudaMalloc(&dq, hq.size() * 2);
+    cudaMalloc(&dk_in, hk.size() * 2);
+    cudaMalloc(&dv_in, hv.size() * 2);
+    cudaMalloc(&dout, hq.size() * 2);
+    cudaMalloc(&dk_bf, (size_t)kv_total * nc_kv_row_bytes(D, NcKvType::BF16));
+    cudaMalloc(&dv_bf, (size_t)kv_total * nc_kv_row_bytes(D, NcKvType::BF16));
+    cudaMalloc(&dk_q8, (size_t)kv_total * nc_kv_row_bytes(D, NcKvType::Q8_0));
+    cudaMalloc(&dv_q8, (size_t)kv_total * nc_kv_row_bytes(D, NcKvType::Q8_0));
+    cudaMalloc(&dso,  (size_t)maxT * H * 32 * D * sizeof(float));
+    cudaMalloc(&dsml, (size_t)maxT * H * 32 * 2 * sizeof(float));
+    cudaMalloc(&dsp,  (size_t)maxT * topk * sizeof(int32_t));
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk_in, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv_in, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice);
+    nc_kv_cache_append(dk_in, dv_in, dk_bf, dv_bf, 0, kv_total, D, nullptr, NcKvType::BF16);
+    nc_kv_cache_append(dk_in, dv_in, dk_q8, dv_q8, 0, kv_total, D, nullptr, NcKvType::Q8_0);
+
+    std::vector<int32_t> hsp((size_t)maxT * topk);
+    for (int t = 0; t < maxT; ++t) {
+        for (int i = 0; i < topk; ++i) hsp[(size_t)t * topk + i] = i + t;
+    }
+    cudaMemcpy(dsp, hsp.data(), hsp.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    struct MqaCase { int pos_start; bool sparse; NcKvType kv; const char* tag; };
+    const MqaCase mcases[] = {
+        {125,  false, NcKvType::BF16, "dense-125-bf16"},
+        {125,  false, NcKvType::Q8_0, "dense-125-q8"},
+        {2500, true,  NcKvType::BF16, "sparse-2500-bf16"},
+        {2500, true,  NcKvType::Q8_0, "sparse-2500-q8"},
+    };
+    for (const auto& mc : mcases) {
+        const void* kc = (mc.kv == NcKvType::BF16) ? dk_bf : dk_q8;
+        const void* vc = (mc.kv == NcKvType::BF16) ? dv_bf : dv_q8;
+        std::vector<uint16_t> ref((size_t)maxT * H * D);
+        for (int t = 0; t < maxT; ++t) {
+            const int32_t* sp1 = mc.sparse ? (dsp + (size_t)t * topk) : nullptr;
+            nc_mqa_attention(dq + (size_t)t * H * D, kc, vc, sp1, topk, dout, dso, dsml,
+                             mc.pos_start + t, 1, H, D, nullptr, nullptr, mc.kv, true);
+            cudaDeviceSynchronize();
+            cudaMemcpy(ref.data() + (size_t)t * H * D, dout, (size_t)H * D * 2, cudaMemcpyDeviceToHost);
+        }
+        for (int T : {4, 8}) {
+            std::vector<uint16_t> got((size_t)T * H * D);
+            nc_mqa_attention(dq, kc, vc, mc.sparse ? dsp : nullptr, topk, dout, dso, dsml,
+                             mc.pos_start, T, H, D, nullptr, nullptr, mc.kv, true);
+            cudaDeviceSynchronize();
+            cudaMemcpy(got.data(), dout, got.size() * 2, cudaMemcpyDeviceToHost);
+            size_t dm = 0;
+            for (size_t i = 0; i < got.size(); ++i) dm += (got[i] != ref[i]);
+            if (dm) {
+                std::printf("[FAIL] mqa row-invariance (%s T=%d): diff=%zu\n", mc.tag, T, dm);
+                ok = false;
+            }
+            mqa_diff_bits += dm;
+        }
+    }
+    const bool cuda_ok = (cudaGetLastError() == cudaSuccess);
+    cudaFree(dq); cudaFree(dk_in); cudaFree(dv_in); cudaFree(dout);
+    cudaFree(dk_bf); cudaFree(dv_bf); cudaFree(dk_q8); cudaFree(dv_q8);
+    cudaFree(dso); cudaFree(dsml); cudaFree(dsp);
+    ok &= cuda_ok;
+    std::printf("[%s] Decode row-invariance (BF16 GEMV + MQA T<=8 vs T=1): gemv_diff=%zu mqa_diff=%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", gemv_diff_bits, mqa_diff_bits);
+    return ok;
+}
+
 static bool test_strata_direct_d2h_and_pkt_copy() {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || !prop.canMapHostMemory) {
@@ -5410,6 +5550,7 @@ int main() {
     ok &= test_image_disk_cache();
     ok &= test_kcopy_mapped_ring_coherence();
     ok &= test_bf16_gemv_r2_and_ksplit_parity();
+    ok &= test_decode_row_invariance();
     ok &= test_strata_direct_d2h_and_pkt_copy();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
