@@ -20,6 +20,15 @@ test('back at the bottom the chat follows again, by wheel, key, drag or the jump
   assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, 10_000), false);
 });
 
+test('a passive scroll clamp during streaming does not resume following', () => {
+  const pastInput = f.INPUT_WINDOW_MS + 1;
+  assert.equal(f.followAfterScroll(0, false, pastInput, true), false);
+  assert.equal(f.followAfterScroll(0, true, pastInput, true), true);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK, false, f.INPUT_WINDOW_MS, true), true);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, f.INPUT_WINDOW_MS, true), false);
+  assert.equal(f.followAfterScroll(0, false, pastInput, false), true);
+});
+
 test('the page growing under a following reader does not make the chat let go', () => {
   // no input from the reader for a while, a few lines of the answer arrived: keep following
   assert.equal(f.followAfterScroll(80, true, 5_000), true);

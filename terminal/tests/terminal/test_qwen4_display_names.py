@@ -1,7 +1,7 @@
 """Display names of the Qwen4 engine (owner / coordinator decision 2026-12-14, one engine, release 0.2.32).
 
 The component id stays "strata-q4-lite" (no rename of install, update or config), but on NVIDIA, Intel and Mac no person may READ "q4-lite" / "q4_lite" as a name: the lines show the model's own name
-(shape_engine.PROGRAM_TITLES, "Qwen4-35B-A3B") through shape_engine.label.  The id stays in the JSON and the details.  AMD (hip) is left alone: there strata-q4-lite is a real program and today's text stays.
+(shape_engine.PROGRAM_TITLES, "Qwen4-35B-A3B") through shape_engine.label.  The id stays in the JSON and the details.  AMD (hip) too since 0.2.34 (owner 2026-12-16): no package holds strata-q4-lite any more.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from strata_control import qwen4_family as F  # noqa: E402
 from strata_control import shape_engine as SE  # noqa: E402
 
 LITE = re.compile(r"q4[-_ ]?lite", re.I)
-NOT_AMD = ("cuda", "sycl", "metal")
+NOT_AMD = ("cuda", "hip", "sycl", "metal")          # (the name is kept: since 0.2.34 AMD reads the model name too)
 
 
 def on(backend):
@@ -29,17 +29,13 @@ def on(backend):
 
 
 class Labels(unittest.TestCase):
-    def test_the_label_is_the_model_name_off_amd_and_the_shape_on_amd(self):
+    def test_the_label_is_the_model_name_on_every_backend(self):
         for backend in NOT_AMD:
             with on(backend):
                 self.assertEqual(SE.label("q4_lite"), "Qwen4-35B-A3B", backend)
                 self.assertEqual(SE.shown("q4_lite"), "Qwen4-35B-A3B", backend)
                 self.assertEqual(SE.title_of("q4_lite"), "Qwen4-35B-A3B", backend)
                 self.assertEqual(SE.label("q4_lite", "A title"), "A title")                # the feed's title still wins
-        with on("hip"):
-            self.assertEqual(SE.label("q4_lite"), "q4_lite")
-            self.assertEqual(SE.shown("q4_lite"), "q4_lite")                                # AMD: today's text
-            self.assertIsNone(SE.title_of("q4_lite"))
         self.assertEqual(SE.label("q4_lite", backend="cuda"), "Qwen4-35B-A3B")
         self.assertEqual(SE.label("q4_mid"), "q4_mid")                                      # another shape: unchanged
         self.assertEqual(SE.component_id("q4_lite"), "strata-q4-lite")                      # the id stays underneath
@@ -75,8 +71,8 @@ class ComponentsListing(unittest.TestCase):
             self.assertIn("engine for Qwen4-35B-A3B", text, backend)
             self.assertNotRegex(text.replace("shapes/q4_lite", ""), LITE)                  # (the folder path of the engine is a path, not a name)
 
-    def test_amd_keeps_its_text(self):
-        self.assertIn("engine for q4_lite", self.listing("hip"))
+    def test_amd_names_the_model_too(self):
+        self.assertIn("engine for Qwen4-35B-A3B", self.listing("hip"))
 
 
 class EnginesAndUpdateLines(unittest.TestCase):
@@ -99,7 +95,6 @@ class EnginesAndUpdateLines(unittest.TestCase):
             text = self.engines_output(backend)
             self.assertIn("Qwen4-35B-A3B", text, backend)
             self.assertNotRegex(text, LITE, backend)
-        self.assertIn("\nq4_lite\n", self.engines_output("hip"))                              # AMD: today's text
 
     def test_the_cached_update_notice_names_the_model(self):
         from strata_control import engine_component as ec
@@ -109,8 +104,6 @@ class EnginesAndUpdateLines(unittest.TestCase):
                 notice = ec.cached_notice()
             self.assertIn("engine 0.1.81 for Qwen4-35B-A3B", notice, backend)
             self.assertNotRegex(notice, LITE, backend)
-        with on("hip"), mock.patch.object(ec, "cached_offers", return_value=offers):
-            self.assertIn("for q4_lite", ec.cached_notice())
 
     def test_the_update_check_line_names_the_model(self):
         from strata_cli import update_cmd
@@ -133,8 +126,6 @@ class Messages(unittest.TestCase):
             ok, msg = F.main_disk_check("C:/m", "Compact", free_bytes=1_000_000, backend=backend)
             self.assertFalse(ok)
             self.assertIsNone(LITE.search(msg), (backend, msg))
-        ok, msg = F.main_disk_check("C:/m", "Compact", free_bytes=1_000_000, backend="hip")
-        self.assertIn("strata-q4-lite", msg)                                              # AMD: today's text
 
     def test_the_move_command_help_names_no_q4_lite(self):
         text = (TERMINAL / "strata_cli" / "route_move_cmd.py").read_text(encoding="utf-8")

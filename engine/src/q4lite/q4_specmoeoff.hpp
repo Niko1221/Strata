@@ -15,6 +15,9 @@
 
 #include "q4_model.hpp"
 #include "q4_moe_cpu.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/q4lite/q4_ple.hpp"
 
 #include <cuda_runtime.h>
@@ -42,14 +45,23 @@ inline int env_int_cfg(const char* name, int dflt) {
 }
 
 inline bool arch_master_on() {
+#ifdef STRATA_RTX30_CUDA
+    static const bool on = env_tri_bool("STRATA_Q4_ARCH", false) || strata::core::rtx30_q4_active();
+#else  // not STRATA_RTX30_CUDA: the base text
     static const bool on = env_tri_bool("STRATA_Q4_ARCH", false);
+#endif  // STRATA_RTX30_CUDA
     return on;
 }
 
 inline bool exact_mode() {
     static const bool ex = env_tri_bool("STRATA_Q4_ARCH_EXACT", false) ||
                            env_tri_bool("STRATA_EXACT", false) ||
+#ifdef STRATA_RTX30_CUDA
+                           env_tri_bool("STRATA_Q4_SPECMOEOFF_EXACT", false) ||
+                           strata::core::rtx30_q4_exact();
+#else  // not STRATA_RTX30_CUDA: the base text
                            env_tri_bool("STRATA_Q4_SPECMOEOFF_EXACT", false);
+#endif  // STRATA_RTX30_CUDA
     return ex;
 }
 

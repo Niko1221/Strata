@@ -91,7 +91,11 @@ public:
     const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
+#ifdef STRATA_RTX30_CUDA
+    void clear_deferred();
+#else  // not STRATA_RTX30_CUDA: the base text
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
+#endif  // STRATA_RTX30_CUDA
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
     double ms_catchup = 0;
 
@@ -248,7 +252,13 @@ private:
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
+#ifdef STRATA_RTX30_CUDA
+    float* dpend_ = nullptr;        ///< pinned host (or bounded-pool pageable fallback): deferred taps, row = position % kRing2048
+    size_t dpend_bytes_ = 0;
+    bool dpend_pinned_ = true;
+#else  // not STRATA_RTX30_CUDA: the base text
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
+#endif  // STRATA_RTX30_CUDA
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;

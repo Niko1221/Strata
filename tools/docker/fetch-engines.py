@@ -159,6 +159,7 @@ def main() -> int:
         ink_pkg = pick_shape(feed, "inkling2", flavor, pkg)
         ling_pkg = pick_shape(feed, "ling32", flavor, pkg)
         q4_pkg = pick_shape(feed, "q4_lite", flavor, pkg)          # Qwen4-35B-A3B (strata-q4-lite: strata-q4-lite + strata + strata-vision), 0.2.26
+        nc_pkg = pick_shape(feed, "nemochonk", flavor, pkg)        # NemoChonk-Nano-95B-A7B (strata-nemochonk), 0.2.36
         log(f"{flavor}: {pkg.label} ({pkg.url})")
         if hy4_pkg is not None:
             log(f"{flavor} [hy4]: {hy4_pkg.label} ({hy4_pkg.url})")
@@ -168,6 +169,8 @@ def main() -> int:
             log(f"{flavor} [ling32]: {ling_pkg.label} ({ling_pkg.url})")
         if q4_pkg is not None:
             log(f"{flavor} [q4_lite]: {q4_pkg.label} ({q4_pkg.url})")
+        if nc_pkg is not None:
+            log(f"{flavor} [nemochonk]: {nc_pkg.label} ({nc_pkg.url})")
         if a.list:
             print(f"{flavor}\t{FLAVORS[flavor][2]}\t{pkg.url}\t{pkg.size}\t{pkg.sha256}")
             continue
@@ -177,8 +180,9 @@ def main() -> int:
         ink_folder = fetch_one(feed, ink_pkg, a.out, trusted, subdir="shapes/inkling2") if ink_pkg is not None else ""
         ling_folder = fetch_one(feed, ling_pkg, a.out, trusted, subdir="shapes/ling32") if ling_pkg is not None else ""
         q4_folder = fetch_one(feed, q4_pkg, a.out, trusted, subdir="shapes/q4_lite") if q4_pkg is not None else ""
+        nc_folder = fetch_one(feed, nc_pkg, a.out, trusted, subdir="shapes/nemochonk") if nc_pkg is not None else ""
         cols = [flavor, FLAVORS[flavor][2], str(folder)]
-        shape_cols = [hy4_folder, ink_folder, ling_folder, q4_folder]          # hy4, inkling2, ling32, q4_lite: a line stops after the last one it has
+        shape_cols = [hy4_folder, ink_folder, ling_folder, q4_folder, nc_folder]          # hy4, inkling2, ling32, q4_lite, nemochonk: a line stops after the last one it has
         last = max((i for i, f in enumerate(shape_cols) if f), default=-1)
         cols.extend(str(f) for f in shape_cols[:last + 1])
         print("\t".join(cols), flush=True)

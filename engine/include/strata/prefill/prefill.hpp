@@ -94,6 +94,16 @@ public:
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     int64_t chunk() const;
+#ifdef STRATA_RTX30_CUDA
+    int64_t chunk_max() const;
+    /// Opt-in RTX 30 (STRATA_RTX30_Q4=1) spilling-card layer-major prefill auto mode (off by default).
+    static void set_rtx30_lm_auto(bool on);
+    static bool rtx30_lm_auto();
+    /// Extra device bytes needed for layer-major super-chunk `S` (matching lm_prepare::dev_bytes + slack).
+    static uint64_t lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act = true);
+    /// True if current borrowed tail can hold layer-major buffers for `S` tokens with R in VRAM.
+    bool lm_borrow_fits(int64_t S, int64_t T) const;
+#endif  // STRATA_RTX30_CUDA
     /// The tail the layout in place was carved with (-1: the default, floor - 1), and the MMQ tokens a chunk below the
     /// floor may bring into it (a layout that is not fused takes any chunk it has: INT64_MAX).
     int64_t layout_tail() const;
@@ -369,6 +379,11 @@ public:
     /// prompt fills its own sessions; `on_chunk` / `on_stage_chunk` report the FIRST prompt only.  Returns false with `err`
     /// when the layer-major walk does not apply (then nothing was read; the caller reads the prompts one by one).
     bool run_multi(const std::vector<Seg>& segs, std::string& err);
+
+    /// Single-prompt prefill directly into a batch slot's SessionState `dst_ss` (0-ULP bit-identical to `run()` at the
+    /// exact single-prompt M, zero `session_copy` D2D traffic; borrows main session's read-only PLE table/weights/scratch
+    /// while updating `dst_ss.ple_hist` and `dst_ss.ple_prev` in place). Single-GPU only.
+    bool run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
     bool layer_major_mid() const {
         const Prefill* p = this;

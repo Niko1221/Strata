@@ -30,6 +30,22 @@
 我们**首先推荐 ISTA-DASLab**，其次是 **Unsloth** 和其他提供方，前提是有内存放得下的兼容模型。
 
 <details>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral 5 Nano</summary>
+
+| 版本包 | 大小 | 适合 |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | 完整质量（47 GiB 显存 + 内存） |
+| **Strata Compact** | 35.53 GiB | 较小配置（40 GiB 显存 + 内存） |
+
+可选扩展文件：**DMTP-5 草稿器**（1.00 GiB）和 **Vision 视觉模块**（1.62 GiB）。
+
+最低 8 GiB 显卡即可配合内存或 SSD 溢出启动，内存越多运行越快。
+
+[Hugging Face 上的 Strata 版本包](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [引擎指南](../NEMOCHONK.md)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | 版本包 | 大小 | 适合 |
@@ -76,6 +92,21 @@
 </details>
 
 <details>
+<summary><b>Ling-3.2-Air</b> · inclusionAI</summary>
+
+| 版本包 | 大小 | 适合 |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB 及以上内存，或 128 GiB 统一内存 |
+
+可选扩展文件：**MTP 草稿器**（0.92 GiB）和 **Vision 视觉模块**（0.81 GiB）。
+
+同一个版本包可在所有支持的电脑上运行，按需将专家权重分配到显卡、内存或 SSD。
+
+[Hugging Face 上的 Ling-3.2-Air 版本包](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0。这些是目前文档中收录的该模型的版本。
@@ -115,7 +146,7 @@ SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 
 
 安装应用，选择模型，就可以开始聊天。每个系统只有一个安装程序。首次启动时，应用会下载适合你显卡的引擎。[安装程序帮助](../INSTALL.md#the-app)。
 
-<sub>文件: `Strata-0.2.32-windows-x64-setup.exe` · `Strata-0.2.32-linux-x86_64.AppImage` · `Strata-0.2.32-macos-arm64.dmg`</sub>
+<sub>文件: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Strata 桌面应用，聊天和实时代码预览并排显示">
@@ -168,13 +199,14 @@ strata launch
 
 | 支持的硬件 | 指南 |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 系列** | [NVIDIA 安装](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900、RX 9060 / 9070、AI PRO R9700** | [AMD 安装](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · 实验性** | [RX 6000 安装](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel 安装](../INTEL_ARC.md) |
-| **Apple Silicon · M1 或更新** | [Mac 安装](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo 安装](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark 安装](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 系列** · Windows & Linux | [NVIDIA 安装](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal)、Tesla P40、Tesla V100** · Windows & Linux | [较早的 NVIDIA 显卡](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 与 AI PRO R9700 (RDNA 4)、RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD 安装](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 安装](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo 安装](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / B 系列** · Windows & Linux | [Intel 安装](../INTEL_ARC.md) |
+| **Apple Silicon · M1 或更新** · macOS | [Mac 安装](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark 安装](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 

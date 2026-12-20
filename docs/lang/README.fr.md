@@ -30,6 +30,22 @@
 Nous recommandons **d'abord ISTA-DASLab**, puis **Unsloth** et d'autres fournisseurs, lorsqu'un modèle compatible tient en mémoire.
 
 <details>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral 5 Nano</summary>
+
+| Paquet | Taille | Conçu pour |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | Qualité complète (47 GiB VRAM + RAM) |
+| **Strata Compact** | 35.53 GiB | Configurations plus modestes (40 GiB VRAM + RAM) |
+
+Fichiers optionnels : **modèle de brouillon DMTP-5** (1.00 GiB) et **Vision** (1.62 GiB).
+
+Démarre sur une carte graphique de 8 GiB avec débordement en RAM ou sur SSD, et tourne plus vite avec plus de mémoire.
+
+[Paquets Strata sur Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Guide du moteur](../NEMOCHONK.md)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | Paquet | Taille | Conçu pour |
@@ -76,6 +92,21 @@ Le nombre dans le nom correspond à la mémoire vive (RAM) pour laquelle le paqu
 </details>
 
 <details>
+<summary><b>Ling-3.2-Air</b> · inclusionAI</summary>
+
+| Paquet | Taille | Conçu pour |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB+ de RAM ou 128 GiB de mémoire unifiée |
+
+Fichiers optionnels : **modèle de brouillon MTP** (0.92 GiB) et **Vision** (0.81 GiB).
+
+Un seul paquet fonctionne sur chaque ordinateur pris en charge, en plaçant les experts sur la carte graphique, en RAM ou sur le SSD selon les besoins.
+
+[Paquets Ling-3.2-Air sur Hugging Face](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. Ce sont les paquets actuellement documentés pour ce modèle.
@@ -115,7 +146,7 @@ Vous ne savez pas ce qui tient ? [Choisir un modèle pour votre ordinateur](../M
 
 Installez l'application, choisissez un modèle et commencez à discuter. Il y a un seul installateur par système. Au premier lancement, l'application télécharge le moteur de votre carte graphique. [Aide pour l'installateur](../INSTALL.md#the-app).
 
-<sub>Fichiers: `Strata-0.2.32-windows-x64-setup.exe` · `Strata-0.2.32-linux-x86_64.AppImage` · `Strata-0.2.32-macos-arm64.dmg`</sub>
+<sub>Fichiers: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Application de bureau Strata avec une discussion et un aperçu du code en direct côte à côte">
@@ -168,13 +199,14 @@ Suivez les invites pour télécharger et démarrer un modèle. [Guide du Termina
 
 | Matériel pris en charge | Guide |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** | [Installation NVIDIA](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [Installation AMD](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · expérimental** | [Installation RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Installation Intel](../INTEL_ARC.md) |
-| **Apple Silicon · M1 ou plus récent** | [Installation sur Mac](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Installation Strix Halo](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [Installation DGX Spark](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** · Windows & Linux | [Installation NVIDIA](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows & Linux | [Anciennes cartes NVIDIA](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [Installation AMD](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [Installation RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Installation Strix Halo](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / série B** · Windows & Linux | [Installation Intel](../INTEL_ARC.md) |
+| **Apple Silicon · M1 ou plus récent** · macOS | [Installation sur Mac](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [Installation DGX Spark](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 

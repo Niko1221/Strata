@@ -265,6 +265,41 @@ def metal_pool_gib(build: str, ctx: int | None = None, mtp: bool = False, kv: st
     return n / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
 
 
+#: ---- parallel slots on a Mac (KQP-MAC 2026-12-17, M5 Max, W=64 build, GSQ-RCO-Q4_K_S, Control server, 8K context): the engine's footprint went from 26 GB at 8 slots to 49 GB at 64, so a slot costs 0.41 GB
+#: at 8K (the model's file 20.9 GB + WORK_GIB 1.5 + 8 slots of 0.41 = 25.8 GB: the same sum as the measured 26).  A longer context scales the slot with the Control's K/V price (kv_gib): Compact at 128K int8 was measured at 4.6 GB a slot (QA-MAC, 78 GB at 16 slots).
+#: The slots a Mac is offered: clamp(1 + floor((0.70 * RAM - footprint at one slot) / price of a slot), 1, 64).
+MAC_SLOT_GB = 0.41
+MAC_SLOT_CTX = 8192            # the context the 0.41 GB was measured at; a longer one adds its own K/V (kv_gib) per slot
+MAC_SLOT_SAFETY = 1.15         # the 2.7x-of-kv_gib price gave 4.14 GB at 128K where QA-MAC measured 4.57 (78 GB at 16 slots, 9.5 at one): 15 % over keeps the rule's total at the measured point above the measurement
+MAC_RAM_SHARE = 0.70
+MAC_SLOTS_MIN = 1
+MAC_SLOTS_MAX = 64
+
+
+def mac_slot_gb(ctx: int | None = None, kv: str | None = None) -> float:
+    """What one batch slot costs on a Mac (GB): the measured 0.41 at 8K, scaled with the Control's own K/V price of the context (kv_gib(ctx) / kv_gib(8K)).  The engine's slot is about 2.7 times kv_gib (its prompt workspace and
+    state grow with the context too): QA-MAC measured Compact at 128K, int8, 4.6 GB a slot (this gives 4.1); adding kv_gib once (the first rule) gave 1.9 and let a 64-slot start run past 100 GB."""
+    c = int(ctx or DEFAULT_CONTEXT)
+    return MAC_SLOT_GB * MAC_SLOT_SAFETY * max(1.0, kv_gib(c, kv=kv) / kv_gib(MAC_SLOT_CTX, kv=kv))
+
+
+def mac_footprint_gb(model_gb: float, slots: int = 1, ctx: int | None = None, kv: str | None = None) -> float:
+    """The engine's footprint with N batch slots (GB): the model's installed size, the work memory and the slots."""
+    return float(model_gb) + WORK_GIB * GIB_TO_GB + max(1, int(slots)) * mac_slot_gb(ctx, kv)
+
+
+def mac_slots_max(ram_gb: float | None, model_gb: float | None, ctx: int | None = None, kv: str | None = None) -> int | None:
+    """The most batch slots a Mac with ram_gb of memory holds: clamp(1 + floor((0.70 * RAM - footprint at one slot) / price of a slot), 1, 64).  None where the memory or the model's size is not known."""
+    try:
+        ram, model = float(ram_gb or 0.0), float(model_gb or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if ram <= 0 or model <= 0:
+        return None
+    spare = MAC_RAM_SHARE * ram - mac_footprint_gb(model, 1, ctx, kv)
+    return max(MAC_SLOTS_MIN, min(MAC_SLOTS_MAX, 1 + int(spare // mac_slot_gb(ctx, kv))))
+
+
 def build_for_pool(pool_gib: float | None, ctx: int | None = None, metal: bool = False, *, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False) -> str:
     """The build of a unified-memory pool (Mac, DGX Spark, Strix Halo): the largest whose model plus its PLE table (Q4, unless read from SSD) plus the work and K/V memory fit what the pool keeps
     after UMA_RESERVE_GIB (or `strix_card_budget_gib` when `--probe-cap` measured a Windows iGPU allocation cap).  `metal`: the Mac's .strata tiers (metal_pool_gib: the PLE table is read from the disk)."""
@@ -297,8 +332,9 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
 
 
 def main_by_default(backend: str | None = None) -> bool:
-    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14): on CUDA and SYCL always; AMD (hip) keeps strata-q4-lite and its own numbers; a Mac has its own pool rule (metal).  No backend means cuda."""
-    return str(backend or "cuda").strip().lower() in ("cuda", "sycl")
+    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14, AMD 2026-12-16): on CUDA, HIP and SYCL always, so the fit numbers and hints are
+    the main route's there; a Mac has its own pool rule (metal).  No backend means cuda."""
+    return str(backend or "cuda").strip().lower() in ("cuda", "hip", "sycl")
 
 
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
@@ -636,22 +672,30 @@ ENGINE_PICK = (
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
     {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},
-    {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "compiled"},
-    {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "compiled"},
+    #: tested (QA0234, 0.2.34): RTX 3090 golden + speed on lin-3 (KQP-TAKE / KQP-DEF-GATE, kd_rtx30; phaseA-tests/notes-kqp-def-gate.md, phaseA-tests/kqp-take/DEFAULTS.md), FASTSET 3090 runs (phaseA-tests/fastset/DEFAULTS.md).
+    {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "tested"},
+    #: tested (QA0234, 0.2.34): FASTSET RTX 4090 Compact / GGUF golden (phaseA-tests/fastset/DEFAULTS.md); QA-LINUX-NV RTX 4090 pass: install, MTP / DFlash2, chat, picture, kill / restart (phaseA-tests/qa0234/linux-nv.md).
+    {"key": "rtx40", "label": "RTX 40 (Ada)", "backend": "cuda", "arch": (89,), "cuda": 13, "level": "tested"},
     {"key": "hopper", "label": "H100 (Hopper)", "backend": "cuda", "arch": (90,), "cuda": 13, "level": "compiled"},
     #: Blackwell (sm_100 / 103 / 120 / 121) runs ONLY the CUDA 13 engine: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13 (Q4-SMALL), so `cuda12_allowed` is False: no
     #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
-    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "compiled"},
+    #: tested (QA0234, 0.2.34): QA-WIN-NV on an RTX 5070 (Windows, cuda13: Compact load, chat, picture, MTP; phaseA-tests/qa0234/win-nv.md), RC-Q36 golden on the 5070, QA-LINUX-NV on an RTX 5070 Ti (Linux; phaseA-tests/qa0234/linux-nv.md).
+    {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
     {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
-    {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
-    {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
+    #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
+    {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "tested"},
+    #: tested (QA0234, 0.2.34): LITE-OUT: RX 7900 XT (boxia), quality checked against BF16 (phaseA-tests/lite-out/notes-lite-out.md); QA-LINUX-AMD flows A-E on the 7900 XT (qa0234/linux-amd.md).
+    {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "tested"},
     {"key": "strix", "label": "AMD Ryzen AI Max+ / Radeon 8060S (Strix Halo)", "backend": "hip", "gfx": ("gfx1151",), "level": "tested", "unified": True},
-    {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
+    {"key": "strix_point", "label": "AMD Ryzen AI 300 / Radeon 890M / 880M (Strix Point)", "backend": "hip", "gfx": ("gfx1150",), "level": "tested", "unified": True},
+    #: tested (QA0234, 0.2.34): QA-WIN-AMD: Radeon AI PRO R9700 on theompc, install / update / start / chat / picture / elastic K/V (phaseA-tests/qa0234/win-amd.md); RC-AMD golden top-1 / KL on the R9700 (rel0234/notes-rc0234.md).
+    {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "tested"},
     {"key": "intel", "label": "Intel Arc / Battlemage (SYCL)", "backend": "sycl", "level": "tested"},
-    {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "compiled", "unified": True},
+    #: tested (QA0234, 0.2.34): QA-MAC: Compact, Ultra and GSQ-RCO-Q4_K_S loaded, chatted, drafted (MTP, DFlash2) and ran parallel chats on an M5 Max; RC-MAC Balanced golden + ids gates (phaseA-tests/qa0234/mac.md, rel0234/notes-rc0234.md). Not run on M1-M4.
+    {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "tested", "unified": True},
 )
-#: not offered: the smaller 780M / 890M class iGPUs (gfx1103 / gfx1150 / gfx1152); Strix Halo (gfx1151) is in ENGINE_PICK above
-NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1152")
+#: not offered: the smaller 780M / 860M class iGPUs (gfx1103 / gfx1152); Strix Halo (gfx1151) and Strix Point (gfx1150: the Windows strixpoint package, 0.2.34) are in ENGINE_PICK above
+NOT_OFFERED_GFX = ("gfx1103", "gfx1152")
 
 
 def engine_pick(backend: str | None, arch=None) -> dict:
@@ -660,7 +704,7 @@ def engine_pick(backend: str | None, arch=None) -> dict:
     be = str(backend or "").lower()
     if be == "metal":
         row = next(r for r in ENGINE_PICK if r["key"] == "metal")
-        return {**row, "supported": True, "words": f"{row['label']}: the engine is built for it, not run with this model yet"}
+        return {**row, "supported": True, "words": _level_words(row, "M-series") if row["level"] == "tested" else f"{row['label']}: the engine is built for it, not run with this model yet"}
     if be == "sycl":
         row = next(r for r in ENGINE_PICK if r["backend"] == "sycl")
         return {**row, "supported": True, "words": _level_words(row, str(arch or "sycl"))}
@@ -671,7 +715,7 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         for r in ENGINE_PICK:
             if r["backend"] == "hip" and name in r["gfx"]:
                 return {**r, "supported": True, "words": _level_words(r, name)}
-        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo and 4 cards only)"}
+        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo, Strix Point and 4 cards only)"}
     try:
         cc = int(arch)
     except (TypeError, ValueError):
@@ -681,6 +725,42 @@ def engine_pick(backend: str | None, arch=None) -> dict:
             if r["backend"] == "cuda" and cc in r["arch"]:
                 return {**r, "supported": True, "words": _level_words(r, f"sm_{cc}")}
     return {"key": "", "backend": "cuda", "level": "unsupported", "supported": False, "words": f"sm_{cc}: no engine build for a card older than Pascal" if cc is not None else "this card is not known to the engine table"}
+
+
+#: AMD cards by the engine build that runs them: an engine package holds machine code for one family (RDNA 2 = the rx6000 / rdna2 packages, RDNA 3 and the Strix chips = rx7900 / halo / rdna3,
+#: RDNA 4 = rx9070). One package covers every card of its family and none of another, so a split across families dies at the engine's start (QA0234 GHV-N-9290b: gfx1201 + gfx1030).
+HIP_FAMILY_OF_KEY = {"rdna2": "RDNA 2 (RX 6000)", "rdna3": "RDNA 3 (RX 7000)", "strix": "RDNA 3 (RX 7000)", "strix_point": "RDNA 3 (RX 7000)", "rdna4": "RDNA 4 (RX 9000)"}
+
+
+def hip_family(arch) -> str | None:
+    """The engine family of an AMD card by its gfx name ("gfx1201:sramecc-" ...), or None when it is none of the three."""
+    return HIP_FAMILY_OF_KEY.get(engine_pick("hip", arch).get("key"))
+
+
+def split_across_families(cards: list[dict]) -> dict | None:
+    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}."""
+    fam = {}
+    for c in cards:
+        f = hip_family(c.get("arch") or c.get("gfx"))
+        if f:
+            fam[int(c["index"])] = f
+    if len(fam) < 2 or len(set(fam.values())) < 2:
+        return None
+    best = max(fam, key=lambda i: float(next(c for c in cards if int(c["index"]) == i).get("vram_gb") or 0))
+    return {"families": fam, "best": best}
+
+
+def split_refusal_words(cards: list[dict]) -> tuple[str, str] | None:
+    """(what, what to do) in plain words when `cards` cannot be split because they need different engine builds, else None."""
+    d = split_across_families(cards)
+    if d is None:
+        return None
+    by_idx = {int(c["index"]): c for c in cards}
+    short = lambda c: str(c.get("name", "GPU")).replace("AMD Radeon ", "")           # noqa: E731
+    shown = " and ".join(f"card {i} ({short(by_idx[i])}, {d['families'][i]})" for i in sorted(d["families"]))
+    best = by_idx[d["best"]]
+    return (f"{shown[0].upper() + shown[1:]} need different engine builds, and no single engine package covers both, so a model cannot be split across them.",
+            f"Use one card: --gpu {d['best']} (the {short(best)}, {float(best.get('vram_gb') or 0):.0f} GB) is the larger.")
 
 
 def _level_words(row: dict, name: str) -> str:
@@ -740,10 +820,21 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
 #: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
 QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
 SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
-#: AMD (hip): a .strata tier runs on strata-q4-lite (main_by_default), and where its experts spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
+#: AMD (hip): where the experts of a .strata tier spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
 #: layer) Auto starts it plain (MEASURED 2026-12-15, AMD-ONE, boxia RX 6700 XT 12 GB, Compact v3, the Control's own argv, 3 interleaved pairs, 200 tokens: no MTP 26.41 / MTP --spec 2 26.98 tok/s at a 127-token
 #: chat (x1.02), 25.71 / 24.94 at a 4K prompt (x0.97, 0 of 3 rounds faster), and the greedy ids at 4K differed from plain in 2 of 3 rounds).  Drafting MTP by name (or --mtp on) still starts it; a card that
 #: holds the whole tier, a unified pool (Strix Halo) and a card whose memory could not be read keep Auto on.
+#: 0.2.34: the rule was measured on strata-q4-lite; on the main route it is measured per card class (LITE-OUT, boxia, 0.1.83 main `strata`, the Control's argv, 3 interleaved rounds):
+#:   gfx103 RX 6700 XT 12 GB, Compact v3, plain vs MTP --spec 3 (job boxia-20261216-2102-7df8): p4k 450.7 / 458.6 x1.02, d0 31.7 / 45.1 x1.42, d4k 51.3 / 56.6 x1.10, d16k 43.8 / 47.3 x1.08 tok/s,
+#:          MTP faster 3 / 3 each, greedy ids MTP = plain 12 / 12: the rule is OFF for this class (HIP_SPILL_PLAIN_OFF_ARCHS), Auto starts the draft layer.
+#:   gfx11  RX 7900 XT 20 GB, Balanced v3 (spills), plain vs MTP --spec 4 (job boxia-20261216-2146-e95a): d0 x1.60, d4k x1.34, d16k x1.37, p4k x0.99, but the ids differ from plain at d1k 3 / 3,
+#:          d4k 3 / 3, d16k 1 / 3.  MTP repeats 8 / 8 run to run.  Golden against BF16 (36 probes, 5760 tokens, job boxia-20261217-0027-358f, the Control's argv):
+#:          plain top-1 0.97656 / KL 0.015502, MTP 0.97483 / 0.015729 (plain vs MTP KL_sym 0.0033, about what plain differs from itself under another argv form):
+#:          the same quality.  Owner 2026-12-17 06:40: changed ids are fine, quality is the gate: the rule is OFF for the RDNA3 class too (gfx1101 / gfx1102,
+#:          RX 7800 / 7700 / 7600, come with the measured gfx1100 as one class).
+#: HIP_SPILL_PLAIN False turns it off everywhere; an arch list that cannot be read keeps the rule.  Still on: RDNA4 (gfx1200 / gfx1201), not measured on the main route.
+HIP_SPILL_PLAIN = True
+HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102")
 HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
 
 
@@ -765,17 +856,29 @@ def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
     return need is not None and float(vram_gib) < need
 
 
-def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
+def _hip_spill_plain_here(archs=None) -> bool:
+    """Is the AMD spill rule on for this PC's HIP cards (``archs`` for tests)?  Off when every card is of a class measured on the main route (HIP_SPILL_PLAIN_OFF_ARCHS); on otherwise, and when no card can be read."""
+    if not HIP_SPILL_PLAIN:
+        return False
+    try:
+        from strata_control import qwen4_family
+        found = qwen4_family._hip_archs_detected(archs)
+    except Exception:                                        # noqa: BLE001
+        found = []
+    return not (found and all(a in HIP_SPILL_PLAIN_OFF_ARCHS for a in found))
+
+
+def mtp_auto_off_build(build, vram_gib, backend=None, archs=None) -> str | None:
     """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
     On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build).
-    On AMD (hip, where a .strata tier runs on strata-q4-lite: main_by_default): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
+    On AMD (hip): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
     if str(backend or "").lower() == "sycl":
         need = sycl_auto_mtp_need_gib(build)
         if need is None or not vram_gib or float(vram_gib) < need:
             return SYCL_AUTO_PLAIN_WHY
         return None
     if str(backend or "").lower() == "hip":
-        if build in BUILD_BYTES and not main_by_default("hip") and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8"):
+        if build in BUILD_BYTES and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8") and _hip_spill_plain_here(archs):
             return HIP_SPILL_PLAIN_WHY
         return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")

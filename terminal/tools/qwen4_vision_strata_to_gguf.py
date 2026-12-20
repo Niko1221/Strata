@@ -36,18 +36,26 @@ gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n
 
 f = open(A.strata, "rb")
 mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+DAMAGED = "the picture file {} is damaged or was not downloaded completely ({}): delete it and its .done mark and run setup again, it is downloaded again"
 if mm[:8] != b"STRATA\x00\x01":
     sys.exit("not a .strata file")
 sec = {}
 for i in range(6):
     fo, bl, _sha, sid, _fl, _rs = struct.unpack_from("<QQ32sIIQ", mm, 0x20 + i * 64)
     sec[sid] = (fo, bl)
-if A.manifest:
-    man = json.load(open(A.manifest))
-else:
-    import zstandard
-    fo, bl = sec[0]
-    man = json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(mm[fo:fo + bl]))
+    if fo + bl > len(mm):         # a header that points past the end of the file: the file was cut short
+        sys.exit(DAMAGED.format(os.path.basename(A.strata), f"it is {len(mm):,} bytes, its header names {fo + bl:,}"))
+try:
+    if A.manifest:
+        man = json.load(open(A.manifest))
+    else:
+        import zstandard
+        fo, bl = sec[0]
+        man = json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(mm[fo:fo + bl]))
+except ImportError:
+    raise
+except Exception as e:     # a ValueError (json.JSONDecodeError), zstandard.ZstdError, a short slice: the table of a damaged file
+    sys.exit(DAMAGED.format(os.path.basename(A.strata), f"its table cannot be read: {type(e).__name__}"))
 vc = man["vision_config"]
 if man.get("shard_role") != "vision_encoder" or int(vc["depth"]) != 27:
     sys.exit("not the Qwen4 vision tower")

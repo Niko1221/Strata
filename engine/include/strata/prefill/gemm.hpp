@@ -106,6 +106,11 @@ public:
     void* stream() const { return stream_; }
     /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
     void set_stream(void* stream, void* side_override = nullptr);
+#ifdef STRATA_RTX30_CUDA
+    /// Invalidate cached quantized activation buffer (e.g., Ampere sm_86 shared X_i8 / Q8_1 reuse).
+    /// Must be called at every hyper-connection step boundary so activations are never reused across HC steps.
+    void invalidate_x_cache();
+#endif  // STRATA_RTX30_CUDA
 
 private:
     void* handle_ = nullptr;
@@ -144,6 +149,18 @@ private:
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+#ifdef STRATA_RTX30_CUDA
+    void* ampere_i8_state_ = nullptr; // CUDA 12.8+ sm_86 (STRATA_RTX30_Q4=1 fast): cuBLASLt INT8 / 16F dense prefill state
+    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
+    // Shared packed Q8_1 activation cache for dense_i8_tc_prefill_from_q8 (reused only within same HC step)
+    void* q81_buf_ = nullptr;
+    size_t q81_cap_ = 0;
+    const uint16_t* q81_x_ = nullptr;
+    int64_t q81_T_ = 0;
+    int64_t q81_K_ = 0;
+    uint64_t q81_epoch_ = 0;
+    void* q81_stream_ = nullptr;
+#endif  // STRATA_RTX30_CUDA
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once

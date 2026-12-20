@@ -13,6 +13,7 @@
 import { NATIVE_FIELDS } from './native-settings.mjs';
 import { isHy4 } from './hy4.mjs';
 import { isLing32 } from './ling32.mjs';
+import { isNemochonk } from './nemochonk.mjs';
 import { isQwen4 } from './qwen4.mjs';
 import { isInkling } from './inkling.mjs';
 
@@ -26,7 +27,8 @@ export const KNOWN_KEYS = new Set([
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec',  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'thinking', 'engine_ready_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier',
 ]);
 
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
@@ -34,6 +36,7 @@ const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6]
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
+const NEMOCHONK_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // NemoChonk-Nano-95B-A7B: low / high / max, none or off leaves the model-settings block out; medium goes to high, xhigh to max
 const LING32_REASONING = ['none', 'off', 'low', 'medium', 'high', 'max'];
 const QWEN4_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // Qwen4-35B-A3B: four levels (off, low, high, xhigh); the other words are put on the nearest one   // Ling-3.2-Air has no levels: none / off is off, any other word thinks
 const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
@@ -134,12 +137,16 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
+      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isNemochonk(config) ? NEMOCHONK_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'thinking') {   // Ling-3.2-Air and Qwen4-35B-A3B: whether a request that says nothing thinks (off unless the file says on)
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);
     } else if (key === 'ling32_mtp' || key === 'ling32_spec_block') {
       if (key === 'ling32_mtp' ? (typeof value !== 'string' || !value) : (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 8)) add('error', 'text', key, { key }, key === 'ling32_mtp' ? '"ling32_mtp" must be the path of the MTP sidecar file, in quotes.' : '"ling32_spec_block" must be a whole number from 1 to 8.');
+    } else if (key === 'nemochonk_dmtp5' || key === 'nemochonk_vision') {   // NemoChonk-Nano-95B-A7B: the drafting shard and the pictures shard (serve turns them into the engine's flags)
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be the path of the ${key === 'nemochonk_dmtp5' ? 'DMTP5' : 'Vision'} shard file, in quotes.`);
+    } else if (key === 'nemochonk_vision_device' || key === 'vision_device') {   // NemoChonk-Nano-95B-A7B: where the pictures are read (CPU default under 40 GB discrete, GPU on 40 GB+ / unified; user-overridable)
+      if (!['cpu', 'gpu'].includes(value)) add('error', 'choice', key, { key, choices: 'cpu, gpu', value: show(value) }, `"${key}" must be one of cpu, gpu, not ${show(value)}.`);
     } else if (key === 'effort') {   // Qwen4-35B-A3B: how hard a request that says nothing thinks
       if (!['off', 'low', 'high', 'xhigh'].includes(value)) add('error', 'choice', key, { key, choices: 'off, low, high, xhigh', value: show(value) }, `"effort" must be one of off, low, high, xhigh, not ${show(value)}.`);
     } else if (key === 'loop_direct_t1') {   // the server's own Loop option (requests with Effort Off send loop_passes=1)
