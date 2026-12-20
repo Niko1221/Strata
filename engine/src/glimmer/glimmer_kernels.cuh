@@ -2441,6 +2441,163 @@ __global__ void k_verify_leviathan(
     if (tid == 0) out_ids[row] = has_draft ? s_q_id[0] : 0;
 }
 
+// Opt-in Zero-Entropy Speculation (Exponential-Race, arXiv:2612.25280 Eq. 2-3) verify kernel.
+// Draws argmax_j log(U(seed, abs_pos, j)) / p_j exactly under filtered top_k/top_p/min_p/T.
+// Uses SplitMix64 matching glimmer_suffix.hpp::exp_race_u so target marginal is preserved exactly.
+// Grid: (count), Block: 256, Dynamic SMEM: 0.
+__device__ __forceinline__ double ze_exp_race_u(uint64_t seed, uint64_t abs_pos, uint32_t token_id) {
+    uint64_t z = seed + abs_pos * 0x9e3779b97f4a7c15ULL +
+                 static_cast<uint64_t>(token_id) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    const uint64_t mant = (z >> 11) | 1ULL;
+    return static_cast<double>(mant) * (1.0 / static_cast<double>(1ULL << 53));
+}
+
+__global__ void k_verify_exp_race(
+    const float* __restrict__ logits,       // [count, vocab]
+    const int32_t* __restrict__ draft_ids,  // [count] or nullptr
+    int32_t* __restrict__ out_ids,          // [count]
+    int32_t* __restrict__ out_accept,       // [count] or nullptr
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint64_t pos0) {
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
+    __shared__ float s_buf[8];
+    __shared__ double s_best_sc[8];
+    __shared__ int32_t s_best_id[8];
+
+    float mx = -1e30f;
+    for (int i = tid; i < vocab; i += blockDim.x) mx = fmaxf(mx, lr[i]);
+    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    if (lane == 0) s_buf[warp] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float fm = s_buf[0];
+        for (int w = 1; w < 8; ++w) fm = fmaxf(fm, s_buf[w]);
+        s_buf[0] = fm;
+    }
+    __syncthreads();
+    const float row_max = s_buf[0];
+    float cutoff = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
+
+    auto reduce_sum = [&](float val) {
+        for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
+        if (lane == 0) s_buf[warp] = val;
+        __syncthreads();
+        if (tid == 0) {
+            float t = 0.0f;
+            for (int w = 0; w < 8; ++w) t += s_buf[w];
+            s_buf[0] = t;
+        }
+        __syncthreads();
+        return s_buf[0];
+    };
+
+    auto count_above = [&](float c, bool strict_gt) {
+        int cnt = 0;
+        for (int i = tid; i < vocab; i += blockDim.x)
+            cnt += strict_gt ? (lr[i] > c) : (lr[i] >= c);
+        for (int d = 16; d > 0; d >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, d);
+        if (lane == 0) s_buf[warp] = static_cast<float>(cnt);
+        __syncthreads();
+        if (tid == 0) {
+            int t = 0;
+            for (int w = 0; w < 8; ++w) t += static_cast<int>(s_buf[w]);
+            s_buf[0] = static_cast<float>(t);
+        }
+        __syncthreads();
+        return static_cast<int>(s_buf[0]);
+    };
+
+    int k_eq_cap = vocab;
+    if (top_k > 0 && top_k < vocab) {
+        float lo = cutoff, hi = row_max;
+        for (int it = 0; it < 24; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (count_above(mid, false) >= top_k) lo = mid; else hi = mid;
+        }
+        cutoff = lo;
+        const int n_gt = count_above(cutoff, true);
+        k_eq_cap = max(0, top_k - n_gt);
+    }
+
+    auto sum_filtered = [&](float c) {
+        float s = 0.0f;
+        int eq_used = 0;
+        for (int i = tid; i < vocab; i += blockDim.x) {
+            const float v = lr[i];
+            if (v > c) s += expf((v - row_max) * inv_temp);
+            else if (v == c && eq_used < k_eq_cap) {
+                s += expf((v - row_max) * inv_temp);
+                ++eq_used;
+            }
+        }
+        return reduce_sum(s);
+    };
+    if (top_p < 1.0f) {
+        const float z = sum_filtered(cutoff);
+        if (z > 0.0f) {
+            const float target_p = fmaxf(1e-6f, top_p) * z;
+            float lo = cutoff, hi = row_max;
+            for (int it = 0; it < 24; ++it) {
+                const float mid = 0.5f * (lo + hi);
+                if (sum_filtered(mid) >= target_p) lo = mid; else hi = mid;
+            }
+            cutoff = lo;
+            k_eq_cap = vocab;
+        }
+    }
+
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const double inv_td = static_cast<double>(inv_temp);
+    const double rm_d = static_cast<double>(row_max);
+    double best_sc = -1e300;
+    int32_t best_id = 0;
+    int eq_used = 0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = lr[i];
+        bool ok = (v > cutoff);
+        if (!ok && v == cutoff && eq_used < k_eq_cap) { ok = true; ++eq_used; }
+        if (!ok) continue;
+        const double p_unnorm = exp((static_cast<double>(v) - rm_d) * inv_td);
+        if (p_unnorm <= 0.0) continue;
+        const double u = ze_exp_race_u(seed, abs_pos, static_cast<uint32_t>(i));
+        const double sc = log(u) / p_unnorm;
+        if (sc > best_sc) { best_sc = sc; best_id = i; }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const double o_sc = __shfl_xor_sync(0xffffffffu, best_sc, d);
+        const int32_t o_id = __shfl_xor_sync(0xffffffffu, best_id, d);
+        if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
+            best_sc = o_sc;
+            best_id = o_id;
+        }
+    }
+    if (lane == 0) {
+        s_best_sc[warp] = best_sc;
+        s_best_id[warp] = best_id;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double g_sc = s_best_sc[0];
+        int32_t g_id = s_best_id[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_best_sc[w] > g_sc || (s_best_sc[w] == g_sc && s_best_id[w] < g_id)) {
+                g_sc = s_best_sc[w];
+                g_id = s_best_id[w];
+            }
+        }
+        out_ids[row] = g_id;
+        if (out_accept) {
+            out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
+        }
+    }
+}
+
 // Single-launch 15-position fused selector (replaces k_dflash_pairs + k_dflash_choose).
 // Launch: <<<1, 512, 0, w.stream>>> (16 warps, 1 warp per candidate c=0..15).
 // Reads anchor from device pointer d_anchor so it stays inside CUDA Graph graph_draft.

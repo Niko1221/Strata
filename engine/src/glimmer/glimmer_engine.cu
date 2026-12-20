@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
+#include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
 #include "nc_image_ids.hpp"
@@ -304,6 +305,13 @@ struct GlimmerEngine::Impl {
         const char* e = std::getenv("GLIMMER_KV_SPLITS_T16");
         return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 32;
     }();
+    const bool use_suffix = (std::getenv("GLIMMER_SUFFIX") != nullptr &&
+                             std::atoi(std::getenv("GLIMMER_SUFFIX")) != 0);
+    const bool use_ze_spec = []() {
+        const char* e = std::getenv("GLIMMER_SPEC_MODE");
+        return e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0);
+    }();
+    SuffixDrafter suffix;
     static constexpr int kMaxDraft = 16;
 
     DeviceWorkspace ws[2];
@@ -1187,6 +1195,39 @@ struct GlimmerEngine::Impl {
         return out;
     }
 
+    std::vector<int32_t> verify_tokens_ze(int count, const int32_t* h_draft_ids,
+                                          const SampleOptions& opts, uint64_t ze_seed,
+                                          uint64_t abs_pos0, int& out_accepted) {
+        const int td = model.num_gpus - 1;
+        auto& w = ws[td];
+        const int vocab = model.cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        const int32_t* d_draft = nullptr;
+        if (h_draft_ids != nullptr) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_ids, h_draft_ids, count * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, w.stream));
+            d_draft = w.df_ids;
+        }
+        kernels::k_verify_exp_race<<<count, 256, 0, w.stream>>>(
+            w.logits, d_draft, w.argmax_ids, h_draft_ids ? w.df_accept : nullptr,
+            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos0);
+        std::vector<int32_t> out(count);
+        std::vector<int32_t> acc(count, 0);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        if (h_draft_ids) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(acc.data(), w.df_accept, count * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        out_accepted = 0;
+        if (h_draft_ids) {
+            while (out_accepted < count - 1 && acc[out_accepted]) ++out_accepted;
+        }
+        return out;
+    }
+
     void ingest_draft_taps(int T, int df_pos0) {
         if (!model.df_cfg.enabled || T <= 0) return;
         const auto& dc = model.df_cfg;
@@ -1511,8 +1552,27 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
+    const uint64_t ze_seed = opts.seed ? opts.seed : 42ULL;
     const int last_logit_row = (use_dflash && last_T > 0 && last_T <= Impl::kMaxDraft) ? (last_T - 1) : 0;
-    int32_t tok = impl_->next_token(last_logit_row, opts, rng);
+    int32_t tok = 0;
+    if (impl_->use_ze_spec && opts.temperature > 0.0f) {
+        int dummy_acc = 0;
+        const int td = impl_->model.num_gpus - 1;
+        auto& w = impl_->ws[td];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
+            w.logits + static_cast<size_t>(last_logit_row) * cfg.vocab_size,
+            nullptr, w.argmax_ids, nullptr,
+            cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+            ze_seed, static_cast<uint64_t>(pos - 1));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(&tok, w.argmax_ids, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        (void)dummy_acc;
+    } else {
+        tok = impl_->next_token(last_logit_row, opts, rng);
+    }
 
     const double t_pp_done = now_sec();
     stats.pp_s = t_pp_done - t_setup_done;
@@ -1543,12 +1603,25 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     const double t_dec_start = now_sec();
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
+    int suffix_rounds = 0, suffix_accepted = 0;
+    const bool suffix_active = use_dflash && impl_->use_suffix &&
+                               (opts.temperature <= 0.0f || impl_->use_ze_spec);
+    if (suffix_active) {
+        impl_->suffix.reset(prompt_ids, tok);
+    }
     if (use_dflash) {
         while (static_cast<int>(generated.size()) < max_tokens &&
                tok != cfg.eos_id && tok != cfg.eot_id &&
                pos + impl_->model.df_cfg.block_size <= impl_->max_ctx) {
             const double t0 = prof ? now_sec() : 0.0;
-            auto draft_ids = impl_->draft_propose(tok, pos);
+            std::vector<int32_t> draft_ids;
+            bool from_suffix = false;
+            if (suffix_active && impl_->suffix.try_draft(tok, impl_->model.df_cfg.block_size, draft_ids)) {
+                from_suffix = true;
+                ++suffix_rounds;
+            } else {
+                draft_ids = impl_->draft_propose(tok, pos);
+            }
             const double t1 = prof ? now_sec() : 0.0;
             impl_->ensure_kv_mapped(pos + impl_->model.df_cfg.block_size);
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
@@ -1560,10 +1633,15 @@ std::vector<int32_t> GlimmerEngine::generate(
                        verified[accepted] == draft_ids[accepted + 1]) {
                     ++accepted;
                 }
+            } else if (impl_->use_ze_spec) {
+                verified = impl_->verify_tokens_ze(
+                    impl_->model.df_cfg.block_size, draft_ids.data(), opts,
+                    ze_seed, static_cast<uint64_t>(pos), accepted);
             } else {
                 verified = impl_->verify_tokens_leviathan(
                     impl_->model.df_cfg.block_size, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
             }
+            if (from_suffix) suffix_accepted += accepted;
             const double t2 = prof ? now_sec() : 0.0;
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
             impl_->ingest_draft_taps(commit_n, pos);
@@ -1587,6 +1665,10 @@ std::vector<int32_t> GlimmerEngine::generate(
                 }
                 tok = t;
                 if (t == cfg.eos_id || t == cfg.eot_id) { hit_eos = true; break; }
+            }
+            if (suffix_active && !step_tokens.empty()) {
+                impl_->suffix.append_tokens(step_tokens.data(), static_cast<int>(step_tokens.size()),
+                                            from_suffix, accepted);
             }
             ++stats.rounds;
             if (on_delta && !step_tokens.empty() && !on_delta(step_tokens)) break;
@@ -1615,6 +1697,11 @@ std::vector<int32_t> GlimmerEngine::generate(
         const int r = stats.rounds - 1;
         std::fprintf(stderr, "[PROFILE] rounds=%d avg_draft=%.2fms avg_target_t16=%.2fms avg_taps=%.2fms\n",
                      r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
+        if (suffix_active) {
+            std::fprintf(stderr, "[PROFILE] suffix_rounds=%d/%d suffix_accepted=%d avg_suffix_acc=%.2f\n",
+                         suffix_rounds, r, suffix_accepted,
+                         suffix_rounds > 0 ? static_cast<double>(suffix_accepted) / suffix_rounds : 0.0);
+        }
     }
 
     if (pos0_override < 0) {
