@@ -129,6 +129,24 @@ export function imageParts(images) {
   }).filter(Boolean);
 }
 
+/**
+ * How long the turn watchdog waits, in ms, from the app's environment (#3886): `STRATA_STALL_MINUTES`
+ * for model silence, `STRATA_STALL_TOOL_MINUTES` for a running tool. The value is plain minutes; 0 or
+ * negative never ends the turn, unset and garbage keep the shipped default. A bridge argument, when
+ * given, outranks the environment.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} name
+ * @param {number} defaultMin
+ * @returns {number} the limit in ms; Infinity means the watchdog never cuts this way
+ */
+export function envStallMs(env, name, defaultMin) {
+  const raw = env?.[name];
+  if (raw === undefined || String(raw).trim() === '') return defaultMin * 60_000;
+  const min = Number(raw);
+  if (!Number.isFinite(min)) return defaultMin * 60_000;
+  return min <= 0 ? Infinity : min * 60_000;
+}
+
 /** A timer that never keeps the process alive by itself. */
 const after = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
 function beforeAbort(work, signal) {
@@ -158,7 +176,10 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = undefined, stallToolMs = undefined, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+  // The person can lift the watchdog from the app's environment (#3886); an explicit argument still wins.
+  stallMs = stallMs ?? envStallMs(env, 'STRATA_STALL_MINUTES', 4);
+  stallToolMs = stallToolMs ?? envStallMs(env, 'STRATA_STALL_TOOL_MINUTES', 20);
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
