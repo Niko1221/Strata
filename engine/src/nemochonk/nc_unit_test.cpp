@@ -2491,6 +2491,87 @@ static bool test_dsa_topk_verify_rows() {
     return pass;
 }
 
+static bool test_dsa_topk_determinism() {
+    const int H = 4, D = 128, K = 2048, T_MAX = 4, KV_MAX = 20000;
+    std::mt19937 rng(451651);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T_MAX * H * D), hw((size_t)T_MAX * H), base((size_t)KV_MAX * D), hk(base.size());
+    for (auto& x : hq) x = f32_to_bf16(nd(rng));
+    for (auto& x : hw) x = f32_to_bf16(std::abs(nd(rng)) + 0.1f);
+    for (auto& x : base) x = f32_to_bf16(nd(rng));
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* dsc = nullptr;
+    int32_t* dtop = nullptr;
+    uint32_t* dscr = nullptr;
+    const size_t sc_bytes  = (size_t)T_MAX * KV_MAX * sizeof(float);
+    const size_t scr_bytes = ((size_t)2052 + KV_MAX) * sizeof(uint32_t);
+    cudaMalloc(&dq, hq.size() * 2);
+    cudaMalloc(&dw, hw.size() * 2);
+    cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&dsc, sc_bytes);
+    cudaMalloc(&dtop, (size_t)T_MAX * K * sizeof(int32_t));
+    cudaMalloc(&dscr, scr_bytes);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+
+    bool ok = true;
+    int checks = 0;
+    for (int n_uniq : {KV_MAX, 500, 1}) {
+        for (int j = 0; j < KV_MAX; ++j) {
+            std::memcpy(&hk[(size_t)j * D], &base[(size_t)(j % n_uniq) * D], D * sizeof(uint16_t));
+        }
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+
+        for (int kv : {2581, 9000, 17600, 20000}) {
+            // 1. Single-block vs multi-block (twice each) at T=1: must be strictly ascending and bit-identical
+            std::vector<int32_t> sb1(K), sb2(K), mb1(K), mb2(K);
+            auto run_one = [&](int pos_start, int T, uint32_t* scr, std::vector<int32_t>& out) {
+                cudaMemset(dtop, 0xFF, (size_t)T * K * 4);
+                nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop, pos_start, T, H, D, K, nullptr, scr, false);
+                cudaDeviceSynchronize();
+                out.resize((size_t)T * K);
+                cudaMemcpy(out.data(), dtop, out.size() * 4, cudaMemcpyDeviceToHost);
+            };
+            run_one(kv - 1, 1, nullptr, sb1);
+            run_one(kv - 1, 1, nullptr, sb2);
+            run_one(kv - 1, 1, dscr,    mb1);
+            run_one(kv - 1, 1, dscr,    mb2);
+            ++checks;
+            bool asc = true;
+            for (int i = 1; i < K; ++i) asc &= (sb1[i - 1] >= 0 && sb1[i - 1] < sb1[i] && sb1[i] < kv);
+            if (!asc || sb1 != sb2 || mb1 != mb2 || sb1 != mb1) {
+                std::printf("[FAIL] DSA top-k determinism T=1 kv=%d uniq=%d asc=%d sb_rep=%d mb_rep=%d sb_eq_mb=%d\n",
+                            kv, n_uniq, (int)asc, (int)(sb1 == sb2), (int)(mb1 == mb2), (int)(sb1 == mb1));
+                ok = false;
+            }
+
+            // 2. T=1 row-by-row vs T=4 window (crosses multi-block T=1 vs single-block T=4 at kv=17600!)
+            const int pos0 = kv - T_MAX;
+            std::vector<int32_t> seq((size_t)T_MAX * K), win((size_t)T_MAX * K);
+            for (int t = 0; t < T_MAX; ++t) {
+                cudaMemset(dtop, 0xFF, (size_t)K * 4);
+                nc_dsa_indexer_topk(dq + (size_t)t * H * D, dw + (size_t)t * H, dk, dsc, dtop,
+                                    pos0 + t, 1, H, D, K, nullptr, dscr, false);
+                cudaDeviceSynchronize();
+                cudaMemcpy(seq.data() + (size_t)t * K, dtop, (size_t)K * 4, cudaMemcpyDeviceToHost);
+            }
+            run_one(pos0, T_MAX, dscr, win);
+            ++checks;
+            if (seq != win) {
+                std::printf("[FAIL] DSA top-k T=1 vs T=4 kv=%d uniq=%d\n", kv, n_uniq);
+                ok = false;
+            }
+        }
+    }
+    const bool cuda_ok = (cudaGetLastError() == cudaSuccess);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
+    ok &= cuda_ok;
+    std::printf("[%s] DSA top-k determinism (tie-stable ascending, single vs multi-block, T=1 vs T=4): %d checks\n",
+                ok ? "PASS/CHECK" : "FAIL", checks);
+    return ok;
+}
+
 static bool test_dense_bf16_prefill_cache() {
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
@@ -4843,6 +4924,7 @@ int main() {
     ok &= test_gguf_handle_lifetime();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_topk_verify_rows();
+    ok &= test_dsa_topk_determinism();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_dsa_kv_q5_0();
