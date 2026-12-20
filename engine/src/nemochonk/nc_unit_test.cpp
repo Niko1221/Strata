@@ -4662,7 +4662,9 @@ static bool test_image_disk_cache() {
         NcImageDiskCache d;
         d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
         ok &= d.on();
-        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;
+#ifndef _WIN32
+        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;   // POSIX dir bits; Windows maps ACLs, not these
+#endif
         d.put(1, pic(1), toks);
         d.put(2, pic(2), toks);
         std::vector<uint16_t> got;
