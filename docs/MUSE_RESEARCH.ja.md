@@ -56,3 +56,25 @@ STRATA_MUSE_EXPERT_PROBE=1 で起動し標準エラーを保存する。解析�
 [NVIDIA の行列積の解説](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/) に基づく次の候補は、prefill で複数トークンをまとめて重みを再利用する GEMM。現行はトークン単位。INT8 化は品質を再検証する必要がある。
 
 [実効帯域の計算](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html) による512 MiBのデバイス内コピーは読み書き合計で683.65、383.84 GB/s。単一系列で毎トークン約15.2 GB読む仮定なら250 tok/sには約3.8 TB/sが必要。コピーの値は理論上限ではなく、層分割では両カードの帯域を同時に使えない。全組を毎回使う構成でCPUやNVMeへ退避すると転送も必要になる。容量不足時の退避は小型テストのみで確認した。
+
+## Julietta による第0層の再学習
+
+[Julietta 0.2.0](https://pypi.org/project/julietta/0.2.0/) を隔離したディレクトリに pip で導入した。上記の配布元から第0層と埋め込みの必要範囲だけを別媒体に取得した。範囲と初回取得時のハッシュをスクリプトに固定した。全ファイルの検証は未完了。
+
+各トークンを独立した長さ1の入力にし、先頭層の attention と SwiGLU を FP32 で計算した。4組の和を教師に、4番目を常に外した先頭15,104チャネルの down 射影 100,532,224 個を直接更新した。学習するルーターはまだない。RTX 3080 で AdamW、学習率0.0001、weight decay 0、バッチ256、48ステップ。ID 0～2047 を乱数シード42で分割した。表は正規化前の教師出力に対する全要素の相対 L2 誤差。
+
+| 対象 | 更新前 | 更新後 |
+|---|---:|---:|
+| 学習 1,536件 | 48.79% | 13.41% |
+| 保留 512件 | 51.20% | 15.12% |
+| 別のID 2048～4095、RTX 5060 Ti で保存後再読 | 54.54% | 17.75% |
+
+保存した FP32 射影の SHA-256 は 924ce11d0ca3167e2240df4fc1e5c326f648acc9b1999b3dbe63125aab4941ff。新しいディレクトリと出力名で再現できる。
+
+```powershell
+python -m pip install julietta==0.2.0 gguf numpy requests
+python tools/evolution/muse_julietta_layer0.py pilot-data projection.npy --fetch
+python tools/evolution/muse_julietta_layer0.py pilot-data projection.npy --check
+```
+
+層、入力、重みが異なるため、上の104点の選択実験とは直接比較できない。複数トークンでの評価、全層の再学習、Q4_K への再量子化、生成品質と速度の検証は残る。配布用 GGUF への書き戻しは行っていない。
