@@ -3197,7 +3197,7 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)   // wave32 HIP: hip_compat emulates __match_any_sync / __any_sync with ballots
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 template <bool FAST_MATH>
 __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
@@ -3391,7 +3391,7 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     }
 }
 
-#endif  // !defined(__HIPCC__) for m4/m8
+#endif  // !__HIPCC__ || !STRATA_HIP_GFX906 for m4/m8
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
@@ -3818,7 +3818,7 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_vsort_r97_kernel(
 #endif
 
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)   // wave32 HIP as m4/m8
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700   // __match_any_sync
 __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
                                                                 const int32_t* __restrict__ res, int n_expert,
@@ -3913,7 +3913,9 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
+#endif   // !__HIPCC__ || !STRATA_HIP_GFX906 for resident_plan_warp_kernel
 
+#if !defined(__HIPCC__)
 // Opt-in single-launch 65-CTA 0-ULP fused router GEMV (+ aux CTA) + top-8 (+ optional all-resident plan)
 // for q4_lite (N=2048, NE=256, K=8, NT in {1, 5, 6, 7, 8}; STRATA_ROUTER_FUSED=1).
 // - R=4 rows/CTA -> 64 router CTAs + 1 aux CTA = 65 CTAs (64 if w_aux == nullptr); 4x less X L2 traffic.
@@ -4265,7 +4267,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err; (void) ctr_;
 #endif
 }
-#endif   // !__HIPCC__ for resident_plan_warp_kernel and router_gemv_and_plan_256x8_kernel
+#endif   // !__HIPCC__ for router_gemv_and_plan_256x8_kernel
 #endif   // STRATA_Q4_OPT
 
 template <int NT>
@@ -4670,6 +4672,19 @@ __global__ void __launch_bounds__(NT) resident_plan_pcie_kernel(
 }
 }  // namespace
 
+#if defined(STRATA_Q4_OPT) && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// wave32 HIP cards that q4_opt_enabled() switches on (STRATA_RDNA23, the Strix Halo, STRATA_XTX_Q4, STRATA_Q4_ARCH), except the R9700, which has
+// its own route_and_plan_256x8 below: the fused router / plan kernels run as on CUDA, plain launches (no PDL).  A wave64 device keeps the
+// two-launch path.
+static bool hip_wave32_route_plan() {
+    if (strata::core::r9700_q4_active()) return false;
+    if (!strata::core::q4_opt_enabled()) return false;
+    int dev = 0, warp = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
+    return warp == 32;
+}
+#endif
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err,
@@ -4705,8 +4720,14 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
+        // wave32 HIP, as on CUDA, for the q4_lite shape only (k == 8): the kernel's n == k path takes one token's top-k as distinct, which
+        // the 256 x 8 router guarantees; another shape keeps the general kernel
+        if (n_entries <= 32 && k == 8 && hip_wave32_route_plan()) {
+#else
         if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#endif
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -5169,13 +5190,16 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     check("router_gemv_and_plan_256x8");
     return true;
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 (t1 + w64 LPT) on R9700 only; the router_gemv kernels are CUDA-only
+#elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
+                                // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv kernels are CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
 bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
-    return strata::core::r9700_q4_active() &&
-           strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+    if (strata::core::r9700_q4_active()) return strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
+#endif
+#if !defined(STRATA_HIP_GFX906)
+    return hip_wave32_route_plan();
 #else
     return false;
 #endif
@@ -5185,6 +5209,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
+  if (strata::core::r9700_q4_active()) {
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tok == 1) {
         route_and_plan_256x8_t1_kernel<false><<<dim3(1), dim3(32), 0, st>>>(
@@ -5198,6 +5223,27 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
             route_and_plan_256x8_w64_kernel<false><<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
+    }
+    check("route_and_plan_256x8");
+    return;
+  }
+#endif
+#if !defined(STRATA_HIP_GFX906)
+    cudaStream_t st = (cudaStream_t) stream;
+    volatile uint32_t* err = (volatile uint32_t*) plan_err;
+    if (n_tok == 1) {
+        route_and_plan_256x8_t1_kernel<<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
+    } else if (n_tok <= 4) {
+        route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+#if STRATA_VERIFY_MAX_T >= 16
+    } else {
+        route_and_plan_256x8_w64_kernel<<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                     plan, capx, err);
+#endif
     }
     check("route_and_plan_256x8");
 #else
