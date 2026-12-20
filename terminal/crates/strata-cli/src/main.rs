@@ -18,8 +18,8 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
-    app, completion, connect, connection, hub, install, logs, models, monitor, presets, status,
-    topo,
+    app, completion, connect, connection, estimate, gpu_flags, hub, install, logs, models, monitor,
+    presets, qr, status, topo,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -30,7 +30,24 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let first_raw = raw_args.first().and_then(|a| a.to_str());
+    // `estimate` consumes --vram-mib / --gpu-usage-limit itself; for all other commands we
+    // validate, export STRATA_* env vars, and strip them before fallback.
+    let args = if first_raw == Some("estimate") {
+        raw_args
+    } else {
+        match gpu_flags::extract(&raw_args) {
+            Ok((limits, rest)) => {
+                gpu_flags::apply_env(&limits);
+                rest
+            }
+            Err(msg) => {
+                eprintln!("strata: {msg}");
+                return ExitCode::from(2);
+            }
+        }
+    };
     let first = args.first().and_then(|a| a.to_str());
     match first {
         Some("--version") if args.len() == 1 => {
@@ -42,12 +59,20 @@ fn main() -> ExitCode {
             print!("{}", app::native_status());
             ExitCode::SUCCESS
         }
+        Some("qr") => qr::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("estimate") => estimate::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("hub") => hub::run(&args[1..]),
         Some("complete") => completion::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("connection") => connection::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("config") => connection::run(&args[..]).unwrap_or_else(|| app::fallback(&args)),
-        Some("connect") => connect::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("connect") => {
+            if args.get(1).and_then(|a| a.to_str()) == Some("qr") {
+                qr::run(&args[2..]).unwrap_or_else(|| app::fallback(&args))
+            } else {
+                connect::run(&args[1..]).unwrap_or_else(|| app::fallback(&args))
+            }
+        }
         Some("presets") => presets::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("topo") => topo::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("status") => status::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),

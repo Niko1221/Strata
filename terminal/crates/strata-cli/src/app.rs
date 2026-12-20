@@ -146,7 +146,7 @@ pub fn native_status() -> String {
     };
     format!(
         "front end   rust\n\
-         native      --version, --native-status, complete, install, connection list|show|create|set, config show, hub list|files|download|use, connect (list), status --json (v1 telemetry), monitor --once --json, logs --json (one-shot), models list --served --json, topo (explicit --exe, $STRATA_TOPO_EXE or a source checkout), presets list|show|apply|rename|delete|undo|export\n\
+         native      --version, --native-status, complete, install, connection list|show|create|set, config show, hub list|files|download|use, connect (list|qr), qr, estimate, --vram-mib/--vram-reserve-mib/--gpu-usage-limit, status --json (v1 telemetry), monitor --once --json, logs --json (one-shot), models list --served --json, topo (explicit --exe, $STRATA_TOPO_EXE or a source checkout), presets list|show|apply|rename|delete|undo|export\n\
          fallback    python (terminal/strata.py)\n\
          app root    {root_text}\n\
          interpreter {py_text}"

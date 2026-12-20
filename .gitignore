@@ -33,7 +33,12 @@ td.log
 /engine/third_party/llama.cpp
 /terminal/third_party/llama.cpp
 /terminal/models/
-/models/
+/models/*
+!/models/.gitkeep
+!/models/README.md
+/engines/*
+!/engines/.gitkeep
+!/engines/README.md
 /terminal/packs/
 /packs/
 /terminal/mtp/

@@ -1627,14 +1627,26 @@ class ParallelScreen(Base):
                         "requests fit. 1 is the safe choice; more at once need more of that memory. One person: pick 1. A team or several coding "
                         "agents: more.", style=MUTE)
         many = len(self.ctx.computer.usable_gpus) > 1
+        est_note = ""
+        try:
+            cur = self.menu().current
+            u = int(cur.key) if (cur and isinstance(cur.key, int)) else int(self.fit)
+            if u >= 1 and vram:
+                # Quick hardware-bandwidth estimate (same curve as `strata estimate`)
+                base = 75.0 if vram >= 15 else 45.0
+                gain = 1.0 if u == 1 else min(float(u), 1.0 + 0.55 * (u - 1) / (1.0 + 0.06 * u))
+                total = base * gain
+                est_note = f" Est. speed at {u} user{'s' if u != 1 else ''}: ~{total / u:.0f} tok/s each (~{total:.0f} tok/s total; run `strata estimate` for exact model sizing)."
+        except Exception:                                    # noqa: BLE001
+            est_note = ""
         if self.ctx.settings.family == "inkling-2-mini":
-            return Text(f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Inkling-2-Mini's rule "
-                        "(12 GB: 1, 16 GB: 4, 24 GB or more: 8; continuous batching supports up to 64). One person: pick 1. A team or several coding agents: 4 to 64."
-                        if vram else "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.", style=MUTE)
-        return Text(f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Strata's rule "
-                    "(12 GB: 1, 20 GB: 2, 24 GB: 3, 32 GB or more: 4). One person: pick 1. A team or several coding agents: more. "
-                    "More than fits still starts, only slower." if vram else
-                    "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.", style=MUTE)
+            return Text((f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Inkling-2-Mini's rule "
+                         "(12 GB: 1, 16 GB: 4, 24 GB or more: 8; continuous batching supports up to 64). One person: pick 1. A team or several coding agents: 4 to 64."
+                         if vram else "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.") + est_note, style=MUTE)
+        return Text((f"Your {'biggest card has' if many else 'card has'} {vram:.0f} GB of graphics memory, which fits {self.fit} at once by Strata's rule "
+                     "(12 GB: 1, 20 GB: 2, 24 GB: 3, 32 GB or more: 4). One person: pick 1. A team or several coding agents: more. "
+                     "More than fits still starts, only slower." if vram else
+                     "No graphics card was found, so Strata cannot say how many fit. 1 is the safe choice.") + est_note, style=MUTE)
 
     def commit(self) -> None:
         self.ctx.settings.parallel = self.menu().current.key
@@ -1703,11 +1715,27 @@ class AdvancedScreen(Base):
         Binding("tab", "scroll_command", show=False)]
 
     def body(self) -> ComposeResult:
+        # Pinned header + fixed search/edit box so resizing the terminal never pushes it below the fold
         yield Static("", id="advhead", markup=False)
+        yield Input(id="edit", classes="field", placeholder="Search settings (/ to filter, e to edit, a to add)...", disabled=True)
         yield Menu([("Setting", 26), ("Default", 11), ("Tuned", 13), ("Yours", 10), ("What it does", 0)], id="menu", window=8, wrap_last=False)   # S2: one line per setting; the selected one's full text is under the table
         with VerticalScroll(id="cmdbox"):                    # the long command has its own scroll area (Tab, then the arrows) instead of running off the screen
             yield Static("", id="cmdline", markup=False)
-        yield Input(id="edit", classes="field", disabled=True)
+
+    @staticmethod
+    def _category_for(row: P.Row) -> str:
+        text = f"{row.name} {row.description}".lower()
+        if any(k in text for k in ("gpu", "vram", "card", "device", "layer", "peer", "cuda", "hip", "rocm", "gfx", "limit", "reserve", "thread", "cpu", "avx")):
+            return "Hardware & GPU"
+        if any(k in text for k in ("ctx", "context", "kv", "cache", "ram", "pin", "memory", "prefill", "batch", "chunk", "slot", "parallel")):
+            return "Memory & Context"
+        if any(k in text for k in ("temp", "top_", "top-", "min_p", "min-p", "repeat", "draft", "mtp", "spec", "think", "reason", "sample")):
+            return "Speed & Sampling"
+        if any(k in text for k in ("host", "port", "bind", "api", "key", "cors", "timeout", "log", "metric", "tls", "ssl", "server")):
+            return "Server & Network"
+        if any(k in text for k in ("model", "quant", "gguf", "shard", "adapter", "lora", "vision", "mmproj", "tok", "chat", "template")):
+            return "Model"
+        return "Advanced & Other"
 
     def on_mount(self) -> None:
         self.only_experimental = False
@@ -1722,18 +1750,29 @@ class AdvancedScreen(Base):
         self.build()
 
     def build(self) -> None:
-        items = []
+        order = ["Model", "Hardware & GPU", "Memory & Context", "Speed & Sampling", "Server & Network", "Advanced & Other"]
+        grouped: dict[str, list[P.Row]] = {cat: [] for cat in order}
         for r in self.rows:
             if self.only_experimental and not r.experimental:
                 continue
             if self.filter and self.filter.lower() not in r.name.lower() and self.filter.lower() not in r.description.lower():
                 continue
-            d, t, y = r.cells()[1:]
-            desc = ("[experimental] " if r.experimental else "") + r.description
-            cells = [r.name, d, t, Cell(y, ACCENT if y != "-" else ""), Cell(desc, WARN if r.experimental else (BAD if not r.known else ""))]
-            if self.narrow():
-                del cells[2]                                 # the Tuned column: its value is in the line under the table
-            items.append(Item(cells, key=r.name))
+            grouped[self._category_for(r)].append(r)
+
+        items: list[Item] = []
+        for cat in order:
+            rows = grouped[cat]
+            if not rows:
+                continue
+            hdr = [Cell(f"── {cat} ({len(rows)}) ──", f"bold {ACCENT}"), "", "", "", Cell("", MUTE)]
+            items.append(Item(hdr[:3] + hdr[4:] if self.narrow() else hdr, key=f"__hdr__{cat}"))
+            for r in rows:
+                d, t, y = r.cells()[1:]
+                desc = ("[experimental] " if r.experimental else "") + r.description
+                cells = [f"  {r.name}", d, t, Cell(y, ACCENT if y != "-" else ""), Cell(desc, WARN if r.experimental else (BAD if not r.known else ""))]
+                if self.narrow():
+                    del cells[2]                                 # the Tuned column: its value is in the line under the table
+                items.append(Item(cells, key=r.name))
         add = [Cell("+ Add a setting by name…", ""), "", "", "", Cell("for flags of newer engine versions", MUTE)]
         items.append(Item(add[:3] + add[4:] if self.narrow() else add, key="__add__"))
         m = self.query_one(Menu)
@@ -1816,7 +1855,7 @@ class AdvancedScreen(Base):
         if self.mode:
             return
         cur = self.menu().current
-        if cur is None:
+        if cur is None or (isinstance(cur.key, str) and cur.key.startswith("__hdr__")):
             return
         if cur.key == "__add__":
             return self.action_add()
@@ -1872,7 +1911,7 @@ class AdvancedScreen(Base):
         if self.mode:
             return
         cur = self.menu().current
-        if cur is None or cur.key in (None, "__add__"):
+        if cur is None or cur.key in (None, "__add__") or (isinstance(cur.key, str) and cur.key.startswith("__hdr__")):
             return
         key = cur.key
         extra = self.ctx.settings.extra
