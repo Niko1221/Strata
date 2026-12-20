@@ -100,6 +100,210 @@
 
 namespace strata::prefill {
 namespace {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// Per-row symmetric FP16 -> INT8 quantization + in-place INT32 -> FP32 rescale for STRATA_PF_GEMM_W8A8=1.
+__device__ __forceinline__ unsigned f16x2_nonfinite(uint32_t u) {
+    return (((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u)) ? 1u : 0u;
+}
+
+__global__ void quant_f16_to_i8_rows_kernel(const __half* __restrict__ src, int8_t* __restrict__ dst,
+                                            float* __restrict__ scales, int64_t rows, int64_t cols) {
+    const int64_t r = blockIdx.x;
+    if (r >= rows) return;
+    const __half* sr = src + r * cols;
+    int8_t* dr = dst + r * cols;
+    __shared__ float sm[8];
+    __shared__ unsigned sm_bad[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (cols == 2048 || cols == 4096) {
+        // Fast single-pass register path: 256 threads x 8 (or 16) halves via uint4 loads (halves DRAM reads).
+        const int n_u4 = (cols == 2048) ? 1 : 2;
+        const uint4* sr8 = reinterpret_cast<const uint4*>(sr);
+        uint2* dr8 = reinterpret_cast<uint2*>(dr);
+        float v[16];
+        float amax = 0.0f;
+        unsigned bad = 0u;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            const uint4 raw = sr8[k * 256 + threadIdx.x];
+            bad |= f16x2_nonfinite(raw.x) | f16x2_nonfinite(raw.y) | f16x2_nonfinite(raw.z) | f16x2_nonfinite(raw.w);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+            const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+            v[k * 8 + 0] = f0.x; v[k * 8 + 1] = f0.y; v[k * 8 + 2] = f1.x; v[k * 8 + 3] = f1.y;
+            v[k * 8 + 4] = f2.x; v[k * 8 + 5] = f2.y; v[k * 8 + 6] = f3.x; v[k * 8 + 7] = f3.y;
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        }
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned warp_bad = __any_sync(0xffffffffu, bad != 0u) ? 1u : 0u;
+        if (lane == 0) {
+            sm[warp] = amax;
+            sm_bad[warp] = warp_bad;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            amax = lane < 8 ? sm[lane] : 0.0f;
+            const unsigned b = lane < 8 ? sm_bad[lane] : 0u;
+            for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const unsigned row_bad = __any_sync(0xffffffffu, b != 0u) ? 1u : 0u;
+            if (lane == 0) {
+                sm[0] = amax;
+                sm_bad[0] = row_bad;
+            }
+        }
+        __syncthreads();
+        const bool nonfinite = sm_bad[0] != 0u;
+        const float row_amax = sm[0];
+        const float scale = nonfinite ? __int_as_float(0x7fc00000) : (row_amax / 127.0f);
+        const float inv = (!nonfinite && row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+        if (threadIdx.x == 0) scales[r] = scale;
+#pragma unroll
+        for (int k = 0; k < n_u4; ++k) {
+            uint2 out = make_uint2(0u, 0u);
+            if (!nonfinite) {
+                char4 c0, c1;
+                c0.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 0] * inv)));
+                c0.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 1] * inv)));
+                c0.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 2] * inv)));
+                c0.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 3] * inv)));
+                c1.x = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 4] * inv)));
+                c1.y = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 5] * inv)));
+                c1.z = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 6] * inv)));
+                c1.w = (signed char) max(-127, min(127, __float2int_rn(v[k * 8 + 7] * inv)));
+                out.x = *reinterpret_cast<const uint32_t*>(&c0);
+                out.y = *reinterpret_cast<const uint32_t*>(&c1);
+            }
+            dr8[k * 256 + threadIdx.x] = out;
+        }
+        return;
+    }
+    float amax = 0.0f;
+    unsigned bad = 0u;
+    const int64_t cols2 = cols >> 1;
+    const uint32_t* sr2u = reinterpret_cast<const uint32_t*>(sr);
+    for (int64_t i = threadIdx.x; i < cols2; i += blockDim.x) {
+        const uint32_t raw = sr2u[i];
+        bad |= f16x2_nonfinite(raw);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&raw));
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const unsigned warp_bad = __any_sync(0xffffffffu, bad != 0u) ? 1u : 0u;
+    if (lane == 0) {
+        sm[warp] = amax;
+        sm_bad[warp] = warp_bad;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        amax = lane < 8 ? sm[lane] : 0.0f;
+        const unsigned b = lane < 8 ? sm_bad[lane] : 0u;
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const unsigned row_bad = __any_sync(0xffffffffu, b != 0u) ? 1u : 0u;
+        if (lane == 0) {
+            sm[0] = amax;
+            sm_bad[0] = row_bad;
+        }
+    }
+    __syncthreads();
+    const bool nonfinite = sm_bad[0] != 0u;
+    const float row_amax = sm[0];
+    const float scale = nonfinite ? __int_as_float(0x7fc00000) : (row_amax / 127.0f);
+    const float inv = (!nonfinite && row_amax > 0.0f) ? (127.0f / row_amax) : 0.0f;
+    if (threadIdx.x == 0) scales[r] = scale;
+    const int64_t cols4 = cols >> 2;
+    const uint2* sr4 = reinterpret_cast<const uint2*>(sr);
+    char4* dr4 = reinterpret_cast<char4*>(dr);
+    for (int64_t i = threadIdx.x; i < cols4; i += blockDim.x) {
+        char4 out = make_char4(0, 0, 0, 0);
+        if (!nonfinite) {
+            const uint2 raw = sr4[i];
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            out.x = (signed char) max(-127, min(127, __float2int_rn(f0.x * inv)));
+            out.y = (signed char) max(-127, min(127, __float2int_rn(f0.y * inv)));
+            out.z = (signed char) max(-127, min(127, __float2int_rn(f1.x * inv)));
+            out.w = (signed char) max(-127, min(127, __float2int_rn(f1.y * inv)));
+        }
+        dr4[i] = out;
+    }
+}
+
+__global__ void w8a8_rescale_i32_to_f32_kernel(float* __restrict__ Y, const float* __restrict__ w_scale,
+                                               const float* __restrict__ x_scale, int64_t T, int64_t N, int64_t ldy) {
+    const int64_t n4 = N >> 2;
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= n4) return;
+    const float4 ws = reinterpret_cast<const float4*>(w_scale)[c4];
+    for (int64_t t = blockIdx.y; t < T; t += gridDim.y) {
+        const float xs = x_scale[t];
+        float* row = Y + t * ldy + (c4 << 2);
+        const int4 iv = *reinterpret_cast<const int4*>(row);
+        float4 fv;
+        fv.x = (float) iv.x * ws.x * xs;
+        fv.y = (float) iv.y * ws.y * xs;
+        fv.z = (float) iv.z * ws.z * xs;
+        fv.w = (float) iv.w * ws.w * xs;
+        *reinterpret_cast<float4*>(row) = fv;
+    }
+}
+
+bool w8a8_arch_ok() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> ready[64];   // 0 = unchecked, 1 = ok (sm_75+), -1 = unsupported
+    int v = ready[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        (major > 7 || (major == 7 && minor >= 5));
+        if (!ok) (void) cudaGetLastError();
+        v = ok ? 1 : -1;
+        ready[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+
+bool run_w8a8_f16(cublasHandle_t handle, cudaStream_t stream, const uint16_t* X, const int8_t* W_i8,
+                  const float* W_scale, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, void* x_scratch,
+                  size_t x_scratch_bytes) {
+    if (handle == nullptr || X == nullptr || W_i8 == nullptr || W_scale == nullptr || Y == nullptr ||
+        x_scratch == nullptr)
+        return false;
+    if (T <= 0 || N <= 0 || K <= 0 || (N & 3) != 0 || (K & 3) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if ((ldy & 3) != 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX) return false;
+    if ((((uintptr_t) X | (uintptr_t) W_i8 | (uintptr_t) W_scale | (uintptr_t) Y | (uintptr_t) x_scratch) & 15u) != 0)
+        return false;
+    const size_t x_i8_bytes = ((size_t) T * (size_t) K + 255u) & ~size_t(255u);
+    const size_t x_s_bytes = (size_t) T * sizeof(float);
+    if (x_i8_bytes + x_s_bytes > x_scratch_bytes) return false;
+    int8_t* X_i8 = static_cast<int8_t*>(x_scratch);
+    float* X_scale = reinterpret_cast<float*>(static_cast<uint8_t*>(x_scratch) + x_i8_bytes);
+    quant_f16_to_i8_rows_kernel<<<(unsigned) T, 256, 0, stream>>>(
+        reinterpret_cast<const __half*>(X), X_i8, X_scale, T, K);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    const int32_t i1 = 1, i0 = 0;
+    const cublasStatus_t st = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &i1,
+        W_i8, CUDA_R_8I, (int) K, X_i8, CUDA_R_8I, (int) K, &i0, Y, CUDA_R_32I, (int) ldy,
+        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int64_t n4 = N >> 2;
+    const dim3 grid((unsigned) ((n4 + 255) / 256), (unsigned) std::min<int64_t>(T, 65535));
+    w8a8_rescale_i32_to_f32_kernel<<<grid, 256, 0, stream>>>(Y, W_scale, X_scale, T, N, ldy);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    return true;
+}
+#endif
 #if defined(__HIPCC__)
 // STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
@@ -1967,6 +2171,47 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif  // STRATA_RTX30_CUDA
+#endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static const int w8a8_mode = [] {
+        const char* v = std::getenv("STRATA_PF_GEMM_W8A8");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (w8a8_mode > 0 && beta == 0.0f && (ldx == 0 || ldx == K) && T >= 16 && N > 0 && K > 0 &&
+        (N & 3) == 0 && (K & 3) == 0 && (ldy <= 0 || ((ldy & 3) == 0 && ldy <= INT_MAX)) &&
+        T <= INT_MAX && N <= INT_MAX && K <= INT_MAX &&
+        scratch_ != nullptr && handle_ != nullptr && w8a8_arch_ok() &&
+        (((uintptr_t) X | (uintptr_t) Y | (uintptr_t) scratch_) & 15u) == 0) {
+        const size_t scr_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
+        const size_t f16_bytes = (size_t) N * (size_t) K * sizeof(uint16_t);
+        const size_t wi8_bytes = (((size_t) N * (size_t) K + 255u) & ~size_t(255u));
+        const size_t wsc_bytes = (((size_t) N * sizeof(float) + 255u) & ~size_t(255u));
+        const size_t x_need = (((size_t) T * (size_t) K + 255u) & ~size_t(255u)) +
+                              (((size_t) T * sizeof(float) + 255u) & ~size_t(255u));
+        if (f16_bytes <= scr_bytes && wi8_bytes + wsc_bytes + x_need <= scr_bytes &&
+            f16_bytes + wi8_bytes + wsc_bytes <= scr_bytes) {
+            if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+            uint8_t* base = reinterpret_cast<uint8_t*>(scratch_);
+            uint16_t* wf16 = reinterpret_cast<uint16_t*>(base + wi8_bytes + wsc_bytes);
+            int8_t* wi8 = reinterpret_cast<int8_t*>(base);
+            float* wsc = reinterpret_cast<float*>(base + wi8_bytes);
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, wf16, stream_);
+            quant_f16_to_i8_rows_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                reinterpret_cast<const __half*>(wf16), wi8, wsc, N, K);
+            const bool ok = cudaGetLastError() == cudaSuccess &&
+                            run_w8a8_f16((cublasHandle_t) handle_, (cudaStream_t) stream_, X, wi8, wsc, Y, T, N, K, ldy,
+                                         wf16, scr_bytes - wi8_bytes - wsc_bytes);
+            if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+            if (ok) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "prefill gemm: W8A8 INT8 Tensor Core path active (STRATA_PF_GEMM_W8A8=%d, "
+                                         "per-row symmetric INT8, not bit-exact to FP16)\n", w8a8_mode);
+                }
+                return;
+            }
+        }
+    }
 #endif
 #if !defined(STRATA_USE_HIP) || defined(__HIPCC__)
     // R9700 (gfx1201, STRATA_R9700_Q4=1): unlock bit-exact FP16 dense weight cache (keeps >= 4 GiB free VRAM for 128K KV/verify!).

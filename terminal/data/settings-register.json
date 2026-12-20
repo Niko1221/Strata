@@ -58851,6 +58851,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_GEMM_W8A8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 2151,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d36443f5e0",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "d36443f5e0",
+   "last_date": "2026-12-10",
+   "status": "opt-in",
+   "owner": "prefill/gemm",
+   "note": "Use per-row symmetric FP16->INT8 quantization and INT8->INT32 cuBLAS Tensor Core prefill GEMMs (CUDA sm_75+, default 0; not bit-exact to FP16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_GROUP_CAP",
    "backends": [
     "cuda-hip"
