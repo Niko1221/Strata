@@ -135,19 +135,20 @@ public:
     }
 
     struct Pick {
-        int ent = -1, start = 0, set = -1;
+        std::string path;
+        int start = 0, set = -1;
+        explicit operator bool() const { return !path.empty(); }
     };
 
     Pick best(const std::vector<int32_t>& ids) const {
         Pick p;
         const int T0 = (int)ids.size();
-        for (size_t i = 0; i < ents_.size(); ++i) {
-            const CcEntry& e = ents_[i];
+        for (const CcEntry& e : ents_) {
             int n = common(e.toks.data(), e.h.ntok, ids);
             for (int k = 0; k < e.h.nring; ++k) {
                 int s = start_for(n, e.h.ring_pos[k], T0);
                 if (s > p.start) {
-                    p.ent = (int)i;
+                    p.path = e.path;
                     p.start = s;
                     p.set = k;
                 }
@@ -237,7 +238,13 @@ public:
     }
 
     bool restore(Runner& r, const Pick& p, std::string& err) {
-        const CcEntry& e = ents_[(size_t)p.ent];
+        // Parking the outgoing conversation can erase or move entries after best().
+        auto it = std::find_if(ents_.begin(), ents_.end(), [&](const CcEntry& e) { return e.path == p.path; });
+        if (it == ents_.end()) {
+            err = "the parked conversation was evicted";
+            return false;
+        }
+        const CcEntry& e = *it;
         const int s = p.start;
         const double t0 = now_s();
         if (!r.kv_ensure(s + 16)) {
@@ -272,7 +279,7 @@ public:
             err = std::string("reading ") + e.path + " failed";
             return false;
         }
-        touch((size_t)p.ent);
+        touch((size_t)(it - ents_.begin()));
         ck_pos = -1;
         fprintf(stderr, "[convcache] restored %d of %d parked tokens (ring set at %d) in %.0f ms\n", s, h.ntok, h.ring_pos[p.set], (now_s() - t0) * 1000.0);
         return true;
