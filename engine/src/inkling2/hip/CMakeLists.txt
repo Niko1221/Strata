@@ -41,6 +41,10 @@ set(_ink_hip_inc
 )
 
 set(_ink_hip_extra_flags "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # CMake does not add PIC flags to this custom-compiled object. Linux can link it into a PIE.
+  list(APPEND _ink_hip_extra_flags "-fPIC")
+endif()
 set(_ink_rocm_root "")
 if(DEFINED STRATA_ROCM_PATH AND NOT "${STRATA_ROCM_PATH}" STREQUAL "")
   set(_ink_rocm_root "${STRATA_ROCM_PATH}")
