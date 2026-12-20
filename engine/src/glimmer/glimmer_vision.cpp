@@ -16,6 +16,9 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace strata::glimmer {
 
@@ -69,8 +72,91 @@ inline size_t ggml_row_bytes(int type, int n_in) {
     }
 }
 
+#if defined(__AVX2__)
+inline float hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(lo);
+    lo = _mm_add_ps(lo, sh);
+    sh = _mm_movehl_ps(sh, lo);
+    lo = _mm_add_ss(lo, sh);
+    return _mm_cvtss_f32(lo);
+}
+#endif
+
 float dot_row(int type, const uint8_t* wrow, const float* x, int n_in) {
     float acc = 0.0f;
+#if defined(__AVX2__)
+    if (type == 0) {
+        __m256 vsum = _mm256_setzero_ps();
+        const float* wf = reinterpret_cast<const float*>(wrow);
+        int i = 0;
+        for (; i + 7 < n_in; i += 8) {
+            vsum = _mm256_fmadd_ps(_mm256_loadu_ps(wf + i), _mm256_loadu_ps(x + i), vsum);
+        }
+        acc = hsum256(vsum);
+        for (; i < n_in; ++i) acc += wf[i] * x[i];
+        return acc;
+    } else if (type == 8) {
+        const int nb = n_in >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float d = f16_to_f32(dh);
+            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
+            const float* xb = x + b * 32;
+            __m256 s = _mm256_setzero_ps();
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), _mm256_loadu_ps(xb + 0), s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), _mm256_loadu_ps(xb + 8), s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), _mm256_loadu_ps(xb + 16), s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), _mm256_loadu_ps(xb + 24), s);
+            acc += d * hsum256(s);
+        }
+        return acc;
+    } else if (type == 3) {
+        const __m128i mask0f = _mm_set1_epi8(0x0F);
+        const int nb = n_in >> 5;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wrow + static_cast<size_t>(b) * 20;
+            uint16_t dh, mh;
+            std::memcpy(&dh, blk, 2);
+            std::memcpy(&mh, blk + 2, 2);
+            const float d = f16_to_f32(dh);
+            const float m = f16_to_f32(mh);
+            const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 4));
+            const __m128i lo = _mm_and_si128(qb, mask0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
+            const float* xb = x + b * 32;
+            const __m256 x0 = _mm256_loadu_ps(xb + 0);
+            const __m256 x1 = _mm256_loadu_ps(xb + 8);
+            const __m256 x2 = _mm256_loadu_ps(xb + 16);
+            const __m256 x3 = _mm256_loadu_ps(xb + 24);
+            __m256 s = _mm256_setzero_ps();
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), x0, s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), x1, s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), x2, s);
+            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), x3, s);
+            const __m256 sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
+            acc += d * hsum256(s) + m * hsum256(sx);
+        }
+        return acc;
+    } else if (type == 30) {
+        __m256 vsum = _mm256_setzero_ps();
+        const uint16_t* wb = reinterpret_cast<const uint16_t*>(wrow);
+        int i = 0;
+        for (; i + 7 < n_in; i += 8) {
+            const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + i));
+            const __m256i f32i = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
+            vsum = _mm256_fmadd_ps(_mm256_castsi256_ps(f32i), _mm256_loadu_ps(x + i), vsum);
+        }
+        acc = hsum256(vsum);
+        for (; i < n_in; ++i) acc += bf16_to_f32(wb[i]) * x[i];
+        return acc;
+    }
+#endif
     if (type == 0) {
         const float* wf = reinterpret_cast<const float*>(wrow);
         for (int i = 0; i < n_in; ++i) acc += wf[i] * x[i];
