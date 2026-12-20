@@ -492,6 +492,17 @@ __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, ui
     qx = __vsub4(gx ^ m0, m0);
     qy = __vsub4(gy ^ m1, m1);
 }
+// Branchless native-SASS sign application for non-zero codebook grid bytes (e.g. IQ3_S odd values 1..15).
+// Since no grid byte is 0, (g ^ 0xFF) + 1 == -g never carries into the next byte; bit-exact with signed8
+// while eliminating emulated __vcmpne4/__vsub4 sequences on sm_89.
+__device__ __forceinline__ void signed8_nz(uint32_t gx, uint32_t gy, uint32_t sb, uint32_t& qx, uint32_t& qy) {
+    const uint32_t c0 = ((sb & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t c1 = (((sb >> 4) & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m0 = c0 * 0xFFu;
+    const uint32_t m1 = c1 * 0xFFu;
+    qx = (gx ^ m0) + c0;
+    qy = (gy ^ m1) + c1;
+}
 #if defined(__HIPCC__)
 // gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
 // sign byte b; for the 7-bit sign formats per 7 bits, the parity bit folded in) is {m0, c0, m1, c1}: m = 0xFF in the
@@ -583,7 +594,9 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
     } else if constexpr (T == T_IQ3_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
     } else if constexpr (T == T_IQ3_S) {
-        w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 74 + 4 * ib);
+        // block_iq3_s is 110 bytes (2 mod 4): odd super-blocks have bp+2+8*ib, bp+6+8*ib, bp+74+4*ib 4-byte aligned.
+        // ld32a uses a single 32-bit load on aligned blocks (warp-uniform branch), halving 16-bit load count.
+        w[0] = ld32a(bp + 2 + 8 * ib); w[1] = ld32a(bp + 6 + 8 * ib); w[2] = ld32a(bp + 74 + 4 * ib);
         w[3] = ld16(bp) | ((uint32_t) bp[66 + ib] << 16) | ((uint32_t) ((bp[106 + ib / 2] >> (4 * (ib & 1))) & 15) << 24);
     } else if constexpr (T == T_IQ4_XS) {
 #pragma unroll
@@ -992,8 +1005,8 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             signed8t(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
                      sgn[(w[2] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
-                    ((w[2] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+            signed8_nz(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
+                       (w[2] >> (8 * l)) & 255u, q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
