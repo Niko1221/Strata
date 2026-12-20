@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         float sc;
         uint32_t wh, wl;
         quant128<X16>(v, sc, wh, wl);
-        int8_t* ap = aq + (size_t)p * 8192;
+        int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
         *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
         if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
         if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
@@ -395,7 +395,7 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     const bool mx = d.c2 == DC_MX;
     uint32_t wa[RW][8], ea[RW][8];
     if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
-    const int8_t* ap = aq + (size_t)p * 8192;
+    const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
     *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
     if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
     if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];

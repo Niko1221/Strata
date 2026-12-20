@@ -76,6 +76,7 @@ void dm_set_global(bool on);                 // arch table dm_global / NCX_DM_SM
 // sp-pp-trunk: INT8 tensor-core prefill GEMM of the S8_K trunk (M >= 32 rows, sm_80+). Needs pp_trunk_init once (plane scratch for max_rows x max_k).
 bool pp_trunk_init(int max_rows, int max_k, int x16);
 bool pp_trunk_ready(int M, int K);
+int pp_trunk_tile_rows(int M, int K);
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st);
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);

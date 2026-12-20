@@ -70,8 +70,10 @@ public:
         for (auto& r : regions_) {
             const size_t need = round_up(tokens * r.bytes_per_token);
             if (need <= r.mapped) continue;
-            // grow in steps of at least 8 MiB (fewer driver calls), never past the reservation
-            size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + ((size_t)8 << 20)));
+            // grow in steps of one granule (2 MiB) initially so 8-12 GB cards do not over-map 192 MiB at 4K context,
+            // then 4 MiB steps once mapped to keep driver calls low at long context
+            const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
+            size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + step));
             target = round_up(target);
             const size_t add = target - r.mapped;
             CUmemAllocationProp prop{};
