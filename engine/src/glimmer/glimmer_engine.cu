@@ -1250,13 +1250,7 @@ struct GlimmerEngine::Impl {
 
             kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
-            kernels::k_dflash_selector_chain15<<<1, 512, 0, w.stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
-                w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank);
         };
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, &anchor_id, sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, w.stream));
 
         if (!graph_draft_tried) {
             graph_draft_tried = true;
@@ -1280,16 +1274,30 @@ struct GlimmerEngine::Impl {
                     if (g) cudaGraphDestroy(g);
                 }
             }
-            if (graph_draft) {
-                GLIMMER_CUDA_CHECK(cudaGraphLaunch(graph_draft, w.stream));
-            } else {
+            if (graph_draft && cudaGraphLaunch(graph_draft, w.stream) != cudaSuccess) {
+                cudaGetLastError();
+                cudaGraphExecDestroy(graph_draft);
+                graph_draft = nullptr;
+                draft_propose_body();
+            } else if (!graph_draft) {
                 draft_propose_body();
             }
         } else if (graph_draft) {
-            GLIMMER_CUDA_CHECK(cudaGraphLaunch(graph_draft, w.stream));
+            if (cudaGraphLaunch(graph_draft, w.stream) != cudaSuccess) {
+                cudaGetLastError();
+                cudaGraphExecDestroy(graph_draft);
+                graph_draft = nullptr;
+                draft_propose_body();
+            }
         } else {
             draft_propose_body();
         }
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, &anchor_id, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
+        kernels::k_dflash_selector_chain15<<<1, 512, 0, w.stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
+            w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank);
 
         std::vector<int32_t> out(M);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
