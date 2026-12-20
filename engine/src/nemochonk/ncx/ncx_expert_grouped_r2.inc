@@ -238,13 +238,17 @@ static uint32_t* g_r2_lut = nullptr;
 static int8_t* g_r2_zq = nullptr;
 static float* g_r2_zs = nullptr;
 static int g_r2_zq_cap = 0;
-static int g_r2_on = -1;  // -1: decided on first use (RDNA2 = gfx103x, unless NCX_NO_R2)
-static inline bool r2_enabled() {
-    if (g_r2_on < 0) {
+static int g_r2_dev = -1;  // -1: decided on first use; 1: RDNA2 (gfx103x: sdot4, no WMMA)
+static inline bool r2_device() {
+    if (g_r2_dev < 0) {
         int dev = 0;
         cudaDeviceProp p{};
-        g_r2_on = 0;
-        if (!std::getenv("NCX_NO_R2") && cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx103", 6) == 0) g_r2_on = 1;
+        g_r2_dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx103", 6) == 0) g_r2_dev = 1;
     }
-    return g_r2_on == 1;
+    return g_r2_dev == 1;
+}
+static inline bool r2_enabled() {  // the sdot4 grouped experts, unless NCX_NO_R2
+    static const bool no_r2 = std::getenv("NCX_NO_R2") != nullptr;
+    return !no_r2 && r2_device();
 }

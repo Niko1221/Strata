@@ -243,6 +243,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
     if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+#if defined(STRATA_USE_HIP)
+    // gfx103x has no WMMA (the f16 WMMA kernel bodies are empty there): without the sdot4 path (NCX_NO_R2, no int8 scratch) take the per-pair path, as NCX_NO_GROUPED does
+    if (r2_device() && !(r2_enabled() && sc.aq != nullptr && sc.as != nullptr)) return false;
+#endif
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }
