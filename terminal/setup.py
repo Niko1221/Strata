@@ -5529,16 +5529,26 @@ def amd_pci_devices(sysfs="/sys") -> list[dict]:
     return found
 
 
-def amd_gpus(sysfs="/sys"):
+def amd_gpus(sysfs="/sys", dev=None):
     """AMD GPUs from the kernel's KFD topology (the amdgpu driver; no ROCm needed), numbered as HIP numbers them:
     the GPU nodes in order, the CPU nodes skipped.  Integrated GPUs are listed too (not supported).
-    sysfs: the tree to read (tools/test_setup_amd.py passes a mocked one).  Windows: amd_gpus_win."""
+    A card whose render node is missing from <dev>/dri is left out and keeps its number for the cards after it: a container
+    (LXC, Docker) sees the host's whole topology in /sys but only the devices passed into it, and a card without its
+    /dev/dri/renderD<minor> cannot be opened by any engine.  Nothing is left out when <dev>/dri does not exist at all.
+    sysfs: the tree to read (tools/test_setup_amd.py passes a mocked one).  dev: the device folder, /dev for the real /sys
+    and none (no check) for a mocked one unless the caller names it.  Windows: amd_gpus_win."""
     if WIN:
         return amd_gpus_win()
     base = Path(sysfs) / "class/kfd/kfd/topology/nodes"
     found = []
     if not base.is_dir():
         return found
+    if dev is None and str(sysfs) == "/sys":
+        dev = "/dev"
+    dri = Path(dev) / "dri" if dev else None
+    if dri is not None and not dri.is_dir():
+        dri = None
+    position = -1                                      # the card's HIP number: every GPU node counts, a card left out too
     for node in sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name)):
         try:
             props = {}
@@ -5550,6 +5560,10 @@ def amd_gpus(sysfs="/sys"):
                 continue
         except (OSError, ValueError):
             continue
+        position += 1
+        minor = str(props.get("drm_render_minor", "")).strip()
+        if dri is not None and minor.isdigit() and int(minor) > 0 and not (dri / f"renderD{minor}").exists():
+            continue                                   # not passed into this container: no engine can open it
         arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
         dev = Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '')}/device"
         try:
@@ -5569,7 +5583,7 @@ def amd_gpus(sysfs="/sys"):
             gtt = int((dev / "mem_info_gtt_total").read_text()) / 2 ** 30
         except (OSError, ValueError):
             gtt = 0.0
-        g = {"index": len(found), "name": name, "vram_gb": vram, "arch": arch, "driver": "amdgpu", "vendor": "amd"}
+        g = {"index": position, "name": name, "vram_gb": vram, "arch": arch, "driver": "amdgpu", "vendor": "amd"}
         try:
             g["pci_id"] = int((dev / "device").read_text().strip(), 16)
         except (OSError, ValueError):
