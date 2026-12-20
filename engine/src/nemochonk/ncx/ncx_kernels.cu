@@ -397,6 +397,9 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
 
 // int8 dp4a expert kernels (Ampere class); on AMD they run on v_dot4 (sudot4) through the hip_compat __dp4a, MXFP4 decode through v_perm
 #include "ncx_sm86_experts.cuh"
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_experts_dedup.cuh"
+#endif
 
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
@@ -458,6 +461,13 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
+#if defined(STRATA_USE_HIP)
+        if (g_cur_T >= 2 && g_cur_T <= 8 &&
+            hipdedup::try_launch_dedup(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8)) {
+            if (g_probe) g_probe("x_w2");
+            return;
+        }
+#endif
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
         if (g_probe) g_probe("x_w2");
         return;
@@ -852,6 +862,9 @@ void dm_init_slots(cudaStream_t second_st) {
         cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
     }
     sm86q::g_dm_stream1 = second_st;
+#if defined(STRATA_USE_HIP)
+    (void)hipdedup::ensure_scratch();
+#endif
     (void)0;
 }
 bool gemv_dm_supported(int K) { return g_trunk_dp && (K == 1536 || K == 3072 || K == 4096 || K == 6144); }
