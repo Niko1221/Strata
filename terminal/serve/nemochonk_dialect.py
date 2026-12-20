@@ -92,6 +92,8 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
 
 def call_text(name: str, args_json: str) -> str:
     """One whole call in the form OutputParser reads (the arguments as the model's own JSON object)."""
+    # Keep a literal closing tag in a JSON string from ending the temporary tool envelope.
+    args_json = args_json.replace("</tool_call>", r"<\/tool_call>")
     return f"<tool_call>\n<function={name.strip()}>\n<arguments>{args_json}</arguments>\n</function>\n</tool_call>"
 
 

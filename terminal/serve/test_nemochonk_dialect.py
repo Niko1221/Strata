@@ -155,6 +155,19 @@ class ParserTest(unittest.TestCase):
             self.assertEqual(calls[0].arguments, {"city": "Paris", "days": 3})
             self.assertEqual("".join(e.text for e in ev if e.kind == "content").strip(), "Checking.")
 
+    def test_closing_tool_call_tag_in_args_json_does_not_leak(self):
+        tools = [{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}]
+        expected = {"content": "a\n</tool_call>\nb"}
+        text = '[TOOL_CALLS]write_file[ARGS]{"content": "a\\n</tool_call>\\nb"}'
+        for size in (1, 2, 7, len(text)):
+            ev = self.parse(text, tools=tools, size=size)
+            calls = self.calls(ev)
+            self.assertEqual(len(calls), 1, size)
+            self.assertEqual(calls[0].name, "write_file")
+            self.assertEqual(calls[0].arguments, expected)
+            self.assertEqual(json.loads("".join(e.text for e in ev if e.kind == "tool_args")), expected)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
+
     def test_string_values_that_look_like_numbers_stay_strings_and_nested_values_stay_typed(self):
         tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}}]
         ev = self.parse('[TOOL_CALLS]t[ARGS]{"id": "42", "flag": true, "n": 1.5, "o": {"a": [1, {"b": null}]}, "s": "007", "e": ""}', tools=tools, size=4)
