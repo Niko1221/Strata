@@ -451,7 +451,7 @@ class OwnFolderFullTable(unittest.TestCase):
         a = argparse.Namespace(gguf_dir=str(own), models_dir=str(strata), gguf_file=None)
         quiet = dict(say=lambda *x, **k: None, ok=lambda *x, **k: None, warn=lambda *x, **k: None)
         with mock.patch.multiple(setup, download=download, verify_sha256=lambda *x, **k: None, **quiet), \
-                mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size: (urls, (), None)):
+                mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size, *, sha=None: (urls, (), None)):
             path = setup.qwen4_gguf_fetch(a, role, own, True, build)
         return path, got
 

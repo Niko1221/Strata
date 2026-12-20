@@ -510,5 +510,94 @@ class Rules(unittest.TestCase):
         self.assertLess(cold, 15 * MB)                                     # ... as it was when the first block was the only thing left out
 
 
+class GgufModelScope(Fake):
+    """The managed GGUF download against two loopback hosts with real body and metadata requests."""
+
+    build = "UD-Q4_K_XL"
+    data = b"pinned file"
+    alternate = b"older  file"
+    drifted = b"newer  file"
+
+    def replay(self, advertised, served, allow_alternate=False, automatic=False):
+        role = "shard1"
+        name, _, _ = F.gguf_files(self.build)[role]
+        pin = base.pin_of(self.data)
+        sha = pin[1]
+        earlier = (base.pin_of(self.alternate)[1],) if allow_alternate else ()
+        remote = F.gguf_remote(self.build)[role]
+        metadata = json.dumps({"Data": {"Files": [{"Path": remote, "Size": len(served), "Sha256": advertised}]}}).encode()
+
+        with tempfile.TemporaryDirectory() as tmp, base.Server(data=self.data) as hf, base.Server(data=served) as ms:
+            folder = Path(tmp)
+            handle_file = ms.handle
+            metadata_hits = []
+
+            def handle(handler, head):
+                if handler.path.startswith("/api/v1/models/"):
+                    metadata_hits.append(handler.path)
+                    handler.send_response(200 if advertised is not None else 404)
+                    handler.send_header("Content-Length", str(len(metadata)))
+                    handler.end_headers()
+                    handler.wfile.write(metadata)
+                    return
+                handle_file(handler, head)
+
+            with mock.patch.object(ms, "handle", side_effect=handle), mock.patch.dict(os.environ, {"MODELSCOPE_ENDPOINT": f"http://127.0.0.1:{ms.port}"}), \
+                    mock.patch.object(setup, "_ms_files", {}), mock.patch.object(setup, "_QWEN4_MS_META_UNAVAILABLE", set(), create=True), \
+                    mock.patch.object(F, "gguf_earlier_shas", return_value=earlier), \
+                    mock.patch.object(F, "gguf_files", return_value={role: (name, *pin)}), mock.patch.object(F, "sources", return_value=[]):
+                if automatic:
+                    self.setting("auto")
+                    with mock.patch.object(setup, "qwen4_pick_source", side_effect=AssertionError("incompatible source was measured")):
+                        urls = ["https://huggingface.co/example/shard"]
+                        result = setup.qwen4_auto_plan(urls, role, self.build, pin[0], sha=sha)
+                        self.assertEqual(result, (urls, (), None))
+                else:
+                    self.setting("modelscope")
+                    with mock.patch.object(setup, "hf_endpoint", return_value=f"http://127.0.0.1:{hf.port}"):
+                        got = setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), role, folder, False, self.build)
+                    self.assertEqual(got.read_bytes(), served if served in (self.data, self.alternate) else self.data)
+                    accepted = base.pin_of(got.read_bytes())[1]
+                    self.assertIn(f"sha256 {accepted}", got.with_name(got.name + ".done").read_text())
+            return metadata_hits, ms.gets, hf.gets
+
+    def test_explicit_mirror_metadata_mismatch_skips_the_model_body(self):
+        metadata, ms, hf = self.replay(base.pin_of(self.drifted)[1], self.drifted)
+        self.assertTrue(hf)
+        self.assertFalse(ms, ms)
+        self.assertEqual(len(metadata), 1)
+        self.assertIn("published SHA-256", self.out.getvalue())
+
+    def test_explicit_mirror_allows_an_earlier_pinned_revision(self):
+        metadata, ms, hf = self.replay(base.pin_of(self.alternate)[1], self.alternate, allow_alternate=True)
+        self.assertEqual(len(metadata), 1)
+        self.assertTrue(ms)
+        self.assertFalse(hf)
+
+    def test_unavailable_metadata_keeps_download_and_pin_verification(self):
+        metadata, ms, hf = self.replay(None, self.drifted)
+        self.assertEqual(len(metadata), 1)
+        self.assertTrue(ms)
+        self.assertTrue(hf)
+
+    def test_matching_metadata_is_not_a_substitute_for_verifying_the_file(self):
+        metadata, ms, hf = self.replay(base.pin_of(self.data)[1], self.drifted)
+        self.assertEqual(len(metadata), 1)
+        self.assertTrue(ms)
+        self.assertTrue(hf)
+
+    def test_malformed_digest_does_not_prevent_a_valid_download(self):
+        metadata, ms, hf = self.replay("unknown", self.data)
+        self.assertEqual(len(metadata), 1)
+        self.assertTrue(ms)
+        self.assertFalse(hf)
+
+    def test_automatic_mismatch_does_not_measure_or_switch_to_the_mirror(self):
+        metadata, ms, hf = self.replay(base.pin_of(self.drifted)[1], self.drifted, automatic=True)
+        self.assertEqual(len(metadata), 1)
+        self.assertFalse(ms)
+        self.assertFalse(hf)
+
+
 if __name__ == "__main__":
     unittest.main()
