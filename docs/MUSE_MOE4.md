@@ -160,3 +160,18 @@ On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budg
 Set STRATA_MUSE_VRAM_ONLY=1 for a local user or pass --vram-only to the Terminal or native runner to disallow host weight streaming and hidden-state relay after loading. Restart the launching app or shell after changing its environment. Leave the variable unset on other machines. This switch only applies to Muse inference. It does not change the OS, other models or Julietta training.
 
 This mode requires CUDA and enough VRAM. Two cards need direct peer access. Unsupported pairs fail before the layers load. An adjacent QSA index runs on CUDA. Positive RAM budgets, NVMe spill and dynamic CPU routing are incompatible with this mode. File mapping, initial weight upload, token input and final logits still involve host memory. This is not direct storage-to-GPU I/O.
+
+## Build both Windows CUDA runners
+
+From the repository root, use a CUDA 13.5 developer shell. This example targets the RTX 3080 and RTX 5060 Ti.
+
+```powershell
+cmake -S engine -B build-hakua -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON '-DCMAKE_CUDA_ARCHITECTURES=86;120' -DSTRATA_ENABLE_Q38=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_HY4_FLASH=ON -DSTRATA_BUILD_DSV41=ON
+cmake --build build-hakua --target strata --parallel 5
+& .\build-hakua\strata.exe --families
+$env:STRATA_DSV41_EXE = (Resolve-Path .\build-hakua\dsv41\strata-dsv41.exe).Path
+& $env:STRATA_DSV41_EXE --version
+python terminal/strata.py launch --family deepseek41 --model IQ2_XXS-1214 --plan
+```
+
+The common executable lists the families it dispatches directly. DeepSeek-V4.1-Flash-1214 uses the separate DSV41 runner and local model files. Check the pack metadata with `strata-dsv41.exe --pack <directory> --pack-info` before loading weights.

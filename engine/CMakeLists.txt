@@ -1284,6 +1284,11 @@ endif()
 option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash CUDA engine with Hakua mHC + Light-Cone v2.3" OFF)
 if(STRATA_BUILD_DSV41 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41/CMakeLists.txt")
   add_subdirectory(dsv41)
+  # A targeted Hakua engine build must also produce the enabled DSV41 runner.
+  # DSV41 uses its own pack protocol and remains a separate executable.
+  if(TARGET strata AND TARGET strata-dsv41)
+    add_dependencies(strata strata-dsv41)
+  endif()
 endif()
 
 # Apply memory-safety hardening (/GS, /guard:cf, ASLR, DEP, CET Shadow Stack) and
