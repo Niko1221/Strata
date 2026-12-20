@@ -85,6 +85,9 @@ struct ArchConfig {
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
     int expert_i8 = 0;          // 0 float kernels, 1 int8 activations, 2 16-bit activations (two int8 planes)
     // --- misc ---
+    int grouped_dp4a = 0;          // CUDA sm_61+, grouped routed-expert prefill with DP4A X8 (1) or X16 (2); Pascal default = 2, NCX_GROUPED_DP4A=0|1|2
+    bool pp_dp4a = false;          // CUDA sm_61+, DP4A S8_K trunk prefill GEMM (ncx_pp_trunk_dp4a.cuh); Pascal default = true, NCX_PP_DP4A=0|1
+    bool bf16_f32 = false;         // CUDA pre-Volta (sm < 70), reuse d_wscratch for FP32 cuBLAS on BF16 prefill linears; Pascal default = true, NCX_BF16_F32=0|1
     int grouped_i8 = 0;            // sp-pp: INT8 mma.sync m16n8k32 grouped prefill experts (ncx_expert_grouped_i8.inc): 0 = TF32 grouped, 1 = int8 activation plane, 2 = two planes; sm_80+ only
     bool grouped_f16 = false;      // sp-pp-old: FP16 wmma grouped prefill of the routed experts (ncx_oldtc_experts.cuh), Turing / Volta (no TF32 there); NCX_GROUPED_F16=0|1
     bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
@@ -245,7 +248,10 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
-            k.source = "Tesla P40 24 GB (Vast, PCIe 3.0) 12-18: W1R=2 decode +6%, int8 experts decode +12% prefill +19%, tmax 1024 prefill +6%; GTX 1080 Ti checked for tokens; DMTP-5 x0.88 on the 1080 Ti so off";
+            k.pp_dp4a = true;
+            k.grouped_dp4a = 2;
+            k.bf16_f32 = true;
+            k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
             break;
         // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
         // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
@@ -334,6 +340,12 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_WMMA_GEMM")) k.wmma_gemm = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
+#if !defined(STRATA_USE_HIP)
+    if (const char* v = std::getenv("NCX_GROUPED_DP4A"))
+        k.grouped_dp4a = !std::strcmp(v, "1") ? 1 : !std::strcmp(v, "2") ? 2 : 0;
+    if (const char* v = std::getenv("NCX_PP_DP4A")) k.pp_dp4a = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_BF16_F32")) k.bf16_f32 = std::atoi(v) != 0;
+#endif
     k.grouped_i8 = env_int("NCX_GROUPED_I8", k.grouped_i8);
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;

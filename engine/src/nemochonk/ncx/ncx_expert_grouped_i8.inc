@@ -288,9 +288,12 @@ __global__ void __launch_bounds__(192) k_zq(const __nv_bfloat16* __restrict__ zb
         if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
     }
 }
-static int8_t* g_zq = nullptr;
-static float* g_zs = nullptr;
-static int g_zq_cap = 0;
+struct GroupedLatent {
+    int8_t* q = nullptr;
+    float* s = nullptr;
+    int cap = 0;
+};
+static GroupedLatent grouped_latent[16];
 
 static int g_grouped_i8 = 0;  // 0 = TF32 grouped experts, 1 = int8 activation plane, 2 = two planes (hi * 256 + lo); arch table / NCX_GROUPED_I8
 
@@ -299,7 +302,13 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
                             const int* order, const int* wl_e, const int* wl_s, const int* wl_c, const int* ng, int need2, cudaStream_t st) {
     const size_t smem1 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS1 + (8 * NT) * 8 * sizeof(float);
     const size_t smem2 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS2 + (8 * NT) * 8 * sizeof(float);
-    static bool attr_set = false;
+    const int dev = grouped_device();
+    auto& latent = grouped_latent[dev];
+    auto& g_zq = latent.q;
+    auto& g_zs = latent.s;
+    int& g_zq_cap = latent.cap;
+    static bool attrs[16] = {};
+    bool& attr_set = attrs[dev];
     if (!attr_set) {
         attr_set = true;
         cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);

@@ -1,8 +1,7 @@
 // ncx_peer_engine.inc - Engine::setup_experts_peer (included by ncx_main.cu after the Engine definition; nc-peer lane)
 //
-// Called from setup_experts() when --peer-device is given. Splits the routed experts over this card (device 0, trunk + KV +
-// scratch already allocated) and the peer card with ncx::peer_plan_owner and uploads each share. Both shares are fully VRAM
-// resident, there is no pool in this mode: the two cards must be able to hold every expert slab.
+// The default split must fit both shards. --peer-pool keeps only the peer shard static
+// and returns to setup_experts() to size the primary pool after transport allocations.
 void Engine::setup_experts_peer() {
     const double t0 = now_s();
     std::string err;
@@ -21,11 +20,14 @@ void Engine::setup_experts_peer() {
         }
         cudaGetLastError();
         peer_dev = -1;
+        peer_pool = false;
+        peer_own1.clear();
+        peer_expert_count = 0;
         CK(cudaSetDevice(0));
         setup_experts();
     };
     peer.reset(new ncx::PeerExperts());
-    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err)) {
+    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, peer_pool)) {
         std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
         if (strict) std::exit(6);
         one_card("the peer card cannot be used");
@@ -64,6 +66,18 @@ void Engine::setup_experts_peer() {
     }
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;
     ncx::PeerPlan pp;
+    if (peer_pool) {
+        if (!ncx::peer_plan_pool(pack, cap[1], pp, err)) {
+            std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
+            if (strict) std::exit(6);
+            one_card("no expert fits in the peer VRAM budget");
+            return;
+        }
+        if (!peer->load_peer_only(pack, pp, err)) { std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str()); std::exit(8); }
+        peer_own1.swap(pp.owner);
+        peer_expert_count = (int)std::count(peer_own1.begin(), peer_own1.end(), 1);
+        return;
+    }
     if (!ncx::peer_plan_owner(pack, cap, share0, pp, err)) {
         std::fprintf(stderr, "[ncx] peer: %s (experts %.2f GiB, room %.2f GiB on GPU0 + %.2f GiB on GPU%d)\n", err.c_str(), pack.sec_len[4] / 1073741824.0,
                      cap[0] / 1073741824.0, cap[1] / 1073741824.0, peer_dev);

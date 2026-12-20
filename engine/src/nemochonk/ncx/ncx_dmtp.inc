@@ -513,8 +513,8 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
     // Indexer-free bounded INT8 NoPE dense 16:1 MQA ring
     qlin(d.wq, d_normed, N, d_dsa_q);
-    nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, N, ATT_HD, H, st);
-    nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, N, ATT_HD, H, st);
+    bf16_linear(d_normed, d.wk, d_dsa_k, N, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, N, ATT_HD, H);
     ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, N, m.W_mtp, st);
     const int kv_len = std::max(1, std::min(m.W_mtp, (m.mpos + N) - m.mpos_lo));
     const int n_splits = (kv_len <= 128) ? 1 : std::min(32, (kv_len + 63) / 64);
@@ -528,12 +528,12 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
     // shortcut MoE: routed experts read x_sc (resident-masked top-k), shared expert reads x_ffn
-    nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
+    bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
-    nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
+    bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
-    nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
+    bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, m.out, N, H, EPS, st);

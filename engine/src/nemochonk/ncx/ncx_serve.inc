@@ -241,7 +241,7 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
     e.reset();
     e.mtp.reset_ring(0);
     if (e.kv_elastic) {
-        if (!e.kv_arena.ensure((size_t)pc)) { std::fprintf(stderr, "elastic KV: out of memory restoring %d tokens\n", pc); std::exit(5); }
+        if (!e.ensure_kv_for(pc)) { std::fprintf(stderr, "elastic KV: out of memory restoring %d tokens\n", pc); std::exit(5); }
     }
     e.kv_ensure(pc);
     const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);

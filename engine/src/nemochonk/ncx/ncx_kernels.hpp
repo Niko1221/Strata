@@ -36,6 +36,7 @@ extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
+void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
@@ -79,6 +80,15 @@ bool pp_trunk_ready(int M, int K);
 int pp_trunk_tile_rows(int M, int K);
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st);
+// DP4A S8_K prefill (sm_61+). K must be a multiple of 128. Scratch holds the activation planes and scales.
+inline size_t pp_dp4a_bytes(int M, int K, bool x16) {
+    const size_t elems = (size_t)M * K;
+    return elems * (x16 ? 2 : 1) + elems / 128 * sizeof(float);
+}
+void launch_pp_dp4a_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
+                              __nv_bfloat16* y, bool x16, void* scratch, cudaStream_t st);
+void launch_pp_dp4a_gemm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht,
+                             float* y, bool x16, void* scratch, cudaStream_t st);
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
 // Native sub-byte trunk QLin kernels (S4_K, S3_K, MXFP4; ncx_qsub_trunk.cuh)

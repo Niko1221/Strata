@@ -9,6 +9,7 @@
 // AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
 // i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
 #include <cstddef>
+#include <cstdint>
 namespace ncx {
 class KvArena {
 public:
@@ -19,6 +20,17 @@ public:
     void shrink(size_t) {}
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
+};
+
+class PoolArena {
+public:
+    bool init(int, size_t, size_t = 0) { return false; }
+    uint8_t* base() const { return nullptr; }
+    size_t mapped_bytes() const { return 0; }
+    size_t reserved_bytes() const { return 0; }
+    size_t trim_to(size_t) { return 0; }
+    size_t grow_to(size_t) { return 0; }
+    void release_all() {}
 };
 }  // namespace ncx
 #else
@@ -131,6 +143,91 @@ private:
     int dev_ = 0;
     size_t max_tokens_ = 0, gran_ = 0;
     std::vector<Region> regions_;
+};
+
+// Elastic VMM backing for the expert pool: reserves one contiguous VA range and maps physical
+// VRAM in chunk_gran (default 16 MiB) steps so tail hot slots can be unmapped to feed elastic KV
+// growth at 128K-512K-1M context without OOM, then re-mapped on reset().
+class PoolArena {
+public:
+    ~PoolArena() { release_all(); }
+    bool init(int dev, size_t bytes, size_t chunk_hint = 16ull << 20) {
+        release_all();
+        dev_ = dev;
+        gran_ = (size_t)strata::nemochonk::nc_vmm_granularity(dev);
+        if (gran_ == 0 || bytes == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        if (a.reserve(&va_, reserved_, gran_, 0, 0) != CUDA_SUCCESS) { va_ = 0; reserved_ = 0; return false; }
+        if (grow_to(reserved_) < bytes) { release_all(); return false; }
+        return true;
+    }
+    uint8_t* base() const { return reinterpret_cast<uint8_t*>(va_); }
+    size_t mapped_bytes() const { return mapped_; }
+    size_t reserved_bytes() const { return reserved_; }
+    size_t granule() const { return gran_; }
+
+    size_t trim_to(size_t keep_bytes) {
+        if (!va_) return 0;
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        const size_t keep = round_up(keep_bytes);
+        size_t freed = 0;
+        while (!chunks_.empty() && chunks_.back().off >= keep) {
+            const Chunk c = chunks_.back();
+            chunks_.pop_back();
+            a.unmap(va_ + c.off, c.size);
+            a.release(c.h);
+            mapped_ = c.off;
+            freed += c.size;
+        }
+        return freed;
+    }
+
+    size_t grow_to(size_t target_bytes) {
+        if (!va_) return 0;
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        const size_t target = std::min(reserved_, round_up(target_bytes));
+        while (mapped_ < target) {
+            const size_t add = std::min(chunk_, target - mapped_);
+            CUmemAllocationProp prop{};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = dev_;
+            CUmemGenericAllocationHandle h;
+            if (a.create(&h, add, &prop, 0) != CUDA_SUCCESS) break;
+            if (a.map(va_ + mapped_, add, 0, h, 0) != CUDA_SUCCESS) { a.release(h); break; }
+            CUmemAccessDesc d{};
+            d.location = prop.location;
+            d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            if (a.access(va_ + mapped_, add, &d, 1) != CUDA_SUCCESS) {
+                a.unmap(va_ + mapped_, add);
+                a.release(h);
+                break;
+            }
+            chunks_.push_back({h, mapped_, add});
+            mapped_ += add;
+        }
+        return mapped_;
+    }
+
+    void release_all() {
+        if (!va_) return;
+        trim_to(0);
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        a.free_va(va_, reserved_);
+        va_ = 0;
+        reserved_ = 0;
+        mapped_ = 0;
+    }
+
+private:
+    struct Chunk { CUmemGenericAllocationHandle h; size_t off, size; };
+    size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }
+    int dev_ = 0;
+    CUdeviceptr va_ = 0;
+    size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0;
+    std::vector<Chunk> chunks_;
 };
 
 }  // namespace ncx

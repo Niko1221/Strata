@@ -272,8 +272,8 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
         e.qlin(m.lin_h, m.ph, n, m.u0);
         nc_add_bf16(m.u0, m.u0_e, m.u0, (int64_t)n * H, e.st);
         nc_rmsnorm_bf16(m.u0, l.attn_norm, e.d_normed, n, H, EPS, e.st);
-        nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, n, ATT_HD, H, e.st);
-        nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, n, ATT_HD, H, e.st);
+        e.bf16_linear(e.d_normed, d.wk, e.d_dsa_k, n, ATT_HD, H);
+        e.bf16_linear(e.d_normed, d.wv, e.d_dsa_v, n, ATT_HD, H);
         ncx::launch_mtp_kv_ring_append(e.d_dsa_k, e.d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
                                        nullptr, m.mpos, n, m.W_mtp, e.st);
         m.mpos += n;
