@@ -843,6 +843,14 @@ inline int run_openai_http_server(NcEngine& eng,
             msgs.push_back(std::move(m));
         }
 
+        if (!image_urls.empty() && !eng.has_mmproj()) {
+            send_json_response(cli, 400, "Bad Request",
+                R"({"error":{"message":"Image input requires --mmproj","type":"invalid_request_error"}})",
+                cors_hdrs);
+            nc_close_sock(cli);
+            continue;
+        }
+
         std::string tools_json;
         const JVal* jtc_choice = jreq.get("tool_choice");
         const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
