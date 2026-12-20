@@ -78,7 +78,7 @@ int ref_main(int argc, char** argv) {
     init_state(m, s);
     std::vector<int> ids = parse_ids(tokens_s);
     if (ids.empty()) {
-        std::fprintf(stderr, "muse-ref: --tokens or --ids-file needs at least one id\n");
+        std::fprintf(stderr, "muse-ref: --tokens needs at least one id\n");
         return 2;
     }
     for (int id : ids)

@@ -7,7 +7,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1203,11 +1206,9 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     m.n_head = meta_u(f0, p + "attention.head_count", ok);
     m.n_head_kv = meta_u(f0, p + "attention.head_count_kv", ok);
     m.head_dim = meta_u(f0, p + "attention.key_length", ok);
-    m.n_rot = meta_u(f0, p + "rope.dimension_count", ok);
-    if (!ok) {
-        ok = true;
-        m.n_rot = m.head_dim;
-    }
+    bool rope_ok = true;
+    m.n_rot = meta_u(f0, p + "rope.dimension_count", rope_ok);
+    if (!rope_ok) m.n_rot = m.head_dim;   // its own flag: a missing rope.dimension_count says nothing about the rest
     m.swa = meta_u(f0, p + "attention.sliding_window", ok);
     if (const strata::MetaValue* pat = f0.get(p + "attention.sliding_window_pattern"); pat && pat->count > 0) {
         m.swa_layer.clear();
@@ -1220,7 +1221,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     if (const strata::MetaValue* v = f0.get(p + "final_logit_softcapping")) m.softcap = (float) v->num();
     if (const strata::MetaValue* v = f0.get(p + "nextn_predict_layers")) m.mtp = (int64_t) v->u;
     if (const strata::MetaValue* v = f0.get("tokenizer.ggml.eos_token_id")) m.eos = (int64_t) v->u;
-    if (!ok || m.n_layers <= 0 || m.n_embd <= 0 || m.n_head <= 0 || m.head_dim <= 0) {
+    if (!ok || m.n_layers <= 0 || m.n_embd <= 0 || m.n_ff <= 0 || m.n_head <= 0 || m.head_dim <= 0) {
         err = "muse-glimmer metadata incomplete";
         return false;
     }
@@ -1250,6 +1251,8 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
     }
     size_t count = 0;
     uint64_t bytes = 0;
+    const int64_t q_dim = m.n_head * m.head_dim;      // the Q / gate output width
+    const int64_t kv_dim = m.n_head_kv * m.head_dim;  // the K / V output width
     CK(cudaMalloc(&g_xq, (size_t) m.n_ff));
     CK(cudaMalloc(&g_dxq, (size_t) (m.n_ff / 32) * 4));
     std::map<int64_t, size_t> blob_bytes;   // per tiered layer, its FFN blob's size so far
@@ -1258,6 +1261,12 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         for (const strata::TensorInfo& ti : f.tensors()) {
             if (ti.name.rfind("blk." + std::to_string(m.n_layers) + ".", 0) == 0) continue;   // no MTP block in 30B
             const uint64_t nb = strata::tensor_payload_bytes(ti);
+            // every path below copies `nb` bytes out of the mapping: a truncated shard must be an error, not a read
+            // past EOF (the same guard the sibling loaders apply)
+            if (!gm.in_bounds(ti, s)) {
+                err = ti.name + ": payload does not fit inside " + f.path();
+                return false;
+            }
             const uint8_t* src = f.tensor_data(ti);
             bool one_d = true;
             for (size_t i = 1; i < ti.shape.size(); ++i)
@@ -1299,6 +1308,35 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             default:
                 err = ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel";
                 return false;
+            }
+            // the shapes the forward assumes: a bad one is an error here, not a wrong answer (or an overrun) later
+            if (ti.name == "token_embd.weight" && (w.shape.size() != 2 || w.shape[1] < (int64_t) m.n_vocab)) {
+                err = "token_embd.weight: " +
+                      (w.shape.size() > 1 ? std::to_string((long long) w.shape[1]) + " rows" : std::string("a non-2-D shape")) +
+                      " for a vocabulary of " + std::to_string((long long) m.n_vocab);
+                return false;
+            }
+            if (ti.name.rfind("blk.", 0) == 0 && w.shape.size() == 2) {
+                const size_t dot = ti.name.find('.', 4);
+                const std::string proj = dot == std::string::npos ? std::string() : ti.name.substr(dot + 1);
+                bool projection = false;
+                for (const char* nm : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+                                       "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
+                    projection = projection || proj == nm;
+                if (projection) {
+                    const int64_t n_in = w.shape[0], n_out = w.shape[1];
+                    const bool in_ok = n_in == m.n_embd || n_in == m.n_ff;
+                    const bool out_ok = n_out == m.n_embd || n_out == q_dim || n_out == kv_dim || n_out == m.n_ff;
+                    if (!in_ok || !out_ok) {
+                        err = ti.name + ": shape [" + std::to_string((long long) n_in) + ", " +
+                              std::to_string((long long) n_out) + "] is not a projection of this model (input " +
+                              std::to_string((long long) m.n_embd) + " or " + std::to_string((long long) m.n_ff) +
+                              "; output " + std::to_string((long long) m.n_embd) + ", " +
+                              std::to_string((long long) q_dim) + ", " + std::to_string((long long) kv_dim) + " or " +
+                              std::to_string((long long) m.n_ff) + ")";
+                        return false;
+                    }
+                }
             }
             if (ti.name == "token_embd.weight" && w.type == T_F32) {
                 err = std::string("token_embd.weight: type ") + ti.type_name() + " has no row reader";   // embed() reads the quantized rows
@@ -1802,10 +1840,25 @@ std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
     size_t i = 0;
     while (i < s.size()) {
-        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\n' || s[i] == '\r')) ++i;
+        while (i < s.size() && (std::isspace((unsigned char) s[i]) || s[i] == ',')) ++i;
         if (i >= s.size()) break;
-        v.push_back(std::atoi(s.c_str() + i));
-        while (i < s.size() && s[i] != ',' && s[i] != ' ' && s[i] != '\n') ++i;
+        errno = 0;
+        char* end = nullptr;
+        const long val = std::strtol(s.c_str() + i, &end, 10);
+        if (end == s.c_str() + i) {
+            std::fprintf(stderr, "strata-muse: --tokens: no digits at offset %zu\n", i);
+            std::exit(2);
+        }
+        if (errno == ERANGE || val < INT_MIN || val > INT_MAX) {
+            std::fprintf(stderr, "strata-muse: --tokens: the id at offset %zu does not fit an int\n", i);
+            std::exit(2);
+        }
+        v.push_back((int) val);
+        i = (size_t) (end - s.c_str());
+        if (i < s.size() && !std::isspace((unsigned char) s[i]) && s[i] != ',') {
+            std::fprintf(stderr, "strata-muse: --tokens: unexpected '%c' at offset %zu\n", s[i], i);
+            std::exit(2);
+        }
     }
     return v;
 }

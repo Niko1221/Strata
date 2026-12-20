@@ -4070,6 +4070,12 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    // the engine's own tool flags run before this program's argument parser sees them (`strata --export-tokenizer`), the
+    // same way the family dispatch below hands the model flags over
+    if (std::any_of(argv + 1, argv + argc, [](const char* a) { return std::strcmp(a, "--export-tokenizer") == 0; }))
+        return strata::museglimmer::run(argc, argv);
+#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
