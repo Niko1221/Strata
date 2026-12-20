@@ -1162,14 +1162,24 @@ bool dense_f32_on() {
     return cc >= 60 && cc < 70;
 }
 // The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
-// qkv (10240 rows), query (12288) and gate (6144) projections and the 2560-row output projections (6144 and 4096
-// columns), each from a T where the FP32 route (its conversions included) is the faster one or within ~7% of the FP16
-// call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
-// where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
+// qkv (10240 rows), query (12288) and gate (6144) projections, the 2560-row output projections (6144 and 4096
+// columns) and the two q4_lite input projections below, each from a T where the FP32 route (its conversions
+// included) is the faster one or within ~7% of the FP16 call (the gate projection below ~1300 tokens, the
+// 4096-column output projection near 4096) and well above the T where the two stop agreeing bitwise.  Every other
+// shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+    // Qwen4-35B-A3B (q4_lite, n_embd 2048): the GDN / QSA input projections - attn_qkv and attn_q at 8192 rows,
+    // attn_gate at 4096.  Measured with gemm_f32_parity --quick --bench on a Tesla P40 (sm_61, cuBLAS 12.4.5.8), the
+    // conversions included, FP32 route / FP16 call, three runs: 8192x2048 is 1.00 at T 560 and 1.05-1.20 from 2048;
+    // 4096x2048 is 0.95-0.99 at 2048, 1.11-1.18 at 4096 and 7040, and 0.97-0.98 at 7041.  Each starts at the first
+    // benchmarked size where the route is the faster one, and elsewhere stays inside the ~7% tolerance above.  The
+    // output projections (ssm_out / attn_output, 2048x4096) measured 0.86-1.00 over 560 to 7041, never faster, so
+    // they keep the FP16 call.
+    if (K == 2048 && N == 8192) return 2048;
+    if (K == 2048 && N == 4096) return 4096;
     return 0;
 }
 #endif
