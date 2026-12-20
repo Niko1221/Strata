@@ -135,6 +135,10 @@ public:
     virtual const Config& config() const = 0;
     virtual void reset() = 0;
     virtual bool step(int64_t token, std::vector<float>& logits, std::string& err) = 0;
+    // Consume a non-final prompt token. Only the KV/index state is needed.
+    virtual bool prefill_step(int64_t token, std::vector<float>& scratch, std::string& err) {
+        return step(token, scratch, err);
+    }
     virtual int64_t position() const = 0;
 };
 

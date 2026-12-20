@@ -59,12 +59,14 @@ def execute(engine, model, flags, requests, base, vocab, dump=False):
         cmd += ["--dump-logits", str(base.with_suffix(".f32"))]
     inputs = "".join(f"GEN {n} temperature=0 {','.join(map(str, ids))}\n" for ids, n in requests)
     base.with_suffix(".input").write_text(inputs, encoding="ascii")
-    with base.with_suffix(".log").open("wb") as log:
-        proc = subprocess.run(cmd, input=inputs, text=True, stdout=subprocess.PIPE,
+    # The runner flushes after each step. Keep partial traces after interruption,
+    # but never qualify a failed process from its partial output.
+    trace = base.with_suffix(".protocol")
+    with base.with_suffix(".log").open("wb") as log, trace.open("wb") as protocol:
+        proc = subprocess.run(cmd, input=inputs, text=True, stdout=protocol,
                               stderr=log, timeout=3600)
-    base.with_suffix(".protocol").write_text(proc.stdout, encoding="utf-8")
     proc.check_returncode()
-    rows = parse(proc.stdout, requests, vocab)
+    rows = parse(trace.read_text(encoding="utf-8"), requests, vocab)
     if dump and base.with_suffix(".f32").stat().st_size != 4 * vocab * len(requests):
         raise ValueError("wrong number of output logits")
     return rows

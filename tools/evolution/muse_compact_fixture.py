@@ -1,5 +1,6 @@
 """Exercise the 78-block Q4_K layout end-to-end on synthetic weights."""
 import argparse
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -7,7 +8,7 @@ import subprocess
 import numpy as np
 
 from dense_to_moe_gguf import GgufHeader, _set_int_kv, _encode_string, _align_up, ggml_nbytes
-from muse_compare import measure
+from muse_compare import execute, measure
 from muse_q4_experts import _convert
 
 
@@ -48,6 +49,31 @@ def fixture(template, output):
                 stream.write(rng.normal(0, 0.05, t.dims).astype("<f4").tobytes())
 
 
+def compare_prompt_heads(engine, model, flags, directory):
+    # Cross the initial KV allocation boundary, reset to a one-token prompt,
+    # then test another nontrivial prefix in the same native process.
+    requests = [((1, 2) * 16, 8), ((1,), 8), ((1, 3, 2), 8)]
+    key = "STRATA_MUSE_FULL_PROMPT_HEAD"
+    original = os.environ.get(key)
+    traces = []
+    try:
+        for mode in ("full", "fast"):
+            if mode == "full":
+                os.environ[key] = "1"
+            else:
+                os.environ.pop(key, None)
+            base = directory / (model.stem + "-" + mode)
+            rows = execute(engine, model, flags, requests, base, 8, dump=True)
+            traces.append(([row["tokens"] for row in rows], base.with_suffix(".f32").read_bytes()))
+    finally:
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+    if traces[0] != traces[1]:
+        raise ValueError("prefill changed generated tokens or prompt logits")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("test_binary", type=Path)
@@ -77,5 +103,7 @@ if __name__ == "__main__":
         logits = np.fromfile(directory / "dense-forced.f32", dtype="<f4").reshape(-1, 8)
         if len(np.unique(logits, axis=0)) < 2:
             raise ValueError("constant fixture logits")
+        for model in (dense, moe):
+            compare_prompt_heads(args.engine, model, flags, directory)
         passed &= result["exact"]
     raise SystemExit(0 if passed else 1)

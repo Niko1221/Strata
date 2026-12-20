@@ -327,7 +327,8 @@ struct Serve {
         std::vector<float> logits;
         std::string err;
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (!m.step(ids[i], logits, err)) {
+            if (!(i + 1 == ids.size() ? m.step(ids[i], logits, err)
+                                      : m.prefill_step(ids[i], logits, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 return;
@@ -650,8 +651,9 @@ int run(int argc, char** argv) {
             return s.run();
         }
         std::vector<float> logits;
-        for (int64_t t : tokens)
-            if (!m.step(t, logits, err)) {
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (!(i + 1 == tokens.size() ? m.step(tokens[i], logits, err)
+                                         : m.prefill_step(tokens[i], logits, err))) {
                 std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
                 return 2;
             }

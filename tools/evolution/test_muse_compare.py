@@ -88,3 +88,19 @@ def test_publication_stops_before_network(tmp_path, monkeypatch, exact, fast):
     with pytest.raises(ValueError, match="target missed"):
         upload.qualify(path, args)
     check.assert_called_once_with(path, path, upload.DENSE_SHA)
+
+
+def test_interrupted_run_keeps_partial_trace(tmp_path, monkeypatch):
+    import subprocess
+    from muse_compare import execute
+
+    def interrupted(cmd, *, stdout, **kwargs):
+        stdout.write(b"READY 4096 stop\nPP 1 2 0 0\n")
+        raise subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    base = tmp_path / "interrupted"
+    with pytest.raises(subprocess.TimeoutExpired):
+        execute(tmp_path, tmp_path, [], [((1, 2), 2)], base, 8)
+    assert base.with_suffix(".protocol").read_bytes().endswith(b"PP 1 2 0 0\n")
+    assert not (tmp_path / "result.json").exists()

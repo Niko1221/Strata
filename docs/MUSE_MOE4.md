@@ -124,6 +124,12 @@ With the Julietta sidecar, the router mixes the four scores before choosing thre
 
 For a mechanical Q4_K model with resident matrices and verified down padding, CUDA packs the two projections into one matrix with 39,936 rows. Set STRATA_MUSE_SEPARATE_GATE_UP=1 to compare with separate launches.
 
+## Prompt processing
+
+The CUDA runner updates the final layer’s keys and values for intermediate prompt tokens. It skips that layer’s attention output, FFN and vocabulary projection until the last prompt token. Generation still computes the full vocabulary at every step. Set STRATA_MUSE_FULL_PROMPT_HEAD=1 to run the full path for comparison. The hidden-state and expert probes also use the full path.
+
+The comparison tool streams each runner’s output into its .protocol file. A partial trace can show where a run stopped. Only a completed comparison produces result.json.
+
 ## Host memory policy
 
 On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budget when CUDA is selected without an explicit RAM budget. Two GPUs can relay hidden states through host memory. The desktop preset uses the same Terminal code.

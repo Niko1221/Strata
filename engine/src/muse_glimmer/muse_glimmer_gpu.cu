@@ -478,6 +478,15 @@ public:
     }
 
     bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        return forward_step(token, logits, err, false);
+    }
+    bool prefill_step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        static const bool enabled = !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
+                                    !std::getenv("STRATA_MUSE_GLIMMER_DUMP") &&
+                                    !std::getenv("STRATA_MUSE_EXPERT_PROBE");
+        return forward_step(token, logits, err, enabled && last_ == cfg_.g.n_layers);
+    }
+    bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only) {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab)
@@ -488,6 +497,9 @@ public:
             const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
             use_seen_ = -1;
             prefetch_cursor_ = 0;
+            // Do not leave speculative copies of unused final-layer tensors in the slots.
+            prefetch_skip_ = kv_only ? &layers_.back().wq : nullptr;
+            prefetch_end_ = kv_only ? size_t(layers_.back().wv.order + 1) : stream_order_.size();
             prefetch_next();
             if (first_ && !peer_input_) {
                 if (logits.size() != (size_t) N) throw std::runtime_error("invalid layer handoff");
@@ -517,17 +529,26 @@ public:
                 launch_rms_norm(h_, L.an, N, 1);
                 const auto it = index_.find(l);
                 const auto* mask = it == index_.end() ? nullptr : select_pages(it->second);
-                gemv_t(L.wq, h_, q_);
+                const bool final_kv = kv_only && l + 1 == g.n_layers;
+                if (!final_kv) gemv_t(L.wq, h_, q_);
                 gemv_t(L.wk, h_, k_);
                 gemv_t(L.wv, h_, v_);
-                gemv_t(L.wg, h_, z_);
-                launch_rms_norm(q_, L.qn, D, H);
+                if (!final_kv) gemv_t(L.wg, h_, z_);
+                if (!final_kv) launch_rms_norm(q_, L.qn, D, H);
                 launch_rms_norm(k_, L.kn, D, KVH);
-                k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
+                if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
                 k_rope<<<KVH, 64>>>(k_, (int) D, (int) pos_, (float) cfg_.rope_base);
                 float* cache = kv_[(size_t) l];
                 cuda_check(cudaMemcpy(cache + 2 * pos_ * KVW, k_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the K cache");
                 cuda_check(cudaMemcpy(cache + (2 * pos_ + 1) * KVW, v_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the V cache");
+                if (final_kv) {
+                    cuda_check(cudaGetLastError(), "prefill cache update");
+                    cuda_check(cudaDeviceSynchronize(), "prefill completion");
+                    logits.clear();
+                    ++pos_;
+                    ++step_no_;
+                    return true;
+                }
                 const int lo = full_attention_layer(g, l) ? 0 : (int) std::max<int64_t>(0, pos_ - cfg_.sliding_window + 1);
                 k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW, mask);
                 k_gate_sigmoid_mul<<<blocks_of(QW), kThreads>>>(o_, z_, (int) QW);
@@ -867,12 +888,12 @@ private:
     /// ahead of the use cursor, and taking the slot of an unconsumed tensor is how the same request
     /// used to give different answers.  The cursor stays on that tensor until done() frees a slot.
     void prefetch_next() {
-        while (prefetch_cursor_ < stream_order_.size()) {
+        while (prefetch_cursor_ < prefetch_end_) {
             TieredMat& m = *stream_order_[prefetch_cursor_];
             // a tensor already used is skipped, never copied again: the cursor can fall behind the
             // use cursor (a deferred prefetch, then a use that prefetches its tensor directly), and
             // re-prefetching used tensors filled both slots with stale work
-            if (m.tier == Tier::kVram || m.slot >= 0 || m.order <= use_seen_) {
+            if (&m == prefetch_skip_ || m.tier == Tier::kVram || m.slot >= 0 || m.order <= use_seen_) {
                 ++prefetch_cursor_;
                 continue;
             }
@@ -1292,7 +1313,8 @@ private:
     PlacementPlan plan_;
     std::map<std::string, size_t> plan_index_;
     std::vector<TieredMat*> stream_order_;
-    size_t prefetch_cursor_ = 0;
+    TieredMat* prefetch_skip_ = nullptr;
+    size_t prefetch_cursor_ = 0, prefetch_end_ = 0;
     float* stage_[2] = {nullptr, nullptr};
     size_t stage_bytes_ = 0;
     bool slot_done_used_[2] = {false, false};
@@ -1362,6 +1384,10 @@ public:
     const Config& config() const override { return a_->config(); }
     int64_t position() const override { return a_->position(); }
     void reset() override { a_->reset(); b_->reset(); }
+    bool prefill_step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        if (a_->position() != b_->position()) { err = "reset required after incomplete CUDA step"; return false; }
+        return a_->step(token, logits, err) && b_->prefill_step(token, logits, err);
+    }
     bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
         if (a_->position() != b_->position()) { err = "reset required after incomplete CUDA step"; return false; }
         return a_->step(token, logits, err) && b_->step(token, logits, err);
