@@ -743,9 +743,7 @@ class Catalog:
                 return family, own
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
-        extra_sizes = [m for d in all_families.values() if isinstance(d, dict)
-                       for m in (d.get("models") or {})]
-        names = list(dict.fromkeys([*models, *self.strata.own_size_names(), *extra_sizes]))
+        names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
         match = next((n for n in names if n.lower() == model.lower()), None)
         if match is None:
             near = S.closest(model, names)
@@ -755,20 +753,11 @@ class Catalog:
             near = S.closest(family, list(all_families))
             raise ValueError(f"There is no model family called '{family}'." + (f" Did you mean '{near}'?" if near else "")
                              + " Families: " + ", ".join(all_families) + ".")
-        def _sizes_for(f: str) -> list[str]:
-            sizes = list(self.strata.sizes_of(models, f))
-            fam_models = (all_families.get(f) or {}).get("models") if isinstance(all_families.get(f), dict) else None
-            if isinstance(fam_models, dict):
-                for m in fam_models:
-                    if m not in sizes:
-                        sizes.append(m)
-            return sizes
-
-        offered = [f for f in all_families if match in _sizes_for(f)]
+        offered = [f for f in all_families if match in self.strata.sizes_of(models, f)]
         if family is not None:
             if family not in offered:
                 raise ValueError(f"{all_families[family]['title']} has no size {match}. It offers: "
-                                 + ", ".join(_sizes_for(family)) + ".")
+                                 + ", ".join(self.strata.sizes_of(models, family)) + ".")
             return family, match
         if not offered:
             raise ValueError(f"{match} is not offered by any model family here.")

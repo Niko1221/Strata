@@ -620,11 +620,6 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     label = "Unloading";
     delete prog.dataset.tone;
     detail = "Freeing the GPU.";
-  } else if (live.state === "reading" && live.images_total && !live.prompt_total) {
-    label = "Encoding images";
-    prog.dataset.tone = "info";
-    pct = (100 * live.images_encoded) / live.images_total;
-    detail = `${fmt(live.images_encoded)} / ${fmt(live.images_total)} images`;
   } else if (live.state === "reading") {
     label = "Reading prompt";
     prog.dataset.tone = "info";

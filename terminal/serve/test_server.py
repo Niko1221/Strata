@@ -3663,36 +3663,6 @@ class LiveRate(unittest.TestCase):
         self.svc.engine = old
         self.assertEqual(self.metrics()["live"]["reused"], 0, "an old engine counts the prefix as work")
         list(gen2)
-
-    def test_live_shows_the_pictures_being_encoded(self):
-        """NemoChonk encodes a prompt's pictures before the read starts and says so in IMG lines (<done> <of> <ms>):
-        live.images_encoded / images_total while no PP line has come, and the prompt figures once one has."""
-        import io
-        import queue
-        from types import SimpleNamespace
-        engine = StrataEngine.__new__(StrataEngine)
-        engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)
-        engine.lines = queue.Queue()
-        engine.can_stop = False
-        engine.max_context = 262144
-        engine.progress = None
-        for line in ("IMG 0 3 0.00", "IMG 2 3 1600.5", "IMG 3 3 2400.0", "PP 8192 12000",
-                     "DONE 1 12000 4000 10 stop 0 0 0"):
-            engine.lines.put(line)
-        gen = engine.generate([1], 1, {}, threading.Event())
-        self.svc.engine = engine
-        self.svc.status.update(busy=True, first_token=None)    # state: reading
-        self.assertIsNone(next(gen))
-        live = self.metrics()["live"]
-        self.assertEqual((live["images_encoded"], live["images_total"]), (0, 3))
-        next(gen)
-        self.assertEqual(self.metrics()["live"]["images_encoded"], 2)
-        next(gen)
-        next(gen)                                              # the PP line: the read has started
-        live = self.metrics()["live"]
-        self.assertEqual((live["prompt_read"], live["prompt_total"]), (8192, 12000))
-        self.assertNotIn("images_total", live)
-        list(gen)
         self.svc.status["busy"] = False
         self.assertIsNone(self.metrics()["live"]["reused"], "idle: there is no in-flight prefix to show")
 
