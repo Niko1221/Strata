@@ -65,6 +65,42 @@ def flat_tools(tools: list[dict]) -> bool:
     return bool(tools)
 
 
+# The pack's template takes one of low / medium / high / xhigh (Reasoning strength 8 / 32 / 256 / 512).
+# It has no off switch: the closest request is low.
+EFFORT = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+          "max": "xhigh", "maximum": "xhigh"}
+OFF_KWARGS = {"reasoning_effort": "low"}
+# What closes the reasoning channel and opens the answer channel when its budget is spent.
+WRAP_UP = EOM + LEAD + "user" + MSG
+WRAP_UP_SHORT = WRAP_UP
+
+
+def effort_kwargs(value) -> dict:
+    key = str(value).strip().lower()
+    if key not in EFFORT:
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
+    return {"reasoning_effort": EFFORT[key]}
+
+
+def force_text(force):
+    """`forced_call`'s Qwen-shaped opening in Muse's channel/ATEM spelling.
+
+    A named call opens ` to=NAME<|message|><atem:function_calls>` and its `atem:invoke`; the model writes
+    the parameters. With no name (`required` over several tools), the prompt ends after ` to=` so the
+    model must choose a declared recipient itself.
+    """
+    if not isinstance(force, str):
+        return force
+    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    if not m:
+        return force
+    name = m.group(1)
+    if not name:
+        return LEAD
+    return f'{LEAD}{name}{MSG}{CALLS_OPEN}\n<atem:invoke name="{name}">\n'
+
+
 def _typed(value: str):
     """A parameter's text as the value it means: true / false / null literal, JSON for a list or object, else the text itself."""
     s = value.strip()
@@ -220,7 +256,15 @@ class MuseDialect:
             self.state = "content"
             return True
         if self.state == "reasoning":
-            return self._pass(out, "reasoning", (EOM, EOT))
+            i, tag = _earliest(self.buf, (EOM, EOT, TOOL_OPEN, CALLS_OPEN))
+            if tag in (TOOL_OPEN, CALLS_OPEN):                   # a call written in to=self is surfaced, not hidden as reasoning
+                if i:
+                    out.append(("reasoning", self.buf[:i]))
+                    self.buf = self.buf[i:]
+                    return True
+                self.state = "content"
+                return True
+            return self._pass(out, "reasoning", (EOM, EOT, TOOL_OPEN, CALLS_OPEN))
         if self.state == "content":
             return self._pass_content(out)
         if self.state == "tool":
@@ -231,15 +275,7 @@ class MuseDialect:
                     out.append(("content", self.buf[:m.start()]))   # prose before the call is content
                     self.buf = self.buf[m.start():]
                     return True
-                k, tag = _earliest(self.buf, (EOM, EOT))
-                if tag is None:
-                    return False                                  # the call runs to the channel's end
-                block = self.buf[:k]
-                self.buf = self.buf[k + len(tag):]
-                self.state = "lead" if tag == EOM else "end"
-                for c in calls_in(block) or [block]:
-                    out.append(("content", c))
-                return True
+                return self._bare_call(out)
             _, tag = _earliest(self.buf, (EOM, EOT))
             if tag is not None and (i < 0 or self.buf.find(tag) < i):        # prose before any call block: it is content
                 return self._pass(out, "content", (EOM, EOT))
@@ -260,10 +296,43 @@ class MuseDialect:
             return True
         return False
 
+    def _bare_call(self, out: list) -> bool:
+        """`self.buf` starts at a bare opener (`<atem:invoke>` / `<function=...>`): emit its own call. Prose after
+        the invoke's close stays in the buffer, so the caller can surface it instead of losing it as parameters."""
+        m = _OPENS.match(self.buf)
+        if m is None:
+            return False
+        close = "</atem:invoke>" if m.group(1) else "</function>"
+        j = self.buf.find(close, m.end())
+        k, tag = _earliest(self.buf, (EOM, EOT))
+        if j < 0 or (tag is not None and k < j):
+            if tag is None:
+                return False                                # a bare call runs to the channel's end
+            block = self.buf[:k]
+            self.buf = self.buf[k + len(tag):]
+            self.state = "lead" if tag == EOM else "end"
+        else:
+            end = j + len(close)
+            block = self.buf[:end]
+            self.buf = self.buf[end:]
+        calls = calls_in(block)
+        for c in calls:
+            out.append(("content", c))
+        if not calls:
+            out.append(("content", block))
+        return True
+
     def _pass_content(self, out: list) -> bool:
         """Content up to the next tag; a call block in either spelling becomes the XML call texts OutputParser reads."""
         tags = (EOM, EOT, TOOL_OPEN, CALLS_OPEN)
         i, tag = _earliest(self.buf, tags)
+        bare = _OPENS.search(self.buf)
+        if bare is not None and (tag is None or bare.start() < i):
+            if bare.start():
+                out.append(("content", self.buf[:bare.start()]))
+                self.buf = self.buf[bare.start():]
+                return True
+            return self._bare_call(out)
         if tag is None:
             cut = _hold(self.buf, tags)
             if cut < 0:
