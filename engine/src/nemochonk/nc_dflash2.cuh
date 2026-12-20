@@ -531,6 +531,185 @@ __global__ void __launch_bounds__(1024) k_df2_bilinear_select(
     }
 }
 
+// Tree-DFlash2 draft from the CandidateSelector outputs (the port of TensorFold nc_df2_tree_walk).
+// Draft slot s (0-based, row s+1 of the block) carries the 32 top candidates of the block row; they are the same
+// for every branch because the block is drafted with mask tokens. Scored for a predecessor token `prev`:
+//     score(c) = raw(c) + (pred[prev] * g[s]) . succ[c],  p(c) = softmax over the 32 scores.
+// The walk starts at the root (the anchor token), keeps the root_branch best children of the root and
+// deep_branch best children of every node it adds, and always expands the frontier entry with the highest
+// cumulative probability, up to max_nodes nodes (a child never has a higher cumulative probability than its
+// parent, so the added order is parent-closed).
+// One block of 256 threads. Output rows 1..n are the nodes in the order they were added (a parent always
+// precedes its children); row 0 is the root.
+__global__ void __launch_bounds__(256) k_df2_tree_walk(
+    int anchor_id, int n_slots, int nv, int rank,
+    const int32_t* __restrict__ cand_ids,   // [n_slots, 32]
+    const float* __restrict__ cand_vals,    // [n_slots, 32]
+    const __nv_bfloat16* __restrict__ g,    // [n_slots, rank]
+    const __nv_bfloat16* __restrict__ pred, // [V, rank]
+    const __nv_bfloat16* __restrict__ succ, // [V, rank]
+    int root_branch, int deep_branch, int max_nodes, float min_prob,
+    int32_t* __restrict__ out_tok,          // [16]
+    int32_t* __restrict__ out_parent,       // [16] row of the parent (-1 for the root)
+    float* __restrict__ out_cum,            // [16] cumulative probability of the path to the node
+    int32_t* __restrict__ out_n) {          // number of draft nodes
+    constexpr int FMAX = 64;   // 8 root children + 4 per added node: at most 8 + 14 * 4 = 64
+    __shared__ float pg[256];
+    __shared__ float sc[32];
+    __shared__ float f_p[FMAX];
+    __shared__ int32_t f_par[FMAX], f_tok[FMAX], f_slot[FMAX];
+    __shared__ int f_n, n_nodes, go;
+    __shared__ int32_t cur_par, cur_tok, cur_slot;
+    __shared__ float cur_cum;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+    if (tid == 0) {
+        out_tok[0] = anchor_id;
+        out_parent[0] = -1;
+        out_cum[0] = 1.0f;
+        f_n = 0;
+        n_nodes = 0;
+    }
+    __syncthreads();
+
+    // Push the `branch` best children of (row `par`, token `prev`) scored against draft slot `slot`.
+    auto expand = [&](int par, int32_t prev, int slot, int branch, float base_cum) {
+        if (tid < rank) {
+            const float pv = (prev >= 0 && prev < nv) ? __bfloat162float(pred[(size_t)prev * rank + tid]) : 0.0f;
+            pg[tid] = pv * __bfloat162float(g[(size_t)slot * rank + tid]);
+        }
+        __syncthreads();
+        for (int c = warp; c < 32; c += 8) {
+            const int32_t id = cand_ids[slot * 32 + c];
+            float dot = 0.0f;
+            if (id >= 0 && id < nv) {
+                const uint4 sv = *(reinterpret_cast<const uint4*>(succ + (size_t)id * rank) + lane);
+                const uint16_t* h = reinterpret_cast<const uint16_t*>(&sv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    dot = fmaf(pg[lane * 8 + j], __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h[j])), dot);
+                }
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+                dot += cand_vals[slot * 32 + c];
+            } else {
+                dot = -1e30f;
+            }
+            if (lane == 0) sc[c] = dot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float m = sc[0];
+            for (int c = 1; c < 32; ++c) m = fmaxf(m, sc[c]);
+            float sum = 0.0f;
+            for (int c = 0; c < 32; ++c) sum += (sc[c] > -1e29f) ? expf(sc[c] - m) : 0.0f;
+            if (sum <= 0.0f) sum = 1.0f;
+            for (int k = 0; k < branch; ++k) {
+                int best = -1;
+                for (int c = 0; c < 32; ++c) {
+                    if (sc[c] > -1e29f && (best < 0 || sc[c] > sc[best])) best = c;
+                }
+                if (best < 0 || f_n >= FMAX) break;
+                const float p = expf(sc[best] - m) / sum;
+                sc[best] = -1e30f;
+                if (p < min_prob) break;   // the rest is lower still
+                f_p[f_n] = base_cum * p;
+                f_par[f_n] = par;
+                f_tok[f_n] = cand_ids[slot * 32 + best];
+                f_slot[f_n] = slot;
+                ++f_n;
+            }
+        }
+        __syncthreads();
+    };
+
+    expand(0, anchor_id, 0, root_branch, 1.0f);
+    while (true) {
+        if (tid == 0) {
+            go = 0;
+            if (n_nodes < max_nodes && f_n > 0) {
+                int best = 0;
+                for (int i = 1; i < f_n; ++i) {
+                    if (f_p[i] > f_p[best]) best = i;
+                }
+                ++n_nodes;
+                out_tok[n_nodes] = f_tok[best];
+                out_parent[n_nodes] = f_par[best];
+                out_cum[n_nodes] = f_p[best];
+                cur_par = f_par[best];
+                cur_tok = f_tok[best];
+                cur_cum = f_p[best];
+                cur_slot = f_slot[best] + 1;
+                f_p[best] = f_p[f_n - 1];
+                f_par[best] = f_par[f_n - 1];
+                f_tok[best] = f_tok[f_n - 1];
+                f_slot[best] = f_slot[f_n - 1];
+                --f_n;
+                if (cur_slot < n_slots && n_nodes < max_nodes) go = 1;
+            }
+            if (n_nodes >= max_nodes || f_n == 0) go = -1;
+        }
+        __syncthreads();
+        if (go < 0) break;
+        if (go == 1) {
+            expand(cur_par, cur_tok, cur_slot, deep_branch, cur_cum);
+        } else {
+            __syncthreads();
+        }
+    }
+    if (tid == 0) out_n[0] = n_nodes;
+}
+
+// Tree verify step: for each of the T verify rows (row 0 = root, parent -1) the mask of itself plus its
+// ancestors, and the cache positions of those rows (the rows were appended at pos_start + row; -1 = none).
+// One block of 32 threads.
+__global__ void k_df2_tree_masks(const int32_t* __restrict__ parent, int T, int pos_start,
+                                 uint32_t* __restrict__ anc_mask, int32_t* __restrict__ inbatch) {
+    const int t = threadIdx.x;
+    if (t >= T) return;
+    uint32_t m = 0u;
+    int r = t;
+    for (int guard = 0; r >= 0 && guard < 32; ++guard) {
+        m |= 1u << r;
+        r = parent[r];
+    }
+    anc_mask[t] = m;
+    for (int j = 0; j < 16; ++j) {
+        inbatch[t * 16 + j] = ((m >> j) & 1u) ? (pos_start + j) : -1;
+    }
+}
+
+// Copy `n` rows of a tree verify step, the row path[i] to row i, in order.
+__global__ void k_df2_gather_rows(const __nv_bfloat16* __restrict__ src, const int32_t* __restrict__ path,
+                                  __nv_bfloat16* __restrict__ dst, int n, int row_elems) {
+    const int i = (int)((size_t)blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n * row_elems) return;
+    const int r = i / row_elems;
+    dst[i] = src[(size_t)path[r] * row_elems + (i - r * row_elems)];
+}
+
+// After a tree verify, move the DSA K/V and indexer-K rows of the accepted path to the positions they have
+// after the commit: the row path[i] goes to position pos_start + i. One block per row, 256 threads.
+__global__ void k_df2_kv_path_compact(uint8_t* __restrict__ k_cache, uint8_t* __restrict__ v_cache,
+                                      uint8_t* __restrict__ idx_k_cache,
+                                      const int32_t* __restrict__ path, int pos_start,
+                                      int kv_row_bytes, int idx_row_bytes) {
+    const int i = blockIdx.x;
+    const int src = pos_start + path[i];
+    const int dst = pos_start + i;
+    if (src == dst) return;
+    const uint4* ks = reinterpret_cast<const uint4*>(k_cache + (size_t)src * kv_row_bytes);
+    uint4* kd = reinterpret_cast<uint4*>(k_cache + (size_t)dst * kv_row_bytes);
+    const uint4* vs = reinterpret_cast<const uint4*>(v_cache + (size_t)src * kv_row_bytes);
+    uint4* vd = reinterpret_cast<uint4*>(v_cache + (size_t)dst * kv_row_bytes);
+    for (int e = threadIdx.x; e < kv_row_bytes / 16; e += blockDim.x) {
+        kd[e] = ks[e];
+        vd[e] = vs[e];
+    }
+    const uint4* is = reinterpret_cast<const uint4*>(idx_k_cache + (size_t)src * idx_row_bytes);
+    uint4* id = reinterpret_cast<uint4*>(idx_k_cache + (size_t)dst * idx_row_bytes);
+    for (int e = threadIdx.x; e < idx_row_bytes / 16; e += blockDim.x) id[e] = is[e];
+}
+
 // Probability of the argmax token of each logits row: 1 / sum(exp(x - max)). One block per row.
 __global__ void k_df2_row_top_prob(const float* __restrict__ logits, int V, float* __restrict__ out) {
     const float* row = logits + (size_t)blockIdx.x * V;
@@ -689,6 +868,19 @@ struct NcDFlash2 {
     // [anchor_pos, kv_len] of the current draft, read on device by the RoPE and attention kernels
     int* d_params = nullptr;
     int* h_params = nullptr;               // pinned, 2 ints
+    // Tree-DFlash2 (STRATA_NC_DF2_TREE=1, needs the CandidateSelector)
+    bool tree = false;
+    int tree_root_branch = 8;              // children kept at the root (TensorFold RunCtx default)
+    int tree_deep_branch = 4;              // children kept per added node
+    float tree_min_prob = 0.01f;           // a child below this selector probability is not added
+    int32_t* d_tree_tok = nullptr;         // [16] tree walk: node token per row (row 0 = root)
+    int32_t* d_tree_parent = nullptr;      // [16] tree walk: parent row per row, and the verify step's parent array
+    float* d_tree_cum = nullptr;           // [16] cumulative probability of the path to each node
+    int32_t* d_tree_n = nullptr;           // [1] number of draft nodes
+    int32_t* d_tree_path = nullptr;        // [16] accepted path of a verify step
+    uint32_t* d_tree_anc = nullptr;        // [16] ancestor mask of each verify row
+    int32_t* d_tree_inb = nullptr;         // [16][16] in-batch key positions of each verify row
+    __nv_bfloat16* d_taps_gather = nullptr; // [16, 5 * H] taps of the accepted path
 
     size_t wscratch_elems = 0;
     int kv_len = 0; // number of valid context positions ingested [0..kv_len-1]
@@ -715,6 +907,12 @@ struct NcDFlash2 {
         d_part_m = d_part_l = d_part_acc = nullptr;
         if (h_params) { cudaFreeHost(h_params); h_params = nullptr; }
         d_params = nullptr;
+        d_tree_tok = d_tree_parent = d_tree_n = d_tree_path = nullptr;
+        d_tree_cum = nullptr;
+        d_tree_anc = nullptr;
+        d_tree_inb = nullptr;
+        d_taps_gather = nullptr;
+        tree = false;
         kv_len = 0;
         vram_bytes = 0;
         qmap.clear();
@@ -891,10 +1089,27 @@ struct NcDFlash2 {
                 has_selector = true;
             }
         }
+        if (has_selector) {
+            // Tree-DFlash2 is opt-in; the buffers are small and only allocated when it is on.
+            const char* te = std::getenv("STRATA_NC_DF2_TREE");
+            if (te && std::atoi(te) != 0) {
+                std::string terr;
+                tree = (d_tree_tok = dev_alloc<int32_t>(16, terr)) != nullptr &&
+                       (d_tree_parent = dev_alloc<int32_t>(16, terr)) != nullptr &&
+                       (d_tree_cum = dev_alloc<float>(16, terr)) != nullptr &&
+                       (d_tree_n = dev_alloc<int32_t>(1, terr)) != nullptr &&
+                       (d_tree_path = dev_alloc<int32_t>(16, terr)) != nullptr &&
+                       (d_tree_anc = dev_alloc<uint32_t>(16, terr)) != nullptr &&
+                       (d_tree_inb = dev_alloc<int32_t>(16 * 16, terr)) != nullptr &&
+                       (d_taps_gather = dev_alloc<__nv_bfloat16>((size_t)16 * 5 * H, terr)) != nullptr;
+                if (!tree) { err = "NcDFlash2: tree buffers: " + terr; return false; }
+            }
+        }
 
         loaded = true;
         std::fprintf(stderr, "[nc] Loaded DFlash2 drafter from %s (%.2f GiB VRAM, %d layers, block_size=%d, win=%d)\n",
                      dir.c_str(), (double)vram_bytes / (1024.0 * 1024.0 * 1024.0), n_layers, block_size, sliding_window);
+        if (tree) std::fprintf(stderr, "[nc] DFlash2: Tree-DFlash2 on (STRATA_NC_DF2_TREE)\n");
         return true;
     }
 
@@ -922,9 +1137,11 @@ struct NcDFlash2 {
     }
 
     // Ingest n_cap captured taps (positions pos0 .. pos0 + n_cap - 1) into the 5-layer KV rings.
-    void ingest(int n_cap, int pos0, cudaStream_t stream) {
+    // `taps` replaces d_taps_chunk (the gathered rows of an accepted tree path).
+    void ingest(int n_cap, int pos0, cudaStream_t stream, const __nv_bfloat16* taps = nullptr) {
         if (n_cap <= 0) return;
-        gemm_bf16(fc_weight, d_taps_chunk, d_ctx_tmp, H, n_cap, 5 * H, stream);
+        if (!taps) taps = d_taps_chunk;
+        gemm_bf16(fc_weight, taps, d_ctx_tmp, H, n_cap, 5 * H, stream);
         k_df2_rmsnorm_bf16<<<n_cap, 256, 0, stream>>>(d_ctx_tmp, hidden_norm, d_ctx, n_cap, H, rms_eps);
         for (int l = 0; l < n_layers; ++l) {
             const auto& L = layers[(size_t)l];

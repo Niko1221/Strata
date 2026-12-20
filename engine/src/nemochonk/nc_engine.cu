@@ -799,6 +799,7 @@ struct PeerCtx {
     }
 };
 
+
 struct NcEngine::Impl {
     SafetensorsDir st;
     NcGgufDir gguf;
@@ -875,6 +876,9 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     bool record_gdp_hist = false;
+    // Tree-DFlash2 verify step: for one forward_tokens call, the device parent row of each verify row
+    // (nullptr = no tree). The GDP recurrence, the DSA attention and the DSA indexer read it.
+    const int32_t* df2_tree_parent = nullptr;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
     bool capturing = false;         // a segment is being captured on the current GPU's stream
     bool defer_final_sync = false;  // MTP verify: forward_tokens leaves the last stream sync to the caller
@@ -3394,7 +3398,8 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version),
+                                    df2_tree_parent ? dflash2.d_tree_anc : nullptr);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -3405,7 +3410,8 @@ struct NcEngine::Impl {
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         nc_tc_ok(g.sm_version));
+                         nc_tc_ok(g.sm_version),
+                         df2_tree_parent ? dflash2.d_tree_inb : nullptr, df2_tree_parent ? T : 0);
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -3484,7 +3490,8 @@ struct NcEngine::Impl {
                                T, g.stream,
                                rec ? st.q_conv_hist : nullptr,
                                rec ? st.k_conv_hist : nullptr,
-                               rec ? st.v_conv_hist : nullptr);
+                               rec ? st.v_conv_hist : nullptr,
+                               rec ? df2_tree_parent : nullptr);
 
         static const int env_wy_min_t = []() {
             const char* e = std::getenv("STRATA_NC_GDP_WY_MIN_T");
@@ -3508,7 +3515,7 @@ struct NcEngine::Impl {
                               T, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
                               cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
                               rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer,
-                              g.d_gdp_wy, g.gdp_wy_bytes);
+                              g.d_gdp_wy, g.gdp_wy_bytes, rec ? df2_tree_parent : nullptr);
         }
 
         uint8_t* onorm_q8 = nullptr;
@@ -6889,6 +6896,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
                                       (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
         nc_embed_to_wide_streams(g0.d_emb_in, g0.d_streams, chunk, H, R, g0.stream);
+        if (impl_->df2_tree_parent) {
+            // Tree verify: the ancestor mask and the in-batch key table of this step's rows (the DSA blocks read them).
+            k_df2_tree_masks<<<1, 32, 0, g0.stream>>>(impl_->df2_tree_parent, chunk, cur_pos_,
+                                                      impl_->dflash2.d_tree_anc, impl_->dflash2.d_tree_inb);
+        }
         {
             cudaError_t ke = cudaGetLastError();
             if (ke == cudaErrorNoKernelImageForDevice) {
@@ -7048,7 +7060,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 // step: with --cuda-graph it is one graph launch instead of ~20 kernel launches.
                 if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
                     const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
-                                         ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
+                                         ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25) |
+                                         ((uint64_t)(impl_->df2_tree_parent ? 1 : 0) << 26);   // tree verify: other kernel arguments
                     if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
                     if (!impl_->run_segment(g, key, pre_dispatch, err)) return false;
                 } else {
@@ -7125,7 +7138,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
-        if (impl_->dflash2.loaded && gl.dev_id == impl_->dflash2.dev_id) {
+            // A tree verify does not ingest here: its rows are not one path. step_mtp_impl gathers the taps of
+            // the accepted path and ingests them after the commit.
+            if (impl_->dflash2.loaded && gl.dev_id == impl_->dflash2.dev_id && !impl_->df2_tree_parent) {
             for (int gi = 0; gi < n_gpus - 1; ++gi) {
                 auto& rg = impl_->gpus[(size_t)gi];
                 if (rg.dev_id != impl_->dflash2.dev_id && rg.ev_df2_tap) {
@@ -7292,6 +7307,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     std::vector<int> draft_ids;
     bool used_lookup = false;
+    // Tree-DFlash2 (STRATA_NC_DF2_TREE, greedy, one trunk GPU): tree_parent[i] is the parent row of verify row i
+    // (row 0 = root, parent -1). Empty for a chain draft.
+    std::vector<int32_t> tree_parent;
+    const bool df2_tree_mode = impl_->dflash2.loaded && impl_->dflash2.tree && sp == nullptr &&
+                               impl_->gpus.size() == 1;
     if (have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(lookup_cap, 1, 5);
@@ -7357,38 +7377,64 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                                       gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
                     }
                 } else {
+                    const int rows = df2_tree_mode ? std::min(5, T - 1) : req_depth;   // a tree path uses every slot
                     nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
-                                  req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                                  rows, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
                     if (df2_prof) cudaEventRecord(df2_ev[2], gl.stream);
-                    if (impl_->dflash2.has_selector) {
+                    if (df2_tree_mode || impl_->dflash2.has_selector) {
                         impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
-                                                 impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
-                        k_df2_top32_tail<<<req_depth, 1024, 0, gl.stream>>>(
+                                                 impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, rows, H, gl.stream);
+                        k_df2_top32_tail<<<rows, 1024, 0, gl.stream>>>(
                             gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
                             impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
-                        k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
-                            last_token, req_depth, cfg_.vocab_size, impl_->dflash2.selector_rank,
-                            impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
-                            impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
-                            gl.d_argmax_id, impl_->dflash2.d_prob);
-                        use_prob = df2_adapt;
+                        if (df2_tree_mode) {
+                            // Tree-DFlash2: the same candidates and selector scores as the chain, walked as a tree.
+                            k_df2_tree_walk<<<1, 256, 0, gl.stream>>>(
+                                last_token, rows, cfg_.vocab_size, impl_->dflash2.selector_rank,
+                                impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_sel_g,
+                                impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
+                                impl_->dflash2.tree_root_branch, impl_->dflash2.tree_deep_branch,
+                                std::min(hard_cap, rows), impl_->dflash2.tree_min_prob,
+                                impl_->dflash2.d_tree_tok, impl_->dflash2.d_tree_parent, impl_->dflash2.d_tree_cum,
+                                impl_->dflash2.d_tree_n);
+                        } else {
+                            k_df2_bilinear_select<<<1, 1024, 0, gl.stream>>>(
+                                last_token, rows, cfg_.vocab_size, impl_->dflash2.selector_rank,
+                                impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml,
+                                impl_->dflash2.d_sel_g, impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
+                                gl.d_argmax_id, impl_->dflash2.d_prob);
+                            use_prob = df2_adapt;
+                        }
                     } else {
-                        for (int i = 0; i < req_depth; ++i) {
+                        for (int i = 0; i < rows; ++i) {
                             nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
                                           gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
                         }
                         if (df2_adapt) {
-                            k_df2_row_top_prob<<<req_depth, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
+                            k_df2_row_top_prob<<<rows, 1024, 0, gl.stream>>>(gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_prob);
                             use_prob = true;
                         }
                     }
                 }
                 if (df2_prof) cudaEventRecord(df2_ev[3], gl.stream);
-                NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
-                                              cudaMemcpyDeviceToHost, gl.stream));
-                if (use_prob) {
-                    NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
+                int32_t h_tree_tok[16] = {}, h_tree_parent[16] = {}, h_tree_n = 0;
+                float h_tree_cum[16] = {};
+                if (df2_tree_mode) {
+                    NC_CUDA_CHECK(cudaMemcpyAsync(h_tree_tok, impl_->dflash2.d_tree_tok, 16 * sizeof(int32_t),
                                                   cudaMemcpyDeviceToHost, gl.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(h_tree_parent, impl_->dflash2.d_tree_parent, 16 * sizeof(int32_t),
+                                                  cudaMemcpyDeviceToHost, gl.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(h_tree_cum, impl_->dflash2.d_tree_cum, 16 * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, gl.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(&h_tree_n, impl_->dflash2.d_tree_n, sizeof(int32_t),
+                                                  cudaMemcpyDeviceToHost, gl.stream));
+                } else {
+                    NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
+                                                  cudaMemcpyDeviceToHost, gl.stream));
+                    if (use_prob) {
+                        NC_CUDA_CHECK(cudaMemcpyAsync(df2_probs, impl_->dflash2.d_prob, (size_t)req_depth * sizeof(float),
+                                                      cudaMemcpyDeviceToHost, gl.stream));
+                    }
                 }
                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
                 {
@@ -7403,9 +7449,30 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                         pf_hidden = t0; pf_lm = t1; pf_sel = t2;
                     }
                 }
-                // The first draft has no measured verify cost yet, so it keeps the full requested depth; the
-                // verify that follows measures it and the next drafts pick their depth from real costs.
-                if (df2_adapt && use_prob && impl_->df2_measured()) {
+                if (df2_tree_mode) {
+                    // The first m nodes of the added order are a parent-closed tree. Pick the m whose expected tokens
+                    // (1 + the sum of the path probabilities) per ms is the best against a plain step; m = 0 is a
+                    // plain step and the next step drafts again.
+                    const int n = std::min<int32_t>(std::max<int32_t>(0, h_tree_n), hard_cap);
+                    int m = n;
+                    if (df2_adapt && impl_->df2_measured()) {
+                        double best = 1.0 / impl_->df2_vcost_at(1), reach = 0.0;
+                        m = 0;
+                        for (int i = 1; i <= n; ++i) {
+                            reach += h_tree_cum[i];
+                            const double tps = (1.0 + reach) / (impl_->df2_draft_ms + impl_->df2_vcost_at(i + 1));
+                            if (tps > best) { best = tps; m = i; }
+                        }
+                    }
+                    draft_ids.clear();
+                    tree_parent.assign(1, -1);
+                    for (int i = 1; i <= m; ++i) {
+                        draft_ids.push_back((int)h_tree_tok[i]);
+                        tree_parent.push_back(h_tree_parent[i]);
+                    }
+                } else if (df2_adapt && use_prob && impl_->df2_measured()) {
+                    // The first draft has no measured verify cost yet, so it keeps the full requested depth; the
+                    // verify that follows measures it and the next drafts pick their depth from real costs.
                     const int k_eff = impl_->df2_pick_k(df2_probs, req_depth);
                     // k_eff == 0: the drafted tokens would all be thrown away, verify a single token instead
                     // (draft_ids.resize(0) -> plain step). The next step probes again with a fresh draft.
@@ -7469,6 +7536,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     verify_in.push_back(last_token);
     for (int d : draft_ids) verify_in.push_back(d);
     const int Vlen = (int)verify_in.size();
+    if (!tree_parent.empty()) {
+        // Tree verify: publish the parent row of every verify row for this one forward pass.
+        NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_tree_parent, tree_parent.data(),
+                                      (size_t)Vlen * sizeof(int32_t), cudaMemcpyHostToDevice, gl.stream));
+        impl_->df2_tree_parent = impl_->dflash2.d_tree_parent;
+    }
 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
     const auto df2_v0 = impl_->dflash2.loaded ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -7477,6 +7550,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
     const auto pf_v1 = std::chrono::steady_clock::now();
     if (df2_prof) cudaEventRecord(df2_ev[5], gl.stream);
+    impl_->df2_tree_parent = nullptr;
     impl_->defer_final_sync = false;
     impl_->record_gdp_hist = false;
     m.loaded = old_mtp_flag;
@@ -7491,6 +7565,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                ? gl.d_act_q8 : nullptr;
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, v_head_q8, gl.d_act_q8, gl.fp8_deq_elems);
     int accepted = 0;
+    // Verify rows of the committed path (path_rows[i] = the row that consumed committed token i). A chain is
+    // 0, 1, 2...; the rollback and the hidden state of the next step use the row of the last committed token.
+    std::vector<int> path_rows{0};
     if (!sp) {
         for (int i = 0; i < Vlen; ++i) {
             nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
@@ -7517,17 +7594,36 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
         if (!impl_->check_peer_wait(err)) return false;
 
-        for (int d = 0; d < (int)draft_ids.size(); ++d) {
-            if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
-                out_tokens.push_back(draft_ids[(size_t)d]);
-                accepted++;
-            } else {
-                out_tokens.push_back(target_ids[(size_t)d]);
-                break;
+        if (tree_parent.empty()) {
+            for (int d = 0; d < (int)draft_ids.size(); ++d) {
+                if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
+                    out_tokens.push_back(draft_ids[(size_t)d]);
+                    accepted++;
+                    path_rows.push_back(d + 1);
+                } else {
+                    out_tokens.push_back(target_ids[(size_t)d]);
+                    break;
+                }
             }
-        }
-        if (accepted == (int)draft_ids.size()) {
-            out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
+            if (accepted == (int)draft_ids.size()) {
+                out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
+            }
+        } else {
+            // Tree: from the root, follow the child whose token is the target's prediction at the current row.
+            int row = 0;
+            while (accepted < (int)draft_ids.size()) {
+                const int pred = target_ids[(size_t)row];
+                int next = -1;
+                for (int r = 1; r <= (int)draft_ids.size(); ++r) {
+                    if (tree_parent[(size_t)r] == row && draft_ids[(size_t)r - 1] == pred) { next = r; break; }
+                }
+                if (next < 0) break;
+                out_tokens.push_back(pred);
+                ++accepted;
+                path_rows.push_back(next);
+                row = next;
+            }
+            out_tokens.push_back(target_ids[(size_t)row]);   // the correction, or the bonus token
         }
     } else {
         // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
@@ -7611,7 +7707,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 g.n_rb_desc = (int)descs.size();
                 g.rb_max_bytes = std::max({q_sz * 2, k_sz * 2, v_sz * 2, s_sz * 4});
             }
-            nc_rollback_copy(g.d_rb_desc, g.n_rb_desc, accepted, g.rb_max_bytes, g.stream);
+            nc_rollback_copy(g.d_rb_desc, g.n_rb_desc, path_rows[(size_t)accepted], g.rb_max_bytes, g.stream);
             NC_CUDA_CHECK(cudaGetLastError());
         }
         cur_pos_ = saved_pos + accepted + 1;
@@ -7635,7 +7731,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 m.pos = saved_mtp_pos + accepted + 1;
             }
         }
-        if (gl.d_saved_last_h) cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+        if (gl.d_saved_last_h) cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)path_rows[(size_t)accepted] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
     } else if (impl_->mtp.loaded) {
         // All drafts accepted + bonus token! Keep MTP KV cache 100% contiguous.
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -7659,6 +7755,30 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 ran_post_verify_mtp = true;
             }
         }
+    }
+    if (!tree_parent.empty()) {
+        // The verify rows of a tree are not one path: bring the DSA K/V, the indexer-K rows and the drafter taps
+        // of the committed path to what they are after the commit (row path_rows[i] -> position saved_pos + i).
+        const int n_rows = accepted + 1;
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_tree_path, path_rows.data(), (size_t)n_rows * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, gl.stream));
+        for (auto& c : impl_->dsa_caches) {
+            const int blocks = cfg_.head_dim >> 5;
+            const int row_bytes = c.kv_type == NcKvType::BF16 ? cfg_.head_dim * 2
+                               : c.kv_type == NcKvType::Q8_0 ? blocks * 34
+                               : c.kv_type == NcKvType::Q5_0 ? blocks * 22 : blocks * 18;
+            k_df2_kv_path_compact<<<n_rows, 256, 0, gl.stream>>>(
+                static_cast<uint8_t*>(c.k_cache), static_cast<uint8_t*>(c.v_cache),
+                reinterpret_cast<uint8_t*>(c.idx_k_cache), impl_->dflash2.d_tree_path, saved_pos, row_bytes,
+                cfg_.dsa_head_dim * 2);
+        }
+        const int tap_row = 5 * H;
+        k_df2_gather_rows<<<(int)(((size_t)n_rows * tap_row + 255) / 256), 256, 0, gl.stream>>>(
+            impl_->dflash2.d_taps_chunk, impl_->dflash2.d_tree_path, impl_->dflash2.d_taps_gather, n_rows, tap_row);
+        impl_->dflash2.ingest(n_rows, saved_pos, gl.stream, impl_->dflash2.d_taps_gather);
+        if (gl.d_saved_last_h) cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)path_rows[(size_t)accepted] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+        NC_CUDA_CHECK(cudaGetLastError());
     }
     if (ran_post_verify_mtp && impl_->peer.active()) {
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
