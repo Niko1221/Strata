@@ -4198,12 +4198,50 @@ __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv)
 #endif
 }
 
+__device__ __forceinline__ float nc_fadd_rn(float a, float b) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    return __fadd_rn(a, b);
+#else
+    return a + b;
+#endif
+}
+
+__device__ __forceinline__ float nc_fmul_rn(float a, float b) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    return __fmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
+// Deterministic ordered reduction across router slots k = 0..K-1 (replaces floating-point atomicAdd on latent_accum).
+__global__ void k_moe_slot_reduce_add(const float* __restrict__ slot_out,
+                                      float* __restrict__ latent_accum,
+                                      int T, int K, int L) {
+    const int t   = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || col >= L) return;
+    float sum = 0.0f;
+    const int64_t base = (int64_t)t * K * L + col;
+    for (int k = 0; k < K; ++k) {
+        sum = nc_fadd_rn(sum, slot_out[base + (int64_t)k * L]);
+    }
+    latent_accum[(int64_t)t * L + col] = nc_fadd_rn(latent_accum[(int64_t)t * L + col], sum);
+}
+
+void nc_moe_slot_reduce_add(const float* slot_out, float* latent_accum,
+                            int T, int K, int latent_dim, cudaStream_t stream) {
+    if (T <= 0 || K <= 0 || latent_dim <= 0) return;
+    dim3 gr((latent_dim + 255) / 256, T);
+    k_moe_slot_reduce_add<<<gr, 256, 0, stream>>>(slot_out, latent_accum, T, K, latent_dim);
+}
+
 __device__ __forceinline__ float dot32_mxfp4_bf16(uint4 wv, float sc_half, const uint4* x_blk4) {
-    float b = dot8_mxfp4_2x_bf16x8(wv.x, __ldg(x_blk4 + 0))
-            + dot8_mxfp4_2x_bf16x8(wv.y, __ldg(x_blk4 + 1))
-            + dot8_mxfp4_2x_bf16x8(wv.z, __ldg(x_blk4 + 2))
-            + dot8_mxfp4_2x_bf16x8(wv.w, __ldg(x_blk4 + 3));
-    return b * sc_half;
+    float b = dot8_mxfp4_2x_bf16x8(wv.x, __ldg(x_blk4 + 0));
+    b = nc_fadd_rn(b, dot8_mxfp4_2x_bf16x8(wv.y, __ldg(x_blk4 + 1)));
+    b = nc_fadd_rn(b, dot8_mxfp4_2x_bf16x8(wv.z, __ldg(x_blk4 + 2)));
+    b = nc_fadd_rn(b, dot8_mxfp4_2x_bf16x8(wv.w, __ldg(x_blk4 + 3)));
+    return nc_fmul_rn(b, sc_half);
 }
 
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched(
@@ -4230,7 +4268,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched(
         for (int blk = sub_lane; blk < n_blocks; blk += 8) {
             uint4 wv = nc_ld_cs_u4(wp + blk);
             float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
-            acc += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+            acc = nc_fadd_rn(acc, dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2)));
         }
     }
     acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
@@ -4249,7 +4287,9 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     const int32_t* __restrict__ tok_idx,
     const float* __restrict__ weights,
     float* __restrict__ latent_accum,
-    int latent_dim, int inter_dim) {
+    int latent_dim, int inter_dim,
+    float* __restrict__ slot_out = nullptr,
+    const int32_t* __restrict__ task_slots = nullptr) {
 
     const int task_i = blockIdx.y;
     const int wid    = threadIdx.x >> 5;
@@ -4266,12 +4306,17 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     for (int blk = lane; blk < n_blocks; blk += 32) {
         uint4 wv = nc_ld_cs_u4(wp + blk);
         float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
-        acc += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+        acc = nc_fadd_rn(acc, dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2)));
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
-        int tok = tok_idx[task_i];
-        atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
+        const float val = nc_fmul_rn(acc, weights[task_i]);
+        if (slot_out != nullptr && task_slots != nullptr) {
+            slot_out[(int64_t)task_slots[task_i] * latent_dim + row] = val;
+        } else {
+            int tok = tok_idx[task_i];
+            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], val);
+        }
     }
 }
 
@@ -4282,8 +4327,13 @@ void nc_mxfp4_experts_gpu_batched(
     const int32_t* d_tok_idx, const float* d_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    float* slot_out, const int32_t* d_task_slots, int T, int K) {
     if (n_tasks <= 0) return;
+    const bool use_slot = (slot_out != nullptr && d_task_slots != nullptr && T > 0 && K > 0);
+    if (use_slot) {
+        cudaMemsetAsync(slot_out, 0, (size_t)T * (size_t)K * (size_t)latent_dim * sizeof(float), stream);
+    }
     dim3 g1((inter_dim + 15) / 16, n_tasks);
     k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(
         latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
@@ -4292,7 +4342,10 @@ void nc_mxfp4_experts_gpu_batched(
     dim3 g2((latent_dim + 3) / 4, n_tasks);
     k_mxfp4_w2_accum_batched<<<g2, 128, 0, stream>>>(
         inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
-        latent_dim, inter_dim);
+        latent_dim, inter_dim, use_slot ? slot_out : nullptr, use_slot ? d_task_slots : nullptr);
+    if (use_slot) {
+        nc_moe_slot_reduce_add(slot_out, latent_accum, T, K, latent_dim, stream);
+    }
 }
 
 // Grouped Prefill W1: decodes each 8-weight word ONCE into 8 regs, multiplies across cnt<=8 tokens (low regs, 0 spills, 0B smem!)
@@ -4323,6 +4376,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
             uint4 wv = __ldg(wp + blk);
             float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
             const uint32_t wwords[4] = {wv.x, wv.y, wv.z, wv.w};
+            float bsum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 uint32_t p = wwords[u];
@@ -4340,23 +4394,23 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
                 hi1 |= (nc_prmt_u32(0x80808080u, 0x80808080u, n1) << 1) & 0x80808080u;
                 const uint32_t p45 = __byte_perm(lo1, hi1, 0x5140u);
                 const uint32_t p67 = __byte_perm(lo1, hi1, 0x7362u);
-                float w0 = __uint_as_float(p01 << 16)         * sc_half;
-                float w1 = __uint_as_float(p01 & 0xffff0000u) * sc_half;
-                float w2 = __uint_as_float(p23 << 16)         * sc_half;
-                float w3 = __uint_as_float(p23 & 0xffff0000u) * sc_half;
-                float w4 = __uint_as_float(p45 << 16)         * sc_half;
-                float w5 = __uint_as_float(p45 & 0xffff0000u) * sc_half;
-                float w6 = __uint_as_float(p67 << 16)         * sc_half;
-                float w7 = __uint_as_float(p67 & 0xffff0000u) * sc_half;
+                const float w0 = __uint_as_float(p01 << 16);
+                const float w1 = __uint_as_float(p01 & 0xffff0000u);
+                const float w2 = __uint_as_float(p23 << 16);
+                const float w3 = __uint_as_float(p23 & 0xffff0000u);
+                const float w4 = __uint_as_float(p45 << 16);
+                const float w5 = __uint_as_float(p45 & 0xffff0000u);
+                const float w6 = __uint_as_float(p67 << 16);
+                const float w7 = __uint_as_float(p67 & 0xffff0000u);
 #else
-                float w0 = d_e2m1_2x_reg(p)       * sc_half;
-                float w1 = d_e2m1_2x_reg(p >> 4)  * sc_half;
-                float w2 = d_e2m1_2x_reg(p >> 8)  * sc_half;
-                float w3 = d_e2m1_2x_reg(p >> 12) * sc_half;
-                float w4 = d_e2m1_2x_reg(p >> 16) * sc_half;
-                float w5 = d_e2m1_2x_reg(p >> 20) * sc_half;
-                float w6 = d_e2m1_2x_reg(p >> 24) * sc_half;
-                float w7 = d_e2m1_2x_reg(p >> 28) * sc_half;
+                const float w0 = d_e2m1_2x_reg(p);
+                const float w1 = d_e2m1_2x_reg(p >> 4);
+                const float w2 = d_e2m1_2x_reg(p >> 8);
+                const float w3 = d_e2m1_2x_reg(p >> 12);
+                const float w4 = d_e2m1_2x_reg(p >> 16);
+                const float w5 = d_e2m1_2x_reg(p >> 20);
+                const float w6 = d_e2m1_2x_reg(p >> 24);
+                const float w7 = d_e2m1_2x_reg(p >> 28);
 #endif
                 const int xoff = (blk << 2) + u;
                 #pragma unroll
@@ -4367,9 +4421,19 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
                     float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
                     float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
                     float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
-                    acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, acc[m]))))))));
+                    // Same unscaled dot8 order as dot8_mxfp4_2x_bf16x8 so T>=2 matches T==1 bit-for-bit.
+                    float d = 0.0f;
+                    d = fmaf(w0, x0.x, d); d = fmaf(w1, x0.y, d);
+                    d = fmaf(w2, x1.x, d); d = fmaf(w3, x1.y, d);
+                    d = fmaf(w4, x2.x, d); d = fmaf(w5, x2.y, d);
+                    d = fmaf(w6, x3.x, d); d = fmaf(w7, x3.y, d);
+                    bsum[m] = (u == 0) ? d : nc_fadd_rn(bsum[m], d);
                 }
+            }
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m >= cnt) break;
+                acc[m] = nc_fadd_rn(acc[m], nc_fmul_rn(bsum[m], sc_half));
             }
         }
     }
@@ -4393,7 +4457,9 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     const int32_t* __restrict__ group_tok_ids,
     const float* __restrict__ group_weights,
     float* __restrict__ latent_accum,
-    int latent_dim, int inter_dim) {
+    int latent_dim, int inter_dim,
+    float* __restrict__ slot_out = nullptr,
+    const int32_t* __restrict__ group_task_slots = nullptr) {
 
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int wid  = threadIdx.x >> 5;
@@ -4411,6 +4477,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
         uint4 wv = __ldg(wp + blk);
         float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
         const uint32_t wwords[4] = {wv.x, wv.y, wv.z, wv.w};
+        float bsum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             uint32_t p = wwords[u];
@@ -4428,23 +4495,23 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
             hi1 |= (nc_prmt_u32(0x80808080u, 0x80808080u, n1) << 1) & 0x80808080u;
             const uint32_t p45 = __byte_perm(lo1, hi1, 0x5140u);
             const uint32_t p67 = __byte_perm(lo1, hi1, 0x7362u);
-            float w0 = __uint_as_float(p01 << 16)         * sc_half;
-            float w1 = __uint_as_float(p01 & 0xffff0000u) * sc_half;
-            float w2 = __uint_as_float(p23 << 16)         * sc_half;
-            float w3 = __uint_as_float(p23 & 0xffff0000u) * sc_half;
-            float w4 = __uint_as_float(p45 << 16)         * sc_half;
-            float w5 = __uint_as_float(p45 & 0xffff0000u) * sc_half;
-            float w6 = __uint_as_float(p67 << 16)         * sc_half;
-            float w7 = __uint_as_float(p67 & 0xffff0000u) * sc_half;
+            const float w0 = __uint_as_float(p01 << 16);
+            const float w1 = __uint_as_float(p01 & 0xffff0000u);
+            const float w2 = __uint_as_float(p23 << 16);
+            const float w3 = __uint_as_float(p23 & 0xffff0000u);
+            const float w4 = __uint_as_float(p45 << 16);
+            const float w5 = __uint_as_float(p45 & 0xffff0000u);
+            const float w6 = __uint_as_float(p67 << 16);
+            const float w7 = __uint_as_float(p67 & 0xffff0000u);
 #else
-            float w0 = d_e2m1_2x_reg(p)       * sc_half;
-            float w1 = d_e2m1_2x_reg(p >> 4)  * sc_half;
-            float w2 = d_e2m1_2x_reg(p >> 8)  * sc_half;
-            float w3 = d_e2m1_2x_reg(p >> 12) * sc_half;
-            float w4 = d_e2m1_2x_reg(p >> 16) * sc_half;
-            float w5 = d_e2m1_2x_reg(p >> 20) * sc_half;
-            float w6 = d_e2m1_2x_reg(p >> 24) * sc_half;
-            float w7 = d_e2m1_2x_reg(p >> 28) * sc_half;
+            const float w0 = d_e2m1_2x_reg(p);
+            const float w1 = d_e2m1_2x_reg(p >> 4);
+            const float w2 = d_e2m1_2x_reg(p >> 8);
+            const float w3 = d_e2m1_2x_reg(p >> 12);
+            const float w4 = d_e2m1_2x_reg(p >> 16);
+            const float w5 = d_e2m1_2x_reg(p >> 20);
+            const float w6 = d_e2m1_2x_reg(p >> 24);
+            const float w7 = d_e2m1_2x_reg(p >> 28);
 #endif
             const int xoff = (blk << 2) + u;
             #pragma unroll
@@ -4455,9 +4522,18 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
                 float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
                 float2 x2 = nc_bf162_to_f32x2_dev(xv.z);
                 float2 x3 = nc_bf162_to_f32x2_dev(xv.w);
-                acc[m] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x1.x, fmaf(w3, x1.y,
-                         fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x3.x, fmaf(w7, x3.y, acc[m]))))))));
+                float d = 0.0f;
+                d = fmaf(w0, x0.x, d); d = fmaf(w1, x0.y, d);
+                d = fmaf(w2, x1.x, d); d = fmaf(w3, x1.y, d);
+                d = fmaf(w4, x2.x, d); d = fmaf(w5, x2.y, d);
+                d = fmaf(w6, x3.x, d); d = fmaf(w7, x3.y, d);
+                bsum[m] = (u == 0) ? d : nc_fadd_rn(bsum[m], d);
             }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m >= cnt) break;
+            acc[m] = nc_fadd_rn(acc[m], nc_fmul_rn(bsum[m], sc_half));
         }
     }
     #pragma unroll
@@ -4465,9 +4541,15 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
         if (m >= cnt) break;
         float s = warp_reduce_sum(acc[m]);
         if (lane == 0) {
-            int tok = group_tok_ids[grp.tok_offset + m];
             float wt = group_weights[grp.tok_offset + m];
-            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
+            const float val = nc_fmul_rn(s, wt);
+            if (slot_out != nullptr && group_task_slots != nullptr) {
+                int slot = group_task_slots[grp.tok_offset + m];
+                slot_out[(int64_t)slot * latent_dim + row] = val;
+            } else {
+                int tok = group_tok_ids[grp.tok_offset + m];
+                atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], val);
+            }
         }
     }
 }
@@ -4753,7 +4835,9 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const int32_t* __restrict__ group_tok_ids,
     const float* __restrict__ group_weights,
     float* __restrict__ latent_accum,
-    int latent_dim, int inter_dim) {
+    int latent_dim, int inter_dim,
+    float* __restrict__ slot_out = nullptr,
+    const int32_t* __restrict__ group_task_slots = nullptr) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
@@ -4763,10 +4847,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const int cnt  = grp.count;
     if (row0 >= latent_dim || cnt <= 0) return;
 
+    const bool use_slot = (slot_out != nullptr && group_task_slots != nullptr);
+    const int32_t* dst_ids = use_slot ? group_task_slots : group_tok_ids;
     __shared__ int32_t s_toks[64];
     __shared__ float s_wts[64];
     if (tid < cnt) {
-        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_toks[tid] = dst_ids[grp.tok_offset + tid];
         s_wts[tid]  = group_weights[grp.tok_offset + tid];
     }
     __syncthreads();
@@ -4860,17 +4946,32 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
         const int r1 = r0 + 8;
         const int c0 = 2 * tig;
         const int c1 = c0 + 1;
-        if (r0 < latent_dim) {
-            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r0], s_wts[t0 + c0] * acc0[0]);
-            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r0], s_wts[t0 + c1] * acc0[1]);
-            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0], s_wts[t0 + 8 + c0] * acc1[0]);
-            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0], s_wts[t0 + 8 + c1] * acc1[1]);
-        }
-        if (r1 < latent_dim) {
-            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r1], s_wts[t0 + c0] * acc0[2]);
-            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r1], s_wts[t0 + c1] * acc0[3]);
-            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1], s_wts[t0 + 8 + c0] * acc1[2]);
-            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
+        if (use_slot) {
+            if (r0 < latent_dim) {
+                if (c0 < tc)     slot_out[(int64_t)s_toks[t0 + c0] * latent_dim + r0]     = nc_fmul_rn(s_wts[t0 + c0], acc0[0]);
+                if (c1 < tc)     slot_out[(int64_t)s_toks[t0 + c1] * latent_dim + r0]     = nc_fmul_rn(s_wts[t0 + c1], acc0[1]);
+                if (8 + c0 < tc) slot_out[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0] = nc_fmul_rn(s_wts[t0 + 8 + c0], acc1[0]);
+                if (8 + c1 < tc) slot_out[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0] = nc_fmul_rn(s_wts[t0 + 8 + c1], acc1[1]);
+            }
+            if (r1 < latent_dim) {
+                if (c0 < tc)     slot_out[(int64_t)s_toks[t0 + c0] * latent_dim + r1]     = nc_fmul_rn(s_wts[t0 + c0], acc0[2]);
+                if (c1 < tc)     slot_out[(int64_t)s_toks[t0 + c1] * latent_dim + r1]     = nc_fmul_rn(s_wts[t0 + c1], acc0[3]);
+                if (8 + c0 < tc) slot_out[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1] = nc_fmul_rn(s_wts[t0 + 8 + c0], acc1[2]);
+                if (8 + c1 < tc) slot_out[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1] = nc_fmul_rn(s_wts[t0 + 8 + c1], acc1[3]);
+            }
+        } else {
+            if (r0 < latent_dim) {
+                if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r0], s_wts[t0 + c0] * acc0[0]);
+                if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r0], s_wts[t0 + c1] * acc0[1]);
+                if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0], s_wts[t0 + 8 + c0] * acc1[0]);
+                if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0], s_wts[t0 + 8 + c1] * acc1[1]);
+            }
+            if (r1 < latent_dim) {
+                if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r1], s_wts[t0 + c0] * acc0[2]);
+                if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r1], s_wts[t0 + c1] * acc0[3]);
+                if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1], s_wts[t0 + 8 + c0] * acc1[2]);
+                if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
+            }
         }
     }
 #elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4881,10 +4982,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const int cnt  = grp.count;
     if (row0 >= latent_dim || cnt <= 0) return;
 
+    const bool use_slot = (slot_out != nullptr && group_task_slots != nullptr);
+    const int32_t* dst_ids = use_slot ? group_task_slots : group_tok_ids;
     __shared__ int32_t s_toks[64];
     __shared__ float s_wts[64];
     if (tid < cnt) {
-        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_toks[tid] = dst_ids[grp.tok_offset + tid];
         s_wts[tid]  = group_weights[grp.tok_offset + tid];
     }
     __syncthreads();
@@ -4953,7 +5056,12 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             const int r = idx >> 5;
             const int c = idx & 31;
             if (row0 + c < latent_dim) {
-                atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
+                const float val = nc_fmul_rn(s_wts[t0 + r], s_C[r][c]);
+                if (use_slot) {
+                    slot_out[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c] = val;
+                } else {
+                    atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], val);
+                }
             }
         }
         __syncthreads();
@@ -4961,6 +5069,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #else
     (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
     (void)latent_accum; (void)latent_dim; (void)inter_dim;
+    (void)slot_out; (void)group_task_slots;
 #endif
 }
 
@@ -4970,8 +5079,13 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc,
+    float* slot_out, const int32_t* d_task_slots, int T, int K) {
     if (n_groups <= 0) return;
+    const bool use_slot = (slot_out != nullptr && d_task_slots != nullptr && T > 0 && K > 0);
+    if (use_slot) {
+        cudaMemsetAsync(slot_out, 0, (size_t)T * (size_t)K * (size_t)latent_dim * sizeof(float), stream);
+    }
 #if defined(STRATA_USE_HIP)
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
@@ -4984,7 +5098,10 @@ void nc_mxfp4_experts_gpu_grouped(
         dim3 g2((latent_dim + 31) / 32, n_groups);
         k_mxfp4_w2_tc_grouped<<<g2, 64, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+            latent_dim, inter_dim, use_slot ? slot_out : nullptr, use_slot ? d_task_slots : nullptr);
+        if (use_slot) {
+            nc_moe_slot_reduce_add(slot_out, latent_accum, T, K, latent_dim, stream);
+        }
         return;
     }
     dim3 g1((inter_dim + 15) / 16, n_groups);
@@ -4995,7 +5112,10 @@ void nc_mxfp4_experts_gpu_grouped(
     dim3 g2((latent_dim + 3) / 4, n_groups);
     k_mxfp4_w2_accum_grouped<<<g2, 128, 0, stream>>>(
         inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-        latent_dim, inter_dim);
+        latent_dim, inter_dim, use_slot ? slot_out : nullptr, use_slot ? d_task_slots : nullptr);
+    if (use_slot) {
+        nc_moe_slot_reduce_add(slot_out, latent_accum, T, K, latent_dim, stream);
+    }
 }
 
 // ============================================================================
