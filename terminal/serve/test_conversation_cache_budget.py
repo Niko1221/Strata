@@ -79,6 +79,28 @@ class EngineArgsBudget(unittest.TestCase):
         self.assertEqual(len(line), 1)
         self.assertTrue(line[0].startswith("[strata] conversation cache: "))
 
+    def engine_file(self, help_line: bytes) -> str:
+        exe = self.model.parent / "strata"
+        exe.write_bytes(b"\x7fELF" + b"\0" * 64 + help_line + b"\0" * 64)
+        return str(exe)
+
+    def test_an_engine_that_parks_nothing_by_default_gets_nothing(self) -> None:
+        # the SYCL engine has the option, but its own default is 0 (off): a budget would switch parking on rather than raise a cap
+        exe = self.engine_file(b"  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n")
+        self.assertNotIn("--conversation-cache-mib", server.engine_args(self.cfg, exe, announce=False))
+
+    def test_an_engine_that_sizes_its_own_cache_gets_the_larger_budget(self) -> None:
+        exe = self.engine_file(b"  --conversation-cache-mib N  --serve: RAM budget for parked conversations "
+                               b"(default: sized from the free RAM, up to 8192; 0 = off)\n")
+        self.assertGreater(int(flag_value(server.engine_args(self.cfg, exe, announce=False))), C.ENGINE_AUTO_CAP_MIB)
+
+    def test_the_probe_matches_the_engines_own_help(self) -> None:
+        # the text the server looks for is the main engine's help for its own sizing, and the SYCL engine's help does not say it
+        repo = ROOT.parent
+        needle = C.ENGINE_SIZES_ITS_OWN.encode()
+        self.assertIn(needle, (repo / "engine/src/program/generate.cpp").read_bytes())
+        self.assertNotIn(needle, (repo / "engine/sycl/src/program/generate.cpp").read_bytes())
+
     def test_hy4_and_inkling_never_get_it(self):
         for cfg in ({"args": ["--model", "x"], "arch": "hy4flash"}, {"args": ["--model", "x"], "arch": "inkling2"}):
             with mock.patch.object(server.hy4_kind, "is_hy4", return_value=cfg["arch"] == "hy4flash"), \
