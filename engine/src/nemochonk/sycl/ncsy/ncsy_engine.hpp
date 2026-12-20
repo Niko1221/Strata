@@ -8,6 +8,7 @@
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
+#include "ncsy_mtp.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -113,14 +114,17 @@ struct MappedFile {
 };
 
 struct Opts {
-    std::string pack, idx;
+    std::string pack, idx, dmtp5;
     int max_ctx = 32768;
     int chunk = 1024;
-    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
+    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
     double reserve_gib = 1.0;     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
+    bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
+    int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
+    float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
 };
 
 struct Prof {
@@ -243,6 +247,8 @@ public:
     int scratch_next = 0;
     bool uniform_flags = false;
     MultiItem *items_d = nullptr, *items_h = nullptr;
+    BatchMultiItem *bitems_d = nullptr, *bitems_h = nullptr;
+    int32_t* d_nuniq = nullptr;
     float *xin10 = nullptr, *h10 = nullptr;
     long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
     // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
@@ -329,12 +335,19 @@ public:
     // state
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
-    std::vector<float*> kc, vc, ikc;  // per DSA layer (index by order of appearance)
+    std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+
+    // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
+    MtpState mtp;
+    bool record_hist = false;
+    float* hfin_raw = nullptr;
 
     // activation buffers
     int CH = 1024;
+    int scores_rows = 1;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
+    float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
@@ -379,6 +392,7 @@ public:
     void reset();
     // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
     void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    void forward_prompt_mtp(const int32_t* ids, int n);  // prefill prompt + populate MTP 8K KV ring tail + 512 context arena
     int32_t next_token_greedy();  // argmax of the last logits row (device)
     int32_t next_token_greedy_from(const float* l) const {
         int b = 0;

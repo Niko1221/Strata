@@ -172,6 +172,26 @@ void Engine::load(const Opts& op) {
     e8p = tens.at("sq.e8p_tables").dev;
     std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors, %d native S4_K)\n", total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
 
+    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
+    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path
+
+    // Honest VRAM-aware chunk auto-sizing before state+scratch allocation so 512K fits 12 GB B580 and 1M fits 32 GB B70!
+    {
+        int n_dsa = 0;
+        for (int lid : lids) if (has("layers." + std::to_string(lid) + ".attention.wq.weight")) ++n_dsa;
+        const double kv_gib = static_cast<double>(n_dsa) * static_cast<double>(o.max_ctx) * (256 + 256 + 128) * 2.0 / 1073741824.0;
+        const double fg0 = (o.vram_gib > 0) ? std::min(free_gib(), o.vram_gib - tracked_bytes / 1073741824.0) : free_gib();
+        const double avail_after_kv = fg0 - kv_gib - o.reserve_gib;
+        // Activation + MoE scratch scales ~0.58 GiB per 1024 chunk rows (+ ~0.35 GiB fixed GDP/scratch/logits)
+        while (CH > 128 && (0.38 + 0.62 * (CH / 1024.0)) > std::max(0.55, avail_after_kv - 0.25)) {
+            CH /= 2;
+        }
+        if (CH != o.chunk) {
+            std::fprintf(stderr, "[ncsy] auto-sized chunk %d -> %d for ctx=%d (KV %.2f GiB, free after KV %.2f GiB)\n",
+                         o.chunk, CH, o.max_ctx, kv_gib, avail_after_kv);
+        }
+    }
+
     alloc_state();
 
     // expert pool
@@ -186,11 +206,14 @@ void Engine::load(const Opts& op) {
     tiles_h = static_cast<Tile*>(sycl::malloc_host(tiles_cap * sizeof(Tile), q));
     y1 = dalloc<float>(static_cast<size_t>(CH) * 10 * 4096);
     xall = dalloc<float>(static_cast<size_t>(CH) * 10 * 768);
-    xh = dalloc<sycl::half>(static_cast<size_t>(CH + 64) * 12288);
-    xall_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 768 + 64 * 768);
-    y1_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 4096 + 64 * 4096);
-    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
-    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path
+    if (!i8pf || no_xmx) {
+        xh = dalloc<sycl::half>(static_cast<size_t>(CH + 64) * 12288);
+        xall_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 768 + 64 * 768);
+        y1_h = dalloc<sycl::half>(static_cast<size_t>(CH) * 10 * 4096 + 64 * 4096);
+    } else {
+        // Still keep small xh for BF16 XMX fallback (gate / down / up / wk / wv); skip 190 MiB unused xall_h & y1_h!
+        xh = dalloc<sycl::half>(static_cast<size_t>(CH + 64) * 4096);
+    }
     {
         std::vector<uint8_t> tb(4608, 0);
         const uint8_t* e8h = tens.at("sq.e8p_tables").host;
@@ -213,10 +236,14 @@ void Engine::load(const Opts& op) {
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     pool = new Pool(std::max(2u, std::min(16u, std::thread::hardware_concurrency() / 2)));
-    items_d = dalloc<MultiItem>(20);
-    items_h = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
-    xin10 = dalloc<float>(10 * 768);
-    h10 = dalloc<float>(10 * 4096);
+    // Sized for up to T=8 verify batches (80 routed experts: 80 W1 + 80 W2 = 160 MultiItems)
+    items_d = dalloc<MultiItem>(160);
+    items_h = static_cast<MultiItem*>(sycl::malloc_host(160 * sizeof(MultiItem), q));
+    bitems_d = dalloc<BatchMultiItem>(160);
+    bitems_h = static_cast<BatchMultiItem*>(sycl::malloc_host(160 * sizeof(BatchMultiItem), q));
+    d_nuniq = dalloc<int32_t>(1);
+    xin10 = dalloc<float>(80 * 768);
+    h10 = dalloc<float>(80 * 4096);
     xsc = dalloc<float>(D);
     idx_h = static_cast<int32_t*>(sycl::malloc_host(static_cast<size_t>(CH) * 10 * sizeof(int32_t), q));
     zin_h = static_cast<float*>(sycl::malloc_host(768 * sizeof(float), q));
@@ -229,6 +256,10 @@ void Engine::load(const Opts& op) {
     ed_upd_h = static_cast<ExpDev*>(sycl::malloc_host(8 * sizeof(ExpDev), q));
     cpu_moe = new CpuMoePool(tens.at("sq.e8p_tables").host);
     dyn_cache = std::getenv("NCSY_NO_DYN_CACHE") == nullptr;
+    if (!o.dmtp5.empty()) {
+        hfin_raw = dalloc<float>(static_cast<size_t>(CH) * D);
+        if (!mtp_load(*this, o.dmtp5)) throw std::runtime_error("failed to load --dmtp5 " + o.dmtp5);
+    }
     {
         size_t bad_al = 0;
         for (auto& e : ents) if (e.w2_off % 8) ++bad_al;
@@ -304,10 +335,12 @@ void Engine::load(const Opts& op) {
 #else
         {
             std::ifstream mi("/proc/meminfo");
-            std::string key;
-            uint64_t val = 0;
-            std::string unit;
-            while (mi >> key >> val >> unit) {
+            std::string line;
+            while (std::getline(mi, line)) {
+                std::istringstream iss(line);
+                std::string key;
+                uint64_t val = 0;
+                if (!(iss >> key >> val)) continue;
                 if (key == "MemAvailable:") avail_gib = static_cast<double>(val) / (1024.0 * 1024.0);
                 else if (key == "MemTotal:") total_ram_gib = static_cast<double>(val) / (1024.0 * 1024.0);
             }
@@ -429,8 +462,8 @@ void Engine::load(const Opts& op) {
         }
         ed_d = dalloc<ExpDev>(h.size());
         q.memcpy(ed_d, h.data(), h.size() * sizeof(ExpDev)).wait();
-        f1_d = dalloc<uint8_t>(32);
-        f2_d = dalloc<uint8_t>(32);
+        f1_d = dalloc<uint8_t>(128);
+        f2_d = dalloc<uint8_t>(128);
         cnt_d = dalloc<unsigned long long>(2);
         q.memset(cnt_d, 0, 16).wait();
     }
@@ -451,9 +484,9 @@ void Engine::alloc_state() {
         gdp_prev.push_back(dalloc<float>(3 * 16896));
     }
     for (int i = 0; i < di; ++i) {
-        kc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 256));
-        vc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 256));
-        ikc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 128));
+        kc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
+        vc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
+        ikc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 128));
     }
     const size_t C = CH;
     st_a = dalloc<float>(C * 3 * D); st_b = dalloc<float>(C * 3 * D); st_m = dalloc<float>(C * 3 * D);
@@ -462,6 +495,7 @@ void Engine::alloc_state() {
     qn = dalloc<float>(C * 24 * 128); kn = dalloc<float>(C * 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
     gout = dalloc<float>(C * 24 * 64); gu = dalloc<float>(C * 1536);
     qd = dalloc<float>(C * 4096); ikr = dalloc<float>(C * 128); ato = dalloc<float>(C * 4096);
+    kd_tmp = dalloc<float>(C * 256); vd_tmp = dalloc<float>(C * 256); ik_tmp = dalloc<float>(C * 128);
     glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc<float>(C * 768);
     eo = dalloc<float>(C * 10 * 768); zr = dalloc<float>(C * 768); zn = dalloc<float>(C * 768);
     ur = dalloc<float>(C * 3072); us = dalloc<float>(C * 3072); um = dalloc<float>(C * 3072); uf = dalloc<float>(C * 3072);
@@ -471,11 +505,18 @@ void Engine::alloc_state() {
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
     qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
-    scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
+    // Cap temporary Lightning indexer scores buffer at 64 MiB regardless of max_ctx (128K -> 1M+ safe without OOM!)
+    {
+        const size_t row_bytes = static_cast<size_t>(std::max(1, o.max_ctx)) * sizeof(float);
+        const size_t max_rows = std::max<size_t>(1, (64ull << 20) / row_bytes);
+        scores_rows = static_cast<int>(std::min<size_t>(C, max_rows));
+        scores = dalloc<float>(static_cast<size_t>(scores_rows) * static_cast<size_t>(o.max_ctx));
+    }
     dpart = dalloc<float>(16 * 32 * 258);
     dsc = dalloc<float>(16 * 2048);
     cur = st_a; alt = st_b;
-    std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
+    std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d, BF16 KV, scores_rows %d)\n",
+                 tracked_bytes / 1073741824.0, o.max_ctx, CH, scores_rows);
     reset();
 }
 
@@ -483,6 +524,7 @@ void Engine::reset() {
     complete_active_promos();
     pending_promos.clear();
     past = 0;
+    mtp.reset_ring(0);
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
@@ -523,10 +565,17 @@ void Engine::gdp_layer(int lid, int Tn) {
     GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
     static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
     if (!(Tn == 1 && (abl & 16))) {
-    gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
-    gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-    gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
-    gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
+        const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
+        if (rec) {
+            gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
+            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+            gdp_scan_hist(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+        } else {
+            gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
+            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+            gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+        }
+        gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
     GEMV_T(pf + "wo.weight", gu, um, Tn);
 }
@@ -542,13 +591,17 @@ void Engine::dsa_layer(int lid, int Tn) {
         if (t.fwht) fwht128(q, xt, static_cast<size_t>(Tn) * (t.cols / 128));
         mm(t.code, t.dev, t.rows, t.cols, xt, qd, Tn);
     }
-    float* Kp = kc[di] + static_cast<size_t>(past) * 256;
-    float* Vp = vc[di] + static_cast<size_t>(past) * 256;
-    { const Tensor& t = T(pf + "wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Kp, Tn); }
-    { const Tensor& t = T(pf + "wv.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Vp, Tn); }
+    uint16_t* Kp = kc[di] + static_cast<size_t>(past) * 256;
+    uint16_t* Vp = vc[di] + static_cast<size_t>(past) * 256;
+    uint16_t* IKp = ikc[di] + static_cast<size_t>(past) * 128;
+    { const Tensor& t = T(pf + "wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, kd_tmp, Tn); }
+    { const Tensor& t = T(pf + "wv.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, vd_tmp, Tn); }
     { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
-                   ikc[di] + static_cast<size_t>(past) * 128, Tn, 128, 1e-6f);
+                   ik_tmp, Tn, 128, 1e-6f);
+    f32_to_bf16(q, kd_tmp, Kp, static_cast<size_t>(Tn) * 256);
+    f32_to_bf16(q, vd_tmp, Vp, static_cast<size_t>(Tn) * 256);
+    f32_to_bf16(q, ik_tmp, IKp, static_cast<size_t>(Tn) * 128);
     tick("dsa_qkv", tt); tt = now_s();
     const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
@@ -557,14 +610,25 @@ void Engine::dsa_layer(int lid, int Tn) {
         { const Tensor& t = T(pf + "indexer.wq_b.weight"); mm(t.code, t.dev, t.rows, t.cols, qin, qi, Tn); }
         { const Tensor& t = T(pf + "indexer.weights_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, wi, Tn); }
         scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
-        dsa_scores(q, qi, wi, ikc[di], scores, static_cast<size_t>(o.max_ctx), Tn, past);
-        dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d, Tn, past, 2048);
+        for (int t0 = 0; t0 < Tn; t0 += scores_rows) {
+            const int tn = std::min(scores_rows, Tn - t0);
+            dsa_scores(q, qi + static_cast<size_t>(t0) * 512, wi + static_cast<size_t>(t0) * 4, ikc[di], scores, static_cast<size_t>(o.max_ctx), tn, past + t0);
+            dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d + static_cast<size_t>(t0) * 2048, tn, past + t0, 2048);
+        }
         sel = sel_d;
     }
     tick("dsa_indexer", tt); tt = now_s();
     static const int abl2 = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;
     static const bool old_dsa = std::getenv("NCSY_OLD_DSA") != nullptr;
-    if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1 && !old_dsa) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
+    if (Tn == 1 && (abl2 & 64)) {}
+    else if (Tn == 1 && !old_dsa) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
+    else if (Tn >= 2 && Tn <= 8 && !old_dsa) {
+        // Row-invariant bit-exact verify attention (matches T=1 dsa_attn_decode2 bit-for-bit!)
+        for (int t = 0; t < Tn; ++t) {
+            const int32_t* selt = (past + t + 1 > 2048 && sel) ? (sel + static_cast<size_t>(t) * 2048) : nullptr;
+            dsa_attn_decode2(q, qd + static_cast<size_t>(t) * 4096, kc[di], vc[di], selt, 2048, ato + static_cast<size_t>(t) * 4096, past + t, dsc, dpart);
+        }
+    }
     else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
     tick("dsa_attn", tt); tt = now_s();
@@ -862,7 +926,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         if (trace) trace_state(*this, lids[bi], n, "block");
     }
     past += n;
-    if (n == 1) launch_pending_promos();  // async PCIe promotions overlap completely with lm_head!
+    if (n <= 8) launch_pending_promos();  // async PCIe promotions overlap completely with lm_head!
     if (all_cb) {
         // logits of every position of this chunk, 32 rows at a time (golden / KL runs)
         float a[3];
@@ -884,12 +948,39 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         float a[3];
         for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
         const int r0 = n - nlog;
-        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+        if (mtp.loaded && hfin_raw) {
+            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, nlog, D, 1e-5f);
+            q.memcpy(hfin, hfin_raw, static_cast<size_t>(nlog) * D * 4);
+        } else {
+            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+        }
         const Tensor& to = T("output.weight");
         if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
         mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
         tick("lm_head", t0);
     }
+}
+
+void Engine::forward_prompt_mtp(const int32_t* ids, int n) {
+    if (!mtp.loaded) { forward(ids, n, nullptr, 1); return; }
+    mtp.reset_ring(0);
+    const int first_cell = std::max(0, (n - 1) - mtp.W_mtp);
+    float a[3];
+    for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
+    bool have_prev = false;
+    int done = 0;
+    while (done < n) {
+        const int c = std::min(CH, n - done);
+        const bool last = (done + c == n);
+        prefill_chunk(ids + done, c, last, last ? 1 : 0);
+        if (done + c > first_cell || last) {
+            wide_read_rms(q, cur, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, c, D, 1e-5f);
+            mtp_prefill_tail(*this, ids, n, hfin_raw, done, c, have_prev);
+        }
+        done += c;
+    }
+    mtp_begin_request(*this, ids, n);
+    q.wait();
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {

@@ -529,6 +529,10 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; }
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prof") o.prof = true;
         else {
             // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
@@ -579,12 +583,17 @@ int main(int argc, char** argv) {
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--pack") o.pack = nx();
         else if (a == "--idx") o.idx = nx();
+        else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; }
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prompts") prompts = nx();
         else if (a == "--gen") gen = std::atoi(nx().c_str());
         else if (a == "--dump") dump = nx();
         else if (a == "--chunk") o.chunk = std::atoi(nx().c_str());
         else if (a == "--ctx") o.max_ctx = std::atoi(nx().c_str());
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
+        else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
         else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
         else if (a == "--prof") o.prof = true;
@@ -645,11 +654,41 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double t0 = now_s();
+                std::vector<int32_t> gens;
+                double t1 = 0, t2 = 0, t3 = 0;
+                if (E.mtp.loaded && E.o.spec && !df) {
+                    E.mtp.reset_stats();
+                    E.forward_prompt_mtp(ids.data(), static_cast<int>(ids.size()));
+                    t1 = now_s();
+                    int32_t nxt = E.next_token_greedy();
+                    gens.push_back(nxt);
+                    mtp_note_tokens(E, &nxt, 1);
+                    t2 = now_s();
+                    std::vector<int32_t> em;
+                    bool stop = false;
+                    while (static_cast<int>(gens.size()) < gen && nxt != 2 && !stop) {
+                        const int budget = gen - static_cast<int>(gens.size());
+                        mtp_spec_cycle(E, nxt, budget, em, stop);
+                        for (int32_t tok : em) gens.push_back(tok);
+                        if (!em.empty()) nxt = em.back();
+                        else break;
+                    }
+                    t3 = now_s();
+                    std::printf("%s prompt %zu gen", name.c_str(), ids.size());
+                    for (auto g : gens) std::printf(" %d", g);
+                    const double ar = E.mtp.drafted ? (100.0 * E.mtp.accepted / E.mtp.drafted) : 0.0;
+                    const double tpc = E.mtp.cycles ? (static_cast<double>(E.mtp.emitted) / E.mtp.cycles) : 1.0;
+                    std::printf("  | prefill %.2fs (%.1f tok/s) spec-decode %.1f tok/s (acc %.1f%% %llu/%llu, %.2f tok/cyc, draft %.1fms ver %.1fms)\n",
+                                t1 - t0, ids.size() / (t1 - t0), (gens.size() > 1) ? (gens.size() - 1) / (t3 - t2) : 0.0,
+                                ar, static_cast<unsigned long long>(E.mtp.accepted), static_cast<unsigned long long>(E.mtp.drafted),
+                                tpc, E.mtp.t_draft * 1e3, E.mtp.t_verify * 1e3);
+                    std::fflush(stdout);
+                    continue;
+                }
                 std::vector<float> lg;
                 const int nlog = std::min<int>(64, static_cast<int>(ids.size()));
                 E.forward(ids.data(), static_cast<int>(ids.size()), &lg, nlog);
-                const double t1 = now_s();
-                std::vector<int32_t> gens;
+                t1 = now_s();
                 // the prompt positions: top-64 per logged position
                 if (df) {
                     int32_t hdr[3] = {static_cast<int32_t>(name.size()), nlog, static_cast<int32_t>(ids.size())};
@@ -663,7 +702,7 @@ int main(int argc, char** argv) {
                 }
                 int32_t nxt = E.next_token_greedy_from(lg.data() + static_cast<size_t>(nlog - 1) * V);
                 gens.push_back(nxt);
-                const double t2 = now_s();
+                t2 = now_s();
                 for (int g = 1; g < gen; ++g) {
                     std::vector<float> l1;
                     E.forward(&nxt, 1, &l1, 1);
@@ -675,7 +714,7 @@ int main(int argc, char** argv) {
                     nxt = E.next_token_greedy_from(l1.data());
                     gens.push_back(nxt);
                 }
-                const double t3 = now_s();
+                t3 = now_s();
                 std::printf("%s prompt %zu gen", name.c_str(), ids.size());
                 for (auto g : gens) std::printf(" %d", g);
                 std::printf("  | prefill %.2fs (%.1f tok/s) decode %.1f tok/s (incl. host argmax)\n", t1 - t0, ids.size() / (t1 - t0), (gen > 1) ? (gen - 1) / (t3 - t2) : 0.0);
@@ -703,26 +742,57 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < P; ++i) ids[i] = pool_ids[i % pool_ids.size()];
                 E.reset();
                 E.n_hit = E.n_miss = E.n_ram_hit = E.n_disk_hit = 0;
+                E.mtp.reset_stats();
+                const bool use_spec = E.mtp.loaded && E.o.spec;
                 const double t0 = now_s();
-                E.forward(ids.data(), P, nullptr, 1);
+                if (use_spec) E.forward_prompt_mtp(ids.data(), P);
+                else E.forward(ids.data(), P, nullptr, 1);
                 const double t1 = now_s();
                 E.fold_counters();
                 const long h1 = E.n_hit, m1 = E.n_miss, rr1 = E.n_ram_hit, dd1 = E.n_disk_hit;
                 if (o.prof) { for (auto& kv : E.prof.t) std::printf("PROF-PREFILL %-14s %8.3fs  calls %ld\n", kv.first.c_str(), kv.second, E.prof.n[kv.first]); E.prof.t.clear(); E.prof.n.clear(); }
                 // decode: the first token from the prefill logits, then speed_decode steps
                 int32_t tok = E.next_token_greedy();
+                if (use_spec) mtp_note_tokens(E, &tok, 1);
                 E.fold_counters();
                 E.n_hit = E.n_miss = 0;
+                int produced = 0;
                 const double d0 = now_s();
-                for (int g = 0; g < speed_decode; ++g) {
-                    E.forward(&tok, 1, nullptr, 1);
-                    tok = E.next_token_greedy();
+                if (use_spec) {
+                    std::vector<int32_t> em;
+                    bool stop = false;
+                    while (produced < speed_decode) {
+                        const int budget = speed_decode - produced;
+                        mtp_spec_cycle(E, tok, budget, em, stop);
+                        produced += static_cast<int>(em.size());
+                        if (!em.empty()) tok = em.back();
+                        else break;
+                        // In speed benchmark, if EOS is reached keep decoding with a non-EOS token so full count is timed
+                        if (stop && produced < speed_decode) { tok = pool_ids[produced % pool_ids.size()]; stop = false; }
+                    }
+                } else {
+                    for (int g = 0; g < speed_decode; ++g) {
+                        E.forward(&tok, 1, nullptr, 1);
+                        tok = E.next_token_greedy();
+                        ++produced;
+                    }
                 }
                 const double d1 = now_s();
                 E.fold_counters();
-                std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
-                            "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
-                            P, t1 - t0, P / (t1 - t0), speed_decode, d1 - d0, speed_decode / (d1 - d0), h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
+                if (use_spec) {
+                    const double tpc = E.mtp.cycles ? static_cast<double>(E.mtp.emitted) / E.mtp.cycles : 1.0;
+                    std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
+                                "\"mtp_cycles\": %llu, \"mtp_drafted\": %llu, \"mtp_accepted\": %llu, \"mtp_tok_per_cyc\": %.2f, \"mtp_draft_ms\": %.1f, \"mtp_verify_ms\": %.1f, \"mtp_post_ms\": %.1f, "
+                                "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
+                                P, t1 - t0, P / (t1 - t0), produced, d1 - d0, produced / (d1 - d0),
+                                static_cast<unsigned long long>(E.mtp.cycles), static_cast<unsigned long long>(E.mtp.drafted), static_cast<unsigned long long>(E.mtp.accepted),
+                                tpc, E.mtp.t_draft * 1e3, E.mtp.t_verify * 1e3, E.mtp.t_post * 1e3,
+                                h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
+                } else {
+                    std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
+                                "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
+                                P, t1 - t0, P / (t1 - t0), produced, d1 - d0, produced / (d1 - d0), h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
+                }
                 std::fflush(stdout);
             }
         }

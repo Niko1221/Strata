@@ -109,8 +109,9 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
     const int V = e.V;
     const int tmax = e.CH;
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.ram_bytes >> 20), so.prefix_cache ? 1 : 0);
+    const bool serve_mtp = e.mtp.loaded && e.o.spec;
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -228,6 +229,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
+            const bool use_spec_req = serve_mtp && (temp <= 0.f) && (reused == 0);
+            if (use_spec_req) { e.mtp.reset_ring(0); e.mtp.reset_stats(); }
+            const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
+            float ro_a[3];
+            if (use_spec_req) {
+                for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
+            }
+            bool mtp_have_prev = false;
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
@@ -237,6 +246,10 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (to4k < T) T = to4k;
                 if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
+                if (use_spec_req && (o + T > first_cell || o + T == n)) {
+                    wide_read_rms(e.q, e.cur, ro_a[0], ro_a[1], ro_a[2], reinterpret_cast<const float*>(e.T("norm.weight").dev), e.hfin_raw, T, e.D, 1e-5f);
+                    mtp_prefill_tail(e, ids.data(), n, e.hfin_raw, o, T, mtp_have_prev);
+                }
                 o += T;
                 if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize(static_cast<size_t>(o)); add_ckpt(); live = std::move(save); }
                 const double nw = now_s();
@@ -247,6 +260,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
                 if (stop_req()) { stopped = true; break; }
             }
+            if (use_spec_req && !stopped) { mtp_begin_request(e, ids.data(), n); e.sync(); }
             const double pp_ms = (now_s() - t0) * 1000.0;
             if (stopped) {
                 live.resize(static_cast<size_t>(o));
@@ -274,21 +288,47 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int gen_cnt = 0;
             const char* finish = "length";
             const double tg0 = now_s();
-            while (gen_cnt < max_new) {
-                if (stop_req()) { finish = "stopped"; break; }
+            if (use_spec_req) {
+                mtp_note_tokens(e, &next, 1);
                 std::printf("T %d\n", next);
                 std::fflush(stdout);
                 ++gen_cnt;
-                if (next == 2) { finish = "stop"; break; }
-                if (gen_cnt >= max_new || e.past + 1 >= e.o.max_ctx) { finish = "length"; break; }
-                e.forward(&next, 1, nullptr, 1);
-                live.push_back(next);
-                next = pick();
+                if (next == 2) finish = "stop";
+                std::vector<int32_t> em;
+                bool stop = (next == 2);
+                while (!stop && gen_cnt < max_new && e.past + 4 < e.o.max_ctx) {
+                    if (stop_req()) { finish = "stopped"; break; }
+                    const int budget = max_new - gen_cnt;
+                    mtp_spec_cycle(e, next, budget, em, stop);
+                    for (int32_t tk : em) {
+                        live.push_back(next);
+                        std::printf("T %d\n", tk);
+                        ++gen_cnt;
+                        next = tk;
+                    }
+                    std::fflush(stdout);
+                    if (stop) { finish = "stop"; break; }
+                }
+            } else {
+                while (gen_cnt < max_new) {
+                    if (stop_req()) { finish = "stopped"; break; }
+                    std::printf("T %d\n", next);
+                    std::fflush(stdout);
+                    ++gen_cnt;
+                    if (next == 2) { finish = "stop"; break; }
+                    if (gen_cnt >= max_new || e.past + 1 >= e.o.max_ctx) { finish = "length"; break; }
+                    e.forward(&next, 1, nullptr, 1);
+                    live.push_back(next);
+                    next = pick();
+                }
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
             add_ckpt();  // end of generation (covers the prompt and every token fed back)
             e.fold_counters();
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, static_cast<unsigned long long>(e.n_hit - h0),
+            std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish,
+                        use_spec_req ? static_cast<unsigned long long>(e.mtp.accepted) : 0ull,
+                        use_spec_req ? static_cast<unsigned long long>(e.mtp.drafted) : 0ull,
+                        reused, static_cast<unsigned long long>(e.n_hit - h0),
                         static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0));
             std::fflush(stdout);
         }

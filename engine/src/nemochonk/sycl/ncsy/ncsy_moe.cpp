@@ -183,7 +183,8 @@ void Engine::moe_layer(int lid, int Tn) {
     moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     const bool dasync = Tn == 1 && uniform_flags && async_ok;
-    if (!dasync) q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t)).wait();
+    const bool vasync = (Tn >= 2 && Tn <= 8) && uniform_flags && async_ok;
+    if (!dasync && !vasync) q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t)).wait();
     tick("moe_route", t0);
     t0 = now_s();
 
@@ -203,6 +204,119 @@ void Engine::moe_layer(int lid, int Tn) {
         shared_done = true;
         fwht128_flagged_src<true>(q, h10, 4096, h10, 10, 32, f2_d);  // relu2 + rotate, in place
         if (!(abl & 2)) gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
+    } else if (vasync) {
+        // ---- zero-sync deduplicated lossless batched verify MoE (T=2..8, 100% VRAM + Pinned RAM, bit-exact to T=1!) ----
+        const int ntot = Tn * 10;
+        moe_prep_items_dedup(q, idx_d, ed_d + static_cast<size_t>(slot) * 512, bitems_d, bitems_d + ntot, d_nuniq, xin10, h10, eo, f1_d, f2_d, cnt_d, Tn);
+        fwht128_verify_in(q, zin, xin10, Tn, f1_d);
+        gemv_multi_batch(q, bitems_d, ntot, d_nuniq, 4096, 768, e8p);
+        shared_expert();
+        shared_done = true;
+        fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, f2_d);
+        gemv_multi_batch(q, bitems_d + ntot, ntot, d_nuniq, 768, 4096, e8p);
+    } else if (Tn >= 2 && Tn <= 8 && uniform_flags) {
+        // ---- deduplicated lossless verify MoE on Ultra (Tier 0 VRAM + Tier 1 Pinned RAM direct-PCIe, rare Tier 2/3 staged, bit-exact to T=1!) ----
+        const int ntot = Tn * 10;
+        int ord_gpu[80], ord_cold[80], ngpu = 0, ncold = 0;
+        for (int p = 0; p < ntot; ++p) {
+            const int ei = slot * 512 + idx_h[p];
+            if (exp_dev[ei]) {
+                ord_gpu[ngpu++] = p;
+                touch_vram_expert(ei);
+                ++n_hit;
+            } else if (exp_host[ei]) {
+                ord_gpu[ngpu++] = p;
+                record_miss_expert(ei);
+                ++n_miss;
+                ++n_ram_hit;
+            } else {
+                ord_cold[ncold++] = p;
+                record_miss_expert(ei);
+                ++n_miss;
+            }
+        }
+        // Build deduplicated Tier 0+1 items [0..nu_gpu) and deduplicated Tier 2/3 staged items [nu_gpu..nu_tot)
+        std::vector<std::pair<int, const ExpertEntry*>> st;
+        int sl_map[80];
+        int n_unique_cold = 0;
+        for (int c = 0; c < ncold; ++c) {
+            const int ei = slot * 512 + idx_h[ord_cold[c]];
+            int found = -1;
+            for (int k = 0; k < n_unique_cold; ++k) if (st[k].second == &ents[ei]) { found = k; break; }
+            if (found >= 0) sl_map[c] = found;
+            else {
+                sl_map[c] = n_unique_cold;
+                st.push_back({n_unique_cold, &ents[ei]});
+                ++n_unique_cold;
+            }
+        }
+        for (int p = 0; p < ntot; ++p) {
+            const ExpertEntry& e = ents[slot * 512 + idx_h[p]];
+            rf1_h[p] = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
+            rf2_h[p] = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
+        }
+        q.memcpy(rf1_d, rf1_h, static_cast<size_t>(ntot));
+        q.memcpy(rf2_d, rf2_h, static_cast<size_t>(ntot));
+
+        int seen_ei[80], nu_gpu = 0, nu_cold = 0;
+        auto append_item = [&](int base_off, int& nu, int ei, const uint8_t* slab, int p) {
+            const ExpertEntry& e = ents[ei];
+            for (int u = 0; u < nu; ++u) {
+                if (seen_ei[base_off + u] == ei && bitems_h[base_off + u].cnt < 4) {
+                    const int c = bitems_h[base_off + u].cnt;
+                    bitems_h[base_off + u].x[c] = xin10 + static_cast<size_t>(p) * 768;
+                    bitems_h[base_off + u].y[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bitems_h[base_off + u].cnt = c + 1;
+                    bitems_h[ntot + base_off + u].x[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bitems_h[ntot + base_off + u].y[c] = eo + static_cast<size_t>(p) * 768;
+                    bitems_h[ntot + base_off + u].cnt = c + 1;
+                    return;
+                }
+            }
+            const int idx_u = base_off + nu;
+            seen_ei[idx_u] = ei;
+            BatchMultiItem m1{};
+            m1.W = slab;
+            m1.x[0] = xin10 + static_cast<size_t>(p) * 768;
+            m1.y[0] = h10 + static_cast<size_t>(p) * 4096;
+            m1.code = e.w1_code;
+            m1.cnt = 1;
+            bitems_h[idx_u] = m1;
+            BatchMultiItem m2{};
+            m2.W = slab + e.w2_off;
+            m2.x[0] = h10 + static_cast<size_t>(p) * 4096;
+            m2.y[0] = eo + static_cast<size_t>(p) * 768;
+            m2.code = e.w2_code;
+            m2.cnt = 1;
+            bitems_h[ntot + idx_u] = m2;
+            ++nu;
+        };
+        for (int k = 0; k < ngpu; ++k) {
+            const int p = ord_gpu[k];
+            const int ei = slot * 512 + idx_h[p];
+            append_item(0, nu_gpu, ei, exp_dev[ei] ? exp_dev[ei] : exp_host[ei], p);
+        }
+        for (int c = 0; c < ncold; ++c) {
+            const int p = ord_cold[c];
+            const int ei = slot * 512 + idx_h[p];
+            append_item(nu_gpu, nu_cold, ei, scratch[sl_map[c]], p);
+        }
+        const int nu_tot = nu_gpu + nu_cold;
+        q.memcpy(bitems_d, bitems_h, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        q.memcpy(bitems_d + ntot, bitems_h + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        fwht128_verify_in(q, zin, xin10, Tn, rf1_d);
+        if (nu_gpu > 0) gemv_multi_batch(q, bitems_d, nu_gpu, nullptr, 4096, 768, e8p);
+        shared_expert();
+        shared_done = true;
+        if (nu_cold > 0) {
+            sycl::event ev;
+            stage_slots(st, 0, &ev);
+            q.ext_oneapi_submit_barrier({ev});
+            gemv_multi_batch(q, bitems_d + nu_gpu, nu_cold, nullptr, 4096, 768, e8p);
+        }
+        fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, rf2_d);
+        gemv_multi_batch(q, bitems_d + ntot, nu_tot, nullptr, 768, 4096, e8p);
+        if (ncold > 0) q.wait();  // protect scratch[] before next layer reuses it
     } else if (Tn == 1 && uniform_flags) {
         // ---- decode fallback (NCSY_CPU_MOE=0): hits first, misses staged on copy queue + dynamic cache ----
         const ExpertEntry* en[10];
@@ -279,7 +393,7 @@ void Engine::moe_layer(int lid, int Tn) {
                     for (int c : {en->w1_code, en->w2_code})
                         if (c != C_E8P && c != C_S3K && c != C_MXFP4) i8all = false;
                 }
-        const int tile_rows = i8all ? 32 : (use_x ? 32 : 8);
+        const int tile_rows = i8all ? 64 : (use_x ? 32 : 8);
         std::vector<Tile> t1, t2;
         std::vector<int> r_rs(rounds.size()), r_re(rounds.size()), r_t1b(rounds.size()), r_t1e(rounds.size());
         std::vector<std::vector<std::pair<int, const ExpertEntry*>>> r_stage(rounds.size());
