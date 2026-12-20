@@ -816,6 +816,23 @@ struct GlimmerEngine::Impl {
         return out;
     }
 
+    std::vector<int32_t> verify_tokens_sampled(int count, const SampleOptions& opts, std::mt19937_64& rng) {
+        const int td = model.num_gpus - 1;
+        auto& w = ws[td];
+        const int vocab = model.cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        std::vector<float> rows(static_cast<size_t>(count) * vocab);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(rows.data(), w.logits,
+                                           static_cast<size_t>(count) * vocab * sizeof(float),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        std::vector<int32_t> out(count);
+        for (int i = 0; i < count; ++i) {
+            out[i] = sample_from_logits(rows.data() + static_cast<size_t>(i) * vocab, vocab, opts, rng);
+        }
+        return out;
+    }
+
     void ingest_draft_taps(int T, int df_pos0) {
         if (!model.df_cfg.enabled || T <= 0) return;
         const auto& dc = model.df_cfg;
@@ -990,7 +1007,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.setup_s = t_setup_done - t_start;
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (computing logits only on the last token)
-    const bool use_dflash = (opts.temperature <= 0.0f && impl_->model.df_cfg.enabled);
+    const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = cached;
@@ -1054,7 +1071,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             auto draft_ids = impl_->draft_propose(tok, pos);
             const double t1 = prof ? now_sec() : 0.0;
             impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
-            auto verified = impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size);
+            auto verified = (opts.temperature <= 0.0f)
+                                ? impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size)
+                                : impl_->verify_tokens_sampled(impl_->model.df_cfg.block_size, opts, rng);
             const double t2 = prof ? now_sec() : 0.0;
 
             int accepted = 0;
