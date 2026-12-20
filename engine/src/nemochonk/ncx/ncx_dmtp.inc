@@ -20,6 +20,22 @@ bool Engine::load_dmtp(const std::string& path) {
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
     double t0 = now_s();
+    size_t fb_before = 0, tb_before = 0;
+    ncx_mem_info(&fb_before, &tb_before);
+    const size_t used_before = tb_before - fb_before;
+
+    m.hot_experts = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
+    if (m.hot_experts <= 0 || m.hot_experts >= NEXP) m.hot_experts = NEXP;
+    m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK")))) : 6;
+    {
+        int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
+                                                  : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+        w_req = std::max(1024, std::min(32768, w_req));
+        int wp2 = 1024;
+        while ((wp2 << 1) <= w_req) wp2 <<= 1;
+        m.W_mtp = wp2;
+    }
+
     P = &m.pack;
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
@@ -35,16 +51,14 @@ bool Engine::load_dmtp(const std::string& path) {
     d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
     d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
     d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
-    d.qn_w = up_bf16(p + "attention.indexer.q_input_norm.weight", 1, H);
-    d.qn_b = up_bf16(p + "attention.indexer.q_input_norm.bias", 1, H);
-    d.idx_wq_b = up_bf16(p + "attention.indexer.wq_b.weight", IDX_HEADS * IDX_HD, H);
-    d.idx_wk = up_bf16(p + "attention.indexer.wk.weight", IDX_HD, H);
-    d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
-    d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
-    d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
-    d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-    d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-    d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+    // Indexer-free MTP: skip all 7 attention.indexer.* tensors and full max_ctx BF16 kc/vc/ikc;
+    // allocate bounded power-of-2 symmetric-INT8 NoPE KV ring instead (~4 MiB @ 8K, ~8 MiB @ 16K).
+    m.kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+    m.vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+    m.ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+    m.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+    m.d_ring_meta = dalloc<ncx::MtpRingMeta>(1, &bytes_state);
+    CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
     l.gate = up_bf16(p + "gate.weight", NEXP, H);
@@ -64,31 +78,80 @@ bool Engine::load_dmtp(const std::string& path) {
         m.conf_w.assign((const float*)P->ptr(*cw), (const float*)P->ptr(*cw) + H);
         m.conf_b = *(const float*)P->ptr(*cb2);
     }
-    // experts of the MTP block: the whole Section 4 (about 0.9 GiB) lives in VRAM
+    // Hot-64 MXFP4-only MTP experts (~204 MiB instead of 939 MiB, zero S2_E8P / FWHT in MTP)
+    int n_loaded_exp = 0;
+    size_t mtp_exp_bytes = 0;
     {
-        const uint64_t n4 = m.pack.sec_len[4];
-        m.d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
-        const size_t CH = 128ull << 20;
-        std::vector<uint8_t> hb;
-        for (uint64_t o = 0; o < n4; o += CH) {
-            const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
-            hb.resize(n);
-            if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
-            CK(cudaMemcpy(m.d_sec4 + o, hb.data(), n, cudaMemcpyHostToDevice));
+        if (m.pack.experts.size() != (size_t)NEXP) {
+            std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, m.pack.experts.size());
+            return false;
         }
-        std::vector<ncx::ExpDesc> tab(m.pack.experts.size());
-        for (size_t i = 0; i < tab.size(); ++i) {
-            const ncx::Expert& x = m.pack.experts[i];
-            uint16_t fl = x.flags;
-            if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
-            if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
-            tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
-            tab[i].w2off = x.w2off;
-            tab[i].c1 = x.c1;
-            tab[i].c2 = x.c2;
-            tab[i].flags = fl;
+        std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        std::vector<uint8_t> h_mask((size_t)NEXP, 0);
+        if (m.hot_experts < NEXP) {
+            std::vector<int> keep;
+            keep.reserve((size_t)m.hot_experts);
+            for (int i = 0; i < NEXP && (int)keep.size() < m.hot_experts; ++i) {
+                const ncx::Expert& x = m.pack.experts[(size_t)i];
+                if (x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4) keep.push_back(i);
+            }
+            if (keep.empty()) {
+                for (int i = 0; i < NEXP && (int)keep.size() < m.hot_experts; ++i) keep.push_back(i);
+            }
+            size_t tot = 0;
+            std::vector<size_t> offs(keep.size());
+            for (size_t k = 0; k < keep.size(); ++k) {
+                offs[k] = tot;
+                tot += ((size_t)m.pack.experts[(size_t)keep[k]].bytes + 255u) & ~(size_t)255u;
+            }
+            m.d_sec4 = dalloc<uint8_t>(tot, &bytes_experts);
+            mtp_exp_bytes = tot;
+            std::vector<uint8_t> hb;
+            for (size_t k = 0; k < keep.size(); ++k) {
+                const int e = keep[k];
+                const ncx::Expert& x = m.pack.experts[(size_t)e];
+                hb.resize(x.bytes);
+                if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                uint16_t fl = x.flags;
+                if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+                if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+                tab[(size_t)e].base = m.d_sec4 + offs[k];
+                tab[(size_t)e].w2off = x.w2off;
+                tab[(size_t)e].c1 = x.c1;
+                tab[(size_t)e].c2 = x.c2;
+                tab[(size_t)e].flags = fl;
+                h_mask[(size_t)e] = 1;
+            }
+            n_loaded_exp = (int)keep.size();
+            m.d_res_mask = dalloc<uint8_t>((size_t)NEXP, &bytes_experts);
+            CK(cudaMemcpy(m.d_res_mask, h_mask.data(), (size_t)NEXP, cudaMemcpyHostToDevice));
+        } else {
+            const uint64_t n4 = m.pack.sec_len[4];
+            m.d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
+            mtp_exp_bytes = (size_t)n4;
+            const size_t CH = 128ull << 20;
+            std::vector<uint8_t> hb;
+            for (uint64_t o = 0; o < n4; o += CH) {
+                const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
+                hb.resize(n);
+                if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+                CK(cudaMemcpy(m.d_sec4 + o, hb.data(), n, cudaMemcpyHostToDevice));
+            }
+            for (size_t i = 0; i < tab.size(); ++i) {
+                const ncx::Expert& x = m.pack.experts[i];
+                uint16_t fl = x.flags;
+                if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+                if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
+                tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
+                tab[i].w2off = x.w2off;
+                tab[i].c1 = x.c1;
+                tab[i].c2 = x.c2;
+                tab[i].flags = fl;
+            }
+            n_loaded_exp = NEXP;
+            m.d_res_mask = nullptr;
         }
-        if (tab.size() != (size_t)NEXP) { std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, tab.size()); return false; }
         m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
@@ -114,7 +177,8 @@ bool Engine::load_dmtp(const std::string& path) {
         if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
     }
     m.pack.release_sec1();
-    const size_t T = (size_t)Tmax;
+    m.scratch_rows = std::max(8, std::min(Tmax, 256));
+    const size_t T = (size_t)m.scratch_rows;
     m.pe = dalloc<bf16>(T * H);
     m.ph = dalloc<bf16>(T * H);
     m.pair = dalloc<bf16>(T * 2 * H);
@@ -155,8 +219,12 @@ bool Engine::load_dmtp(const std::string& path) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;
-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
-                 (int)(desc.size() / 4));
+    size_t fb_after = 0, tb_after = 0;
+    ncx_mem_info(&fb_after, &tb_after);
+    const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
+    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d), INT8 KV ring W=%d (%.1f MiB, no indexer), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.W_mtp,
+                 ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
 }
 
@@ -164,8 +232,8 @@ bool Engine::load_dmtp(const std::string& path) {
 void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit) {
     Mtp& m = mtp;
     Layer& l = m.l;
+    Dsa& d = l.dsa;
     const int64_t NH = (int64_t)N * H;
-    static const int mtp_topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK")))) : TOPK;  // pack: --mtp-top-k 6
     embed_rows(tok, N);  // d_emb [N, H]
     nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
     nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, st);
@@ -173,22 +241,31 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     qlin(m.linear, m.pair, N, m.u0);
     if (slot_off) nc_add_bf16(m.u0, slot_off, m.u0, NH, st);
     nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
-    run_dsa(l.dsa, m.mpos, N);  // -> d_mixer
+    // Indexer-free bounded INT8 NoPE dense 16:1 MQA ring
+    qlin(d.wq, d_normed, N, d_dsa_q);
+    nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, N, ATT_HD, H, st);
+    nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, N, ATT_HD, H, st);
+    ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, N, m.W_mtp, st);
+    const int kv_len = std::max(1, std::min(m.W_mtp, (m.mpos + N) - m.mpos_lo));
+    const int n_splits = (kv_len <= 128) ? 1 : std::min(32, (kv_len + 63) / 64);
+    ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32, nullptr, m.mpos, m.mpos_lo, N, m.W_mtp,
+                             n_splits, d_split_o, d_split_ml, d_dsa_o, st);
+    qlin(d.wo, d_dsa_o, N, d_mixer);
+    m.ring_max_written = std::max(m.ring_max_written, m.mpos + N);
+
     nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st);
     nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
-    // shortcut MoE: routed experts read x_sc, the shared expert reads x_ffn
+    // shortcut MoE: routed experts read x_sc (resident-masked top-k), shared expert reads x_ffn
     nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
-    nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, mtp_topk, ROUTED_SCALE, true, st);
+    ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, st);
     nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
-    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
+    ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
-    nc_add_bf16(d_routed_out, d_shared_out, d_ffn_out, NH, st);
-    nc_add_bf16(m.u1, d_ffn_out, m.u0, NH, st);  // u2
-    nc_rmsnorm_bf16(m.u0, m.norm_out, m.out, N, H, EPS, st);
+    ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, m.out, N, H, EPS, st);
     if (commit) m.mpos += N;
 }
 
@@ -205,7 +282,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     Mtp& m = mtp;
     const int EOS = 2;
     reset();
-    m.mpos = 0;
+    m.reset_ring(0);
     out.clear();
     const int Pn = (int)prompt.size();
     bool have_prev = false;
@@ -213,10 +290,36 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         const int T = std::min(Tmax, Pn - o);
         forward(prompt.data() + o, T);
         if (use_spec) {
-            if (have_prev) { int t0 = prompt[(size_t)o]; mtp_forward(&t0, m.h_prev, 1, nullptr, true); }
-            if (T > 1) mtp_forward(prompt.data() + o + 1, d_final_h, T - 1, nullptr, true);
-            CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
-            have_prev = true;
+            const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
+            const int c_beg = have_prev ? (o - 1) : o;
+            const int c_end = o + T - 1;
+            const int run_beg = std::max(c_beg, first_cell);
+            const int run_end = std::min(c_end, Pn - 1);
+            if (run_beg < run_end) {
+                if (m.mpos < run_beg) { m.mpos = run_beg; m.mpos_lo = std::max(m.mpos_lo, run_beg); }
+                if (have_prev && run_beg == o - 1) {
+                    int t0 = prompt[(size_t)o];
+                    mtp_forward(&t0, m.h_prev, 1, nullptr, true);
+                    if (run_end > o) {
+                        for (int off = 0; off < run_end - o; off += m.scratch_rows) {
+                            const int n = std::min(m.scratch_rows, (run_end - o) - off);
+                            mtp_forward(prompt.data() + o + 1 + off, d_final_h + (size_t)off * H, n, nullptr, true);
+                        }
+                    }
+                } else {
+                    for (int off = 0; off < run_end - run_beg; off += m.scratch_rows) {
+                        const int n = std::min(m.scratch_rows, (run_end - run_beg) - off);
+                        mtp_forward(prompt.data() + run_beg + 1 + off, d_final_h + (size_t)(run_beg - o + off) * H, n, nullptr, true);
+                    }
+                }
+            } else if (c_end > m.mpos) {
+                m.mpos = c_end;
+                m.mpos_lo = std::max(m.mpos_lo, c_end);
+            }
+            if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
+                CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+                have_prev = true;
+            }
         }
         if (o + T == Pn) logits(T - 1, 1);
     }

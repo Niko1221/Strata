@@ -93,4 +93,29 @@ void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);
 
+// Fast Partial-MTP kernels (ncx_mtp_kernels.cuh)
+struct MtpRingMeta {
+    int32_t pos;      // logical position of row 0 being written / queried
+    int32_t pos_lo;   // lowest valid logical position in ring
+    int32_t n_tiles;  // active 32-row tiles in proxy head
+    int32_t pad;
+};
+void launch_mtp_router_topk(const float* router_logits, const float* router_biases, const uint8_t* res_mask,
+                            int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale, cudaStream_t st);
+void launch_mtp_kv_ring_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                               int8_t* kc_i8, int8_t* vc_i8, float* ks_f32, float* vs_f32,
+                               const MtpRingMeta* d_meta, int pos_imm, int N, int W_mtp, cudaStream_t st);
+void launch_mtp_mqa_ring(const __nv_bfloat16* q,
+                         const int8_t* kc_i8, const int8_t* vc_i8,
+                         const float* ks_f32, const float* vs_f32,
+                         const MtpRingMeta* d_meta, int pos_imm, int pos_lo_imm,
+                         int N, int W_mtp, int n_splits,
+                         float* split_o, float* split_ml, __nv_bfloat16* out, cudaStream_t st);
+void launch_mtp_res3_rmsnorm(const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* c,
+                             const __nv_bfloat16* w, __nv_bfloat16* out, int N, int H, float eps, cudaStream_t st);
+void launch_split_q8_cols(const int8_t* q_in, const float* sc_in,
+                          int8_t* q_left, float* sc_left,
+                          int8_t* q_right, float* sc_right,
+                          int N, int H, cudaStream_t st);
+
 }  // namespace ncx
