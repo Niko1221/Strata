@@ -1644,6 +1644,155 @@ k_dequant_iq3s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
     kq_store4_signed(y + 4, g1, (sbyte >> 4) & 0xFu, scale);
 }
 
+// Additional prefill dequant kernels (Q2_0, Q2_K, IQ2_XXS, IQ4_XS, IQ1_S, IQ1_M).
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_q2_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nb) {
+    const int64_t b = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const uint8_t* p = src + b * 18;
+    const float d = ld_f16_f32(p);
+    // 64 weights packed 4/byte: lane owns elements (2*lane, 2*lane+1) inside byte (lane>>1)
+    const uint8_t packed = __ldg(p + 2u + (size_t)(lane >> 1));
+    const int sh = (lane & 1) * 4;
+    const int q0 = (int)((packed >> sh) & 3u) - 1;
+    const int q1 = (int)((packed >> (sh + 2)) & 3u) - 1;
+    DstT* y = dst + b * 64 + lane * 2;
+    y[0] = cvt_f32_dst<DstT>(d * (float)q0);
+    y[1] = cvt_f32_dst<DstT>(d * (float)q1);
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_q2k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 84;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int n = ib32 >> 2;
+    const int shift = (ib32 & 3) * 2;
+    const int hf = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p + 80u);
+    const float dmin = ld_f16_f32(p + 82u);
+    const uint8_t scb = __ldg(p + (size_t)(2 * ib32 + hf));
+    const float dl = d * (float)(scb & 0xFu);
+    const float ml = dmin * (float)(scb >> 4);
+    const uint8_t* qp = p + 16u + (size_t)(32 * n + hf * 16 + sub8 * 8);
+    DstT* y = dst + sb * 256 + q_off;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint8_t q = (__ldg(qp + k) >> shift) & 3u;
+        y[k] = cvt_f32_dst<DstT>(fmaf(dl, (float)q, -ml));
+    }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq2xxs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 66;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint32_t aux0 = ld_u32_a2(p + 2u + (size_t)ib32 * 8u);
+    const uint32_t aux1 = ld_u32_a2(p + 6u + (size_t)ib32 * 8u);
+    const float scale = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+    const uint64_t grid = iq::c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+    const uint8_t signs = iq::c_ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+    DstT* y = dst + sb * 256 + q_off;
+    kq_store4_signed(y, (uint32_t)grid, signs & 0xFu, scale);
+    kq_store4_signed(y + 4, (uint32_t)(grid >> 32), (signs >> 4) & 0xFu, scale);
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq4xs(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 136;
+    const int ib = lane >> 2, l = lane & 3;
+    const int hi_nib = l >> 1;
+    const int sub8 = l & 1;
+    const int q_off = (ib << 5) + (hi_nib << 4) + (sub8 << 3);
+    const float d = ld_f16_f32(p);
+    const uint16_t sh = ld_u16(p + 2u);
+    const uint8_t sl_b = __ldg(p + 4u + (size_t)(ib >> 1));
+    const int ls = ((sl_b >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+    const float scale = d * (float)(ls - 32);
+    const uint8_t* qp = p + 8u + (size_t)(ib * 16 + sub8 * 8);
+    DstT* y = dst + sb * 256 + q_off;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint8_t b = __ldg(qp + k);
+        const int8_t v = iq::c_kvalues_iq4nl[hi_nib ? (b >> 4) : (b & 15u)];
+        y[k] = cvt_f32_dst<DstT>(scale * (float)v);
+    }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq1s(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 50;
+    const int ib32 = lane >> 2, l = lane & 3;
+    const int q_off = (ib32 << 5) + (l << 3);
+    const float d = ld_f16_f32(p);
+    const uint16_t qhv = ld_u16(p + 34u + (size_t)(ib32 * 2));
+    const float dl = d * (float)(2 * ((qhv >> 12) & 7u) + 1);
+    const float delta = (qhv & 0x8000u) ? -0.125f : 0.125f;
+    const uint32_t gidx = (uint32_t)__ldg(p + 2u + (size_t)(ib32 * 4 + l)) | (((uint32_t)(qhv >> (3 * l)) & 7u) << 8);
+    const uint64_t gp = iq::c_iq1s_grid[gidx];
+    DstT* y = dst + sb * 256 + q_off;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int8_t qv = (int8_t)((gp >> (8 * k)) & 0xFFu);
+        y[k] = cvt_f32_dst<DstT>(dl * ((float)qv + delta));
+    }
+}
+
+template <typename DstT>
+__global__ void __launch_bounds__(128, 8)
+k_dequant_iq1m(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+    const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (sb >= nsb) return;
+    const uint8_t* p = src + sb * 56;
+    const int ib = lane >> 2, l = lane & 3;
+    const int hf = l >> 1;
+    const int q_off = (ib << 5) + (l << 3);
+    const uint16_t sc0 = ld_u16(p + 48u);
+    const uint16_t sc1 = ld_u16(p + 50u);
+    const uint16_t sc2 = ld_u16(p + 52u);
+    const uint16_t sc3 = ld_u16(p + 54u);
+    const uint16_t scale_u16 = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                          ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+    const float d = __half2float(__ushort_as_half(scale_u16));
+    const uint16_t sc_pair = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+    const uint16_t sc_ib = (uint16_t)(sc_pair >> (6 * (ib & 1)));
+    const int sc3b = hf ? ((sc_ib >> 3) & 7u) : (sc_ib & 7u);
+    const float dl = d * (float)(2 * sc3b + 1);
+    const uint8_t qhb = __ldg(p + 32u + (size_t)(2 * ib + hf));
+    const uint8_t qsb = __ldg(p + (size_t)(4 * ib + l));
+    const uint32_t gidx = (uint32_t)qsb | (((uint32_t)qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+    const float delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+    const uint64_t gp = iq::c_iq1s_grid[gidx];
+    DstT* y = dst + sb * 256 + q_off;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int8_t qv = (int8_t)((gp >> (8 * k)) & 0xFFu);
+        y[k] = cvt_f32_dst<DstT>(dl * ((float)qv + delta));
+    }
+}
+
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(kq_bf16_to_f32(in[i]));
@@ -2039,17 +2188,25 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
     if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
         k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
+    } else if (qt == NcQuantType::Q2_0) {
+        int64_t nb = total_elems / 64;
+        k_dequant_q2_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
     } else {
         int64_t nsb = total_elems / 256;
         int blocks = (int)((nsb + 3) / 4);
-        if (qt == NcQuantType::Q4_K)      k_dequant_q4k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q6_K) k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q5_K) k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q3_K) k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        if (qt == NcQuantType::Q4_K)         k_dequant_q4k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::Q6_K)    k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::Q5_K)    k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::Q3_K)    k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::Q2_K)    k_dequant_q2k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ2_XXS) k_dequant_iq2xxs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::IQ2_XS)  k_dequant_iq2xs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::IQ2_S)   k_dequant_iq2s<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::IQ3_XXS) k_dequant_iq3xxs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
         else if (qt == NcQuantType::IQ3_S)   k_dequant_iq3s<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ4_XS)  k_dequant_iq4xs<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ1_S)   k_dequant_iq1s<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        else if (qt == NcQuantType::IQ1_M)   k_dequant_iq1m<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
     }
 }
 
@@ -2057,14 +2214,20 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
 bool nc_dequant_t_supports(NcQuantType qt) {
     switch (qt) {
         case NcQuantType::Q8_0:
+        case NcQuantType::Q2_0:
         case NcQuantType::Q4_K:
         case NcQuantType::Q6_K:
         case NcQuantType::Q5_K:
         case NcQuantType::Q3_K:
+        case NcQuantType::Q2_K:
+        case NcQuantType::IQ2_XXS:
         case NcQuantType::IQ2_XS:
         case NcQuantType::IQ2_S:
         case NcQuantType::IQ3_XXS:
         case NcQuantType::IQ3_S:
+        case NcQuantType::IQ4_XS:
+        case NcQuantType::IQ1_S:
+        case NcQuantType::IQ1_M:
             return true;
         default:
             return false;

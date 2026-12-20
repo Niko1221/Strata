@@ -625,9 +625,11 @@ struct GlimmerEngine::Impl {
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
                 static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
-                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 11 || mat.ggml_type == 12 ||
-                                         mat.ggml_type == 13 || mat.ggml_type == 14 || mat.ggml_type == 17 ||
-                                         mat.ggml_type == 18 || mat.ggml_type == 21 || mat.ggml_type == 22);
+                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
+                                         mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14 ||
+                                         mat.ggml_type == 16 || mat.ggml_type == 17 || mat.ggml_type == 18 ||
+                                         mat.ggml_type == 19 || mat.ggml_type == 21 || mat.ggml_type == 22 ||
+                                         mat.ggml_type == 23 || mat.ggml_type == 29 || mat.ggml_type == 42);
                 if (!use_bf16_pf && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0 &&
                     static_cast<size_t>(N) * K <= w.nc_deq_elems * 2) {
                     auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);

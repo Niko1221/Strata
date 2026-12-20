@@ -45,6 +45,7 @@ enum class NcQuantType : uint8_t {
     S8_K      = 28,
     S6_K      = 29,
     S2_E8P    = 30,
+    Q2_0      = 31,  // 64 elems, 18 B (GGUF type 42)
     UNKNOWN   = 255
 };
 
@@ -73,6 +74,7 @@ inline bool nc_qtype_from_gguf(uint32_t gid, NcQuantType& out) noexcept {
         case 29: out = NcQuantType::IQ1_M;     return true;
         case 30: out = NcQuantType::BF16;      return true;
         case 39: out = NcQuantType::MXFP4_BLK; return true;
+        case 42: out = NcQuantType::Q2_0;      return true;
         default: out = NcQuantType::UNKNOWN;   return false;
     }
 }
