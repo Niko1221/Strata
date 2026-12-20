@@ -494,9 +494,30 @@ public:
                     done(L.up_exps);
                     cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
                     const GpuMat& Dn = use(L.down_exps);
+                    // Diagnostics only, limited to the first two steps of the process.
+                    const bool probe = step_no_ < 2 && NE == 4 && K == 4 &&
+                                       std::getenv("STRATA_MUSE_EXPERT_PROBE") != nullptr;
+                    std::vector<float> contribution(probe ? (size_t)(4 * N) : 0);
                     for (size_t i = 0; i < rt.experts.size(); ++i) {
                         gemv_rows(Dn, moe_fg_ + i * FF, fd_, rt.experts[i] * N, N);
+                        if (probe)
+                            cuda_check(cudaMemcpy(contribution.data() + i * N, fd_, N * sizeof(float),
+                                                  cudaMemcpyDeviceToHost), "expert probe");
                         k_moe_combine<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (float) rt.weights[i], (int) N);
+                    }
+                    if (probe) {
+                        // Gram matrix recovers the squared error of every omitted subset
+                        // without saving hidden states or changing the forward pass.
+                        std::fprintf(stderr, "MUSE_GRAM %lld %lld", (long long)step_no_, (long long)l);
+                        for (int j = 0; j < 4; ++j) {
+                            for (int k = 0; k < 4; ++k) {
+                                double dot = 0;
+                                for (int64_t d = 0; d < N; ++d)
+                                    dot += (double)contribution[j*N+d] * contribution[k*N+d];
+                                std::fprintf(stderr, " %.12g", dot * rt.weights[j] * rt.weights[k]);
+                            }
+                        }
+                        std::fprintf(stderr, "\n");
                     }
                     done(L.down_exps);
                     k_moe_finalize<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (int) N);

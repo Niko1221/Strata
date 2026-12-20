@@ -609,7 +609,7 @@ def _estimate_bytes(records: list[tuple[str, bytes]], planned: list[PlannedTenso
 
 
 def _write(src_path: Path, out_path: Path, src: GgufHeader, records: list[tuple[str, bytes]],
-           planned: list[PlannedTensor], chunk: int) -> None:
+           planned: list[PlannedTensor], chunk: int, *, stack_writer=_write_expert) -> None:
     alignment = src.alignment
     cursor = 0
     for t in planned:
@@ -641,7 +641,7 @@ def _write(src_path: Path, out_path: Path, src: GgufHeader, records: list[tuple[
                 elif t.role == "router":
                     dst_f.write(uniform_router_bytes(t.n_embd, t.experts))
                 else:
-                    _write_expert(src_f, dst_f, src.data_start, t, chunk)
+                    stack_writer(src_f, dst_f, src.data_start, t, chunk)
                 pad = _align_up(nbytes, alignment) - nbytes
                 if pad:
                     dst_f.write(b"\x00" * pad)

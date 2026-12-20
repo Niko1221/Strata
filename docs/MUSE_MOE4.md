@@ -1,5 +1,7 @@
 # Muse-Glimmer 1.5 30B on Windows
 
+> Local GGUF verification failed on a repeat read. Do not use or publish the affected files. [Diagnostic results](MUSE_RESEARCH.ja.md)
+
 This source build runs a short benchmark or completes a piece of text. It loads the model once per request. It does not add a persistent chat service to the installed app.
 
 ## Choose a file
@@ -86,7 +88,7 @@ The validator checks the tensor directory, all expert shapes and all router valu
 
 ## Local model provenance
 
-The input matches [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface.co/joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/tree/6f336a8c48a080c430df90e3987da1d4f4e41495). SHA-256 values measured on the test machine follow.
+Only the first read matched [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface.co/joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/tree/6f336a8c48a080c430df90e3987da1d4f4e41495). SHA-256 values measured on the test machine follow.
 
 | File | SHA-256 |
 |---|---|

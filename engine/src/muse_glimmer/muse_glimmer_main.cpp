@@ -264,6 +264,7 @@ struct Serve {
     Runner& m;
     int64_t ctx;
     int64_t eos;   // -1: none
+    std::ofstream* prompt_logits = nullptr;
     std::atomic<bool> stop{false};
     std::mutex mu;
     std::condition_variable cv;
@@ -342,6 +343,15 @@ struct Serve {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 0 0 0 0 0 0.0 %zu 0\n", ids.size(), prompt_ms, ids.size());
             std::fflush(stdout);
             return;
+        }
+        if (prompt_logits) {
+            prompt_logits->write((const char*) logits.data(), (std::streamsize)(logits.size() * sizeof(float)));
+            prompt_logits->flush();
+            if (!*prompt_logits) {
+                std::printf("ERR failed to write prompt logits\n");
+                std::fflush(stdout);
+                return;
+            }
         }
         std::mt19937_64 rng(smp.seed);
         std::vector<int32_t> hist(ids.begin(), ids.end());
@@ -606,7 +616,15 @@ int run(int argc, char** argv) {
             if (ctx <= 0) ctx = 32768;
             int64_t eos = -1;
             if (const MetaValue* v = model.meta().get("tokenizer.ggml.eos_token_id")) eos = (int64_t) v->u;
-            Serve s{m, ctx, eos};
+            std::ofstream prompt_logits;
+            if (!dump.empty()) {
+                prompt_logits.open(dump, std::ios::binary | std::ios::trunc);
+                if (!prompt_logits) {
+                    std::fprintf(stderr, "cannot open prompt logits output\n");
+                    return 2;
+                }
+            }
+            Serve s{m, ctx, eos, dump.empty() ? nullptr : &prompt_logits};
             return s.run();
         }
         std::vector<float> logits;
