@@ -185,7 +185,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
-    static constexpr int kMaxChunk = 256;
+    static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
     DeviceWorkspace ws[2];
@@ -228,7 +228,7 @@ struct GlimmerEngine::Impl {
             if (cublasLtCreate(&w.lt) != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cublasLtCreate failed");
             }
-            w.lt_ws = w.alloc<uint8_t>(4 * 1024 * 1024);
+            w.lt_ws = w.alloc<uint8_t>(32 * 1024 * 1024);
 
             w.d_pos     = w.alloc<int>(1);
 
@@ -424,7 +424,7 @@ struct GlimmerEngine::Impl {
                     }
                     strata::nemochonk::nc_dequant_to_fp8(nc_qt, static_cast<const uint8_t*>(mat.d_ptr), w_fp8,
                                                          static_cast<int64_t>(N) * K, w.stream);
-                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 4 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
+                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 32 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
                         return;
                     }
                 }
@@ -585,7 +585,7 @@ struct GlimmerEngine::Impl {
                 cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
             if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                kernels::k_gqa_flash_prefill<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                     w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                     w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
             } else {
