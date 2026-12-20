@@ -257,9 +257,9 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
     e.qlin(m.linear, m.pair, N, m.u0);
     nc_rmsnorm_bf16(m.u0, l.attn_norm, e.d_normed, N, H, EPS, e.st);
     Dsa& d = l.dsa;
-    nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, N, ATT_HD, H, e.st);
-    nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, N, ATT_HD, H, e.st);
-    nc_bf16_linear(e.cb, e.d_normed, d.idx_wk, e.d_idx_k, N, IDX_HD, H, e.st);
+    e.bf16_linear(e.d_normed, d.wk, e.d_dsa_k, N, ATT_HD, H);
+    e.bf16_linear(e.d_normed, d.wv, e.d_dsa_v, N, ATT_HD, H);
+    e.bf16_linear(e.d_normed, d.idx_wk, e.d_idx_k, N, IDX_HD, H);
     nc_kv_cache_append(e.d_dsa_k, e.d_dsa_v, d.kc, d.vc, m.mpos, N, ATT_HD, e.st, NcKvType::BF16);
     nc_layernorm_bf16(e.d_idx_k, d.kn_w, d.kn_b, e.d_idx_kn, N, IDX_HD, DSA_EPS, e.st);
     nc_idx_k_cache_append(e.d_idx_kn, d.ikc, m.mpos, N, IDX_HD, e.st);
@@ -312,10 +312,10 @@ static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, fl
     ids33[0] = d0;
     for (int s = 0; s < 4; ++s) for (int k = 0; k < 8; ++k) ids33[1 + 8 * s + k] = (s < max_extra) ? cand[s][k] : d0;
     e.embed_rows(ids33, 33);
-    nc_bf16_linear(e.cb, e.d_emb, m.w_tree, m.cproj, 33, 64, H, e.st);
+    e.bf16_linear(e.d_emb, m.w_tree, m.cproj, 33, 64, H);
     for (int s = 0; s < 4; ++s) {
         nc_bf16_linear(e.cb, m.out + (size_t)s * H, m.w_tree + (size_t)s * 64 * H, m.qbuf + s * 64, 1, 64, H, e.st);
-        nc_bf16_linear(e.cb, e.d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H, e.st);
+        e.bf16_linear(e.d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H);
     }
     std::vector<uint16_t> cp(33 * 64), qb(4 * 64), pa((size_t)4 * 33 * 64);
     CK(cudaMemcpyAsync(cp.data(), m.cproj, cp.size() * 2, cudaMemcpyDeviceToHost, e.st));
