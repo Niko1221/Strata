@@ -69,6 +69,18 @@ class Table(unittest.TestCase):
         self.assertEqual((len(cards), unified, mac), (1, False, False))
         self.assertEqual(strata_setup.nemochonk_cards({"unified_gb": 64.0, "uma": True}, [])[1:], (True, True))
         self.assertEqual(strata_setup.nemochonk_cards({"uma": True, "vram_gb": 64.0}, [])[1:], (True, False))
+        # #10329: integer GPU indices in `multi` resolve to card dicts (via gpu_info on CUDA or amd list on HIP)
+        g0 = {"index": 0, "name": "RTX 3060", "vram_gb": 12.0, "arch": "86"}
+        g1 = {"index": 1, "name": "RTX 3060", "vram_gb": 12.0, "arch": "86"}
+        with mock.patch.object(strata_setup, "gpu_info", side_effect=lambda i: g0 if i == 0 else g1):
+            cards2, u2, m2 = strata_setup.nemochonk_cards(g0, [0, 1])
+        self.assertEqual((len(cards2), u2, m2), (2, False, False))
+        self.assertEqual([c["index"] for c in cards2], [0, 1])
+        # HIP resolves from amd list
+        a0 = {"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"}
+        a1 = {"index": 1, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"}
+        cards_hip, _, _ = strata_setup.nemochonk_cards(a0, [0, 1], hip=True, amd=[a0, a1])
+        self.assertEqual([c["index"] for c in cards_hip], [0, 1])
 
     def test_kv_words(self):
         self.assertEqual(strata_setup.nemochonk_kv(ns(kv="q8_0")), "q8_0")
@@ -99,7 +111,7 @@ class ChoicesFromConfig(unittest.TestCase):
 class Install(unittest.TestCase):
     """install_nemochonk with the engine and the network stubbed: what it writes."""
 
-    def run_install(self, a, gpu, ram, home_dir, cuda=13):
+    def run_install(self, a, gpu, ram, home_dir, cuda=13, multi=None):
         engine_dir = home_dir / "engine-nemochonk"
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
@@ -112,7 +124,7 @@ class Install(unittest.TestCase):
                 mock.patch.object(strata_setup, "free_gb", return_value=900.0), \
                 mock.patch.object(strata_setup, "hy4_pc", return_value=(gpu.get("vram_gb"), ram, False)), \
                 mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
-            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, [], 8080, ram, None)
+            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, False, [], cuda, multi if multi is not None else [], 8080, ram, None)
 
     def test_a_community_gguf_is_refused_early(self):
         nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
@@ -251,6 +263,28 @@ class Install(unittest.TestCase):
             self.assertIn(F.DMTP5_FILE, fetched)
             cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE))
+
+    def test_multi_gpu_writes_single_lead_when_not_peer_and_pair_when_peer(self):
+        # #10329: 2x3060 (2x12 GB) falls back to single lead GPU (no --peer-device, cfg["gpu"] == 0); 2x3090 (2x24 GB) Compact uses peer mode (--peer-device 1, cfg["gpu"] == [0, 1])
+        for vram, want_peer, want_gpu in ((12.0, False, 0), (24.0, True, [0, 1])):
+            g0 = {"index": 0, "name": f"Card0 {vram:g}G", "vram_gb": vram, "arch": "86", "count": 2}
+            g1 = {"index": 1, "name": f"Card1 {vram:g}G", "vram_gb": vram, "arch": "86", "count": 2}
+            with tempfile.TemporaryDirectory(prefix="strata-nemo-multi-") as td:
+                home_dir = Path(td)
+                folder = home_dir / "models" / F.FAMILY
+                (folder / "tokenizer").mkdir(parents=True)
+                for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):
+                    with open(folder / n, "wb") as f:
+                        sparse_sized(f, F.FILES[n][0])
+                for n in F.TOKENIZER_NEEDED:
+                    (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                        mock.patch.object(strata_setup, "gpu_info", side_effect=lambda i: g0 if i == 0 else g1):
+                    self.assertEqual(self.run_install(a, g0, 64.0, home_dir, multi=[0, 1]), 0, vram)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual("--peer-device" in cfg["args"], want_peer, vram)
+                self.assertEqual(cfg.get("gpu"), want_gpu, vram)
 
 
 class OwnPackFolder(unittest.TestCase):

@@ -44,14 +44,17 @@ PEER_DIRECT_MIN_RAM_GIB = 8.0
 # ---- our pack's numbers ----
 TRUNK_GIB = 4.95                    # architecture doc, section 12
 SECTION2_GIB = 0.10                 # lookahead / draft screening head: 51 MiB L2 head + ids + small tables
+CTX_OVERHEAD_GIB = 0.78             # ncx_main.cu: CUDA/HIP context + cuBLAS + loaded kernel modules (calibrated)
 GDP_SLOT_GIB = F.GDP_STATE_MIB_PER_SLOT / 1024.0
+GDP_STATE_GIB = 0.24                # ncx_main.cu: 32 GDP layers FP32 state + conv + 8-slot verify history
 DMTP5_VRAM_GIB = 1.25               # ncx_main.cu mtp_gib_plan: the DMTP-5 block weights + its caches, the room the engine's own plan keeps for --dmtp5 (the old 300 MiB was the weights alone)
-ACT_SCRATCH_GIB = 0.25              # nemochonk_file.cpp: act_scratch (at most 256 MiB)
+ACT_SCRATCH_GIB = 0.25              # legacy constant kept for callers; plan() uses scratch_gib(card_gib) matching ncx_main.cu
+MIN_POOL_GIB = 0.08                 # ncx_main.cu: at least 24 expert pool slots (~3.2 MiB max slab)
 #: No reserve of ours beside the Computer use rule (nemochonk_family.RAM_RESERVE_*): the video memory a card keeps free of experts is the ENGINE's own driver margin (ncx NCX_RESERVE_GIB 0.375, on every
 #: card), the RAM kept free is the profile's (2 GiB, or a fifth of the RAM; the person's own number wins), and a pool shared with the system (Strix Halo, DGX Spark, a Mac) is the free RAM less that same RAM
 #: reserve.  Earlier numbers (6 GiB for the system, 45 % of the RAM as the pinned roof, 75 % of a Mac as the pool, 8 GiB on a shared-memory PC, 0.5 GiB for experts, 0.25 GiB headroom) are gone.
 SECOND_CARD_RESERVE_GIB = F.ENGINE_VRAM_MARGIN_GIB     # the engine's margin, per card
-KV_LAYER_BYTES = {"bf16": 1152, "q8_0": 672, "q4_0": 416, "fp8": 640, "k8v4": 544}      # fp8 / k8v4: the pack's own formats (listed for the numbers; the engine's --kv does not take them)
+KV_LAYER_BYTES = {"bf16": 1280, "q8_0": 672, "q4_0": 416, "fp8": 640, "k8v4": 544}      # ncx_main.cu bf16: (ATT_HD 256 + ATT_HD 256 + IDX_HD 128) * 2 = 1280 B/layer; fp8 / k8v4 listed for reference
 DSA_LAYERS = 8
 SMALL_CARD_GIB = 12.0               # a card under this starts without the drafter unless asked: its head and extra KV layer take room the experts need
 ELASTIC_ABOVE_CTX = 262_144
@@ -306,9 +309,20 @@ def kv_gib(ctx: int, kv: str = F.DEFAULT_KV, dmtp5: bool = True) -> float:
     return layers * KV_LAYER_BYTES.get(kv, KV_LAYER_BYTES["bf16"]) * int(ctx) / GIB
 
 
-def fixed_gib(slots: int = 1, dmtp5: bool = True) -> float:
-    """VRAM that does not depend on where the experts are or on the context: the trunk, Section 2, the GDP state of every slot, DMTP5, scratch (the engine's own driver margin, F.ENGINE_VRAM_MARGIN_GIB, is taken off the card separately)."""
-    return TRUNK_GIB + SECTION2_GIB + GDP_SLOT_GIB * max(1, int(slots)) + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + ACT_SCRATCH_GIB
+def scratch_gib(card_gib: float | None = None) -> float:
+    """Activation + GEMM + dequant scratch by card size, matching ncx_arch.hpp default_tmax (512 on <=8.5 GiB, 1024 on <=12.5 GiB, 2048 on larger cards)."""
+    if card_gib is not None and float(card_gib) <= 8.5:
+        return 0.45
+    if card_gib is not None and float(card_gib) <= 12.5:
+        return 0.70
+    return 1.15
+
+
+def fixed_gib(slots: int = 1, dmtp5: bool = True, card_gib: float | None = None, *, cpu_only: bool = False) -> float:
+    """VRAM that does not depend on where the experts are or on the context: CUDA/HIP context overhead, trunk, Section 2, GDP state (+ verify history), DMTP5, and card-sized scratch
+    (aligned with ncx_main.cu Engine::plan; the engine's own driver margin, F.ENGINE_VRAM_MARGIN_GIB, is taken off the card separately)."""
+    ctx_oh = 0.0 if cpu_only else CTX_OVERHEAD_GIB
+    return ctx_oh + TRUNK_GIB + SECTION2_GIB + GDP_STATE_GIB * max(1, int(slots)) + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + scratch_gib(card_gib)
 
 
 def dmtp5_word(choice) -> str | None:
@@ -437,16 +451,15 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
-    fixed = fixed_gib(slots, use_dmtp5)
+    fixed = fixed_gib(slots, use_dmtp5, card_gib, cpu_only=not discrete and not unified)
     if discrete:
         room = vram - fixed
         if room < kv_gib(MIN_CONTEXT * 2, kv, use_dmtp5) and use_dmtp5 and str(dmtp5).lower() not in ("on", "true", "1", "yes"):
             use_dmtp5 = False                     # no room for the drafter's extra KV layer: it is left out (unless the person asked for it)
-            fixed = fixed_gib(slots, False)
-    elastic = bool(discrete and want_ctx >= ELASTIC_ABOVE_CTX)
+            fixed = fixed_gib(slots, False, card_gib)
+    elastic = False                               # ncx does not use elastic KV by default (only NCX_ELASTIC_KV env): the whole requested context is allocated up front
     kv_total = kv_gib(want_ctx, kv, use_dmtp5)
-    # a long context grows on demand (--elastic): the placement counts what the card holds at the start
-    kv_on_card = min(kv_total, kv_gib(min(want_ctx, F.DEFAULT_CONTEXT), kv, use_dmtp5)) if elastic else kv_total
+    kv_on_card = kv_total
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
     vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on the card (or the shared pool) they are part of the card's use
     if discrete and vision and vdev == "gpu":
@@ -493,13 +506,14 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vision_hold=True)
     need_more = 0.0
     fits = True
-    floor = kv_gib(MIN_CONTEXT, kv, use_dmtp5)
     if discrete:
-        if vram - fixed < floor + 0.05:
-            fits, need_more = False, fixed + floor + 0.05 - vram
+        min_vram = fixed + kv_on_card + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB
+        if vram < min_vram:
+            fits, need_more = False, min_vram - vram
     elif unified:
-        if vram < fixed + floor:
-            fits, need_more = False, fixed + floor - vram
+        min_pool = fixed + kv_on_card + vision_gib
+        if vram < min_pool:
+            fits, need_more = False, min_pool - vram
         elif backend == "metal" and ssd > 0.05:       # the Metal engine has no tiers: it maps the whole pack, so what does not fit the Mac's pool is a build this Mac cannot run
             fits, need_more = False, ssd
     elif free_ram - keep < host_fixed + vision_ram:
@@ -568,14 +582,33 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     lead = card if isinstance(card, dict) else (max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None) if not unified else None)      # `card`: the lead card when the plan has no card list (a unified pool)
     p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
              profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead)
-    use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)
     chosen_gpus = list(gpus or [])
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
     asym = asymmetric_pair(chosen_gpus)
+    # ncx --peer-device (ncx_peer_engine.inc) is CUDA-only and fully VRAM-resident (no pool mode: exits 6 if 100 % of experts do not fit across both cards).
+    # Emit --peer-device ONLY when backend == "cuda" AND len(chosen_gpus) >= 2 AND p["tier"] == "vram"; otherwise fall back to single-GPU pool+RAM on the lead card (#10329).
+    use_peer = str(backend or "cuda").lower() == "cuda" and len(chosen_gpus) >= 2 and p["tier"] == "vram"
     peer = None
-    if len(chosen_gpus) >= 2:                          # a two-card plan: ncx takes the other card as the expert tier (`--peer-device N`); the first card (or the stronger of an asymmetric pair) leads
+    peer_gpu = None
+    if use_peer:
         peer = asym["peer"] if asym else int(chosen_gpus[1].get("index", 1))
+        peer_gpu = next((g for g in chosen_gpus if int(g.get("index", -1)) == peer), chosen_gpus[1])
+        lead_gpu = next((g for g in chosen_gpus if g is not peer_gpu), chosen_gpus[0])
+    elif len(chosen_gpus) >= 2 and not unified:
+        lead_gpu = next((g for g in chosen_gpus if asym and int(g.get("index", -1)) == asym["primary"]), None) or max(chosen_gpus, key=_vram_gib)
+        chosen_gpus = [lead_gpu]
+        cards = [_vram_gib(lead_gpu)]
+        p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib,
+                 vision_device_choice=vision_device_choice, profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead_gpu)
+        p["warnings"] = list(p["warnings"]) + [
+            "Multi-GPU peer mode is CUDA-only; using the lead card with RAM offload instead."
+            if str(backend or "cuda").lower() != "cuda" else
+            "Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead."
+        ]
+    else:
+        lead_gpu = chosen_gpus[0] if chosen_gpus else None
+    use_dmtp5 = bool(p["dmtp5"] and dmtp5_path)
     show_vision = bool(vision and vision_path)
     pn = plan_nemochonk(chosen_gpus, ram_gib, ctx=p["ctx"], mtp=use_dmtp5, build=build)                  # (only the host-RAM figures and the mode words are used from it)
     # the Computer use rule at the engine: ALL video memory unless the person typed "GPU memory for other apps" (then `--vram-gib` = the card less that number, one per card); the experts the card cannot
@@ -586,8 +619,10 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         hold = max(0.0, hold - F.DRAFT_HOLD_DMTP5_GIB)                     # planned but the shard is not there: no drafter, only the picture room
     if vision and p.get("vision_device") == "gpu" and not show_vision:
         hold = max(0.0, hold - F.DRAFT_HOLD_VISION_GIB)                    # planned but the picture shard is not there: no picture reader on the card
-    cap = vram_budget_gib or (F.vram_cap_gib(cards[0], vram_reserve_mib, hold) if cards else None)
-    cap1 = F.vram_cap_gib(cards[1], vram_reserve_mib) if len(cards) > 1 and peer is not None else None
+    lead_gib = _vram_gib(lead_gpu) if lead_gpu is not None else (cards[0] if cards else 0.0)
+    peer_gib = _vram_gib(peer_gpu) if peer_gpu is not None else (cards[1] if len(cards) > 1 else 0.0)
+    cap = vram_budget_gib or (F.vram_cap_gib(lead_gib, vram_reserve_mib, hold) if cards else None)
+    cap1 = F.vram_cap_gib(peer_gib, vram_reserve_mib) if peer is not None and peer_gib > 0 else None
     ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)
     args = pack_args(p["ctx"], vision_path=vision_path if show_vision else None, vision_device=p["vision_device"] if show_vision else None, dmtp5_path=dmtp5_path if use_dmtp5 else None,
                      peer_device=peer, vram_gib=vram_budget_gib, cpu_experts=cpu_threads)

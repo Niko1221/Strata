@@ -335,10 +335,14 @@ class Plan(unittest.TestCase):
         self.assertAlmostEqual(float(value(p["memory_args"], "--ram-gib")), EXPERTS, delta=0.01)
         self.assertNotIn("--vram-gib", p["memory_args"])
         self.assertNotIn("--ram-gib", p["args"])                                  # the run config carries none: serve makes it at every start
-        p = N.launch_plan("Ultra", [card(0, 24.0), card(1, 16.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        p = N.launch_plan("Compact", [card(0, 24.0), card(1, 24.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
         self.assertEqual(float(value(p["memory_args"], "--vram-gib")), 22.0)
-        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 14.0)
+        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 22.0)
         self.assertEqual(p["profile"], "work")
+        # Non-peer pair (2x12 GB Compact): single-GPU pool+RAM, no --vram-gib1
+        p2 = N.launch_plan("Compact", [card(0, 12.0), card(1, 12.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        self.assertEqual(float(value(p2["memory_args"], "--vram-gib")), 10.0)
+        self.assertNotIn("--vram-gib1", p2["memory_args"])
 
 
 class HostPin(unittest.TestCase):

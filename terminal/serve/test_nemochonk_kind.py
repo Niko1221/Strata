@@ -297,6 +297,11 @@ class DraftingDefaultNote(unittest.TestCase):
         hand, _ = self.args({"args": list(self.PACK_ARGS), "user_args": ["--dmtp5", "MY"]}, self.RTX3090, 23.6)
         self.assertIn("--dmtp5", hand)                                                     # the person's own flag stays
 
+    def test_layer_split_of_is_always_false_for_nemochonk(self):
+        from serve.server_parts.engines import layer_split_of
+        self.assertFalse(layer_split_of({"arch": "nemochonk", "gpu": [0, 1], "args": list(self.PACK_ARGS)}))
+        self.assertTrue(layer_split_of({"arch": "qwen4", "gpu": [0, 1], "args": ["--native", "x"]}))
+
 
 if __name__ == "__main__":
     unittest.main()

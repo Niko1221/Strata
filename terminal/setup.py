@@ -15991,14 +15991,33 @@ def nemochonk_kv(a) -> str:
     return word if word in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV
 
 
-def nemochonk_cards(gpu, multi) -> tuple[list, bool, bool]:
-    """(the cards as dicts for the planner, unified, mac) of this PC: a unified-memory PC has no cards, one pool; otherwise the chosen cards."""
+def nemochonk_cards(gpu, multi, hip=False, amd=None) -> tuple[list, bool, bool]:
+    """(the cards as dicts for the planner, unified, mac) of this PC: a unified-memory PC has no cards, one pool; otherwise the chosen cards (resolving integer GPU indices in `multi` to card dicts)."""
     g = gpu or {}
     if g.get("unified_gb"):
         return [], True, True
     if g.get("uma"):
         return [], True, False
-    chosen = [c for c in (multi if isinstance(multi, list) and multi and isinstance(multi[0], dict) else [g]) if c]
+    chosen = []
+    if isinstance(multi, list) and multi:
+        by_idx = {int(c["index"]): c for c in (amd or []) if isinstance(c, dict) and "index" in c}
+        if isinstance(g, dict) and "index" in g:
+            by_idx.setdefault(int(g["index"]), g)
+        for item in multi:
+            if isinstance(item, dict):
+                chosen.append(item)
+            elif isinstance(item, int):
+                if item in by_idx:
+                    chosen.append(by_idx[item])
+                elif not hip:
+                    try:
+                        info = gpu_info(item)
+                        if isinstance(info, dict):
+                            chosen.append(info)
+                    except Exception:                      # noqa: BLE001
+                        pass
+    if not chosen and g:
+        chosen = [g]
     cards = []
     for i, c in enumerate(chosen):
         cards.append({**c, "index": int(c.get("index", i)), "vram_gb": effective_vram_gb(c) or float(c.get("vram_gb") or 0.0)})
@@ -16025,7 +16044,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     backend = nemochonk_backend(a, hip, amd)
     if not nemochonk_family.backend_shipped(backend):
         fail(nemochonk_family.not_shipped_words(backend), "choose another model or another computer; STRATA_NEMOCHONK_BACKENDS lets a developer try it" if backend == "sycl" else "use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
-    cards, unified, mac = nemochonk_cards(gpu, multi)
+    cards, unified, mac = nemochonk_cards(gpu, multi, hip=hip, amd=amd)
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
     vision = getattr(a, "vision", None) not in ("no", "none")
     if backend == "metal":                              # the Mac engine reads no pictures: no Vision shard, no picture keys.  It drafts with the DMTP5 shard (on by default: DEFAULT_DMTP5_METAL; --mtp off leaves it out)
@@ -16186,7 +16205,12 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         rcards = getattr(a, "_roles_cards", None) or [gpu]
         cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
         cfg["gpus_asked"] = True
-    elif gpu.get("count", 1) > 1 or a.gpu is not None:
+    elif "--peer-device" in args and len(cards) >= 2:
+        peer_idx = int(args[args.index("--peer-device") + 1])
+        lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+        cfg["gpu"] = [lead_idx, peer_idx]
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None or len(cards) > 1:
         cfg["gpu"] = gpu["index"]
         cfg["gpus_asked"] = True
     if a.host:

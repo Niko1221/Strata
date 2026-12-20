@@ -25,19 +25,26 @@ class Numbers(unittest.TestCase):
         self.assertAlmostEqual(N.experts_gib("Compact"), 35.53 - 4.95 - 0.10, places=1)
 
     def test_kv_per_token(self):
-        self.assertAlmostEqual(N.kv_gib(1024 * 1024, "bf16", dmtp5=False), 8 * 1152 * 1048576 / 2 ** 30, places=3)       # 9 GiB for a million tokens in bf16
+        self.assertAlmostEqual(N.kv_gib(1024 * 1024, "bf16", dmtp5=False), 8 * 1280 * 1048576 / 2 ** 30, places=3)       # 10 GiB for a million tokens in bf16 (ncx_main.cu)
         self.assertLess(N.kv_gib(131072, "q8_0"), N.kv_gib(131072, "bf16"))
         self.assertLess(N.kv_gib(131072, "q4_0"), N.kv_gib(131072, "q8_0"))
         self.assertGreater(N.kv_gib(4096, "bf16", True), N.kv_gib(4096, "bf16", False))      # DMTP5 adds one DSA layer
 
     def test_fixed_part_follows_the_engines_plan_code(self):
-        self.assertAlmostEqual(N.fixed_gib(1, False), 4.95 + 0.10 + 15.09 / 1024 + 0.25, places=3)        # the engine's own driver margin (0.375) is taken off the card, not added here
+        self.assertAlmostEqual(N.fixed_gib(1, False, 8.0), 0.78 + 4.95 + 0.10 + 0.24 + 0.45, places=3)        # 8 GB card (Tmax 512): ncx_main.cu ctx_overhead + trunk + sec2 + GDP state + scratch
+        self.assertAlmostEqual(N.fixed_gib(1, False, 12.0), 0.78 + 4.95 + 0.10 + 0.24 + 0.70, places=3)       # 12 GB card (Tmax 1024)
+        self.assertAlmostEqual(N.fixed_gib(1, False, 24.0), 0.78 + 4.95 + 0.10 + 0.24 + 1.15, places=3)       # >=16 GB card (Tmax 2048)
         self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)        # ncx_main.cu mtp_gib_plan (weights + caches)
 
 
 class Profiles(unittest.TestCase):
     def test_8gb_card_runs_from_ram_and_ssd(self):
-        p32 = N.plan("Ultra", [8], 32)
+        # #10330: 128K KV (1.25 GiB) + fixed (6.52 GiB) + margin (0.375) + min pool (0.08) = 8.225 GiB > 8 GB -> 128K does not fit on 8 GB; 64K and below fit
+        p128 = N.plan("Ultra", [8], 32, ctx=131072)
+        self.assertFalse(p128["fits"])
+        self.assertGreater(p128["need_more_gib"], 0.0)
+        self.assertEqual(N.supported_context("Compact", [8], 32)[-1], 65536)
+        p32 = N.plan("Ultra", [8], 32, ctx=65536)
         self.assertTrue(p32["fits"])
         self.assertEqual(p32["tier"], "nvme")
         self.assertEqual(p32["tier_mode"], "C")
@@ -45,9 +52,9 @@ class Profiles(unittest.TestCase):
         self.assertLess(p32["vram_use_gib"], 8.0)
         self.assertFalse(p32["dmtp5"])                              # a card under 12 GiB starts without the drafter
         self.assertIn("SSD", p32["words"])
-        p64 = N.plan("Ultra", [8], 64)
+        p64 = N.plan("Ultra", [8], 64, ctx=65536)
         self.assertLess(p64["ssd_gib"], p32["ssd_gib"])             # more RAM, less SSD
-        pc = N.plan("Compact", [8], 64)
+        pc = N.plan("Compact", [8], 64, ctx=65536)
         self.assertLessEqual(pc["ssd_gib"], p64["ssd_gib"])         # the smaller build reads no more
         self.assertEqual(p64["ssd_gib"], 0.0)                         # 64 GB of RAM pin all of Ultra's experts that the card cannot hold
 
@@ -120,10 +127,12 @@ class Profiles(unittest.TestCase):
         self.assertEqual(N.tier_flag("C"), "nvme")
         self.assertEqual(N.tier_flag("nonsense"), "auto")
 
-    def test_long_context_is_elastic_and_counts_a_bounded_kv(self):
+    def test_long_context_is_not_elastic_for_ncx(self):
         p = N.plan("Ultra", [24], 64, ctx=1_048_576)
-        self.assertTrue(p["elastic"])
+        self.assertFalse(p["elastic"])
         self.assertEqual(p["ctx"], 1_048_576)
+        self.assertTrue(p["fits"])                                  # 1M BF16 KV (10 GiB) + fixed fits on a 24 GB card
+        self.assertFalse(N.plan("Compact", [12], 64, ctx=524_288)["fits"])   # 512K BF16 KV (5 GiB) + fixed > 12 GB
         small = N.plan("Ultra", [24], 64, ctx=4096)
         self.assertFalse(small["elastic"])
 
@@ -366,6 +375,28 @@ class LaunchPlan(unittest.TestCase):
         self.assertEqual(out["mode"], "single_gpu")
         self.assertEqual(out["tier"], "vram")
         self.assertNotIn("--elastic", out["args"])
+
+    def test_peer_device_only_when_two_cuda_cards_fit_all_experts_in_vram(self):
+        # #10329: 2x RTX 3060 (2x12 GB) cannot hold 100 % of Compact's experts -> no --peer-device, single-GPU pool+RAM on lead card
+        two_3060 = [card(0, 12), card(1, 12)]
+        out = N.launch_plan("Compact", two_3060, 64.0, backend="cuda")
+        self.assertNotIn("--peer-device", out["args"])
+        self.assertEqual(out["mode"], "single_gpu")
+        self.assertEqual(len(out["cards"]), 1)
+        self.assertTrue(any("peer mode" in w.lower() for w in out["warnings"]))
+        # 2x24 GB Compact holds 100 % of experts -> tier == "vram" -> emits --peer-device
+        two_24 = [card(0, 24), card(1, 24)]
+        peer_ok = N.launch_plan("Compact", two_24, 64.0, backend="cuda")
+        self.assertEqual(peer_ok["tier"], "vram")
+        self.assertIn("--peer-device", peer_ok["args"])
+        # 2x24 GB Ultra does NOT hold 100 % of Ultra's 42.2 GiB experts -> no --peer-device
+        ultra_24 = N.launch_plan("Ultra", two_24, 64.0, backend="cuda")
+        self.assertNotIn("--peer-device", ultra_24["args"])
+        self.assertEqual(ultra_24["mode"], "single_gpu")
+        # 2x24 GB HIP Compact: peer mode is CUDA-only -> no --peer-device
+        hip_24 = N.launch_plan("Compact", two_24, 64.0, backend="hip")
+        self.assertNotIn("--peer-device", hip_24["args"])
+        self.assertEqual(hip_24["mode"], "single_gpu")
 
 
 class VisionDevice(unittest.TestCase):
