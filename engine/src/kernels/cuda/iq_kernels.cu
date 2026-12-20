@@ -7296,6 +7296,20 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     if constexpr (SKIP_HOT) { if (cold_idx == nullptr && e1 - e0 > 8) continue; }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+    // The sub8 pass reads two consecutive sets of 16 rows; the warp pass reads one.
+    auto hint = [&](int p) {
+        if constexpr (TD == 20 || TD == 42) {
+            const int row = blockIdx.x * LDS_RB + 16 * p;
+            if (p >= LDS_RB / 16 || row + 16 > nrow) return;
+            const auto* first = blob + L.down_off + (size_t) row * L.d_row;
+            for (size_t byte = tid * 128; byte < 16 * L.d_row; byte += NT * 128)
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(first + byte));
+        }
+    };
+    hint(0);
+    if (use_sub8) hint(1);
+#endif
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
         __syncthreads();
@@ -7336,6 +7350,9 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             const int sub_row = (tid >> 3);   // 0..31 within block
             const int slane = tid & 7;        // 0..7 within sub-warp
             for (int p = 0; p < 2; ++p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+                if (c0 == e0 && p == 0) { hint(2); hint(3); }
+#endif
                 const int r = blockIdx.x * LDS_RB + p * 32 + sub_row;
                 if (r >= nrow) break;
                 const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
@@ -7521,6 +7538,9 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             continue;
         }
         for (int p = 0; p < LDS_RB / (2 * kWarps); ++p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+            if (c0 == e0) hint(p + 1);
+#endif
             const int r0 = blockIdx.x * LDS_RB + p * (2 * kWarps) + warp, r1 = r0 + kWarps;
             if (r0 >= nrow) break;
             const bool two = r1 < nrow;
@@ -8317,6 +8337,21 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
+    const int kitems = nb * F::ipb;
+    const bool use_sub16 = NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && (TG == 40 || kSub64Gu<TG>) && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+    // The sub16 pass pairs 16 gate rows with the corresponding 16 up rows.
+    auto hint = [&](int p) {
+        if constexpr (TG == 16 || TG == 18 || TG == 21 || TG == 22 || TG == 23) {
+            if (p >= 4) return;
+            const auto* first = wrow(16 * p);
+            for (size_t byte = tid * 128; byte < 16 * L.gu_row; byte += NT * 128)
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(first + byte));
+        }
+    };
+    hint(0);
+    if (use_sub16) hint(2);
+#endif
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
         iq_sync_lds_w32();
@@ -8353,13 +8388,15 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         }
         iq_sync_lds_w32();
         const short2* gu_q2u_ptr = (kGuQ2u && xb <= 64) ? sx_q2u : nullptr;
-        const int kitems = nb * F::ipb;
-        if (NT == 256 && kSplit<TG> && (kitems == 80 || (NV64_SUB16 && (TG == 40 || kSub64Gu<TG>) && kitems == 64) || (SUB16_64 && (kitems == 64 || kitems == 128)))) {
+        if (use_sub16) {
             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
             const int sub = tid >> 4;
             const int t16 = tid & 15;
             for (int p = 0; p < 2; ++p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+                if (c0 == e0 && p == 0) { hint(1); hint(3); }
+#endif
                 const int i0 = p * 16 + sub;
                 const int i1 = 32 + i0;
                 const uint8_t* w0 = wrow(i0);
@@ -8417,6 +8454,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             }
         } else {
             for (int p = 0; p < kPasses; ++p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+                if (c0 == e0) hint(p + 1);
+#endif
                 const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
                 const uint8_t* w0 = wrow(i0);
                 const uint8_t* w1 = wrow(i1);
