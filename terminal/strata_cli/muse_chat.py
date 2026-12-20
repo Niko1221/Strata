@@ -59,10 +59,14 @@ def prompt_ids(tokenizer, template, messages, limit):
         normalized.append(dict(role=item["role"], content=text.replace("<|", "<\u200b|")))
     if normalized[-1]["role"] != "user" or sum(len(m["content"]) for m in normalized) > 100000:
         raise ValueError("Invalid last turn or history too long")
-    text = template.render(messages=normalized, reasoning_effort="low", add_generation_prompt=True)
+    bos = "<|begin_of_text|>"
+    text = template.render(bos_token=bos, messages=normalized, reasoning_effort="low", add_generation_prompt=True)
     if not text.endswith("<|start|>assistant"):
         raise ValueError("Expected the Muse chat template")
     ids = tokenizer.encode(text + " to=user<|message|>", parse_special=True)
+    bos_id = tokenizer.special_tokens[bos]
+    if not ids or ids[0] != bos_id or ids.count(bos_id) != 1:
+        raise ValueError("Invalid Muse beginning of text")
     if len(ids) + limit > 8224:
         raise ValueError("History exceeds the 8224-token context. Start a new conversation.")
     return ids
@@ -104,6 +108,9 @@ def generate(proc, tokenizer, ids, limit, stops, send):
             if token >= len(tokenizer.tokens):
                 raise RuntimeError("Muse token outside vocabulary")
             count += 1
+            if not ended and token in controls and token not in stops and count < limit:
+                proc.stdin.write("STOP\n")
+                proc.stdin.flush()
             ended = ended or token in stops or token in controls
             if not ended:
                 text = decoder.decode(tokenizer.token_bytes(token))
@@ -121,7 +128,7 @@ def generate(proc, tokenizer, ids, limit, stops, send):
             tail = decoder.decode(b"", final=True)
             if tail:
                 send(dict(type="delta", text=tail))
-            return dict(type="done", tokensIn=len(ids), tokensOut=count, reason=parts[5],
+            return dict(type="done", tokensIn=len(ids), tokensOut=count, reason="stop" if ended else parts[5],
                         durationMs=round((time.monotonic() - started)*1000),
                         prefillTps=round(1000*len(ids)/pp, 3) if pp else 0,
                         tps=round(1000*(count-1)/tg, 3) if tg and count > 1 else 0)
@@ -166,6 +173,8 @@ def run(args):
     template = ImmutableSandboxedEnvironment().from_string(
         re.sub(r"{%-?\s*(?:end)?generation\s*-?%}", "", meta["tokenizer.chat_template"]))
     tokenizer = Tokenizer.from_gguf(model)
+    if tokenizer.special_tokens.get("<|begin_of_text|>") != meta["tokenizer.ggml.bos_token_id"]:
+        raise ValueError("Unexpected Muse BOS mapping")
     stops = {meta.get("tokenizer.ggml." + name + "_token_id") for name in ("eos", "eot")}
     cmd = engine_command(args, engine, model, selected)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

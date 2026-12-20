@@ -131,7 +131,7 @@ export function Sidebar({ containerRef }: {
     const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = remoteChosen?.connection.name ?? nativeSecond ?? current?.quant ?? tr('View model versions');
     const modelState = projectedModelState(nativeCurrent, monitor, !!current || !!remoteChosen);
-    const status = muse?.busy ? 'Generating' : modelState.status;
+    const status = resident && !remoteChosen ? ({ready:'Ready',loading:'Loading',generating:'Generating',stopping:'Stopping',error:'Error'} as const)[resident.phase] : muse?.busy ? 'Generating' : modelState.status;
     // The model is busy with a chat that is not the one in front of the person: the chip says which one (a title, or how many).
     const awayChats = [...working].filter(id => !(location.route === 'chat' && id === activeSession));
     const awayTitle = awayChats.length === 1 ? sessions.find(s => s.id === awayChats[0]) : undefined;

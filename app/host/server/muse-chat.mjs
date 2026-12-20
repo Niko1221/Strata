@@ -73,7 +73,8 @@ export function start(key, {local, chosen}, launch = spawn) {
         if (frame.type === 'done') {
           info.turns = frame.turns;
           info.last = frame;
-          job.pending.send(frame);
+          job.pending.send({...frame,contextMax:8224,contextTokens:frame.tokensIn+frame.tokensOut,
+            promptTps:frame.prefillTps,usageSource:'reported'});
           job.pending.resolve();
         } else job.pending.reject(Error(frame.message || 'Muse error'));
         job.pending = null;

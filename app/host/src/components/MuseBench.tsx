@@ -8,7 +8,7 @@ export function MuseStatus() {
   const chat = useMuseChat();
   if (chat) return <div className="stack" role="status">
     <strong>Muse-Glimmer · {museLabel(chat.key)} · {phaseName(chat)} {chat.pid && ' · PID '+chat.pid}</strong>
-    {chat.cards.map(c=><small key={c.bus ?? c.index}>GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
+    {chat.cards.map((c,i)=><small key={c.bus ?? c.index}>{i===chat.cards.length-1 ? t("メイン","Main") : t("ヘルパー","Helper")} · GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
     {chat.last && <small>{chat.turns} {t('ターン','turns')} · {t('プリフィル','Prefill')} {chat.last.prefillTps} tok/s · {t('デコード','Decode')} {chat.last.tps} tok/s</small>}
     {chat.phase==='error' && <p className="inline-error">{t('GPUとモデルの設定を確認してください。','Check GPU and model settings.')}</p>}
   </div>;

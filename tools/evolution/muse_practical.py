@@ -42,15 +42,21 @@ def prompts(model, cases):
     meta = GGUFFile(model).metadata
     tk = Tokenizer.from_gguf(model)
     src = re.sub(r"{%-?\s*(?:end)?generation\s*-?%}", "", meta["tokenizer.chat_template"])
+    bos = "<|begin_of_text|>"
+    bos_id = meta["tokenizer.ggml.bos_token_id"]
+    if tk.special_tokens.get(bos) != bos_id:
+        raise ValueError("Unexpected Muse BOS mapping")
     template = ImmutableSandboxedEnvironment().from_string(src)
     result = {}
     for name, prompt in cases.items():
-        text = template.render(messages=[dict(role="user", content=prompt)],
+        text = template.render(bos_token=bos, messages=[dict(role="user", content=prompt)],
                                reasoning_effort="low", add_generation_prompt=True)
         if not text.endswith("<|start|>assistant"):
             raise ValueError("unexpected Muse chat template")
         text += " to=user<|message|>"
         ids = tk.encode(text, parse_special=True)
+        if not ids or ids[0] != bos_id or ids.count(bos_id) != 1:
+            raise ValueError("Invalid Muse beginning of text")
         if tk.decode(ids) != text:
             raise ValueError("prompt did not round trip")
         result[name] = (ids, LIMITS[name])
