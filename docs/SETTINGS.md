@@ -82,6 +82,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_COPY_HIP_PRIO` | number | NVIDIA and AMD | - |
 | `STRATA_CPU_GOVERNOR` | on / off | NVIDIA and AMD, Intel Arc, CPU | - |
+| `STRATA_CPU_IQ_EXACT1_TYPES` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_CUDA_PEER_P2P` | number | NVIDIA and AMD | - |
 | `STRATA_CUDA_PEER_PINNED` | number | NVIDIA and AMD | - |
 | `STRATA_CUDA_STACK_BYTES` | on / off | NVIDIA | - |
