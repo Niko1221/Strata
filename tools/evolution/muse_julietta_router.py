@@ -1,5 +1,6 @@
 """Train a four-way activation router and the layer-zero down projection in Julietta."""
 import argparse
+import os
 import json
 from pathlib import Path
 
@@ -16,6 +17,9 @@ def route(h, router, active):
     scores = h @ router.T
     if not np.isfinite(scores).all():
         raise ValueError("non-finite router")
+    if os.getenv("STRATA_MUSE_ROUTER_MIX", "1") != "0":
+        matrix = (255 / 256) * np.eye(4) + np.ones((4, 4)) / 1024
+        scores = (scores @ matrix).astype(np.float32)
     order = np.argsort(-scores, axis=1, kind="stable")
     weights = np.zeros_like(scores)
     keep = order[:, :active]

@@ -565,12 +565,10 @@ int run(int argc, char** argv) {
             return 2;
         }
         if (placement.vram_only) {
-            if (device < 0 || placement.ram_budget_mib > 0 || !placement.nvme_dir.empty() ||
-                (!placement.qsa_path.empty() && placement.qsa_path != "off")) {
-                std::fprintf(stderr, "--vram-only requires CUDA without host staging, NVMe spill or CPU QSA\n");
+            if (device < 0 || placement.ram_budget_mib > 0 || !placement.nvme_dir.empty()) {
+                std::fprintf(stderr, "--vram-only requires CUDA without host staging or NVMe spill\n");
                 return 2;
             }
-            placement.qsa_path = "off";
             placement.ram_budget_mib = 0;
         }
         const GgufModel model = GgufModel::open(model_path);

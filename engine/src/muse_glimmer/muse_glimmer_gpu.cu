@@ -24,6 +24,7 @@
 
 #include "placement.hpp"
 #include "muse_index.hpp"
+#include "muse_index.cuh"
 #include "muse_compact.cuh"
 #include "muse_julietta.cuh"
 
@@ -316,9 +317,9 @@ public:
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
         const bool strict = placement && placement->vram_only;
-        if (strict && (!placement->qsa_path.empty() || std::getenv("STRATA_MUSE_EXPERT_PROBE") ||
+        if (strict && (std::getenv("STRATA_MUSE_EXPERT_PROBE") ||
                        std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
-            throw std::runtime_error("VRAM-only inference excludes CPU QSA and diagnostic readback");
+            throw std::runtime_error("VRAM-only inference excludes diagnostic readback");
         const bool routed = placement && !placement->julietta_layer0.empty();
         if (routed && (N != 6656 || FF != 5120 || g.n_layers != 52 ||
                        g.n_expert != 4 || g.n_expert_used != 4))
@@ -362,8 +363,16 @@ public:
                     throw std::runtime_error("VRAM-only inference requires a fixed GPU expert route");
                 if (L.fixed_route.experts.empty())
                     L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
-                L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
-                L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
+                const auto dn = t("ffn_down_exps.weight");
+                if (!(l == 0 && routed) && !L.fixed_route.experts.empty() && N <= 6656 && FF == 5120 &&
+                    !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
+                    L.compact = compact_down(w, dn, L.down_exps);
+                if (L.compact && !std::getenv("STRATA_MUSE_SEPARATE_GATE_UP"))
+                    L.paired = pair_gate_up(w, t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), L.gate_exps);
+                if (!L.paired) {
+                    L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
+                    L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
+                }
                 if (l == 0 && routed) {
                     if (L.fixed_route.experts.empty() || L.gate_exps.tier != Tier::kVram ||
                         L.up_exps.tier != Tier::kVram || L.gate_exps.type != 12 || L.up_exps.type != 12)
@@ -372,10 +381,6 @@ public:
                     L.julietta = true;
                     continue;
                 }
-                const auto dn = t("ffn_down_exps.weight");
-                if (!L.fixed_route.experts.empty() && N <= 6656 && FF == 5120 &&
-                    !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
-                    L.compact = compact_down(w, dn, L.down_exps);
                 if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
             } else {
                 L.fg = make_tiered(w, t("ffn_gate.weight"), FF, N);
@@ -390,7 +395,10 @@ public:
             for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo}) stream_order_.push_back(m);
             if (L.moe) {
                 if (L.fixed_route.experts.empty()) stream_order_.push_back(&L.router);
-                if (!L.julietta)
+                if (L.paired) {
+                    stream_order_.push_back(&L.gate_exps);
+                    stream_order_.push_back(&L.down_exps);
+                } else if (!L.julietta)
                     for (TieredMat* m : {&L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
             } else
                 for (TieredMat* m : {&L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
@@ -403,7 +411,9 @@ public:
             const auto compact = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.compact; });
             if (compact) {
                 std::fprintf(stderr, "CUDA %d Muse compact Q4_K reduction for %lld layers\n", dev_, (long long) compact);
-                compact_fg_ = alloc(19968);
+                compact_fg_ = alloc(2 * 19968);
+                const auto paired = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.paired; });
+                std::fprintf(stderr, "CUDA %d Muse paired gate/up for %lld layers\n", dev_, (long long) paired);
             }
         }
         if (last_ == g.n_layers) stream_order_.push_back(&out_);
@@ -461,7 +471,6 @@ public:
 
     void reset() override {
         pos_ = 0;
-        for (auto& item : index_) item.second.reset();
         cudaSetDevice(dev_);
         for (const DevPtr& p : kv_own_)
             if (p) cudaMemset(p.get(), 0, kv_bytes());
@@ -531,6 +540,10 @@ public:
                     jt_forward(h_, jt_weights_, jt_route_, L.gate_exps.resident.raw, L.up_exps.resident.raw,
                                jt_weights_ + 4 * N, moe_fg_, fd_, true);
                     cuda_check(cudaGetLastError(), "Julietta top-3 dispatch");
+                } else if (L.paired) {
+                    gemv_t(L.gate_exps, h_, compact_fg_);
+                    k_swiglu<<<blocks_of(19968), kThreads>>>(compact_fg_, compact_fg_ + 19968, 19968);
+                    gemv_t(L.down_exps, compact_fg_, fd_);
                 } else if (L.compact) {
                     gemv_t(L.gate_exps, h_, moe_fg_);
                     gemv_t(L.up_exps, h_, moe_up_);
@@ -631,7 +644,15 @@ public:
     }
 
 private:
-    std::map<int64_t, MuseIndex> index_;
+    struct DeviceIndex {
+        const float* projection = nullptr;
+        const float* norms = nullptr;
+        DevPtr keys, scores;
+        MuseCone* cone = nullptr;
+        size_t capacity = 0;
+    };
+    std::map<int64_t, DeviceIndex> index_;
+    DevPtr ranks_;
     float* projected_ = nullptr;
     DevPtr page_mask_;
     size_t mask_capacity_ = 0;
@@ -681,26 +702,55 @@ private:
             }
             auto& ix = index_[l];
             ix.projection = (const float*) upload_bytes(decoded.data(), weights * sizeof(float), "QSA projection");
-            std::copy_n(decoded.data() + weights, 128, ix.qnorm.begin());
-            std::copy_n(decoded.data() + weights + 128, 128, ix.knorm.begin());
+            const auto* gate = std::getenv("STRATA_HP_LIGHTCONE");
+            if (!gate || *gate != '0') ix.cone = static_cast<MuseCone*>(alloc_bytes(sizeof(MuseCone)));
+            ix.norms = (const float*) upload_bytes(decoded.data() + weights, 256 * sizeof(float), "QSA norms");
         }
         projected_ = alloc(640);
         std::fprintf(stderr, "CUDA %d Muse QSA loaded %zu layers, 512 pages of 4 tokens\n", dev_, index_.size());
     }
 
-    const uint8_t* select_pages(MuseIndex& ix) {
+    const uint8_t* select_pages(DeviceIndex& ix) {
+        const int pages = int((pos_ + 1) / 4);
+        const size_t want = size_t(pos_ / 4) + 1;
+        if (want > ix.capacity) {
+            DevPtr next(alloc_raw(want * 2 * 128));
+            if (ix.capacity)
+                cuda_check(cudaMemcpy(next.get(), ix.keys.get(), ix.capacity * 128 * sizeof(float),
+                                      cudaMemcpyDeviceToDevice), "grow QSA keys");
+            if (ix.cone) {
+                DevPtr scores(alloc_raw(want * 2));
+                if (ix.capacity)
+                    cuda_check(cudaMemcpy(scores.get(), ix.scores.get(), ix.capacity * sizeof(float),
+                                          cudaMemcpyDeviceToDevice), "grow cone scores");
+                ix.scores.swap(scores);
+            }
+            ix.keys.swap(next);
+            ix.capacity = want * 2;
+        }
+        auto* keys = static_cast<float*>(ix.keys.get());
         k_gemv<<<640, kThreads, kThreads * sizeof(float)>>>(ix.projection, h_, projected_, 6656);
-        float qk[640];
-        cuda_check(cudaMemcpy(qk, projected_, sizeof qk, cudaMemcpyDeviceToHost), "QSA projection");
-        if (!ix.select(qk, (int)pos_, cfg_.rms_eps)) return nullptr;
+        muse_index_update<<<1, 5>>>(projected_, keys, ix.norms, (int)pos_, cfg_.rms_eps);
+        if (pages <= 512) return nullptr;
         if (pos_ == 2051 && &ix == &index_.begin()->second)
             std::fprintf(stderr, "CUDA %d Muse QSA active at position 2051, 512 of 513 full pages selected\n", dev_);
-        if (mask_capacity_ < ix.mask.size()) {
-            mask_capacity_ = ix.mask.size() * 2;
-            page_mask_.reset(alloc_raw((mask_capacity_ + 3) / 4));
+        if (size_t(pages + 1) > mask_capacity_) {
+            const size_t capacity = size_t(pages + 1) * 2;
+            ranks_.reset(alloc_raw(capacity * 2));
+            page_mask_.reset(alloc_raw((capacity + 3) / 4));
+            mask_capacity_ = capacity;
         }
-        cuda_check(cudaMemcpy(page_mask_.get(), ix.mask.data(), ix.mask.size(), cudaMemcpyHostToDevice), "QSA mask");
-        return (const uint8_t*) page_mask_.get();
+        auto* ranks = static_cast<uint64_t*>(ranks_.get());
+        auto* mask = static_cast<uint8_t*>(page_mask_.get());
+        if (ix.cone) {
+            if (pos_ == 2051) cuda_check(cudaMemset(ix.cone, 0, sizeof(MuseCone)), "reset cone");
+            muse_cone_prepare<<<1,1>>>(ix.cone, projected_, keys, pages);
+        }
+        muse_index_scores<<<(pages + 127) / 128, 128>>>(projected_, keys, ranks, pages, ix.cone,
+                                                       static_cast<float*>(ix.scores.get()));
+        muse_index_mask<<<1, 256>>>(ranks, mask, pages, ix.cone);
+        cuda_check(cudaGetLastError(), "CUDA QSA page selection");
+        return mask;
     }
 
     struct Layer {
@@ -713,6 +763,7 @@ private:
         float* fn = nullptr;
         bool moe = false;
         bool compact = false;
+        bool paired = false;
         bool julietta = false;
         Routing fixed_route;   // mechanical four-way split only
         TieredMat fg, fu, fd;            // the dense FFN
@@ -996,6 +1047,38 @@ private:
     /// A forward matrix: resident when the plan says VRAM (the default path: everything), else a host
     /// copy (pinned or pageable) or a spill-file range, with an event for its staging.
     // Merge the four equal coefficients into the Q4_K d and dmin fields.
+    // Once compact_down has verified zero padding, the corresponding gate and up
+    // rows cannot contribute. One MMVQ launch can share the quantized input.
+    bool pair_gate_up(const WeightSource& w, const std::string& gate, const std::string& up, TieredMat& out) {
+        const int64_t n = cfg_.g.n_embd;
+        if (n % 256) return false;
+        const size_t stride = (n / 256) * 144;
+        for (const auto& name : {gate, up}) {
+            const auto it = plan_index_.find(name);
+            if (it != plan_index_.end() && plan_.mats[it->second].tier != Tier::kVram) return false;
+            const Mat m = w.mat(name);
+            if (!m || !m.raw || m.raw_type != 12 || m.rows != 20480 || m.cols != n ||
+                m.raw_row_bytes != stride) return false;
+        }
+        out.name = gate;
+        out.rows = out.resident.rows = 2 * 19968;
+        out.cols = out.resident.cols = n;
+        out.type = out.resident.type = 12;
+        out.bytes = stride * out.rows;
+        auto* dst = static_cast<uint8_t*>(alloc_bytes(out.bytes));
+        out.resident.raw = dst;
+        for (const auto& name : {gate, up}) {
+            const Mat m = w.mat(name);
+            const auto* src = (const uint8_t*)m.raw;
+            cuda_check(cudaMemcpy(dst, src, 15104 * stride, cudaMemcpyHostToDevice), "gate/up prefix");
+            cuda_check(cudaMemcpy(dst + 15104 * stride, src + 15360 * stride, 4864 * stride,
+                                  cudaMemcpyHostToDevice), "gate/up suffix");
+            dst += 19968 * stride;
+        }
+        xq_cols_ = std::max(xq_cols_, n);
+        return true;
+    }
+
     // Preserve each expert's codes and the original 78-block reduction order.
     bool compact_down(const WeightSource& w, const std::string& name, TieredMat& out) {
         const auto it = plan_index_.find(name);

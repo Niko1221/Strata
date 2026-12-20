@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include "../../include/strata/kernels/hp_control.hpp"
 
 namespace strata::muse_glimmer {
 namespace {
@@ -24,7 +25,7 @@ __device__ float jt_reduce(float value) {
     return value;
 }
 
-__global__ void jt_route(const float* h, const float* router, JuliettaRoute* route) {
+__global__ void jt_route(const float* h, const float* router, JuliettaRoute* route, bool mix) {
     float score[4];
     for (int e = 0; e < 4; ++e) {
         float value = 0;
@@ -32,6 +33,9 @@ __global__ void jt_route(const float* h, const float* router, JuliettaRoute* rou
         score[e] = jt_reduce(value);
     }
     if (threadIdx.x) return;
+    // Mix the four router logits before top-3 selection. Muse has one residual
+    // stream, so the shared doubly stochastic map is applied to scores only.
+    if (mix) kernels::hp_mix_four_guarded(score);
     int order[] = {0, 1, 2, 3};
     for (int i = 1; i < 4; ++i) {
         int j = i;
@@ -95,7 +99,11 @@ __global__ void jt_output(const float* activated, const JuliettaRoute* route, co
 
 inline void jt_forward(const float* h, const float* router, JuliettaRoute* route, const void* gate,
                        const void* up, const float* down, float* activated, float* fd, bool padded) {
-    jt_route<<<1, 256>>>(h, router, route);
+    static const bool mix = [] {
+        const char* v = std::getenv("STRATA_MUSE_ROUTER_MIX");
+        return !v || *v != '0';
+    }();
+    jt_route<<<1, 256>>>(h, router, route, mix);
     jt_selected<<<3*5120, 256>>>(h, route, static_cast<const unsigned char*>(gate),
                                  static_cast<const unsigned char*>(up), activated, padded);
     jt_output<<<6656, 256>>>(activated, route, down, fd);

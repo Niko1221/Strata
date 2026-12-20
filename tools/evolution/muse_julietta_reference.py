@@ -1,5 +1,6 @@
 """Julietta GPU reference for native top-3 dispatch using the actual layer-zero weights."""
 import argparse
+import os
 import hashlib
 from pathlib import Path
 import gguf
@@ -36,6 +37,9 @@ def run(layer, sidecar, output):
         h = gpu(inputs)
         router = gpu(np.fromfile(weights, "<f4", 4*6656).reshape(4, 6656))
         scores = jt.linear(h, router, None)
+        if os.getenv("STRATA_MUSE_ROUTER_MIX", "1") != "0":
+            matrix = (255 / 256) * np.eye(4) + np.ones((4, 4)) / 1024
+            scores = jt.linear(scores, gpu(matrix), None)
         # Reverse ties when dropping the smallest score so lower IDs win.
         reversed_scores = jt.concat([jt.slice(scores, 1, i, 1) for i in range(3, -1, -1)], 1)
         dropped = jt.argmax(-reversed_scores, 1)

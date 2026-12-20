@@ -9,6 +9,7 @@ class MuseBenchTests(unittest.TestCase):
     def test_three_steps_after_prefill(self):
         result = parse_result(self.sample)
         self.assertEqual(result["tokens"], [27, 157938, 1165, 82])
+        self.assertEqual(result["prefill_tps"], round(2000 / 1594.4, 4))
         self.assertEqual(result["decode_tps"], round(3000 / 2179.9, 4))
 
     def test_invalid_runs(self):

@@ -39,12 +39,16 @@ test('VRAM-only preset propagates to the Terminal', async () => {
   });
 });
 
-test('Julietta applies only to the MoE preset', async () => {
+test('Julietta has a separate preset and shares the compact GGUF', async () => {
   const local = {...env, STRATA_MUSE_DENSE: resolve('dense.gguf'), STRATA_MUSE_JULIETTA_LAYER0: resolve('layer0.mgjt')};
-  for (const key of ['dense', 'moe4']) {
+  assert.deepEqual(presets(local), ['dense', 'moe4', 'julietta']);
+  assert.deepEqual(presets({...local, STRATA_MUSE_JULIETTA_LAYER0: 'relative'}), ['dense', 'moe4']);
+  assert.deepEqual(presets({...local, STRATA_MUSE_MOE4: ''}), ['dense']);
+  for (const key of presets(local)) {
     await benchmark(key, '', local, async (_, args) => {
-      assert.equal(args.includes('--julietta-layer0'), key === 'moe4');
-      assert.equal(args.includes(local.STRATA_MUSE_JULIETTA_LAYER0), key === 'moe4');
+      assert.equal(args[args.indexOf('--model-path') + 1], key === 'dense' ? local.STRATA_MUSE_DENSE : local.STRATA_MUSE_MOE4);
+      assert.equal(args.includes('--julietta-layer0'), key === 'julietta');
+      assert.equal(args.includes(local.STRATA_MUSE_JULIETTA_LAYER0), key === 'julietta');
       return {stdout: '{}'};
     });
   }

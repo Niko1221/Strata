@@ -72,6 +72,8 @@ if __name__ == "__main__":
         for name in ("candidate", "candidate-forced"):
             if "compact Q4_K reduction for 8 layers" not in (directory / (name+".log")).read_text():
                 raise RuntimeError("compact kernel did not run on all layers")
+            if "paired gate/up for 8 layers" not in (directory / (name+".log")).read_text():
+                raise RuntimeError("paired gate/up did not run on all layers")
         logits = np.fromfile(directory / "dense-forced.f32", dtype="<f4").reshape(-1, 8)
         if len(np.unique(logits, axis=0)) < 2:
             raise ValueError("constant fixture logits")

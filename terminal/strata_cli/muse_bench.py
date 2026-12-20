@@ -37,7 +37,7 @@ def parse_result(stdout):
         raise ValueError("Invalid engine timings")
     # The first token comes from prefill. Only three decode steps are timed.
     return dict(prompt=[15, 198], tokens=tokens, prefill_ms=pp, decode_ms=tg,
-                decode_tps=round(3000 / tg, 4))
+                prefill_tps=round(2000 / pp, 4), decode_tps=round(3000 / tg, 4))
 
 
 def completion(stdout, tokenizer, count):

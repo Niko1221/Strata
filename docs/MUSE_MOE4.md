@@ -28,7 +28,7 @@ python tools/evolution/export_muse_julietta.py routed.npz layer0.mgjt
 python tools/evolution/muse_julietta_reference.py data/layer.bin layer0.mgjt reference
 ```
 
-Pass `--julietta-layer0 layer0.mgjt` to the native runner or Terminal benchmark with a verified compact MoE-4. Set `STRATA_MUSE_JULIETTA_LAYER0` to its absolute sidecar path for the desktop MoE preset. Dense ignores this desktop setting. The sidecar adds about 532 MB of FP32 parameters. It requires VRAM for the layer-zero gate and up matrices. For one GPU, pass `--print-placement --julietta-layer0 layer0.mgjt` to the native runner to estimate residency before loading. The estimate replaces the first router and down projection with 531,734,528 bytes of trained parameters and reserves the layer-zero gate and up matrices on the same device. This estimate does not validate the sidecar contents. Confirm that the runner logs `Julietta top-3 active on layer 0`.
+Pass `--julietta-layer0 layer0.mgjt` to the native runner or Terminal benchmark with a verified compact MoE-4. Set `STRATA_MUSE_JULIETTA_LAYER0` to its absolute sidecar path to show the separate Julietta button in Expert mode. Dense and mechanical MoE-4 ignore this desktop setting. The sidecar adds about 532 MB of FP32 parameters. It requires VRAM for the layer-zero gate and up matrices. For one GPU, pass `--print-placement --julietta-layer0 layer0.mgjt` to the native runner to estimate residency before loading. The estimate replaces the first router and down projection with 531,734,528 bytes of trained parameters and reserves the layer-zero gate and up matrices on the same device. This estimate does not validate the sidecar contents. Confirm that the runner logs `Julietta top-3 active on layer 0`.
 
 Use the original GGUF or one complete converted GGUF. The unfinished part00, part01 and part02 byte ranges are not independently loadable GGUF shards.
 
@@ -39,9 +39,9 @@ Use Python with the Terminal dependencies and a CUDA build of the Muse runner. S
 ```powershell
 $env:STRATA_MUSE_PYTHON = (Get-Command python.exe).Source
 $env:STRATA_MUSE_SCRIPT = (Resolve-Path terminal/strata_cli/muse_bench.py).Path
-$env:STRATA_MUSE_ENGINE = 'C:\Strata\muse-check-20261220\muse-qsa-r2.exe'
-$env:STRATA_MUSE_DENSE = 'C:\Strata\models\muse-glimmer-q4k\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf'
-$env:STRATA_MUSE_MOE4 = 'C:\Strata\models\muse-glimmer-q4k-moe4\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored-moe4.gguf'
+$env:STRATA_MUSE_ENGINE = 'C:\verified\strata-muse-glimmer.exe'
+$env:STRATA_MUSE_DENSE = 'C:\verified\dense\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf'
+$env:STRATA_MUSE_MOE4 = 'C:\verified\moe4\Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf'
 & $env:STRATA_MUSE_ENGINE --list-devices
 ```
 
@@ -90,7 +90,7 @@ Use [tamanekokoro's indexer](https://huggingface.co/tamanekokoro/Muse-Glimmer-1.
 python tools/evolution/pack_muse_qsa.py model-qsa-indexer.safetensors muse.qsa
 ```
 
-CUDA discovers the adjacent muse.qsa automatically. The Terminal accepts --qsa-index off for a control run. The GUI reads STRATA_MUSE_QSA_INDEX. The reference implementation computes projections on CUDA and scores four-token pages on the host. It keeps up to 512 complete pages and the unfinished page. Short inputs exercise the projection but cannot demonstrate sparse attention speed. Long-context accuracy and compatibility with the original Shelf implementation are unverified.
+CUDA discovers the adjacent muse.qsa automatically. The Terminal accepts --qsa-index off for a control run. The GUI reads STRATA_MUSE_QSA_INDEX. CUDA computes projections, scores four-token pages and selects pages on the device. It keeps up to 512 complete pages and the unfinished page. Short inputs exercise the projection but cannot demonstrate sparse attention speed. Long-context accuracy and compatibility with the original Shelf implementation are unverified.
 
 ## Reproduce and validate the conversion
 
@@ -116,10 +116,18 @@ Only the first read matched [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface
 | MoE-4 | `4ecc0619ef71805ed3185b7e7a791327b0591a5863cc5555189eeb4aaf794c11` |
 | Packed QSA | `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba` |
 
+## Research controls
+
+The CUDA runner enables temporal light-cone pruning when QSA has more than 512 complete pages. It uses the previous cutoff and the change in the four queries to rule out losing pages. It recomputes stale scores on the next step and ranks ties by ascending page ID. Set STRATA_HP_LIGHTCONE=0 to score every page. This Muse implementation uses its own bound and page mask. It does not call the Qwen v2.3 bridge.
+
+With the Julietta sidecar, the router mixes the four scores before choosing three experts. The matrix is 255/256 times the identity plus 1/1024 in every entry. Its rows and columns each sum to one. Muse has one residual stream. This is a router experiment, separate from four-stream mHC. Set STRATA_MUSE_ROUTER_MIX=0 in both the training and inference shells to reproduce the earlier router. Existing weights predate this change.
+
+For a mechanical Q4_K model with resident matrices and verified down padding, CUDA packs the two projections into one matrix with 39,936 rows. Set STRATA_MUSE_SEPARATE_GATE_UP=1 to compare with separate launches.
+
 ## Host memory policy
 
 On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budget when CUDA is selected without an explicit RAM budget. Two GPUs can relay hidden states through host memory. The desktop preset uses the same Terminal code.
 
 Set STRATA_MUSE_VRAM_ONLY=1 for a local user or pass --vram-only to the Terminal or native runner to disallow host weight streaming and hidden-state relay after loading. Restart the launching app or shell after changing its environment. Leave the variable unset on other machines. This switch only applies to Muse inference. It does not change the OS, other models or Julietta training.
 
-This mode requires CUDA and enough VRAM. Two cards need direct peer access. Unsupported pairs fail before the layers load. An adjacent QSA index is skipped because scoring currently runs on the CPU. Explicit CPU QSA, positive RAM budgets, NVMe spill and dynamic CPU routing are incompatible with this mode. File mapping, initial weight upload, token input and final logits still involve host memory. This is not direct storage-to-GPU I/O.
+This mode requires CUDA and enough VRAM. Two cards need direct peer access. Unsupported pairs fail before the layers load. An adjacent QSA index runs on CUDA. Positive RAM budgets, NVMe spill and dynamic CPU routing are incompatible with this mode. File mapping, initial weight upload, token input and final logits still involve host memory. This is not direct storage-to-GPU I/O.
