@@ -8696,6 +8696,18 @@ int hip_exp_strided8_mode() {
     }();
     return m;
 }
+// STRATA_HIP_EXP8_EXPDEC_DOWN=1 (opt-in, HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1): where the down step would take the mode 7 / 8
+// LDS kernel, a down format EXPDEC covers takes EXPDEC's down instead (it reads the same q8_1 rows the gate/up step wrote).  So mode 8's
+// gate/up and EXPDEC's down in one call.  RX 6700, native_expert_bench, full calls: EXPDEC down 15-29 % faster than mode 8's.
+bool hip_exp8_expdec_down_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_EXP8_EXPDEC_DOWN");
+        const bool b = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP8_EXPDEC_DOWN=1: mode 7 / 8 calls take EXPDEC's down where it covers the format\n");
+        return b;
+    }();
+    return on;
+}
 #endif
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
@@ -10072,7 +10084,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
-    if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // STRATA_HIP_EXP8_EXPDEC_DOWN=1: a covered down format leaves the LDS kernel to EXPDEC's down (below: em0d >= 5 -> kExpFallback 0)
+    const bool exp8_expdec_dn = (em0d == 7 || em0d == 8) && hip_exp8_expdec_down_on() && expdec_mode() && !g_old_kernels && expdec_down_ok(L);
+#else
+    const bool exp8_expdec_dn = false;
+#endif
+    if ((em0d == 7 || em0d == 8) && lds_down_ok && !exp8_expdec_dn) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
