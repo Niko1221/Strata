@@ -34,7 +34,8 @@ enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
 class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                  int gpus, int max_context, KvMode kv_mode = KvMode::Fp16);
+                  int gpus, int max_context, KvMode kv_mode = KvMode::Fp16,
+                  bool elastic = false, int kv_init_tokens = 4096);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;

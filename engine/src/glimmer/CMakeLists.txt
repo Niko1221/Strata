@@ -21,6 +21,7 @@ target_link_libraries(strata-glimmer PRIVATE
   strata_quant
   strata_artifact
   CUDA::cudart
+  CUDA::cuda_driver
   CUDA::cublas
   CUDA::cublasLt
   Threads::Threads

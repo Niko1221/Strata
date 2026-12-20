@@ -10,6 +10,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cublas_v2.h>
+#include <cuda.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,75 @@ inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
 }
+
+struct VmmBuffer {
+    int dev = 0;
+    CUdeviceptr base = 0;
+    size_t reserved_bytes = 0;
+    size_t mapped_bytes = 0;
+    size_t gran = 0;
+    std::vector<CUmemGenericAllocationHandle> handles;
+
+    bool init(int device, size_t max_bytes, size_t initial_bytes) {
+        dev = device;
+        cuInit(0);
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = dev;
+        if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
+            return false;
+        }
+        reserved_bytes = ((max_bytes + gran - 1) / gran) * gran;
+        if (cuMemAddressReserve(&base, reserved_bytes, gran, 0, 0) != CUDA_SUCCESS) {
+            base = 0;
+            reserved_bytes = 0;
+            return false;
+        }
+        return ensure_mapped(initial_bytes);
+    }
+
+    bool ensure_mapped(size_t needed_bytes) {
+        if (!base) return false;
+        size_t target = ((needed_bytes + gran - 1) / gran) * gran;
+        if (target > reserved_bytes) target = reserved_bytes;
+        if (target <= mapped_bytes) return true;
+        const size_t add = target - mapped_bytes;
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = dev;
+        CUmemGenericAllocationHandle h{};
+        if (cuMemCreate(&h, add, &prop, 0) != CUDA_SUCCESS) return false;
+        if (cuMemMap(base + mapped_bytes, add, 0, h, 0) != CUDA_SUCCESS) {
+            cuMemRelease(h);
+            return false;
+        }
+        CUmemAccessDesc desc{};
+        desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        desc.location.id = dev;
+        desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (cuMemSetAccess(base + mapped_bytes, add, &desc, 1) != CUDA_SUCCESS) {
+            cuMemUnmap(base + mapped_bytes, add);
+            cuMemRelease(h);
+            return false;
+        }
+        handles.push_back(h);
+        mapped_bytes = target;
+        return true;
+    }
+
+    void release() {
+        if (!base) return;
+        if (mapped_bytes > 0) cuMemUnmap(base, mapped_bytes);
+        for (auto h : handles) cuMemRelease(h);
+        handles.clear();
+        cuMemAddressFree(base, reserved_bytes);
+        base = 0;
+        reserved_bytes = 0;
+        mapped_bytes = 0;
+    }
+};
 
 struct DeviceWorkspace {
     int dev = 0;
@@ -79,6 +149,8 @@ struct DeviceWorkspace {
     std::vector<__half*> cache_v;
     std::vector<int8_t*> cache_k8;
     std::vector<int8_t*> cache_v8;
+    std::vector<VmmBuffer> vmm_k;
+    std::vector<VmmBuffer> vmm_v;
     std::vector<__half*> df_cache_k;
     std::vector<__half*> df_cache_v;
 
@@ -97,6 +169,10 @@ struct DeviceWorkspace {
 
     void free_all() {
         cudaSetDevice(dev);
+        for (auto& b : vmm_k) b.release();
+        for (auto& b : vmm_v) b.release();
+        vmm_k.clear();
+        vmm_v.clear();
         for (void* p : ptrs_) cudaFree(p);
         ptrs_.clear();
         if (lt) { cublasLtDestroy(lt); lt = nullptr; }
@@ -188,6 +264,9 @@ struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
     KvMode kv_mode = KvMode::Fp16;
+    bool elastic = false;
+    int kv_init_tokens = 4096;
+    int kv_mapped_tokens = 0;
     static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
@@ -208,8 +287,10 @@ struct GlimmerEngine::Impl {
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
-    Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context, KvMode kv)
-        : max_ctx(std::max(64, max_context)), kv_mode(kv) {
+    Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context,
+         KvMode kv, bool use_elastic, int init_tokens)
+        : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
+          kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))) {
         model.load(target_gguf, draft_gguf, gpus);
 
         const auto& cfg = model.cfg;
@@ -279,24 +360,44 @@ struct GlimmerEngine::Impl {
             w.cache_v.resize(cfg.n_layers, nullptr);
             w.cache_k8.resize(cfg.n_layers, nullptr);
             w.cache_v8.resize(cfg.n_layers, nullptr);
+            w.vmm_k.resize(cfg.n_layers);
+            w.vmm_v.resize(cfg.n_layers);
+            const size_t row_bytes = (kv_mode == KvMode::Q8_0)
+                                         ? static_cast<size_t>(kernels::kv8_stride(cfg.n_kv, cfg.head_dim))
+                                     : (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0)
+                                         ? static_cast<size_t>(kernels::kvq_stride(cfg.n_kv, cfg.head_dim, kv_mode == KvMode::Q5_0))
+                                         : static_cast<size_t>(cfg.n_kv) * cfg.head_dim * sizeof(__half);
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (model.layers[l].device != d) continue;
-                const int cap = cfg.sw_pattern[l] ? std::min(max_ctx, cfg.sliding_window) : max_ctx;
-                if (kv_mode == KvMode::Q8_0) {
-                    const size_t bytes = static_cast<size_t>(cap) * kernels::kv8_stride(cfg.n_kv, cfg.head_dim);
-                    w.cache_k8[l] = w.alloc<int8_t>(bytes);
-                    w.cache_v8[l] = w.alloc<int8_t>(bytes);
-                } else if (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
-                    const bool is_q5 = (kv_mode == KvMode::Q5_0);
-                    const size_t bytes = static_cast<size_t>(cap) * kernels::kvq_stride(cfg.n_kv, cfg.head_dim, is_q5);
-                    w.cache_k8[l] = w.alloc<int8_t>(bytes);
-                    w.cache_v8[l] = w.alloc<int8_t>(bytes);
+                const bool is_full = (cfg.sw_pattern[l] == 0);
+                const int cap = is_full ? max_ctx : std::min(max_ctx, cfg.sliding_window);
+                const size_t total_bytes = static_cast<size_t>(cap) * row_bytes;
+                if (elastic && is_full) {
+                    const size_t init_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * row_bytes;
+                    if (!w.vmm_k[l].init(d, total_bytes, init_bytes) ||
+                        !w.vmm_v[l].init(d, total_bytes, init_bytes)) {
+                        throw std::runtime_error("CUDA VMM elastic KV allocation failed on layer " + std::to_string(l));
+                    }
+                    w.alloc_bytes += w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+                    void* pk = reinterpret_cast<void*>(w.vmm_k[l].base);
+                    void* pv = reinterpret_cast<void*>(w.vmm_v[l].base);
+                    if (kv_mode == KvMode::Fp16) {
+                        w.cache_k[l] = static_cast<__half*>(pk);
+                        w.cache_v[l] = static_cast<__half*>(pv);
+                    } else {
+                        w.cache_k8[l] = static_cast<int8_t*>(pk);
+                        w.cache_v8[l] = static_cast<int8_t*>(pv);
+                    }
+                } else if (kv_mode == KvMode::Q8_0 || kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0) {
+                    w.cache_k8[l] = w.alloc<int8_t>(total_bytes);
+                    w.cache_v8[l] = w.alloc<int8_t>(total_bytes);
                 } else {
                     const size_t elems = static_cast<size_t>(cap) * cfg.n_kv * cfg.head_dim;
                     w.cache_k[l] = w.alloc<__half>(elems);
                     w.cache_v[l] = w.alloc<__half>(elems);
                 }
             }
+            if (elastic) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
 
             if (d == model.num_gpus - 1) {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
@@ -784,6 +885,30 @@ struct GlimmerEngine::Impl {
         forward_target_body(T, compute_logits, capture_taps);
     }
 
+    void ensure_kv_mapped(int needed_tokens) {
+        if (!elastic || needed_tokens <= kv_mapped_tokens) return;
+        const auto& cfg = model.cfg;
+        const size_t row_bytes = (kv_mode == KvMode::Q8_0)
+                                     ? static_cast<size_t>(kernels::kv8_stride(cfg.n_kv, cfg.head_dim))
+                                 : (kv_mode == KvMode::Q5_0 || kv_mode == KvMode::Q4_0)
+                                     ? static_cast<size_t>(kernels::kvq_stride(cfg.n_kv, cfg.head_dim, kv_mode == KvMode::Q5_0))
+                                     : static_cast<size_t>(cfg.n_kv) * cfg.head_dim * sizeof(__half);
+        const int target_tokens = std::min(max_ctx, needed_tokens);
+        const size_t need_bytes = static_cast<size_t>(target_tokens) * row_bytes;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] != 0) continue;
+            const int d = model.layers[l].device;
+            auto& w = ws[d];
+            const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+            if (!w.vmm_k[l].ensure_mapped(need_bytes) || !w.vmm_v[l].ensure_mapped(need_bytes)) {
+                throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
+            }
+            const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+            w.alloc_bytes += (now - prev);
+        }
+        kv_mapped_tokens = target_tokens;
+    }
+
     int32_t next_token(int row_idx, const SampleOptions& opts, std::mt19937_64& rng) {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
@@ -964,8 +1089,9 @@ struct GlimmerEngine::Impl {
 };
 
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                             int gpus, int max_context, KvMode kv_mode)
-    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode)) {}
+                             int gpus, int max_context, KvMode kv_mode,
+                             bool elastic, int kv_init_tokens)
+    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode, elastic, kv_init_tokens)) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
@@ -986,6 +1112,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (n_prompt <= 0 || n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
+    impl_->ensure_kv_mapped(n_prompt + max_tokens);
 
     int cached = 0;
     if (reuse_prefix && !impl_->cached_prompt.empty()) {

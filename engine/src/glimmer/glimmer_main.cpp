@@ -427,8 +427,8 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
-              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--ids 200000,1,...] [--max-tokens N]\n"
-              << "                 [--temp T] [--serve] [--serve-stdio]\n"
+              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N]\n"
+              << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
 
@@ -444,6 +444,8 @@ int main(int argc, char** argv) {
         bool serve_line_proto = false;
         bool serve_stdio = false;
         std::string kv_arg = "fp16";
+        bool elastic = false;
+        int kv_init_tokens = 4096;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
@@ -456,6 +458,11 @@ int main(int argc, char** argv) {
             else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (a == "--kv" && i + 1 < argc) kv_arg = argv[++i];
+            else if (a == "--elastic" && i + 1 < argc) {
+                std::string v = argv[++i];
+                elastic = (v == "1" || v == "on" || v == "true");
+            }
+            else if (a == "--kv-init" && i + 1 < argc) kv_init_tokens = std::max(256, std::stoi(argv[++i]));
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
@@ -489,7 +496,7 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode);
+        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
