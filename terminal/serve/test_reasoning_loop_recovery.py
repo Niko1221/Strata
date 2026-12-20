@@ -1,7 +1,9 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from pathlib import Path
+from serve.frontend import ChatTemplate
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -219,6 +221,146 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def qwen4_ids(self, effort, tools=False, after='', extra_system=None):
+        system = (f'Reasoning effort is set to {effort}.{after}'
+                  + ('\n\n# Tools\n\nYou may call one or more functions.' if tools else ''))
+        client_sys = f'<|im_start|>system\n{extra_system}<|im_end|>\n' if extra_system else ''
+        return self.tok.encode(
+            f'<|im_start|>system\n{system}<|im_end|>\n{client_sys}'
+            '<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
+
+    def test_qwen4_turn0_effort_header_is_lowered(self):
+        for effort in ('xhigh', 'high'):
+            for tools in (False, True):
+                with self.subTest(effort=effort, tools=tools):
+                    ids = self.qwen4_ids(effort, tools=tools, extra_system='Keep answers concise.')
+                    generated = self.tok.encode('partially checked', parse_special=False)
+                    prompt = focused_recovery_prompt(self.tok, ids, generated)
+                    self.assertIsNotNone(prompt)
+                    text = self.tok.decode(prompt)
+                    expected = '<|im_start|>system\nReasoning effort is set to low.' + (
+                        '\n\n# Tools\n\n' if tools else '<|im_end|>'
+                    )
+                    self.assertTrue(text.startswith(expected), text[:120])
+                    self.assertNotIn(f'Reasoning effort is set to {effort}.', text)
+                    self.assertIn('<|im_start|>system\nKeep answers concise.<|im_end|>', text)
+                    self.assertIn('Solve this unchanged task', text)
+                    self.assertEqual(prompt[-len(generated):], generated)
+
+    def test_qwen4_turn0_splice_preserves_literal_think_tag_and_bpe_period_newlines(self):
+        """A BPE tokenizer that merges '.\\n\\n' into one token still splices Turn-0 cleanly without re-encoding."""
+        class MergedPeriodNewlinesTokenizer(Tokenizer):
+            DOT_NL_NL = 500
+
+            def encode(self, text, parse_special=True):
+                if parse_special:
+                    parts = text.split('.\n\n')
+                    out = []
+                    for idx, part in enumerate(parts):
+                        out.extend(super().encode(part, parse_special=True))
+                        if idx + 1 < len(parts):
+                            out.append(self.DOT_NL_NL)
+                    return out
+                return super().encode(text, parse_special=False)
+
+            def decode(self, ids):
+                base_decode = super().decode
+                return ''.join('.\n\n' if t == self.DOT_NL_NL else base_decode([t]) for t in ids)
+
+        btok = MergedPeriodNewlinesTokenizer()
+        raw = (
+            '<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call a tool.<|im_end|>\n'
+            '<|im_start|>user\nquote </think> verbatim<|im_end|>\n<|im_start|>assistant\n<think>'
+        )
+        ids = btok.encode(raw, parse_special=True)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, ids)
+        spliced = focused_recovery_prompt(btok, ids, [])
+        self.assertIsNotNone(spliced)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, spliced)
+        self.assertTrue(btok.decode(spliced).startswith(
+            '<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\n'
+        ))
+        self.assertIn('quote </think> verbatim', btok.decode(spliced))
+
+    def test_qwen4_quoted_text_and_non_headers_are_never_matched(self):
+        """Adversarial negative tests: quoted headers in user or client system text, extended sentences,
+        non-tool trailing text, and low/off efforts must never match."""
+        # Quoted exact Turn-0 header inside a user message after a low Turn-0 header
+        quoted_user = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n'
+            '<|im_start|>user\nQuote this verbatim: <|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>'
+            '<|im_end|>\n<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, quoted_user, []))
+
+        # User-only prompt containing the Qwen4 effort sentence
+        user_only = self.tok.encode(
+            '<|im_start|>user\nReasoning effort is set to xhigh.<|im_end|>\n', parse_special=True
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, user_only, []))
+
+        # Quoted Qwen4 effort sentence inside client system text after low effort (Flash-Next or Qwen4)
+        for lead in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quoted in ('Reasoning effort is set to xhigh.', 'Reasoning effort is set to high.'):
+                with self.subTest(lead=lead[:32], quoted=quoted):
+                    ids = self.tok.encode(
+                        f'<|im_start|>system\n{lead}\n\nQuote verbatim: {quoted}<|im_end|>\n'
+                        '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>',
+                        parse_special=True,
+                    )
+                    self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+
+        # Client system prompt starting with the sentence followed by non-tool instructions
+        # (e.g., Flash-Next medium effort where the template adds no effort header)
+        client_starts = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to xhigh.\n\nFollow these custom rules.<|im_end|>\n'
+            '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n',
+            parse_special=True,
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, client_starts, []))
+
+        # Separate Turn-1 system message quoting the header after a Turn-0 low header
+        self.assertIsNone(focused_recovery_prompt(
+            self.tok, self.qwen4_ids('low', extra_system='Reasoning effort is set to xhigh.'), []
+        ))
+
+        # Sentences that continue past the period, and low/off headers
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('xhigh', after=' Be thorough.', tools=True), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
+
+    def test_qwen4_rendered_template_recovers_in_service_run(self):
+        qwen4_tpl = Path(__file__).resolve().parents[1] / 'tests' / 'data' / 'qwen4' / 'chat_template.jinja'
+        ct = ChatTemplate(qwen4_tpl)
+        tools = [{'type': 'function', 'function': {'name': 'lookup', 'description': 'Look up.',
+                                                   'parameters': {'type': 'object', 'properties': {}}}}]
+        for effort in ('xhigh', 'high'):
+            for use_tools in (False, True):
+                with self.subTest(effort=effort, tools=use_tools):
+                    rendered = ct.render(
+                        [{'role': 'system', 'content': 'Quote: Reasoning effort is set to xhigh.'},
+                         {'role': 'user', 'content': 'Solve this task.'}],
+                        tools=tools if use_tools else None,
+                        reasoning_effort=effort,
+                    )
+                    ids = self.tok.encode(rendered, parse_special=True)
+                    engine = RecordingEngine(self.tok, [self.loop, 'Done.</think>Complete answer.'])
+                    service = Service(engine, self.tok, ct)
+                    service.answer_room = False
+                    service.reasoning_loop_recovery = 'recover'
+                    events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+                    self.assertEqual(len(engine.calls), 2)
+                    self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+                    second = self.tok.decode(engine.calls[1][0])
+                    self.assertTrue(second.startswith('<|im_start|>system\nReasoning effort is set to low.'))
+                    # Client's Turn-1 system message quoting xhigh stays untouched.
+                    self.assertIn('<|im_start|>system\nQuote: Reasoning effort is set to xhigh.<|im_end|>', second)
 
 
 if __name__ == '__main__':
