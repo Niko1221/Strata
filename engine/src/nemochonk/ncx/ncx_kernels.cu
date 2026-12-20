@@ -402,16 +402,19 @@ int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
+static int g_grouped_h_dev = -1;  // a peer card below sm_80 (no TF32 / INT8 mma): its prefill experts take the FP16 grouped path (set_grouped_f16_dev)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
 static int g_bw_x2 = 1;       // sp-pp-bw: 1 = activations as two fp8 planes (value + residual), 2x the MMAs, ~5 more bits (default; NCX_BW_X2=0 = one plane, per-pair relL2 0.034 instead of 0.0009)
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: f16 WMMA experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_gemm.cuh"  // AMD: f16 WMMA GEMM of the int8 trunk for prefill chunks
 void set_grouped_f16(bool) {}
+void set_grouped_f16_dev(int) {}
 static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
+void set_grouped_f16_dev(int dev) { g_grouped_h_dev = dev; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)

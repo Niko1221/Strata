@@ -245,6 +245,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     int gdev = 0;
     (void)cudaGetDevice(&gdev);
     if (gdev < 0 || gdev >= 16) gdev = 0;
+    if (gdev == g_grouped_h_dev) return false;  // below sm_80 the TF32 / INT8 mma kernels compile to empty bodies
     GroupedScratch& g_gs = g_gs_dev[gdev];        // per-device (peer prefill runs the same kernels on card 1)
     bool& g_grouped_attr = g_grouped_attr_dev[gdev];
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;

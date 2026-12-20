@@ -248,14 +248,19 @@ struct GroupedScratchH {
     int* ng = nullptr;
     int cap = 0, cap2 = 0;
 };
-static GroupedScratchH g_gsh;
-static bool g_grouped_h_attr = false;
+static GroupedScratchH g_gsh_dev[16];  // per device: the peer card runs this path too (set_grouped_f16_dev)
+static bool g_grouped_h_attr_dev[16] = {};
 static int g_grouped_h_on = 0;  // arch table grouped_f16 / NCX_GROUPED_F16
 
 // true when the FP16 grouped path ran (same preconditions as launch_expert_pairs_grouped)
 static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                           ExpertScratch& sc, cudaStream_t st) {
-    if (!g_grouped_h_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    int gdev = 0;
+    (void)cudaGetDevice(&gdev);
+    if (gdev < 0 || gdev >= 16) gdev = 0;
+    if (!(g_grouped_h_on || gdev == g_grouped_h_dev) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    GroupedScratchH& g_gsh = g_gsh_dev[gdev];
+    bool& g_grouped_h_attr = g_grouped_h_attr_dev[gdev];
     const int need2 = 512 + (np + NCX_MTH - 1) / NCX_MTH;
     if (np > g_gsh.cap || need2 > g_gsh.cap2) {
         if (g_gsh.order) { cudaFree(g_gsh.order); cudaFree(g_gsh.wl); cudaFree(g_gsh.ng); }

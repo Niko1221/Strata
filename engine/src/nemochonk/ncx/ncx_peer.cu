@@ -321,6 +321,13 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));   // grouped-prefill scratch on the peer card
     PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
     PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
+    {
+        cudaDeviceProp p1{};
+        if (cudaGetDeviceProperties(&p1, dev1) == cudaSuccess && p1.major < 8) {  // no TF32 / INT8 mma on this card
+            set_grouped_f16_dev(dev1);
+            std::fprintf(stderr, "[ncx] peer card is sm_%d%d: its prefill experts use the FP16 grouped kernels\n", p1.major, p1.minor);
+        }
+    }
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
