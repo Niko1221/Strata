@@ -37,6 +37,20 @@ enables it, since in an RTX 2080 Ti 131k decode the `Q2_0` down with EXPDEC was 
 kernel although the micro-bench alone had it at 0.78x). The `IQ4_NL` down projection remains opt-in (`STRATA_EXPDEC_D20=1`)
 on all architectures.
 
+On HIP, a decode call that strides (`grid_groups` < the cap: the experts of one token or verify window) keeps layout
+0, so it runs EXPDEC where EXPDEC covers the format. Two opt-in switches change that:
+
+- `STRATA_HIP_EXP_STRIDED8` runs such a call as a full call over the cap, so it takes the card's layout (mode 8 under
+  `STRATA_RDNA23`): `=1` for every layer, `=2` only for a layer EXPDEC does not cover (the same bits as before);
+- `STRATA_HIP_EXP8_EXPDEC_DOWN=1` lets a mode 7 / 8 call take EXPDEC's down for a covered format: mode 8's gate/up (the
+  same bits as the plain gate/up) + EXPDEC's down.
+
+Together (`=1` and `=1`) every decode call is mode 8 gate/up + EXPDEC down, with the same output as the default path bit for
+bit. RX 6700 (gfx1031), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, `native_expert_bench` (cap 8 x T, grid G, T 1-4, G 2-12, seven
+layers that cover every format, median of 3 processes): -12 % per call (median), -14 % with `STRATA_EXPDEC_R=2
+STRATA_EXPDEC_DRB=128 STRATA_EXPDEC_MINBLK=400`, faster in 42 of 42 cases. Decode tok/s on that setup did not change
+measurably: the expert kernels are about 5 % of a token there.
+
 The first time `STRATA_EXPDEC=1` meets a (role, format) the engine writes one line, e.g.
 `strata expdec: CUDA1 gate/up type 21: expdec_gu_kernel R 1 MINB 4, 16 rows per block, grid 80 x 10 (cap 10 groups), captured into a graph`
 (or `... not covered: the default kernel runs`).

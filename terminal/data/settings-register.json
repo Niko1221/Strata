@@ -23257,6 +23257,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_EXP8_EXPDEC_DOWN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8704,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/EXPERTDEC.md:45"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1: a mode 7 / 8 call takes EXPDEC's down for a format EXPDEC covers (mode 8 gate/up + EXPDEC down). With STRATA_HIP_EXP_STRIDED8=1 the same output as the default decode path. [docs/EXPERTDEC.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HIP_EXP_STRIDED8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8691,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/EXPERTDEC.md:43"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "HIP: a strided grouped-expert call (decode's) runs as a full call, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of layout 0 / EXPDEC. =1 every layer, =2 only layers EXPDEC does not cover (keeps the bits). [docs/EXPERTDEC.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_FAST_DEC",
    "backends": [
     "cuda-hip"
