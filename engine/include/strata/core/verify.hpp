@@ -168,7 +168,8 @@ public:
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
-    bool prepare(int T, bool& no_vram, std::string& err);
+    /// Use the same starting position as run() to prepare the appropriate adaptive graph.
+    bool prepare(int T, bool& no_vram, std::string& err, int64_t pos0 = 0);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -933,8 +934,8 @@ private:
     bool pcie_fetch_overlap_ = false;
     cudaStream_t pcie_cs_ = nullptr;
     cudaEvent_t pcie_fork_ = nullptr, pcie_join_ = nullptr;
-    // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
-    // scores; see run()); without it only [0] is ever captured
+    // [sel_long_][T]: bank 1 is either STRATA_SELECT_LONG (multi-CTA top-k, shuffle-free decode scores; see run())
+    // or the optional adaptive split top-k with ordinary scores. Without either mode only bank 0 is captured.
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     const strata::spec::TreePlan* active_tree_ = nullptr;
@@ -955,6 +956,8 @@ private:
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    int64_t split_topk_at_ = 0;
+    int select_graph(int64_t pos0, int T, bool trace) const;
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;

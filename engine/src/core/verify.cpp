@@ -69,6 +69,7 @@
 #include "strata/program/batch_window_planner.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/emulate.hpp"
 #endif
 #include "strata/core/batch_wide_groups.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -159,6 +160,7 @@ bool batch_wide_commit_groups_enabled() {
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/ar_router_exact.hpp"
+#include "strata/core/qsa_topk_policy.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #if !defined(STRATA_GPU_METAL)
@@ -321,6 +323,42 @@ inline int64_t select_long_at() {
         return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) 65536;
     }();
     return at;
+}
+
+// Called for a single stage. Check the opt-in threshold and pins before querying the device.
+inline int64_t adaptive_split_topk_at(int device, int64_t capacity) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const char* value = std::getenv("STRATA_TOPK_SPLIT_AT");
+    if (!value || !strata::core::q4_opt_enabled() || strata::emulated_cc()) return 0;
+    const int64_t at = qsa_split_threshold(value, capacity, std::getenv("STRATA_TOPK_SPLIT"),
+                                           std::getenv("STRATA_TOPK_OLD"), select_long_on());
+    if (!at) return 0;
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int sm_count = 0;
+    if (major == 8 && minor == 6 &&
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return qsa_split_device(major, minor, sm_count) ? at : 0;
+#else
+    (void) device;
+    (void) capacity;
+    return 0;
+#endif
+}
+
+inline bool trace_topk_split() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TOPK_SPLIT_TRACE");
+        return v && v[0] == '1';
+    }();
+    return on;
 }
 // 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
@@ -1273,6 +1311,20 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+int Verifier::select_graph(int64_t pos0, int T, bool trace) const {
+    if (!split_topk_at_) return select_long_on() && pos0 + T >= select_long_at();
+    const int split = qsa_use_split_graph(split_topk_at_, pos0, T, has_active_tree());
+    if (trace && trace_topk_split()) {
+        static thread_local int last = -1;
+        if (last != split) {
+            std::fprintf(stderr, "strata verify: topk graph=%d pos0=%lld T=%d at=%lld\n",
+                         split, (long long) pos0, T, (long long) split_topk_at_);
+            last = split;
+        }
+    }
+    return split;
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -1362,6 +1414,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    // Shared split scratch is only used by the single-stage, linear verifier.
+    split_topk_at_ = 0;
+    if (lb_ == 0 && le_ == g.n_layers && !hand_in_ && !hand_out_ && !next_ &&
+        strata::kernels::qsa_split_capacity(max_blocks_)) {
+#ifdef STRATA_WITH_LOOP
+        if (!cyclic() && !strata::kernels::loop_adapter().loaded())
+#endif
+            split_topk_at_ = adaptive_split_topk_at(device_, ss.qsa_states[ss.qsa_primary()].max_cells);
+    }
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -3835,7 +3896,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #endif
-                    if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
+                    if (sel_long_ && !split_topk_at_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         if (st.idx_pooled_shared)
                             qsa_block_scores_paged(selector_op_, st.idx_pooled, st.idx_dead, st.page_table, qidx_ + tb * IQ * ID,
                                                    step_ + tb * kStepCount, n, max_blocks_, s,
@@ -3859,8 +3920,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else
                         qsa_block_scores(selector_op_, st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
                                          s, scores_ + (size_t) tb * max_blocks_, ns);
-                    qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                   sel_ + (size_t) tb * cap_, ns);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (sel_long_ && !tree_rec_ && qsa_try_split_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount,
+                                                                   n, max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns)) {
+                        if (trace_topk_split() && qi == 0 && tb == 0)
+                            std::fprintf(stderr, "strata verify: captured split topk T=%d rows=%d\n", T, (int) n);
+                    } else
+#endif
+                    {
+                        qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                                       sel_ + (size_t) tb * cap_, ns);
+                    }
 #if !defined(STRATA_GPU_METAL)
                     if (tree_rec_)
                         qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
@@ -5950,6 +6020,23 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
+    if (!made && capture_oom_ && split_topk_at_ && sel_long_) {
+        // Drop only the optional linear graphs. Retry once using the ordinary bank.
+        std::fprintf(stderr, "strata verify: no VRAM for split top-k at T=%d, disabling adaptive top-k\n", T);
+        for (int t = 1; t <= max_t_; ++t) {
+            for (cudaGraphExec_t* e : {&exec_[1][t], &exec_nr_[1][t]})
+                if (*e != nullptr) {
+                    (void) cudaGraphExecDestroy(*e);
+                    *e = nullptr;
+                }
+            launched_[1][t] = launched_nr_[1][t] = false;
+        }
+        split_topk_at_ = 0;
+        sel_long_ = 0;
+        capture_oom_ = false;
+        err.clear();
+        return capture(T, err);
+    }
     if (!made) return false;
     if (last_rec_bitplane_ >= 0 && T >= 1 && T <= strata::kernels::kVerifyLongT)
         head_bitplane_used_[T] = (last_rec_bitplane_ != 0);
@@ -6517,8 +6604,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
-    // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    // Layer splits keep their existing STRATA_SELECT_LONG choice on every stage.
+    sel_long_ = select_graph(pos0, T, true);
     if (!capture(T, err)) return false;
     if (has_active_tree()) {
         if (!capture_commit_tree(err)) return false;
@@ -8807,6 +8894,12 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
+    // Never evict a working graph to instantiate the optional split top-k graph.
+    if (ie == cudaErrorMemoryAllocation && keep_t > 0 && split_topk_at_ && sel_long_) {
+        capture_oom_ = true;
+        (void) cudaGetLastError();
+        return false;
+    }
     int freed = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
@@ -8845,17 +8938,20 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     return true;
 }
 
-bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
+bool Verifier::prepare(int T, bool& no_vram, std::string& err, int64_t pos0) {
     no_vram = false;
 #if defined(STRATA_GPU_METAL)
     (void) T;
     (void) err;
+    (void) pos0;
     return true;
 #else
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
     refresh_ar();
+    // A lookup can follow a window of another width or a different conversation.
+    if (split_topk_at_) sel_long_ = select_graph(pos0, T, false);
     if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
