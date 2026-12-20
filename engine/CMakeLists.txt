@@ -1391,6 +1391,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(engine_builder_test PRIVATE include)
   target_compile_features(engine_builder_test PRIVATE cxx_std_20)
   add_test(NAME engine_builder_test COMMAND engine_builder_test)
+  add_executable(model_family_registry_test src/core/model_family_registry_test.cpp)
+  target_include_directories(model_family_registry_test PRIVATE include)
+  target_compile_features(model_family_registry_test PRIVATE cxx_std_20)
+  add_test(NAME model_family_registry_test COMMAND model_family_registry_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
