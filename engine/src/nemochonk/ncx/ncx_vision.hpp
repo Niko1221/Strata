@@ -35,7 +35,7 @@ struct NcxVision {
 
     // knobs (set before load)
     int cuda_device = 0;  // GPU path
-    int threads = 0;      // CPU path worker threads (0 = all hardware threads)
+    int threads = 0;      // CPU threads including caller (0 = hardware count capped by NCXV_THREADS if set)
     // true (default): fp32 activations (weights exact from the pack). false: bf16 activations rounded where the
     // reference rounds them (reference numerics, fastest on the GPU, but ~1% token-cos noise, see above).
     bool fp32_activations = true;

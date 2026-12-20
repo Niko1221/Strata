@@ -157,8 +157,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
-                        "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
-                        "gpu / cpu choose one; off turns pictures off")
+                        "'on' picks the reader by your graphics memory (NemoChonk: CPU under 40 GB discrete, GPU on 40 GB+ and unified memory; "
+                        "other families: CPU under 24 GB, GPU from 24 GB); gpu / cpu choose one; off turns pictures off")
+    g.add_argument("--vision-mode", type=_choice("a picture device", ("cpu", "gpu")), metavar="cpu|gpu",
+                   help="choose where the picture encoder runs (cpu or gpu; alias for --vision cpu|gpu so users on 20 GB+ cards can move NemoChonk vision to GPU anytime)")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -375,7 +377,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk")):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -391,6 +393,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.kv = a.kv
     if a.vision:
         s.vision = a.vision
+    if getattr(a, "vision_mode", None) and s.vision not in ("off", "no"):
+        s.vision = a.vision_mode
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:
@@ -556,6 +560,24 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
         s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
                                     s.vision not in ("off", "no"))["build"]
+    if s.family == "nemochonk" and not s.model and not s.model_path:
+        from strata_control import nemochonk_fit
+        cards = comp.usable_gpus
+        mac = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
+        unified = bool(mac or any(card.get("uma") for card in cards))
+        vrams = [] if unified else [float(card.get("vram_gb") or 0.0) for card in cards if card.get("vram_gb")]
+        ram_avail = hw.get("ram_available_gb")
+        if ram_avail is None and hw.get("os"):
+            try:
+                from strata_control import split_engine
+                tot, avail = split_engine.ram_gib()
+                if avail > 0 and (not comp.ram_gb or abs(float(comp.ram_gb) - tot) <= 2.0):
+                    ram_avail = avail
+            except Exception:                                    # noqa: BLE001
+                ram_avail = None
+        s.model = nemochonk_fit.recommend(vrams, comp.ram_gb or 0, unified=unified, mac=mac,
+                                          vision=s.vision not in ("off", "no"),
+                                          ram_available_gib=ram_avail)
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -1121,7 +1143,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False

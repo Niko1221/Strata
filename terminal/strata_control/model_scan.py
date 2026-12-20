@@ -270,7 +270,11 @@ def build_sets(setup=None) -> list[dict]:
                     slots.append({"role": role, "optional": role != "model",
                                   "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
                 if slots:
-                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": []})
+                    prepared = []
+                    if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
+                        prepared = [{"what": "tokenizer files (fetched when tokenizer/ is not beside the model)", "name": mod.TOKENIZER_DIR + "/",
+                                     "bytes": sum(int((mod.TOKENIZER_FILES.get(n) or (0,))[0] or 0) for n in mod.TOKENIZER_NEEDED)}]
+                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": prepared})
         except Exception:                                 # noqa: BLE001
             continue
     setup = setup if setup is not None else _load_setup()

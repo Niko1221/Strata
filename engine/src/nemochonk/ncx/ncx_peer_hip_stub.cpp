@@ -9,8 +9,17 @@ bool peer_plan_owner(const Pack&, const uint64_t[2], double, PeerPlan&, std::str
     return false;
 }
 
+bool peer_plan_pool(const Pack&, uint64_t, PeerPlan&, std::string& err) {
+    err = "--peer-pool requires CUDA";
+    return false;
+}
+bool PeerExperts::load_peer_only(const Pack&, const PeerPlan&, std::string& err) {
+    err = "--peer-pool requires CUDA";
+    return false;
+}
+
 PeerExperts::~PeerExperts() {}
-bool PeerExperts::init(const Pack&, int, int, int, bool, std::string& err) {
+bool PeerExperts::init(const Pack&, int, int, int, bool, std::string& err, bool) {
     err = "two-GPU expert parallelism (--peer-device) is not available in the HIP build";
     return false;
 }
