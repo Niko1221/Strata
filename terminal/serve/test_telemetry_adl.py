@@ -4,7 +4,9 @@ without atiadlxx.dll every reader reports "unavailable" (ok() False, read() {}) 
 serve/test_telemetry_adl.py (Lip Wee Yeo)."""
 import os
 import subprocess
+import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -163,28 +165,84 @@ class Mapping(unittest.TestCase):
 class WindowsAmdCards(unittest.TestCase):
     """The card list _pick_card and hardware_static use, rows measured on a 7900 XTX desktop (0.2.16): its Ryzen iGPU
     carves out exactly 2 GiB, so the old size rule kept it as card 0, and the display class also kept the driver key
-    of a taken-out RX 9070 XT (DirectX AdapterLuid 0).  Neither may take the card's row; an APU alone keeps its own."""
+    of a taken-out RX 9070 XT (DirectX AdapterLuid 0).  Neither may take the card's row; an APU alone keeps its own.
+    And on an RX 6800 PC (#6801) a removed FirePro W5100's keys - which the DirectX list does not name at all - took
+    the card's row: with a live AMD adapter in the list, a key it does not name is stale too."""
 
     ROWS = [{"name": "AMD Radeon(TM) Graphics", "vram_bytes": 2 << 30},
             {"name": "AMD Radeon RX 9070 XT", "vram_bytes": 16 << 30},                     # stale key: not plugged in
             {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
 
     def test_igpu_with_2_gib_and_a_stale_key_leave_the_card(self):
-        with mock.patch.object(t, "_dx_amd_absent", return_value={t._norm_card("AMD Radeon RX 9070 XT")}):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")},
+                                                                 {t._norm_card("AMD Radeon(TM) Graphics"),
+                                                                  t._norm_card("AMD Radeon RX 7900 XTX")})):
             self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)], ["AMD Radeon RX 7900 XTX"])
 
-    def test_apu_alone_and_a_name_directx_does_not_report_change_nothing(self):
+    def test_a_removed_card_the_directx_list_does_not_name_leaves_too(self):
+        rows = [{"name": "AMD FirePro W5100", "vram_bytes": 4 << 30},                      # removed long ago; the list does not know the name at all
+                {"name": "AMD Radeon RX 6800", "vram_bytes": 16 << 30}]
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), {t._norm_card("AMD Radeon RX 6800")})):
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(rows)], ["AMD Radeon RX 6800"])
+
+    def test_apu_alone_keeps_its_own_row(self):
         apu = [{"name": "AMD Radeon(TM) 8060S Graphics", "vram_bytes": 512 << 20}]
-        with mock.patch.object(t, "_dx_amd_absent", return_value=set()):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), {t._norm_card("AMD Radeon(TM) 8060S Graphics")})):
             self.assertEqual([c["name"] for c in t.windows_amd_cards(apu)], ["AMD Radeon(TM) 8060S Graphics"])
-            # name rule alone: the iGPU still goes, and a stale key DirectX does not report as absent stays (as before the fix)
+
+    def test_with_no_live_amd_entry_only_the_names_marked_absent_go(self):
+        apu = [{"name": "AMD Radeon(TM) 8060S Graphics", "vram_bytes": 512 << 20}]
+        with mock.patch.object(t, "_dx_amd_lists", return_value=(set(), set())):            # the list cannot be read, or names no live AMD adapter
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(apu)], ["AMD Radeon(TM) 8060S Graphics"])
+            # nothing to trust: the stale key DirectX does not report as absent stays (as before #6801's fix)
             self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)],
                              ["AMD Radeon RX 9070 XT", "AMD Radeon RX 7900 XTX"])
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")}, set())):
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(self.ROWS)], ["AMD Radeon RX 7900 XTX"])
 
     def test_hip_card_0_finds_the_adl_row(self):
-        with mock.patch.object(t, "_dx_amd_absent", return_value={t._norm_card("AMD Radeon RX 9070 XT")}):
+        with mock.patch.object(t, "_dx_amd_lists", return_value=({t._norm_card("AMD Radeon RX 9070 XT")},
+                                                                 {t._norm_card("AMD Radeon(TM) Graphics"),
+                                                                  t._norm_card("AMD Radeon RX 7900 XTX")})):
             hip = [c["name"] for c in t.windows_amd_cards(self.ROWS)]
         self.assertEqual(t._pick_card(["AMD Radeon RX 7900 XTX"], 0, hip), 0)              # was None: the iGPU's name, no ADL row
+
+
+class DxListParsing(unittest.TestCase):
+    """The registry parse behind _dx_amd_lists on a fake winreg, the #6801 PC: the DirectX list names the RX 6800
+    live, an RX 9070 XT with AdapterLuid 0 and no live twin, and nothing about the removed FirePro W5100 at all.
+    Both stale keys leave the card list; the live one stays."""
+
+    def test_absent_and_live_lists_and_the_card_filter(self):
+        entries = {"A0": ("AMD Radeon RX 6800", 0x1002, 0x1A00000001),
+                   "A1": ("AMD Radeon RX 9070 XT", 0x1002, 0),
+                   "A2": ("Microsoft Basic Render Driver", 0x1414, 0)}       # not an AMD entry: never a card
+        subs = list(entries)
+        w = types.ModuleType("winreg")
+        w.HKEY_LOCAL_MACHINE = "HKLM"
+
+        def OpenKey(root, sub):
+            if root == "HKLM":
+                return "DX"
+            return entries[sub]
+
+        def EnumKey(_k, i):
+            if i >= len(subs):
+                raise OSError("no more")
+            return subs[i]
+
+        def QueryValueEx(k, name):
+            desc, vid, luid = k
+            return {"Description": desc, "VendorId": vid, "AdapterLuid": luid}[name], 1
+
+        w.OpenKey, w.EnumKey, w.QueryValueEx = OpenKey, EnumKey, QueryValueEx
+        rows = [{"name": "AMD FirePro W5100", "vram_bytes": 4 << 30},        # removed long ago: the list does not know it
+                {"name": "AMD Radeon RX 6800", "vram_bytes": 16 << 30},
+                {"name": "AMD Radeon RX 9070 XT", "vram_bytes": 16 << 30}]   # the list marks it absent
+        with mock.patch.dict(sys.modules, {"winreg": w}), mock.patch.object(t.os, "name", "nt"):
+            self.assertEqual(t._dx_amd_lists(),
+                             ({t._norm_card("AMD Radeon RX 9070 XT")}, {t._norm_card("AMD Radeon RX 6800")}))
+            self.assertEqual([c["name"] for c in t.windows_amd_cards(rows)], ["AMD Radeon RX 6800"])
 
 
 class Sensors(unittest.TestCase):

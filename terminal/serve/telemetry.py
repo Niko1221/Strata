@@ -1722,19 +1722,20 @@ def _norm_card(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
-def _dx_amd_absent() -> set:
-    """Normalized Descriptions of AMD adapters the DirectX adapter list knows but reports as not plugged in now
-    (AdapterLuid 0; the app's own host reads the same key).  The display class keeps the driver key of a card that
-    was taken out (#3892): measured on a 7900 XTX PC, a removed RX 9070 XT's key sat between the iGPU and the card
-    and took a Monitor row.  A name counts as absent only when DirectX lists it with no live twin, so a name the
-    list does not know at all is never filtered."""
+def _dx_amd_lists() -> tuple:
+    """(absent, live): normalized Descriptions of the AMD adapters the DirectX adapter list (the app's own host reads
+    the same key) sorts into not plugged in now and plugged in now.  A card is absent when the list knows it with
+    AdapterLuid 0 and no live twin, live when it knows it with a nonzero one.  The display class keeps the driver key
+    of a card that was taken out: measured on a 7900 XTX PC, a removed RX 9070 XT's key sat between the iGPU and the
+    card and took a Monitor row (#3892) - and on an RX 6800 PC a removed FirePro W5100's keys sat before the card's
+    and took its row while the DirectX list did not know the W5100's name at all (#6801)."""
     if os.name != "nt":
-        return set()
+        return set(), set()
     try:
         import winreg
         root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS)
     except OSError:
-        return set()
+        return set(), set()
     live, gone = set(), set()
     i = 0
     while True:
@@ -1754,18 +1755,23 @@ def _dx_amd_absent() -> set:
             luid = int.from_bytes(bytes(luid[:8]), "little")
         if vid == 0x1002:
             (live if luid else gone).add(_norm_card(desc))
-    return gone - live
+    return gone - live, live
 
 
 def windows_amd_cards(adapters=None) -> list:
     """The AMD cards HIP runs on, as windows_display_adapters lists them.  A Ryzen's integrated Radeon is listed too,
     and size cannot tell it apart: 512 MiB on a Ryzen 5 7600, but exactly 2 GiB on a board carrying a 7900 XTX
     (gfx1036, measured) and 43 GiB on a Strix Halo - so like _adl_cards the driver name decides, an integrated Radeon
-    being the one called "... Graphics"; an APU alone keeps it.  Driver keys of cards no longer plugged in (#3892)
-    are left out when the DirectX adapter list reports that exact name as absent."""
+    being the one called "... Graphics"; an APU alone keeps it.  Driver keys of cards no longer plugged in are left
+    out: the DirectX adapter list names every adapter Windows and Task Manager see, so when it names at least one
+    live AMD adapter, a key it does not name is a removed card's (#6801: a FirePro W5100's keys took the RX 6800's
+    row while the list did not know the name at all), and a key it names with AdapterLuid 0 is one too (#3892).
+    With no live AMD adapter to trust, only the names it marks absent are dropped."""
     cards = windows_display_adapters("amd") if adapters is None else adapters
-    gone = _dx_amd_absent()
-    if gone:
+    gone, live = _dx_amd_lists()
+    if live:
+        cards = [c for c in cards if _norm_card(c["name"]) in live] or cards
+    elif gone:
         cards = [c for c in cards if _norm_card(c["name"]) not in gone] or cards
     discrete = [c for c in cards if "graphics" not in c["name"].lower()]
     return discrete or cards
