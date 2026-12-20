@@ -1467,6 +1467,95 @@ __global__ void k_dflash_conv(const float* __restrict__ x, const float* __restri
     y[i] = a + p;
 }
 
+// Parallel GPU temperature sampling per row (eliminates 13 MB D2H copy + CPU sort in DFlash-2 verify).
+// Grid: (count), Block: 256
+__global__ void k_sample_logits(const float* __restrict__ logits, int32_t* __restrict__ out_ids,
+                                int vocab, float inv_temp, float min_p, uint64_t seed) {
+    const int row = blockIdx.x;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float s_buf[8];
+
+    // 1) Exact row max
+    float mx = -1e30f;
+    for (int i = tid; i < vocab; i += blockDim.x) mx = fmaxf(mx, lr[i]);
+    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    if (lane == 0) s_buf[warp] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float fm = s_buf[0];
+        for (int w = 1; w < 8; ++w) fm = fmaxf(fm, s_buf[w]);
+        s_buf[0] = fm;
+    }
+    __syncthreads();
+    const float row_max = s_buf[0];
+    const float min_logit = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
+
+    // 2) Exact sum of exp((v - max) * inv_temp)
+    float sum = 0.0f;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = lr[i];
+        if (v >= min_logit) sum += expf((v - row_max) * inv_temp);
+    }
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) s_buf[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float fs = 0.0f;
+        for (int w = 0; w < 8; ++w) fs += s_buf[w];
+        s_buf[0] = fs;
+    }
+    __syncthreads();
+    const float total_sum = s_buf[0];
+
+    // 3) Deterministic SplitMix64 uniform draw in [0, total_sum)
+    if (tid == 0) {
+        uint64_t z = seed + static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z = z ^ (z >> 31);
+        const float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+        s_buf[1] = u * total_sum;
+        s_buf[2] = 0.0f; // running prefix
+    }
+    __syncthreads();
+    const float target = s_buf[1];
+
+    // 4) Block-level chunked CDF scan (256 elements per step)
+    __shared__ float s_chunk[256];
+    __shared__ int s_done;
+    if (tid == 0) s_done = 0;
+    __syncthreads();
+
+    for (int base = 0; base < vocab; base += 256) {
+        const int i = base + tid;
+        float w = 0.0f;
+        if (i < vocab) {
+            const float v = lr[i];
+            if (v >= min_logit) w = expf((v - row_max) * inv_temp);
+        }
+        s_chunk[tid] = w;
+        __syncthreads();
+        if (tid == 0) {
+            float acc = s_buf[2];
+            for (int k = 0; k < 256; ++k) {
+                acc += s_chunk[k];
+                if (acc >= target && (base + k) < vocab) {
+                    out_ids[row] = base + k;
+                    s_done = 1;
+                    break;
+                }
+            }
+            s_buf[2] = acc;
+        }
+        __syncthreads();
+        if (s_done) return;
+    }
+    if (tid == 0) out_ids[row] = 0;
+}
+
 __global__ void k_add(float* __restrict__ x, const float* __restrict__ y, int total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) x[i] += y[i];

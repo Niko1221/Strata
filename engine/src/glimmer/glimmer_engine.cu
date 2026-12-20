@@ -820,16 +820,15 @@ struct GlimmerEngine::Impl {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         const int vocab = model.cfg.vocab_size;
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        const uint64_t step_seed = rng();
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        std::vector<float> rows(static_cast<size_t>(count) * vocab);
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(rows.data(), w.logits,
-                                           static_cast<size_t>(count) * vocab * sizeof(float),
+        kernels::k_sample_logits<<<count, 256, 0, w.stream>>>(
+            w.logits, w.argmax_ids, vocab, inv_temp, opts.min_p, step_seed);
+        std::vector<int32_t> out(count);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        std::vector<int32_t> out(count);
-        for (int i = 0; i < count; ++i) {
-            out[i] = sample_from_logits(rows.data() + static_cast<size_t>(i) * vocab, vocab, opts, rng);
-        }
         return out;
     }
 
