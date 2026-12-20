@@ -42,8 +42,14 @@ WHAT IS WRITTEN
     one contiguous matrix, as the engine's layout table expects.
 
 SUPPORTED FFN TYPES
-    F32, F16 and BF16 (the types whose split and E scale are exact).  E = 1 is a pure rename and
-    accepts any type.  Non-FFN tensors are copied whatever their type.
+    F32, F16 and BF16 are split exactly.  Q4_K, Q5_K, Q6_K and Q8_0 are dequantized first
+    (--ffn-type f16, the default, or bf16) and then split; the dequantizers mirror the ggml
+    reference ones of engine/third_party/strata-ggml/ggml/src/ggml-quants.c (read, not edited).
+    E = 1 is a pure rename and accepts any type.  Every non-FFN tensor is copied byte for byte in
+    its original type.
+
+    --dry-run (or the log line expertify always prints) gives the exact output size before any
+    write; the dequantized FFN of a large model is several times its quantized source.
 
 LIMITS (what this does not claim)
     * This is a placement enabler: the output computes the same dense function, split so the
@@ -92,6 +98,8 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 }
 FLOAT_TYPES = frozenset({0, 1, 30})                    # F32, F16, BF16: split exactly
 FLOAT_BYTES = {0: 4, 1: 2, 30: 2}
+DEQUANT_TYPES = frozenset({8, 12, 13, 14})             # Q8_0, Q4_K, Q5_K, Q6_K: dequantized for E > 1
+FFN_TYPES = {"f16": 1, "bf16": 30}                     # the expert slice type written for a dequantized FFN
 
 # GGUF metadata value type -> struct format (string 8 and array 9 are read by hand)
 KV_FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
@@ -307,6 +315,99 @@ def _scale_floats(raw: bytes, type_id: int, factor: float) -> bytes:
     return _encode_floats([v * factor for v in _decode_floats(raw, type_id)], type_id)
 
 
+def _scale_min_k4(j: int, scales):
+    """ggml get_scale_min_k4 over a (blocks, 12) uint8 array: sub-block j's 6-bit scale and min."""
+    import numpy as np
+    q = scales.astype(np.int32)
+    if j < 4:
+        return q[:, j] & 63, q[:, j + 4] & 63
+    return (q[:, j + 4] & 0xF) | ((q[:, j - 4] >> 6) << 4), (q[:, j + 4] >> 4) | ((q[:, j] >> 6) << 4)
+
+
+def _dequantize_blocks_np(type_id: int, raw: bytes):
+    """The ggml reference dequantizer (ggml-quants.c) for Q8_0 / Q4_K / Q5_K / Q6_K, as float32.
+
+    `raw` is a whole number of blocks.  The formulas are the C ones, vectorized over blocks; the
+    output is what dequantize_row_* writes, in the same order.  numpy is imported here so the
+    header and exact-split paths stay stdlib-only.
+    """
+    import numpy as np
+    block_elems, block_bytes = GGML_TYPES[type_id][1], GGML_TYPES[type_id][2]
+    if len(raw) % block_bytes:
+        raise ValueError(f"{len(raw)} bytes is not a whole number of {GGML_TYPES[type_id][0]} blocks")
+    nb = len(raw) // block_bytes
+    if nb == 0:
+        return np.empty(0, np.float32)
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nb, block_bytes)
+
+    def f16(col):
+        return np.ascontiguousarray(col).view("<f2").astype(np.float32).reshape(nb)
+
+    if type_id == 8:                       # Q8_0: y = d * q
+        d = f16(b[:, 0:2])
+        q = b[:, 2:34].copy().view(np.int8).astype(np.float32)
+        return (d[:, None] * q).reshape(nb * block_elems)
+    if type_id in (12, 13):                 # Q4_K / Q5_K: 4 groups of 64, low nibbles then high nibbles
+        d, dmin = f16(b[:, 0:2]), f16(b[:, 2:4])
+        scales = b[:, 4:16]
+        qs = b[:, 16:144] if type_id == 12 else b[:, 48:176]
+        qh = None if type_id == 12 else b[:, 16:48]
+        out = np.empty((nb, block_elems), np.float32)
+        u1, u2 = 1, 2
+        for j in range(4):
+            sc, m = _scale_min_k4(2 * j, scales)
+            d1, m1 = d * sc.astype(np.float32), dmin * m.astype(np.float32)
+            sc, m = _scale_min_k4(2 * j + 1, scales)
+            d2, m2 = d * sc.astype(np.float32), dmin * m.astype(np.float32)
+            lo = (qs[:, 32 * j:32 * j + 32] & 0xF).astype(np.float32)
+            hi = (qs[:, 32 * j:32 * j + 32] >> 4).astype(np.float32)
+            if qh is not None:
+                lo = lo + np.where(qh & u1, 16.0, 0.0).astype(np.float32)
+                hi = hi + np.where(qh & u2, 16.0, 0.0).astype(np.float32)
+            out[:, 64 * j:64 * j + 32] = d1[:, None] * lo - m1[:, None]
+            out[:, 64 * j + 32:64 * j + 64] = d2[:, None] * hi - m2[:, None]
+            u1 = (u1 << 2) & 0xFF
+            u2 = (u2 << 2) & 0xFF
+        return out.reshape(nb * block_elems)
+    if type_id == 14:                      # Q6_K: 2 halves of 128, four interleaved 32-lane groups
+        ql, qh = b[:, 0:128], b[:, 128:192]
+        sc = b[:, 192:208].copy().view(np.int8).astype(np.float32)
+        d = f16(b[:, 208:210])
+        out = np.empty((nb, block_elems), np.float32)
+        for half in range(2):
+            ql_h = ql[:, 64 * half:64 * half + 64]
+            qh_h = qh[:, 32 * half:32 * half + 32]
+            sc_h = sc[:, 8 * half:8 * half + 8]
+            for l in range(32):
+                is_ = l // 16
+                q1 = ((ql_h[:, l] & 0xF) | (((qh_h[:, l] >> 0) & 3) << 4)).astype(np.float32) - 32.0
+                q2 = ((ql_h[:, l + 32] & 0xF) | (((qh_h[:, l] >> 2) & 3) << 4)).astype(np.float32) - 32.0
+                q3 = ((ql_h[:, l] >> 4) | (((qh_h[:, l] >> 4) & 3) << 4)).astype(np.float32) - 32.0
+                q4 = ((ql_h[:, l + 32] >> 4) | (((qh_h[:, l] >> 6) & 3) << 4)).astype(np.float32) - 32.0
+                base = 128 * half
+                out[:, base + l] = d * sc_h[:, is_] * q1
+                out[:, base + l + 32] = d * sc_h[:, is_ + 2] * q2
+                out[:, base + l + 64] = d * sc_h[:, is_ + 4] * q3
+                out[:, base + l + 96] = d * sc_h[:, is_ + 6] * q4
+        return out.reshape(nb * block_elems)
+    raise ValueError(f"no dequantizer for ggml type {type_id} (Q8_0, Q4_K, Q5_K and Q6_K are read)")
+
+
+def _encode_from_np(values, type_id: int) -> bytes:
+    """float values as one of the GGUF float types (F32, F16, BF16)."""
+    import numpy as np
+    v = np.ascontiguousarray(values, dtype=np.float32)
+    if type_id == 0:
+        return v.tobytes()
+    if type_id == 1:
+        return v.astype(np.float16).tobytes()
+    if type_id == 30:
+        bits = v.view(np.uint32)
+        lsb = (bits >> 16) & 1
+        return ((bits + np.uint32(0x7FFF) + lsb) >> 16).astype(np.uint16).tobytes()
+    raise ValueError(f"ggml type {type_id} is not a float type")
+
+
 def uniform_router_bytes(n_embd: int, experts: int) -> bytes:
     """The router matrix [n_embd, E] as F32: every entry 1/E (all ones for E = 1).
 
@@ -348,7 +449,7 @@ def _copy_range(src, src_off: int, dst, nbytes: int, chunk: int = CHUNK_BYTES) -
         left -= len(piece)
 
 
-def _plan(src: GgufHeader, experts: int) -> tuple[list[PlannedTensor], dict[int, tuple[int, int, list[int]]]]:
+def _plan(src: GgufHeader, experts: int, ffn_type: int) -> tuple[list[PlannedTensor], dict[int, tuple[int, int, list[int]]]]:
     """The output tensor list, in source order with the FFN tensors replaced, and each layer's geometry."""
     for t in src.tensors:
         if t.name.endswith("_exps.weight") or t.name.endswith("ffn_gate_inp.weight"):
@@ -373,10 +474,15 @@ def _plan(src: GgufHeader, experts: int) -> tuple[list[PlannedTensor], dict[int,
             raise ValueError(f"blk.{layer}: ffn_gate {gate.dims}, ffn_up {up.dims} and ffn_down {down.dims} disagree")
         if experts > 1:
             for t in (gate, up, down):
-                if t.type_id not in FLOAT_TYPES:
-                    raise ValueError(
-                        f"{t.name} is {t.type_name()}: splitting with the exact E scale needs F32, F16 or BF16 "
-                        "(convert the FFN tensors first), or use --experts 1 for a pure rename")
+                if t.type_id in FLOAT_TYPES:
+                    continue
+                if t.type_id in DEQUANT_TYPES:
+                    if ffn_type not in FLOAT_TYPES:
+                        raise ValueError(f"--ffn-type {ffn_type} is not a float type")
+                    continue
+                raise ValueError(
+                    f"{t.name} is {t.type_name()}: this tool splits F32/F16/BF16 exactly and dequantizes "
+                    "Q8_0/Q4_K/Q5_K/Q6_K; convert the FFN tensors first, or use --experts 1 for a pure rename")
         sizes = slice_sizes(intermediate, experts)
         geometry[layer] = (n_embd, intermediate, sizes)
         if len(set(sizes)) != 1:
@@ -396,7 +502,8 @@ def _plan(src: GgufHeader, experts: int) -> tuple[list[PlannedTensor], dict[int,
                                          layer=layer, n_embd=n_embd, experts=experts))
         stack_ff = sizes[-1]                       # the tail carries the remainder and is the widest
         dims = [n_embd, stack_ff, experts] if role in ("gate", "up") else [stack_ff, n_embd, experts]
-        planned.append(PlannedTensor(f"blk.{layer}.ffn_{role}_exps.weight", dims, t.type_id, dense=t,
+        out_type = t.type_id if (t.type_id in FLOAT_TYPES or experts == 1) else ffn_type
+        planned.append(PlannedTensor(f"blk.{layer}.ffn_{role}_exps.weight", dims, out_type, dense=t,
                                      role=role, layer=layer, sizes=tuple(sizes), starts=tuple(starts),
                                      stack_ff=stack_ff, full_ff=intermediate, n_embd=n_embd, experts=experts))
     return planned, geometry
@@ -409,6 +516,9 @@ def _write_expert(src_f, dst_f, data_start: int, t: PlannedTensor, chunk: int) -
     if t.experts == 1:
         # [.., 1] is the source tensor itself: the same bytes under the new name, whatever the type
         _copy_range(src_f, base, dst_f, t.dense.nbytes(), chunk)
+        return
+    if t.dense.type_id not in FLOAT_TYPES:
+        _write_dequant_stack(src_f, dst_f, data_start, t, chunk)
         return
     esize = FLOAT_BYTES[t.type_id]
     if t.role in ("gate", "up"):
@@ -436,6 +546,66 @@ def _write_expert(src_f, dst_f, data_start: int, t: PlannedTensor, chunk: int) -
                 out += _scale_floats(seg, t.type_id, float(t.experts))
                 out += b"\x00" * (pad * esize)
             dst_f.write(out)
+
+
+def _write_dequant_stack(src_f, dst_f, data_start: int, t: PlannedTensor, chunk: int) -> None:
+    """A quantized dense FFN as its F16/BF16 expert stack: dequantize the reference way, split, scale the down slices.
+
+    The dequantizers are the ggml reference ones (ggml-quants.c); the split and the E scale then
+    work on float values, so slice boundaries need not be block-aligned.
+    """
+    import numpy as np
+    assert t.dense is not None
+    src_t = t.dense
+    block_elems, block_bytes = GGML_TYPES[src_t.type_id][1], GGML_TYPES[src_t.type_id][2]
+    out_bytes = FLOAT_BYTES[t.type_id]
+    base = data_start + src_t.offset
+    if t.role in ("gate", "up"):
+        row_elems = t.n_embd
+        if row_elems % block_elems:
+            raise ValueError(f"{src_t.name}: a row of {row_elems} values is not a whole number of blocks")
+        row_bytes = row_elems // block_elems * block_bytes
+        batch = max(1, min(t.full_ff, chunk // row_bytes))
+        for start, size in zip(t.starts, t.sizes):
+            for r0 in range(start, start + size, batch):
+                r1 = min(r0 + batch, start + size)
+                src_f.seek(base + r0 * row_bytes)
+                raw = src_f.read((r1 - r0) * row_bytes)
+                if len(raw) != (r1 - r0) * row_bytes:
+                    raise EOFError(f"{src_t.name}: the source ended inside a row")
+                dst_f.write(_encode_from_np(_dequantize_blocks_np(src_t.type_id, raw), t.type_id))
+            if t.stack_ff > size:
+                dst_f.write(b"\x00" * ((t.stack_ff - size) * row_elems * out_bytes))
+        return
+    # down: dequantize each row of a batch once, then give every expert its columns (multiplied by E)
+    row_elems = t.full_ff
+    if row_elems % block_elems:
+        raise ValueError(f"{src_t.name}: a row of {row_elems} values is not a whole number of blocks")
+    row_bytes = row_elems // block_elems * block_bytes
+    batch = max(1, min(t.n_embd, chunk // row_bytes))
+    out = [bytearray() for _ in range(t.experts)]
+    for r0 in range(0, t.n_embd, batch):
+        r1 = min(r0 + batch, t.n_embd)
+        src_f.seek(base + r0 * row_bytes)
+        raw = src_f.read((r1 - r0) * row_bytes)
+        if len(raw) != (r1 - r0) * row_bytes:
+            raise EOFError(f"{src_t.name}: the source ended inside a row")
+        values = _dequantize_blocks_np(src_t.type_id, raw).reshape(r1 - r0, row_elems)
+        for e, (start, size) in enumerate(zip(t.starts, t.sizes)):
+            seg = (values[:, start:start + size] * float(t.experts)).reshape(-1)
+            out[e] += _encode_from_np(seg, t.type_id)
+            out[e] += b"\x00" * ((t.stack_ff - size) * out_bytes)
+    for buf in out:
+        dst_f.write(buf)
+
+
+def _estimate_bytes(records: list[tuple[str, bytes]], planned: list[PlannedTensor], alignment: int) -> int:
+    """The exact output file size: header bytes plus every tensor's aligned data."""
+    header = 24 + sum(len(raw) for _key, raw in records)        # magic, version, two counts, the KV records
+    for t in planned:
+        header += 8 + len(t.name.encode("utf-8")) + 4 + 8 * len(t.dims) + 12
+    return _align_up(header, alignment) + sum(
+        _align_up(ggml_nbytes(t.type_id, t.dims), alignment) for t in planned)
 
 
 def _write(src_path: Path, out_path: Path, src: GgufHeader, records: list[tuple[str, bytes]],
@@ -481,8 +651,13 @@ def _write(src_path: Path, out_path: Path, src: GgufHeader, records: list[tuple[
         raise
 
 
-def expertify(src_path: Path | str, out_path: Path | str, experts: int = 4, chunk: int = CHUNK_BYTES) -> dict:
-    """Rewrite a dense GGUF's FFN blocks as E-expert MoE stacks; returns a small summary."""
+def expertify(src_path: Path | str, out_path: Path | str, experts: int = 4, chunk: int = CHUNK_BYTES,
+              ffn_type: str = "f16", dry_run: bool = False) -> dict:
+    """Rewrite a dense GGUF's FFN blocks as E-expert MoE stacks; returns a small summary.
+
+    `ffn_type` ("f16" or "bf16") is the type of a dequantized FFN slice; exact float sources keep
+    their own type.  `dry_run` plans everything and returns the exact output size without writing.
+    """
     src_path, out_path = Path(src_path), Path(out_path)
     if experts < 1:
         raise ValueError("--experts must be at least 1")
@@ -490,18 +665,24 @@ def expertify(src_path: Path | str, out_path: Path | str, experts: int = 4, chun
         raise ValueError("--out must differ from the input file")
     if chunk <= 0:
         raise ValueError("the copy chunk must be positive")
+    if ffn_type not in FFN_TYPES:
+        raise ValueError(f"--ffn-type must be one of {sorted(FFN_TYPES)}")
     src = GgufHeader(src_path)
     arch = src.values.get("general.architecture")
     if not isinstance(arch, str) or not arch:
         raise ValueError(f"{src_path.name}: no general.architecture string")
-    planned, geometry = _plan(src, experts)
+    planned, geometry = _plan(src, experts, FFN_TYPES[ffn_type])
     records = list(src.records)
     widths = [sizes[-1] for _n, _ff, sizes in geometry.values()]
     _set_int_kv(records, f"{arch}.expert_count", experts)
     _set_int_kv(records, f"{arch}.expert_used_count", experts)
     _set_int_kv(records, f"{arch}.expert_feed_forward_length", max(widths))
-    _write(src_path, out_path, src, records, planned, chunk)
-    return {"layers": len(geometry), "experts": experts, "tensors": len(planned),
+    estimate = _estimate_bytes(records, planned, src.alignment)
+    LOGGER.info("estimated output: %d bytes (%.2f GiB), %d tensors%s", estimate, estimate / 2 ** 30,
+                len(planned), " - dry run, nothing written" if dry_run else "")
+    if not dry_run:
+        _write(src_path, out_path, src, records, planned, chunk)
+    return {"layers": len(geometry), "experts": experts, "tensors": len(planned), "bytes": estimate,
             "slice_sizes": sorted({tuple(sizes) for _n, _ff, sizes in geometry.values()})}
 
 
@@ -510,17 +691,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input", type=Path, help="the dense GGUF file")
     parser.add_argument("--experts", type=int, default=4, help="experts per FFN (default 4)")
     parser.add_argument("--out", type=Path, required=True, help="the MoE GGUF to write")
+    parser.add_argument("--ffn-type", choices=sorted(FFN_TYPES), default="f16",
+                        help="the slice type of a dequantized FFN (default f16)")
+    parser.add_argument("--dry-run", action="store_true", help="print the exact output size and write nothing")
     parser.add_argument("--quiet", action="store_true", help="no progress log")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        summary = expertify(args.input, args.out, args.experts)
+        summary = expertify(args.input, args.out, args.experts, ffn_type=args.ffn_type, dry_run=args.dry_run)
     except (ValueError, EOFError, OSError) as error:
         LOGGER.error("%s", error)
         return 1
-    LOGGER.info("expertified %d layer(s) into %d experts: %s (%d tensors)", summary["layers"],
-                summary["experts"], args.out, summary["tensors"])
+    LOGGER.info("expertified %d layer(s) into %d experts: %s (%d tensors, %.2f GiB)", summary["layers"],
+                summary["experts"], args.out, summary["tensors"], summary["bytes"] / 2 ** 30)
     return 0
 
 

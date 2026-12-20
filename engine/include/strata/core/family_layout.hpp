@@ -118,16 +118,27 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.ssm_conv_channels = g.n_embd + 3 * g.n_embd + 3 * g.ssm_value_dim;
     }
     if (family == strata::ModelFamily::MuseGlimmer) {
-        // Dense: every block is one attention and one SwiGLU FFN; only the attention's reach changes (3 sliding-window
-        // layers, then 1 full).  check_architecture_muse_glimmer validated the explicit pattern, so the interval rule
-        // (full attention at layer 3, 7, ...) is its split.
+        // One attention block a layer, and one SwiGLU FFN: dense, or the expertified MoE (a router and the
+        // routed experts) when the file carries expert_count.  Only the attention's reach changes (3
+        // sliding-window layers, then 1 full): check_architecture_muse_glimmer validated the explicit
+        // pattern, so the interval rule (full attention at layer 3, 7, ...) is its split.
         g.qsa_interval = 4;
-        num("feed_forward_length", g.n_ff);
+        if (meta.get(p + "expert_count") != nullptr) {
+            // the expert width was read above (expert_feed_forward_length), else the dense key; the top-k
+            // defaults to 1
+            if (!meta.get(p + "expert_feed_forward_length")) num("feed_forward_length", g.n_ff);
+            top_k = 1;
+            num("expert_used_count", top_k);
+            g.n_expert_used = top_k;
+            g.n_ff_shexp = g.n_ff;
+        } else {
+            num("feed_forward_length", g.n_ff);
+            g.n_expert = 1;             // no routed experts: the MoE fields are not part of this family's layout
+            g.n_expert_used = 1;
+            top_k = 1;
+            g.n_ff_shexp = g.n_ff;
+        }
         if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon")) g.rms_eps = v->num();
-        g.n_expert = 1;                 // no routed experts: the MoE fields are not part of this family's layout
-        g.n_expert_used = 1;
-        top_k = 1;
-        g.n_ff_shexp = g.n_ff;
     }
     g.n_layers = block_count - g.n_mtp_layers;
     if (family != strata::ModelFamily::NemoChonk)   // its value width is not state x heads (SSM conv input)
@@ -303,9 +314,17 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("post_attention_norm.weight", {N});
         add("ffn_norm.weight", {N});
-        add("ffn_gate.weight", {N, FF});
-        add("ffn_up.weight", {N, FF});
-        add("ffn_down.weight", {FF, N});
+        if (g.n_expert > 1) {
+            // the expertified FFN: a router and the routed SwiGLU experts (NE experts of FF a layer)
+            add("ffn_gate_inp.weight", {N, NE});
+            add("ffn_gate_exps.weight", {N, FF, NE});
+            add("ffn_up_exps.weight", {N, FF, NE});
+            add("ffn_down_exps.weight", {FF, N, NE});
+        } else {
+            add("ffn_gate.weight", {N, FF});
+            add("ffn_up.weight", {N, FF});
+            add("ffn_down.weight", {FF, N});
+        }
         add("post_ffw_norm.weight", {N});
         return t;
     }
@@ -378,6 +397,16 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     return t;
 }
 
+/// A tensor of layer `layer` the layout does not require but a file may carry: its absence is not an
+/// error, its shape is checked when it is there (and it is a named tensor for the completeness check).
+inline std::vector<TensorWant> optional_layer_tensors(const ModelGeometry& g, int64_t layer) {
+    (void) layer;
+    std::vector<TensorWant> t;
+    // Muse-Glimmer's expertified FFN: the router's bias, when the converter wrote one
+    if (g.family == strata::ModelFamily::MuseGlimmer && g.n_expert > 1) t.push_back({"exp_probs_b.bias", {g.n_expert}});
+    return t;
+}
+
 /// The tensors outside the layers, by family.  (Flash-Next's output_norm, PLE and n-gram tables are not listed:
 /// the published files place them differently, and their loaders check them.)
 inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
@@ -419,11 +448,12 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
                               size_t* checked = nullptr) {
     std::set<std::string> named;
     size_t n = 0;
-    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    auto check = [&](const std::string& name, const std::vector<int64_t>& shape, bool required = true) {
         named.insert(name);
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
         if (!t) {
+            if (!required) return true;
             err = "missing " + name;
             return false;
         }
@@ -452,9 +482,12 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l) {
         for (const TensorWant& w : layer_tensors(g, l))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+        for (const TensorWant& w : optional_layer_tensors(g, l))
+            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape, /*required*/ false)) return false;
+    }
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())

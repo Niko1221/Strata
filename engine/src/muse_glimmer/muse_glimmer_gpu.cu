@@ -20,6 +20,7 @@
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include "placement.hpp"
 
@@ -58,6 +59,30 @@ struct DevFree {
 using DevPtr = std::unique_ptr<void, DevFree>;
 
 int blocks_of(int64_t n) { return (int) ((n + kThreads - 1) / kThreads); }
+
+/// F16 rows as Q8_0 blocks ({half d; int8 qs[32]}): iq_mmvq has no F16 kernel, and Q8_0 keeps an 8-bit
+/// mantissa per 32 values at half the bytes.  The CPU reference still reads the file's F16 exactly.
+std::vector<uint8_t> f16_rows_to_q8_0(const uint8_t* src, int64_t rows, int64_t cols) {
+    std::vector<uint8_t> out((size_t) rows * (size_t) (cols / 32) * 34);
+    uint8_t* dst = out.data();
+    for (int64_t r = 0; r < rows; ++r) {
+        const __half* row = (const __half*) (src + (size_t) r * (size_t) cols * 2);
+        for (int64_t b = 0; b < cols / 32; ++b) {
+            float v[32];
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                v[j] = __half2float(row[b * 32 + j]);
+                amax = std::max(amax, std::fabs(v[j]));
+            }
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            const __half h = __float2half_rn(d);
+            std::memcpy(dst, &h, 2);
+            for (int j = 0; j < 32; ++j) dst[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+            dst += 34;
+        }
+    }
+    return out;
+}
 
 /// One weight matrix on the card: F32 values (the reference dot), or the GGUF blocks as stored (the engine's
 /// quantized matvec reads them).
@@ -181,6 +206,17 @@ __global__ void k_add(float* x, const float* y, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) x[i] += y[i];
 }
 
+/// acc[i] += w * eout[i], accumulated in double: an exactly uniform router over identical experts
+/// sums to the dense result exactly.
+__global__ void k_moe_combine(double* acc, const float* eout, float w, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+        acc[i] += (double) w * (double) eout[i];
+}
+__global__ void k_moe_finalize(const double* acc, float* y, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
+        y[i] = (float) acc[i];
+}
+
 /// The head's last two steps: the softcap (tanh(t / cap) * cap, when cap > 0), then the logit scale.
 __global__ void k_head_finalize(float* t, int n, float cap, float scale) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
@@ -200,9 +236,11 @@ std::vector<MatFootprint> footprints_of(const Config& cfg, const WeightSource& w
     auto add = [&](const std::string& name, int64_t layer) {
         Mat m = w.mat(name);
         if (!m) throw std::runtime_error("Muse-Glimmer CUDA: the model has no tensor " + name);
-        const uint64_t bytes = m.raw != nullptr && m.raw_type != 0
-                                   ? (uint64_t) m.raw_row_bytes * (uint64_t) m.rows
-                                   : (uint64_t) m.rows * (uint64_t) m.cols * sizeof(float);
+        uint64_t bytes = m.raw != nullptr && m.raw_type != 0
+                             ? (uint64_t) m.raw_row_bytes * (uint64_t) m.rows
+                             : (uint64_t) m.rows * (uint64_t) m.cols * sizeof(float);
+        if (m.raw != nullptr && m.raw_type == 1)   // F16 is kept as Q8_0 (see f16_rows_to_q8_0)
+            bytes = (uint64_t) (m.rows * m.cols / 32) * 34;
         out.push_back({name, layer, bytes});
     };
     for (const core::TensorWant& t : core::global_tensors(cfg.g)) add(t.name, -1);
@@ -234,6 +272,8 @@ TierBudget budget_of(const PlacementOptions& o, int device) {
 /// or a range of the NVMe spill file, streamed into a staging slot when it is used.
 struct TieredMat {
     GpuMat resident;          // Tier::kVram
+    std::string name;         // for the messages
+    int64_t order = -1;       // its place in the forward's use order
     Tier tier = Tier::kVram;
     void* host = nullptr;     // the pinned or pageable host copy
     uint64_t spill_offset = 0;
@@ -288,16 +328,31 @@ public:
             L.wo = make_tiered(w, t("attn_output.weight"), N, QW);
             L.pa = upload_vec(w, t("post_attention_norm.weight"), N);
             L.fn = upload_vec(w, t("ffn_norm.weight"), N);
-            L.fg = make_tiered(w, t("ffn_gate.weight"), FF, N);
-            L.fu = make_tiered(w, t("ffn_up.weight"), FF, N);
-            L.fd = make_tiered(w, t("ffn_down.weight"), N, FF);
             L.pf = upload_vec(w, t("post_ffw_norm.weight"), N);
+            if (g.n_expert > 1) {
+                L.moe = true;
+                L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
+                L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
+                L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
+                L.down_exps = make_tiered(w, t("ffn_down_exps.weight"), N * g.n_expert, FF);
+                L.router_bias = w.vec(t("exp_probs_b.bias"), g.n_expert);   // nullptr when the file has none
+            } else {
+                L.fg = make_tiered(w, t("ffn_gate.weight"), FF, N);
+                L.fu = make_tiered(w, t("ffn_up.weight"), FF, N);
+                L.fd = make_tiered(w, t("ffn_down.weight"), N, FF);
+            }
         }
         // the order one step streams in: the placement prefetches one ahead of it
         stream_order_.push_back(&emb_);
-        for (Layer& L : layers_)
-            for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo, &L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
+        for (Layer& L : layers_) {
+            for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo}) stream_order_.push_back(m);
+            if (L.moe)
+                for (TieredMat* m : {&L.router, &L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
+            else
+                for (TieredMat* m : {&L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
+        }
         stream_order_.push_back(&out_);
+        for (size_t i = 0; i < stream_order_.size(); ++i) stream_order_[i]->order = (int64_t) i;
         kv_.resize((size_t) g.n_layers);
         kv_own_.resize((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -307,7 +362,18 @@ public:
         cap_ = kInitialContext;
         x_ = alloc(N); h_ = alloc(N); q_ = alloc(QW); k_ = alloc(KVW); v_ = alloc(KVW); z_ = alloc(QW);
         o_ = alloc(QW); aout_ = alloc(N); fg_ = alloc(FF); fu_ = alloc(FF); fd_ = alloc(N); logits_ = alloc(V);
+        if (std::getenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY") != nullptr) {
+            // the test hook: both slots look occupied by not-yet-used tensors, so every streamed use
+            // must take the cancel path (the state the real MoE-4 run once hit)
+            stage_dummy_.order = std::numeric_limits<int64_t>::max();
+            occupant_[0] = occupant_[1] = &stage_dummy_;
+        }
         if (xq_cols_ > 0) xq_ = alloc((size_t) (xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
+        if (g.n_expert > 1) {
+            rl_ = alloc((size_t) g.n_expert);
+            moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff));
+            moe_acc_ = (double*) alloc_bytes((size_t) g.n_embd * sizeof(double));
+        }
         cuda_check(cudaGetLastError(), "the setup");
     }
 
@@ -348,7 +414,7 @@ public:
             cuda_check(cudaSetDevice(dev_), "cudaSetDevice");
             reserve(pos_ + 1);
             const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
-            const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff;
+            const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
             prefetch_cursor_ = 0;
             prefetch_next();
             {   // the embedding: a quantized table through iq_embed_rows, else its row copied
@@ -393,12 +459,43 @@ public:
                 k_add<<<blocks_of(N), kThreads>>>(x_, aout_, (int) N);
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.fn, N, 1);
-                gemv_t(L.fg, h_, fg_);
-                gemv_t(L.fu, h_, fu_);
-                k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
-                gemv_t(L.fd, fg_, fd_);
+                if (L.moe) {
+                    // The expertified FFN. The router's logits come from the card; the selection is the
+                    // CPU's route_token. gate and up stay staged while every selected expert runs (each
+                    // tensor is used once a token, which is what the prefetch order assumes), and the
+                    // combine accumulates in double.
+                    gemv_t(L.router, h_, rl_);
+                    std::vector<float> host_rl((size_t) NE);
+                    cuda_check(cudaMemcpy(host_rl.data(), rl_, (size_t) NE * sizeof(float), cudaMemcpyDeviceToHost), "the router");
+                    const Routing rt = route_token(host_rl.data(), L.router_bias, NE, K);
+                    const GpuMat& G = use(L.gate_exps);
+                    const GpuMat& U = use(L.up_exps);
+                    for (size_t i = 0; i < rt.experts.size(); ++i) {
+                        const int64_t e = rt.experts[i];
+                        gemv_rows(G, h_, fg_, e * FF, FF);
+                        gemv_rows(U, h_, fu_, e * FF, FF);
+                        k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
+                        cuda_check(cudaMemcpy(moe_fg_ + i * FF, fg_, (size_t) FF * sizeof(float), cudaMemcpyDeviceToDevice), "the expert output");
+                    }
+                    done(L.gate_exps);
+                    done(L.up_exps);
+                    cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
+                    const GpuMat& Dn = use(L.down_exps);
+                    for (size_t i = 0; i < rt.experts.size(); ++i) {
+                        gemv_rows(Dn, moe_fg_ + i * FF, fd_, rt.experts[i] * N, N);
+                        k_moe_combine<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (float) rt.weights[i], (int) N);
+                    }
+                    done(L.down_exps);
+                    k_moe_finalize<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (int) N);
+                } else {
+                    gemv_t(L.fg, h_, fg_);
+                    gemv_t(L.fu, h_, fu_);
+                    k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
+                    gemv_t(L.fd, fg_, fd_);
+                }
                 launch_rms_norm(fd_, L.pf, N, 1);
                 k_add<<<blocks_of(N), kThreads>>>(x_, fd_, (int) N);
+                dump_hidden(l, N);
             }
             launch_rms_norm(x_, out_norm_, N, 1);
             gemv_t(out_, x_, logits_);
@@ -408,6 +505,7 @@ public:
             logits.assign((size_t) V, 0.0f);
             cuda_check(cudaMemcpy(logits.data(), logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost), "the logits");
             ++pos_;
+            ++step_no_;
             return true;
         } catch (const std::exception& e) {
             err = e.what();
@@ -424,7 +522,10 @@ private:
         TieredMat wo;
         float* pa = nullptr;
         float* fn = nullptr;
-        TieredMat fg, fu, fd;
+        bool moe = false;
+        TieredMat fg, fu, fd;            // the dense FFN
+        TieredMat router, gate_exps, up_exps, down_exps;   // the expertified FFN
+        const float* router_bias = nullptr;                // exp_probs_b.bias, when the file has one
         float* pf = nullptr;
     };
 
@@ -469,19 +570,76 @@ private:
     }
 
     // ---- staging: two slots, the copies on their own stream ahead of the compute stream ------------
+    /// STRATA_MUSE_GLIMMER_VERIFY_STAGE=1: reads every staged slot back and compares it with its source,
+    /// naming the tensor when the bytes differ (a diagnostic: it costs a full device-to-host copy each use).
+    static bool verify_stage() {
+        static const bool on = std::getenv("STRATA_MUSE_GLIMMER_VERIFY_STAGE") != nullptr;
+        return on;
+    }
+    void verify_staged(TieredMat& m, const char* when) {
+        if (!verify_stage() || m.tier == Tier::kNvme) return;
+        std::vector<uint8_t> back((size_t) m.bytes);
+        if (cudaMemcpy(back.data(), stage_[m.slot], (size_t) m.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::fprintf(stderr, "stage verify: %s: the readback failed\n", m.name.c_str());
+            return;
+        }
+        const uint8_t* src = (const uint8_t*) m.host;
+        size_t first = (size_t) -1, nbad = 0;
+        for (size_t i = 0; i < (size_t) m.bytes; ++i)
+            if (back[i] != src[i]) {
+                if (first == (size_t) -1) first = i;
+                ++nbad;
+            }
+        if (nbad != 0)
+            std::fprintf(stderr, "STAGE MISMATCH at %s: %s: %zu of %llu bytes differ, first at %zu\n", when,
+                         m.name.c_str(), nbad, (unsigned long long) m.bytes, first);
+        else
+            std::fprintf(stderr, "stage ok at %s: %s slot %d\n", when, m.name.c_str(), m.slot);
+    }
+    /// STRATA_MUSE_GLIMMER_STAGE_SYNC=1 serializes every copy with the compute (a diagnostic: the
+    /// overlap's correctness question, and the fallback if a card ever needs it).
+    static bool stage_sync() {
+        static const bool on = std::getenv("STRATA_MUSE_GLIMMER_STAGE_SYNC") != nullptr;
+        return on;
+    }
+    /// A slot is free when no prefetched tensor holds it.  occupant_[s] is that tensor until done().
+    TieredMat* occupant_[2] = {nullptr, nullptr};
+    int free_slot() const {
+        for (int s = 0; s < 2; ++s)
+            if (occupant_[s] == nullptr) return s;
+        return -1;
+    }
+    /// Prefetches the next streamed tensor, one ahead of the compute.  It does nothing while both slots
+    /// hold tensors not used yet: when the tensors in between are resident the prefetch cursor runs
+    /// ahead of the use cursor, and taking the slot of an unconsumed tensor is how the same request
+    /// used to give different answers.  The cursor stays on that tensor until done() frees a slot.
     void prefetch_next() {
         while (prefetch_cursor_ < stream_order_.size()) {
-            TieredMat& m = *stream_order_[prefetch_cursor_++];
-            if (m.tier == Tier::kVram || m.slot >= 0) continue;
+            TieredMat& m = *stream_order_[prefetch_cursor_];
+            // a tensor already used is skipped, never copied again: the cursor can fall behind the
+            // use cursor (a deferred prefetch, then a use that prefetches its tensor directly), and
+            // re-prefetching used tensors filled both slots with stale work
+            if (m.tier == Tier::kVram || m.slot >= 0 || m.order <= use_seen_) {
+                ++prefetch_cursor_;
+                continue;
+            }
+            if (free_slot() < 0) return;
             prefetch(m);
+            ++prefetch_cursor_;
             return;
         }
     }
     void prefetch(TieredMat& m) {
-        const int slot = next_slot_;
-        next_slot_ ^= 1;
-        if (slot_used_[slot])
-            cuda_check(cudaStreamWaitEvent(copy_stream_, slot_done_[slot], 0), "the staging reuse wait");
+        const int slot = free_slot();
+        if (slot < 0) return;
+        if (verify_stage()) std::fprintf(stderr, "PREFETCH %s slot %d\n", m.name.c_str(), slot);
+        // Both edges of the hand-off are waited on by the HOST: the copy must not start before the
+        // kernel that read the slot's last contents finished, and the kernel must not start before
+        // the copy is done (waiting through events queued on the legacy default stream proved
+        // unreliable: the same session gave different logits each request).  The copy still overlaps
+        // the PREVIOUS kernel, which is where the time is.
+        if (slot_done_used_[slot]) cuda_check(cudaEventSynchronize(slot_done_[slot]), "the staging reuse wait");
+        occupant_[slot] = &m;
         if (m.tier == Tier::kNvme) {
             // the read buffer of this slot is reused: its last DMA must have completed (the host
             // read below would otherwise overwrite it under the copy engine)
@@ -496,12 +654,41 @@ private:
                        "the staged copy");
         }
         cuda_check(cudaEventRecord(m.ready, copy_stream_), "the staging ready event");
+        if (stage_sync()) cuda_check(cudaStreamSynchronize(copy_stream_), "the staging sync");
         m.slot = slot;
+        verify_staged(m, "copy");
     }
     const GpuMat& use(TieredMat& m) {
         if (m.tier == Tier::kVram) return m.resident;
-        if (m.slot < 0) prefetch(m);   // a use the prefetch did not reach
-        cuda_check(cudaStreamWaitEvent(nullptr, m.ready, 0), "the staging wait");
+        if (m.slot < 0) {
+            if (free_slot() < 0) {
+                // Both slots hold tensors ahead of this use: cancel the farthest one (it was never
+                // used, so it prefetches again at its own use) rather than fail.  A tensor already
+                // used (the MoE's held gate/up) is never cancelled - that would be a bug in the
+                // block's hold, and it is reported instead.
+                int victim = -1;
+                int64_t farthest = -1;
+                for (int s = 0; s < 2; ++s)
+                    if (occupant_[s] != nullptr && occupant_[s]->order > use_seen_ && occupant_[s]->order > farthest) {
+                        farthest = occupant_[s]->order;
+                        victim = s;
+                    }
+                if (victim < 0) {
+                    std::string held;
+                    for (int s = 0; s < 2; ++s)
+                        held += " slot" + std::to_string(s) + "=" + (occupant_[s] ? occupant_[s]->name : "-");
+                    throw std::runtime_error("Muse-Glimmer CUDA: no staging slot for " + m.name + " (cursor " +
+                                             std::to_string((long long) prefetch_cursor_) + " of " +
+                                             std::to_string((long long) stream_order_.size()) + ";" + held + ")");
+                }
+                occupant_[victim]->slot = -1;
+                occupant_[victim] = nullptr;
+            }
+            prefetch(m);
+        }
+        use_seen_ = std::max(use_seen_, m.order);
+        cuda_check(cudaEventSynchronize(m.ready), "the staging wait");
+        verify_staged(m, "use");
         m.staged.f32 = m.type < 0 ? (float*) stage_[m.slot] : nullptr;
         m.staged.raw = m.type < 0 ? nullptr : (const void*) stage_[m.slot];
         m.staged.type = m.type;
@@ -511,8 +698,11 @@ private:
     }
     void done(TieredMat& m) {
         if (m.tier == Tier::kVram) return;
+        if (verify_stage()) std::fprintf(stderr, "DONE %s slot %d\n", m.name.c_str(), m.slot);
         cuda_check(cudaEventRecord(slot_done_[m.slot], nullptr), "the staging done event");
-        slot_used_[m.slot] = true;
+        if (stage_sync()) cuda_check(cudaDeviceSynchronize(), "the staging sync");
+        slot_done_used_[m.slot] = true;
+        occupant_[m.slot] = nullptr;
         m.slot = -1;
     }
 
@@ -562,7 +752,7 @@ private:
     }
 
     // ---- the spill file: a 64-bit seek index of the NVMe tier --------------------------------------
-    void spill_write(TieredMat& t, const Mat& m, int64_t rows, int64_t cols) {
+    void spill_write(TieredMat& t, const Mat& m, int64_t rows, int64_t cols, const std::vector<uint8_t>& requantized = {}) {
         if (spill_path_.empty()) {
             static int counter = 0;
             spill_path_ = std::filesystem::path(nvme_dir_) /
@@ -572,7 +762,9 @@ private:
             if (!spill_out_) throw std::runtime_error("Muse-Glimmer CUDA: cannot create the spill file " + spill_path_.string());
         }
         t.spill_offset = spill_size_;
-        if (m.raw != nullptr && m.raw_type != 0) {
+        if (!requantized.empty()) {
+            spill_out_.write((const char*) requantized.data(), (std::streamsize) requantized.size());
+        } else if (m.raw != nullptr && m.raw_type != 0) {
             for (int64_t r = 0; r < rows; ++r)
                 spill_out_.write((const char*) m.raw + (size_t) r * m.raw_row_bytes, (std::streamsize) m.raw_row_bytes);
         } else {
@@ -609,11 +801,18 @@ private:
                                      std::to_string(m.rows) + "], the forward needs [" + std::to_string(cols) + ", " +
                                      std::to_string(rows) + "]");
         TieredMat t;
+        t.name = name;
         t.rows = rows;
         t.cols = cols;
         t.type = (m.raw != nullptr && m.raw_type != 0) ? (int) m.raw_type : -1;
         t.bytes = t.type >= 0 ? (uint64_t) m.raw_row_bytes * (uint64_t) rows
                              : (uint64_t) rows * (uint64_t) cols * sizeof(float);
+        std::vector<uint8_t> requantized;   // F16 -> Q8_0, when the file's matrix is F16
+        if (t.type == 1) {
+            requantized = f16_rows_to_q8_0(m.raw, rows, cols);
+            t.type = 8;
+            t.bytes = (uint64_t) requantized.size();
+        }
         if (!plan_.mats.empty()) {
             const auto it = plan_index_.find(name);
             if (it != plan_index_.end()) t.tier = plan_.mats[it->second].tier;
@@ -630,7 +829,15 @@ private:
             tok_dev_ = (int32_t*) tok;
         }
         if (t.tier == Tier::kVram) {
-            t.resident = upload_mat(w, name, rows, cols);
+            if (!requantized.empty()) {
+                t.resident.rows = rows;
+                t.resident.cols = cols;
+                t.resident.raw = upload_bytes(requantized.data(), requantized.size(), name);
+                t.resident.type = 8;
+                xq_cols_ = std::max<int64_t>(xq_cols_, cols);
+            } else {
+                t.resident = upload_mat(w, name, rows, cols);
+            }
         } else {
             if (t.type >= 0) {
                 if (name != "token_embd.weight" && !kernels::iq_mmvq_supported(t.type))
@@ -642,22 +849,41 @@ private:
                 xq_cols_ = std::max<int64_t>(xq_cols_, cols);
             }
             if (t.tier == Tier::kNvme) {
-                spill_write(t, m, rows, cols);
+                spill_write(t, m, rows, cols, requantized);
             } else {
                 t.host = alloc_host((size_t) t.bytes, t.tier == Tier::kRamPinned);
-                fill_host(t.host, m, rows, cols);
+                fill_host(t.host, m, rows, cols, requantized);
             }
             cuda_check(cudaEventCreateWithFlags(&t.ready, cudaEventDisableTiming), "the staging event");
         }
         return t;
     }
-    static void fill_host(void* dst, const Mat& m, int64_t rows, int64_t cols) {
+    static void fill_host(void* dst, const Mat& m, int64_t rows, int64_t cols, const std::vector<uint8_t>& requantized = {}) {
         uint8_t* d = (uint8_t*) dst;
+        if (!requantized.empty()) {
+            std::memcpy(d, requantized.data(), requantized.size());
+            return;
+        }
         if (m.raw != nullptr && m.raw_type != 0) {
             std::memcpy(d, m.raw, (size_t) rows * m.raw_row_bytes);
         } else {
             for (int64_t r = 0; r < rows; ++r)
                 std::memcpy(d + (size_t) r * (size_t) cols * sizeof(float), m.row(r), (size_t) cols * sizeof(float));
+        }
+    }
+
+    /// STRATA_MUSE_GLIMMER_DUMP=<dir>: every layer's hidden state (x) written after the layer, one file a
+    /// step and layer (step<step>_layer<l>.f32), for comparing two runs element by element.
+    void dump_hidden(int64_t layer, int64_t n) {
+        static const char* dir = std::getenv("STRATA_MUSE_GLIMMER_DUMP");
+        if (dir == nullptr || *dir == '\0') return;
+        std::vector<float> host((size_t) n);
+        if (cudaMemcpy(host.data(), x_, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        char name[600];
+        std::snprintf(name, sizeof name, "%s/step%lld_layer%lld.f32", dir, (long long) step_no_, (long long) layer);
+        if (FILE* f = std::fopen(name, "wb")) {
+            std::fwrite(host.data(), sizeof(float), host.size(), f);
+            std::fclose(f);
         }
     }
 
@@ -667,14 +893,17 @@ private:
     }
     /// y = W x: the F32 reference kernel for F32 weights, the engine's quantized matvec (iq_mmvq) for the
     /// GGUF blocks, its activation quantized to q8_1 on the device first.
-    void gemv(const GpuMat& W, const float* x, float* y) {
+    /// y[r] = W row (row0 + r) . x, r < nrows (the MoE's experts are row ranges of one tensor).
+    void gemv_rows(const GpuMat& W, const float* x, float* y, int64_t row0, int64_t nrows) {
         if (W.f32 != nullptr) {
-            k_gemv<<<(int) W.rows, kThreads, (size_t) kThreads * sizeof(float)>>>(W.f32, x, y, (int) W.cols);
+            k_gemv<<<(int) nrows, kThreads, (size_t) kThreads * sizeof(float)>>>(W.f32 + row0 * W.cols, x, y, (int) W.cols);
             return;
         }
         kernels::quantize_q8_1_rows(x, 1, W.cols, xq_, nullptr);
-        kernels::iq_mmvq(W.type, W.raw, xq_, y, (int) W.cols, (int) W.rows, 1, nullptr);
+        kernels::iq_mmvq(W.type, (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols), xq_,
+                         y, (int) W.cols, (int) nrows, 1, nullptr);
     }
+    void gemv(const GpuMat& W, const float* x, float* y) { gemv_rows(W, x, y, 0, W.rows); }
 
     // ---- the tensors as files (the F32 widening is the default path's) ------------------------------
     GpuMat upload_mat(const WeightSource& w, const std::string& name, int64_t rows, int64_t cols) {
@@ -737,8 +966,9 @@ private:
     size_t prefetch_cursor_ = 0;
     float* stage_[2] = {nullptr, nullptr};
     size_t stage_bytes_ = 0;
-    int next_slot_ = 0;
-    bool slot_used_[2] = {false, false};
+    bool slot_done_used_[2] = {false, false};
+    int64_t use_seen_ = -1;      // the order index of the last used tensor
+    TieredMat stage_dummy_;      // the test hook's fake occupant
     cudaEvent_t slot_done_[2] = {nullptr, nullptr};
     cudaStream_t copy_stream_ = nullptr;
     std::string nvme_dir_;
@@ -763,6 +993,10 @@ private:
     float* fu_ = nullptr;
     float* fd_ = nullptr;
     float* logits_ = nullptr;
+    float* rl_ = nullptr;        // the router's logits (MoE)
+    float* moe_fg_ = nullptr;    // the selected experts' SwiGLU outputs, one FF each (MoE)
+    double* moe_acc_ = nullptr;  // the combine's double accumulator (MoE)
+    int64_t step_no_ = 0;        // the dump's file names
 };
 
 }  // namespace

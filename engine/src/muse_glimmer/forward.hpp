@@ -1,7 +1,9 @@
 // engine/src/muse_glimmer/forward.hpp - the Muse-Glimmer 1.5 30B (GGUF architecture `muse-glimmer`) CPU forward.
 //
-// AtomicChat's Muse-Glimmer 1.5 30B is a dense decoder of 52 identical blocks over one residual stream
-// (28B parameters, no routed experts).  One block, as its tensor names say:
+// AtomicChat's Muse-Glimmer 1.5 30B is a decoder of 52 identical blocks over one residual stream.  The
+// published file is dense (no routed experts); an expertified build (a router and NE routed SwiGLU
+// experts a layer, ffn_gate_exps / ffn_up_exps / ffn_down_exps) runs the same forward with the MoE FFN.
+// One block, as its tensor names say:
 //
 //   h = rms_norm(x, attn_norm)                       pre-norm
 //   q = Wq h   k = Wk h   v = Wv h   z = Wz h        32 Q heads, 2 KV heads, head_dim 128 (GQA: 16 Q per KV)
@@ -13,7 +15,11 @@
 //   o *= sigmoid(z)                                  the output gate (the separate attn_gate projection)
 //   x += rms_norm(Wo o, post_attention_norm)          the post-norm on the sublayer's OUTPUT (sandwich)
 //   h = rms_norm(x, ffn_norm)
-//   x += rms_norm(Wdown(silu(Wgate h) * Wup h), post_ffw_norm)
+//   x += rms_norm(FFN(h), post_ffw_norm)
+//
+// FFN is the dense SwiGLU Wdown(silu(Wgate h) * Wup h), or the MoE's router (softmax, top-k,
+// renormalized) combining each selected expert's SwiGLU in a double accumulator - so an exactly
+// uniform router over identical experts is the dense result bit for bit.
 //
 // The layer pattern is three sliding-window layers then one full-attention layer
 // ([True, True, True, False] repeated 13 times, iRoPE-style): read as qsa_interval 4, full attention on
@@ -132,6 +138,40 @@ public:
     virtual int64_t position() const = 0;
 };
 
+/// The router's decision for one token: the selected experts (highest score first) and their
+/// renormalized weights.  The CPU reference and the CUDA path share it, so they route alike.
+struct Routing {
+    std::vector<int64_t> experts;
+    std::vector<double> weights;
+};
+inline Routing route_token(const float* logits, const float* bias, int64_t n_expert, int64_t top_k) {
+    std::vector<float> p((size_t) n_expert);
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int64_t e = 0; e < n_expert; ++e) {
+        p[(size_t) e] = logits[e] + (bias != nullptr ? bias[e] : 0.0f);
+        mx = std::max(mx, p[(size_t) e]);
+    }
+    double sum = 0.0;
+    for (float& t : p) {
+        t = std::exp(t - mx);
+        sum += t;
+    }
+    for (float& t : p) t = (float) (t / sum);
+    std::vector<int64_t> order((size_t) n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = e;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int64_t a, int64_t b) { return p[(size_t) a] > p[(size_t) b]; });
+    Routing r;
+    double wsum = 0.0;
+    for (int64_t i = 0; i < top_k; ++i) wsum += p[(size_t) order[(size_t) i]];
+    if (wsum <= 0.0) wsum = 1.0;
+    for (int64_t i = 0; i < top_k; ++i) {
+        r.experts.push_back(order[(size_t) i]);
+        r.weights.push_back((double) p[(size_t) order[(size_t) i]] / wsum);
+    }
+    return r;
+}
+
 /// The forward's recurrent state: one decode step at a time, positions 0.. in order.
 class Model final : public Runner {
 public:
@@ -146,6 +186,8 @@ public:
             throw std::runtime_error("Muse-Glimmer forward: the attention head counts are inconsistent");
         if (g.n_embd <= 0 || g.n_ff <= 0 || g.n_vocab <= 0)
             throw std::runtime_error("Muse-Glimmer forward: the embedding, FFN or vocabulary width is not positive");
+        if (g.n_expert > 1 && (g.n_expert_used <= 0 || g.n_expert_used > g.n_expert))
+            throw std::runtime_error("Muse-Glimmer forward: expert_used_count is out of range");
         if (cfg_.sliding_window <= 0) throw std::runtime_error("Muse-Glimmer forward: attention.sliding_window must be positive");
         if (!(cfg_.rms_eps > 0)) throw std::runtime_error("Muse-Glimmer forward: the RMS epsilon must be positive");
         if (!(cfg_.rope_base > 0)) throw std::runtime_error("Muse-Glimmer forward: rope.freq_base must be positive");
@@ -219,16 +261,11 @@ public:
                 // ---- FFN half
                 h = x;
                 rms_norm(h.data(), need_vec(tn(l, "ffn_norm.weight"), N), N, cfg_.rms_eps);
-                fg.assign((size_t) FF, 0.0f); fu.assign((size_t) FF, 0.0f); fd.assign((size_t) N, 0.0f);
-                {
-                    Mat mg = layer_mat(l, "ffn_gate.weight", FF, N);
-                    Mat mu = layer_mat(l, "ffn_up.weight", FF, N);
-                    Mat md = layer_mat(l, "ffn_down.weight", N, FF);
-                    gemv(mg, h.data(), fg.data());
-                    gemv(mu, h.data(), fu.data());
-                    for (int64_t i = 0; i < FF; ++i) fg[(size_t) i] = silu(fg[(size_t) i]) * fu[(size_t) i];
-                    gemv(md, fg.data(), fd.data());
-                }
+                fd.assign((size_t) N, 0.0f);
+                if (g.n_expert > 1)
+                    moe_ffn(l, h, fd);
+                else
+                    dense_ffn(l, h, fd);
                 rms_norm(fd.data(), need_vec(tn(l, "post_ffw_norm.weight"), N), N, cfg_.rms_eps);
                 for (int64_t i = 0; i < N; ++i) x[(size_t) i] += fd[(size_t) i];
             }
@@ -278,14 +315,60 @@ private:
             }
         }
     }
-    /// y[r] = dot(W row r, x), r < nrows.
-    static void gemv(Mat& m, const float* x, float* y) {
-        for (int64_t r = 0; r < m.rows; ++r) {
-            const float* row = m.row(r);
+    /// y[r] = dot(W row (row0 + r), x), r < nrows.
+    static void gemv_rows(Mat& m, const float* x, float* y, int64_t row0, int64_t nrows) {
+        for (int64_t r = 0; r < nrows; ++r) {
+            const float* row = m.row(row0 + r);
             double acc = 0.0;
             for (int64_t i = 0; i < m.cols; ++i) acc += (double) row[i] * x[i];
             y[r] = (float) acc;
         }
+    }
+    static void gemv(Mat& m, const float* x, float* y) { gemv_rows(m, x, y, 0, m.rows); }
+
+    // ---- the FFNs ----------------------------------------------------------------------------------
+    /// The dense SwiGLU FFN of a layer.
+    void dense_ffn(int64_t l, const std::vector<float>& h, std::vector<float>& y) {
+        const int64_t FF = cfg_.g.n_ff, N = cfg_.g.n_embd;
+        std::vector<float> fg((size_t) FF), fu((size_t) FF);
+        Mat mg = layer_mat(l, "ffn_gate.weight", FF, N);
+        Mat mu = layer_mat(l, "ffn_up.weight", FF, N);
+        Mat md = layer_mat(l, "ffn_down.weight", N, FF);
+        gemv(mg, h.data(), fg.data());
+        gemv(mu, h.data(), fu.data());
+        for (int64_t i = 0; i < FF; ++i) fg[(size_t) i] = silu(fg[(size_t) i]) * fu[(size_t) i];
+        gemv(md, fg.data(), y.data());
+    }
+    /// The expertified FFN: the router (softmax, top-k, renormalized), each selected expert's SwiGLU,
+    /// combined.  The combine accumulates in double and rounds once, so the exact 1/E-uniform case with
+    /// identical experts is the dense path bit for bit (E a power of two; MoE-4 is the expertifier's).
+    void moe_ffn(int64_t l, const std::vector<float>& h, std::vector<float>& y) {
+        const core::ModelGeometry& g = cfg_.g;
+        const int64_t NE = g.n_expert, K = g.n_expert_used, FF = g.n_ff, N = g.n_embd;
+        if (K <= 0 || K > NE) throw std::runtime_error("Muse-Glimmer forward: expert_used_count is out of range");
+        std::vector<float> rl((size_t) NE, 0.0f);
+        {
+            Mat mr = layer_mat(l, "ffn_gate_inp.weight", NE, N);
+            gemv(mr, h.data(), rl.data());
+        }
+        const float* bias = w_.vec(tn(l, "exp_probs_b.bias"), NE);   // nullptr when the file has none
+        const Routing rt = route_token(rl.data(), bias, NE, K);
+        Mat gate = layer_mat(l, "ffn_gate_exps.weight", FF * NE, N);
+        Mat up = layer_mat(l, "ffn_up_exps.weight", FF * NE, N);
+        Mat down = layer_mat(l, "ffn_down_exps.weight", N * NE, FF);
+        std::vector<double> acc((size_t) N, 0.0);
+        std::vector<float> fg((size_t) FF), fu((size_t) FF), ed((size_t) N);
+        for (size_t i = 0; i < rt.experts.size(); ++i) {
+            const int64_t e = rt.experts[i];
+            const double we = rt.weights[i];
+            gemv_rows(gate, h.data(), fg.data(), e * FF, FF);
+            gemv_rows(up, h.data(), fu.data(), e * FF, FF);
+            for (int64_t j = 0; j < FF; ++j) fg[(size_t) j] = silu(fg[(size_t) j]) * fu[(size_t) j];
+            gemv_rows(down, fg.data(), ed.data(), e * N, N);
+            for (int64_t j = 0; j < N; ++j) acc[(size_t) j] += we * (double) ed[(size_t) j];
+        }
+        y.assign((size_t) N, 0.0f);
+        for (int64_t i = 0; i < N; ++i) y[(size_t) i] = (float) acc[(size_t) i];
     }
 
     // ---- tensor access ----------------------------------------------------------------------------

@@ -1221,7 +1221,7 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
 inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
     const std::string p = "muse-glimmer.";
     static const char* const nums[] = {
-        "block_count", "embedding_length", "feed_forward_length", "attention.head_count",
+        "block_count", "embedding_length", "attention.head_count",
         "attention.head_count_kv", "attention.key_length", "attention.value_length",
         "attention.sliding_window", "rope.freq_base",
     };
@@ -1230,6 +1230,8 @@ inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
         if (!v) return std::string("missing ") + p + k;
         if (!v->is_num()) return p + k + " is not a number";
     }
+    if (!g.get(p + "feed_forward_length") && !g.get(p + "expert_feed_forward_length"))
+        return "missing " + p + "feed_forward_length (or expert_feed_forward_length)";
     const MetaValue* eps = g.get(p + "attention.layer_norm_rms_epsilon");
     if (!eps || !eps->is_num() || !(eps->num() > 0))
         return p + "attention.layer_norm_rms_epsilon must be a positive number";

@@ -258,3 +258,103 @@ Validation (same pinned build):
 
 Not verified: the real Muse-Glimmer Q5_K_M (H:\Strata\models\muse-glimmer-q5km holds only a .cache,
 no complete .gguf): no real-model run.  The tiered path is exactness-checked on the tiny fixture only.
+
+
+## Follow-up 4 (same day): serve mode, the tier protocol doc, and the Q4_K divergence
+
+- `--serve` added to the Muse runner (`muse_glimmer_main.cpp`, the `Serve` struct): the same line
+  protocol as the NemoChonk runner - `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>` answered
+  with `PP <done> <total> <ms> <tok/s>`, `T <id>` and a final `DONE ...` line, `STOP` cancels.  No Muse
+  dialect exists in terminal/serve yet (checked read-only), so the engine side is what is implemented.
+- The tiered-execution protocol is written down in
+  `_docs/2026-12-19_muse-glimmer-tier-protocol_SubQ.md`.
+- The Q4_K divergence (CPU `gen: 15 198 27 157938` against CUDA `gen: 19427 ...` from the owner's
+  report): the checks so far, on `Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf` (14.61 GB, all 418
+  matrices Q4_K, 313 F32 norms):
+  * the CPU and GPU Q4_K dequantization is bit-identical (`--dequant-check`: worst relative
+    difference exactly 0 on attn_q, attn_k, ffn_down, a layer-25 matrix and output);
+  * the GPU's q8_1 activation + iq_mmvq against the CPU's exact dequant dot (`--dot-check`): worst
+    relative difference 2.5e-4 .. 3.7e-4 on layer matrices, 3.1e-3 on output.weight - the arithmetic
+    difference the documented tolerance covers, per matrix, 731 matrices a token;
+  * the CPU logits after the prompt 3,1,4 have a top-2 gap of 0.0307 (0.8% relative) and #3 only
+    0.0019 behind #2: a ~1% logits difference flips that order, so a greedy flip alone is not evidence
+    of a bug.
+  Awaiting: per-card determinism (device 0 twice) and the CPU/CUDA logits dumps of the same prompt.
+
+
+## Follow-up 5 (same day): MoE support for the expertified Muse builds
+
+Owner follow-up: the expertifier produces a MoE-4 Muse model, so the forward must run it.
+
+- `engine/include/strata/core/family_layout.hpp`: the geometry branch keeps the expert fields when the
+  file carries `expert_count` (top-k from `expert_used_count`, default 1; the expert width from
+  `expert_feed_forward_length`, else `feed_forward_length`); the layer table names the router
+  (`ffn_gate_inp.weight`) and the routed experts (`ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps`); a
+  new `optional_layer_tensors` names `exp_probs_b.bias`, which `check_gguf_layout` accepts present (shape
+  checked) or absent.
+- `engine/src/muse_glimmer/forward.hpp`: `Routing` / `route_token` (softmax over the router logits plus
+  the bias, top-k, renormalized, stable ties by the lower expert id), shared by both backends; the MoE FFN
+  combines each selected expert's SwiGLU in a **double accumulator**, so the exact 1/E-uniform case with
+  identical experts is the dense path bit for bit.
+- `engine/src/muse_glimmer/muse_glimmer_gpu.cu`: the router gemv, the host-side selection through
+  `route_token`, gate/up held staged while every selected expert runs (each tensor once a token, the
+  prefetch order's invariant), `gemv_rows` (a row range of one tensor through `k_gemv` or `iq_mmvq`), and
+  the double combine on the card (`k_moe_combine` / `k_moe_finalize`).
+- Tests: `route_token` (uniform 1/E, top-1, ties), MoE-4 dense equality (bit for bit), the MoE file's
+  layout with and without the optional bias, CUDA MoE-4 parity (1.86e-09 on the RTX 5060 Ti, 1.63e-09 on
+  the RTX 3080), and top-1 routing on a 2-expert fixture (the biased router's expert, bit for bit).
+
+`muse_glimmer_test`: **57 checks, ALL PASSED** (the 48 before plus 9 MoE ones).
+
+
+## Follow-up 6 (same day): the Q4_K divergence - a staging race, found and fixed
+
+The report of a first-token flip between the CPU reference and the tiered CUDA path led to these checks
+on `Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf` (14.61 GB, 418 Q4_K matrices, 313 F32 norms):
+
+- Dequantization agreed bit for bit (the new `--dequant-check`: worst relative difference exactly 0).
+- The arithmetic difference of the q8_1 activation path was measured (`--dot-check`): 2.5e-4 .. 3.7e-4
+  a matrix, 3.1e-3 on `output.weight`.
+- But three identical requests in one serve session gave three different tokens on device 0
+  (39719, 177128, 165959) - nondeterminism, not just arithmetic. With `STRATA_MUSE_GLIMMER_STAGE_SYNC`
+  (serialized staging) they agreed, and with everything resident they agreed AND matched the CPU's
+  top token. The resident path was correct; the streaming path was not.
+
+The cause, found with the new stage verification and the per-layer dump: `prefetch_next` could run
+ahead of the use cursor when the tensors in between were resident, and `prefetch` picked its slot by
+blind alternation - so a slot holding a prefetched-but-unused tensor was overwritten (the slot matched
+its source right after the copy and ~95% of its bytes differed at use, spanning every streamed
+attention matrix).
+
+The fix (`engine/src/muse_glimmer/muse_glimmer_gpu.cu`): per-slot occupants. A slot is reused only
+when its occupant has been used and done, and the prefetch is deferred (cursor unmoved) while both
+slots hold unconsumed tensors. Both hand-off edges are host waits.
+
+After the fix, three identical requests give `T 198` on the RTX 5060 Ti AND on the RTX 3080, and 198 is
+the CPU reference's top token for the same prompt. The remaining CPU/CUDA spread is arithmetic and
+symmetric: median |logit difference| 0.089 GPU-vs-CPU against 0.035 GPU-vs-GPU, top-1 the same on all
+three, 8/10 of the top-10 shared - the q8_1 activation error and each architecture's kernel order
+amplified by the model, not a data bug.
+
+Diagnostics added and kept (documented in the tier protocol doc): `STRATA_MUSE_GLIMMER_VERIFY_STAGE`,
+`STRATA_MUSE_GLIMMER_DUMP`, `STRATA_MUSE_GLIMMER_STAGE_SYNC`.
+
+
+## Follow-up 7 (same day): slot exhaustion on the real MoE-4 model
+
+The MoE-4 serve run hit `no staging slot for blk.26.attn_v.weight`: the occupant rule protected
+prefetched tensors but could still starve a use. Reproduced in a model of the slot protocol (500 of
+500 random resident/streamed patterns failed) and the cause is a cursor inversion: a prefetch is
+deferred (both slots full), a later use prefetches its own tensor directly, and the cursor - still
+on the older entry - later re-prefetches already-used tensors, filling both slots with stale work.
+
+Fixed in `engine/src/muse_glimmer/muse_glimmer_gpu.cu`: every tensor carries its use-order index,
+`prefetch_next` skips anything at or behind the last use (`use_seen_`), and if a use ever finds both
+slots taken it cancels the farthest not-yet-used occupant (it prefetches again at its own use) - it
+never cancels a tensor already used, and only reports the truly impossible state.  The same model
+now fails 0 of 500 patterns.
+
+Test hook `STRATA_MUSE_GLIMMER_TEST_OCCUPY=1` (the runner's diagnostic): both slots are made to look
+occupied by not-yet-used tensors, so every streamed use takes the cancel path; the tiered fixture's
+logits must not change.  `muse_glimmer_test`: **59 checks, ALL PASSED** (57 + the forced
+slot-exhaustion check on both cards).

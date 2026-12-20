@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dense_to_moe_gguf as d2m  # noqa: E402
 
 F32, F16, BF16, Q8_0 = 0, 1, 30, 8
+Q4_K, Q5_K, Q6_K, Q2_K = 12, 13, 14, 10
 _META_FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
 
@@ -143,6 +144,55 @@ def _dense_tensors(n_embd: int = 8, n_ff: int = 12, layers: int = 2, seed: int =
     return tensors
 
 
+# ------------------------------------------------------------------------------------- quantized fixtures
+
+def _q8_0_blocks(n: int, seed: int) -> bytes:
+    rng = random.Random(seed)
+    out = bytearray()
+    for _ in range(n):
+        d = rng.choice([0.5, 0.25, 0.125, 0.0625])
+        out += struct.pack("<e", d) + struct.pack("<32b", *[rng.randint(-127, 127) for _ in range(32)])
+    return bytes(out)
+
+
+def _k_blocks(type_id: int, n: int, seed: int) -> bytes:
+    """Valid Q4_K / Q5_K / Q6_K blocks: a small f16 scale, random scales and payload."""
+    rng = random.Random(seed)
+    out = bytearray()
+    for _ in range(n):
+        if type_id == Q4_K:
+            out += struct.pack("<2e", 0.5, 0.25) + bytes(rng.randrange(64) for _ in range(12))
+            out += bytes(rng.randrange(256) for _ in range(128))
+        elif type_id == Q5_K:
+            out += struct.pack("<2e", 0.5, 0.25) + bytes(rng.randrange(64) for _ in range(12))
+            out += bytes(rng.randrange(256) for _ in range(32))
+            out += bytes(rng.randrange(256) for _ in range(128))
+        else:
+            out += bytes(rng.randrange(256) for _ in range(128))
+            out += bytes(rng.randrange(256) for _ in range(64))
+            out += struct.pack("<16b", *[rng.randint(-8, 8) for _ in range(16)])
+            out += struct.pack("<e", 0.25)
+    return bytes(out)
+
+
+def _quant_ffn_tensors(n_embd: int, n_ff: int, type_id: int, seed: int = 3) -> list:
+    """Dense gate/up/down of one layer, all of the quantized `type_id`."""
+
+    def make(dims: list[int], salt: int) -> bytes:
+        nb = d2m.ggml_nbytes(type_id, dims) // d2m.GGML_TYPES[type_id][2]
+        if type_id == Q8_0:
+            return _q8_0_blocks(nb, seed + salt)
+        if type_id in (Q4_K, Q5_K, Q6_K):
+            return _k_blocks(type_id, nb, seed + salt)
+        return random.Random(seed + salt).randbytes(nb * d2m.GGML_TYPES[type_id][2])
+
+    return [
+        ("blk.0.ffn_gate.weight", [n_embd, n_ff], type_id, make([n_embd, n_ff], 1)),
+        ("blk.0.ffn_up.weight", [n_embd, n_ff], type_id, make([n_embd, n_ff], 2)),
+        ("blk.0.ffn_down.weight", [n_ff, n_embd], type_id, make([n_ff, n_embd], 3)),
+    ]
+
+
 # ------------------------------------------------------------------------------------- float32 emulation
 
 def f32(v: float) -> float:
@@ -158,6 +208,8 @@ def ulp32(v: float) -> float:
 
 
 def silu(v: float) -> float:
+    if v < -700.0:          # exp(-v) would overflow; the engine's float exp gives inf, so the result is 0
+        return 0.0
     return v / (1.0 + math.exp(-v))
 
 
@@ -224,12 +276,10 @@ def moe_forward(path: Path, x: list[float], layer: int, experts: int, sizes: lis
     return [f32(sum(weights[i] * parts[i][j] for i in range(experts))) for j in range(n)]
 
 
-def dense_forward(path: Path, x: list[float], layer: int, sizes: list[int] | None) -> list[float]:
-    """The dense FFN forward.  sizes=None: one flat accumulation; sizes: the same slice-blocked order."""
+def dense_forward_values(x: list[float], gate: list[float], up: list[float], down: list[float],
+                         sizes: list[int] | None) -> list[float]:
+    """The dense FFN forward on tensor values.  sizes=None: one flat accumulation; sizes: slice-blocked."""
     n = len(x)
-    _, gate = tensor_floats(path, f"blk.{layer}.ffn_gate.weight")
-    _, up = tensor_floats(path, f"blk.{layer}.ffn_up.weight")
-    _, down = tensor_floats(path, f"blk.{layer}.ffn_down.weight")
     ff = len(gate) // n
     gate_rows = [gate[o * n:(o + 1) * n] for o in range(ff)]
     up_rows = [up[o * n:(o + 1) * n] for o in range(ff)]
@@ -252,6 +302,14 @@ def dense_forward(path: Path, x: list[float], layer: int, sizes: list[int] | Non
             start += size
         out.append(f32(sum(partials)))
     return out
+
+
+def dense_forward(path: Path, x: list[float], layer: int, sizes: list[int] | None) -> list[float]:
+    """The dense FFN forward of an F32/F16/BF16 FFN.  sizes=None: flat; sizes: the slice-blocked order."""
+    _, gate = tensor_floats(path, f"blk.{layer}.ffn_gate.weight")
+    _, up = tensor_floats(path, f"blk.{layer}.ffn_up.weight")
+    _, down = tensor_floats(path, f"blk.{layer}.ffn_down.weight")
+    return dense_forward_values(x, gate, up, down, sizes)
 
 
 def dense_forward_fsum(path: Path, x: list[float], layer: int) -> list[tuple[float, float]]:
@@ -484,23 +542,88 @@ class DenseToMoe(unittest.TestCase):
         for a, b in zip(moe, blocked):
             self.assertLessEqual(abs(a - b), 8 * ulp32(max(abs(a), abs(b))))
 
-    # ---- type and input guards
+    # ---- quantized FFN sources (dequantized, then split)
 
-    def test_quantized_ffn_is_refused_for_multiple_experts(self):
-        src = self.dir / "dense-q8.gguf"
-        blocks = 32
-        q8 = bytes(range(34)) * 64       # 64 Q8_0 blocks: [32, 64] and [64, 32] both hold 2048 values
-        tensors = [
-            ("blk.0.ffn_gate.weight", [blocks, 64], Q8_0, q8),
-            ("blk.0.ffn_up.weight", [blocks, 64], Q8_0, q8),
-            ("blk.0.ffn_down.weight", [64, blocks], Q8_0, q8),
-        ]
-        write_gguf(src, _metadata(n_embd=blocks, layers=1), tensors)
-        with self.assertRaisesRegex(ValueError, "F32, F16 or BF16"):
+    def test_the_dequantizers_follow_the_reference_formulas(self):
+        # Q8_0: one block, d = 0.5, q = -16..15
+        raw = struct.pack("<e", 0.5) + struct.pack("<32b", *range(-16, 16))
+        self.assertEqual(d2m._dequantize_blocks_np(Q8_0, raw).tolist(), [0.5 * q for q in range(-16, 16)])
+        # Q4_K: one block, d = 1, dmin = 0; sub-block 0 scale 1, sub-block 1 scale 2; q[0] = 0x35
+        scales, qs = bytearray(12), bytearray(128)
+        scales[0], scales[1], qs[0] = 1, 2, 0x35
+        raw = struct.pack("<2e", 1.0, 0.0) + bytes(scales) + bytes(qs)
+        vals = d2m._dequantize_blocks_np(Q4_K, raw).tolist()
+        self.assertEqual(vals[0], 5.0)             # low nibble, scale 1
+        self.assertEqual(vals[32], 2 * 3.0)        # high nibble, scale 2
+        self.assertEqual(sum(1 for v in vals if v != 0.0), 2)
+        # Q5_K: the high bit adds 16 to the low nibble, sub-block 0 scale 1
+        scales, qh, ql = bytearray(12), bytearray(32), bytearray(128)
+        scales[0], qh[0], ql[0] = 1, 1, 3
+        raw = struct.pack("<2e", 1.0, 0.0) + bytes(scales) + bytes(qh) + bytes(ql)
+        vals = d2m._dequantize_blocks_np(Q5_K, raw).tolist()
+        self.assertEqual(vals[0], 19.0)            # (3 + 16) * 1
+        # Q6_K: d = 1, scales[0] = 1, ql[0] = 2 -> position 0 is (2 - 32) * 1
+        scales, ql = [0] * 16, bytearray(128)
+        scales[0], ql[0] = 1, 2
+        raw = bytes(ql) + bytes(64) + struct.pack("<16b", *scales) + struct.pack("<e", 1.0)
+        vals = d2m._dequantize_blocks_np(Q6_K, raw).tolist()
+        self.assertEqual(vals[0], -30.0)
+        self.assertEqual(vals[1], -32.0)           # same scale, empty payload
+        # sc[0] covers the 16 lanes l = 0..15 of the first half; the second half reads sc[8..15] = 0
+        self.assertEqual(sum(1 for v in vals if v != 0.0), 16)
+
+    def test_q8_0_ffn_is_dequantized_and_split(self):
+        self._check_quantized_ffn(Q8_0, n_embd=64, n_ff=128)
+
+    def test_q4_K_ffn_is_dequantized_and_split(self):
+        self._check_quantized_ffn(Q4_K, n_embd=256, n_ff=512)
+
+    def test_q5_K_and_q6_K_ffn_are_dequantized_and_split(self):
+        self._check_quantized_ffn(Q5_K, n_embd=256, n_ff=256)
+        self._check_quantized_ffn(Q6_K, n_embd=256, n_ff=256, seed=5)
+
+    def _check_quantized_ffn(self, type_id: int, n_embd: int, n_ff: int, seed: int = 3):
+        src = self.dir / f"dense-{type_id}.gguf"
+        tensors = _quant_ffn_tensors(n_embd, n_ff, type_id, seed)
+        tensors.append(("output_norm.weight", [n_embd], F32, _f32_bytes([0.5] * n_embd)))
+        write_gguf(src, _metadata(n_embd=n_embd, layers=1), tensors)
+        experts = 4
+        out, _ = self.expertify(experts, src=src, name=f"moe-{type_id}.gguf")
+        sizes = d2m.slice_sizes(n_ff, experts)
+        stack = sizes[-1]
+        dims, out_type, _ = read_tensor(out, "blk.0.ffn_gate_exps.weight")
+        self.assertEqual((dims, out_type), ([n_embd, stack, experts], F16))
+        self.assertEqual(read_tensor(out, "blk.0.ffn_gate_inp.weight")[:2], ([n_embd, experts], F32))
+        dense = {role: d2m._dequantize_blocks_np(type_id, read_tensor(src, f"blk.0.ffn_{role}.weight")[2])
+                 for role in ("gate", "up", "down")}
+        _, gate_stack = tensor_floats(out, "blk.0.ffn_gate_exps.weight")
+        for e, size in enumerate(sizes):
+            for o, row in enumerate(_expert_rows(gate_stack, n_embd, stack, experts, e)[:size]):
+                for i, got in enumerate(row):
+                    want = float(dense["gate"][(e * size + o) * n_embd + i])
+                    self.assertTrue(math.isclose(got, want, rel_tol=1e-3, abs_tol=1e-6), (e, o, i, got, want))
+        # the MoE forward equals the dense forward of the dequantized weights, to the F16 tolerance
+        rng = random.Random(seed)
+        x = [rng.uniform(-1, 1) for _ in range(n_embd)]
+        moe = moe_forward(out, x, 0, experts, sizes)
+        dense_out = dense_forward_values(x, dense["gate"].tolist(), dense["up"].tolist(),
+                                         dense["down"].tolist(), sizes)
+        for a, b in zip(moe, dense_out):
+            self.assertTrue(math.isclose(a, b, rel_tol=5e-3, abs_tol=1e-4), (a, b))
+
+    def test_unsupported_quantized_ffn_is_refused(self):
+        src = self.dir / "dense-q2k.gguf"
+        write_gguf(src, _metadata(n_embd=256, layers=1), _quant_ffn_tensors(256, 512, Q2_K))
+        with self.assertRaisesRegex(ValueError, "dequantizes"):
             d2m.expertify(src, self.dir / "nope.gguf", 4)
+
+    def test_quantized_ffn_is_a_pure_rename_for_one_expert(self):
+        src = self.dir / "dense-q8.gguf"
+        n_embd, n_ff = 64, 128
+        write_gguf(src, _metadata(n_embd=n_embd, layers=1), _quant_ffn_tensors(n_embd, n_ff, Q8_0))
         out, _ = self.expertify(1, src=src, name="rename.gguf")
-        self.assertEqual(read_tensor(out, "blk.0.ffn_gate_exps.weight"),
-                         ([blocks, 64, 1], Q8_0, q8))
+        gate_raw = read_tensor(src, "blk.0.ffn_gate.weight")[2]
+        self.assertEqual(read_tensor(out, "blk.0.ffn_gate_exps.weight"), ([n_embd, n_ff, 1], Q8_0, gate_raw))
 
     def test_an_already_moe_input_is_refused(self):
         src = self.dir / "moe.gguf"

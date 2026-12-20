@@ -19,6 +19,12 @@
 
 #include "strata/quant/dequant.hpp"
 
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+#include <cuda_runtime.h>
+
+#include "strata/kernels/iq_kernels.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -188,6 +194,29 @@ uint16_t f16_bits(float f) {
     return (uint16_t) (sign | h);
 }
 
+float half_value(uint16_t h) {
+    const uint32_t s = (uint32_t) (h & 0x8000) << 16;
+    const uint32_t e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    if (e == 0) {
+        const float v = std::ldexp((float) m, -24);
+        return (s != 0) ? -v : v;
+    }
+    const uint32_t bits = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+/// F16 blocks (2 bytes a value, ggml type 1).
+std::vector<uint8_t> f16_blocks(const std::vector<float>& v) {
+    std::vector<uint8_t> out(v.size() * 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const uint16_t h = f16_bits(v[i]);
+        std::memcpy(out.data() + 2 * i, &h, 2);
+    }
+    return out;
+}
+
 /// Q8_0 blocks ({half d; int8 qs[32]}): d = amax / 127, q = round(x / d).
 std::vector<uint8_t> q8_0_blocks(const std::vector<float>& v) {
     std::vector<uint8_t> out;
@@ -241,14 +270,21 @@ const uint64_t kRealVocab = 202048;
 const Dims kTiny = {8, 8, 2, 1, 4, 16, 2};
 const uint64_t kTinyVocab = 8;
 
-std::vector<Kv> metadata(const Dims& d, uint64_t vocab, bool with_pattern = true, bool pattern_ok = true) {
+std::vector<Kv> metadata(const Dims& d, uint64_t vocab, bool with_pattern = true, bool pattern_ok = true,
+                         uint64_t experts = 0, uint64_t used = 0) {
     const std::string p = "muse-glimmer.";
     std::vector<Kv> kv = {str("general.architecture", "muse-glimmer"),
                           u32(p + "block_count", d.blocks),
                           u32(p + "context_length", 1048576),
-                          u32(p + "embedding_length", d.embd),
-                          u32(p + "feed_forward_length", d.ff),
-                          u32(p + "attention.head_count", d.heads),
+                          u32(p + "embedding_length", d.embd)};
+    if (experts > 0) {   // the expertified FFN: no dense feed_forward_length
+        kv.push_back(u32(p + "expert_count", experts));
+        kv.push_back(u32(p + "expert_used_count", used));
+        kv.push_back(u32(p + "expert_feed_forward_length", d.ff));
+    } else {
+        kv.push_back(u32(p + "feed_forward_length", d.ff));
+    }
+    kv.insert(kv.end(), {u32(p + "attention.head_count", d.heads),
                           u32(p + "attention.head_count_kv", d.kv),
                           u32(p + "attention.key_length", d.head_dim),
                           u32(p + "attention.value_length", d.head_dim),
@@ -256,7 +292,7 @@ std::vector<Kv> metadata(const Dims& d, uint64_t vocab, bool with_pattern = true
                           f32(p + "rope.freq_base", 500000.0f),
                           f32(p + "attention.layer_norm_rms_epsilon", 1e-5f),
                           f32(p + "final_logit_softcapping", 20.0f),
-                          f32(p + "logit_scale", 0.1961161345243454f)};
+                          f32(p + "logit_scale", 0.1961161345243454f)});
     if (with_pattern) {
         std::vector<uint64_t> pat(d.blocks);
         for (uint64_t l = 0; l < d.blocks; ++l) pat[l] = pattern_ok ? (l % 4 != 3) : (l % 4 != 1);
@@ -389,7 +425,16 @@ public:
             const uint32_t type = t.type;
             auto scratch = std::make_shared<std::vector<float>>((size_t) cols);
             m.row = [base, rb, cols, type, scratch](int64_t r) -> const float* {
-                if (!strata::quant::dequant_row((strata::quant::Type) type, base + (size_t) r * rb, scratch->data(), cols))
+                const uint8_t* src = base + (size_t) r * rb;
+                if (type == 1) {   // F16: the runner decodes it itself (strata::quant has no F16 dequant)
+                    for (int64_t i = 0; i < cols; ++i) {
+                        uint16_t h;
+                        std::memcpy(&h, src + 2 * i, 2);
+                        (*scratch)[(size_t) i] = half_value(h);
+                    }
+                    return scratch->data();
+                }
+                if (!strata::quant::dequant_row((strata::quant::Type) type, src, scratch->data(), cols))
                     throw std::runtime_error("test fixture: a block row did not dequantize");
                 return scratch->data();
             };
@@ -444,10 +489,10 @@ void fill_from_layout(MapWeights& W, const strata::core::ModelGeometry& g) {
         for (const auto& w : strata::core::layer_tensors(g, l)) W.add("blk." + std::to_string(l) + "." + w.name, w.shape, seed++);
 }
 
-/// Turns a fixture matrix into blocks: Q8_0 (type 8) or Q5_K (type 13).
+/// Turns a fixture matrix into blocks: F16 (type 1), Q8_0 (type 8) or Q5_K (type 13).
 void quantize(MapWeights& W, const std::string& name, uint32_t type) {
     Tensor& t = W.mats.at(name);
-    t.raw = type == 8 ? q8_0_blocks(t.values) : q5_K_blocks(t.values);
+    t.raw = type == 1 ? f16_blocks(t.values) : type == 8 ? q8_0_blocks(t.values) : q5_K_blocks(t.values);
     if (t.raw.empty()) throw std::runtime_error("test fixture: " + name + " did not quantize");
     t.type = type;
     t.values.clear();
@@ -472,9 +517,36 @@ Config quantized_tiny(const fs::path& dir, MapWeights& W) {
         quantize(W, name(l, "ffn_up.weight"), 13);
         quantize(W, name(l, "ffn_down.weight"), 8);
     }
+    for (int64_t l = 0; l < cfg.g.n_layers; ++l) quantize(W, name(l, "attn_v.weight"), 1);   // F16: kept as Q8_0 on the card
     quantize(W, "token_embd.weight", 8);             // the embedding kernel's types
     quantize(W, "output.weight", 13);
     return cfg;
+}
+
+Config config_with(const fs::path& dir, const std::string& file, const Dims& d, uint64_t vocab,
+                    uint64_t experts = 0, uint64_t used = 0) {
+    const fs::path p = dir / file;
+    write_gguf(p, metadata(d, vocab, true, true, experts, used), {});
+    const strata::GgufFile f(p.string());
+    Config cfg;
+    std::string err;
+    if (!strata::muse_glimmer::config_from_gguf(f, cfg, err)) throw std::runtime_error("config: " + err);
+    return cfg;
+}
+
+/// Rows [row0, row0 + nrows) of a matrix tensor, as their own tensor.
+Tensor slice_rows(const Tensor& t, int64_t row0, int64_t nrows) {
+    Tensor r;
+    r.name = t.name;
+    r.shape = {t.shape[0], (uint64_t) nrows};
+    const int64_t cols = (int64_t) t.shape[0];
+    r.values.assign(t.values.begin() + (ptrdiff_t) (row0 * cols), t.values.begin() + (ptrdiff_t) ((row0 + nrows) * cols));
+    return r;
+}
+/// Writes `src` over the rows [row0, ...) of a matrix tensor.
+void put_rows(Tensor& t, int64_t row0, const Tensor& src) {
+    const int64_t cols = (int64_t) t.shape[0];
+    std::copy(src.values.begin(), src.values.end(), t.values.begin() + (ptrdiff_t) (row0 * cols));
 }
 
 Config tiny_config(const fs::path& dir) {
@@ -525,8 +597,122 @@ bool run_tokens(strata::muse_glimmer::Runner& m, const std::vector<int64_t>& tok
 
 }  // namespace
 
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+/// --dequant-check FILE TENSOR: the first row of a real tensor, dequantized by the CPU (strata::quant::
+/// dequant_row) and by the GPU's own kernel (strata::kernels::iq_dequant_f32), element by element.
+int dequant_check(const std::string& path, const std::string& name) {
+    using strata::quant::Type;
+    const strata::GgufModel model = strata::GgufModel::open(path);
+    size_t shard = 0;
+    const strata::TensorInfo* t = model.find(name, &shard);
+    if (t == nullptr) {
+        std::printf("no tensor %s\n", name.c_str());
+        return 2;
+    }
+    const int64_t cols = (int64_t) t->shape[0];
+    const uint8_t* src = model.shard(shard).tensor_data(*t);
+    const size_t row_bytes = strata::quant::row_bytes((int) t->type, cols);
+    std::vector<float> cpu((size_t) cols);
+    if (!strata::quant::dequant_row((Type) t->type, src, cpu.data(), cols)) {
+        std::printf("the CPU layer cannot dequantize type %u\n", t->type);
+        return 2;
+    }
+    void* dev = nullptr;
+    if (cudaMalloc(&dev, row_bytes) != cudaSuccess) return 2;
+    cudaMemcpy(dev, src, row_bytes, cudaMemcpyHostToDevice);
+    std::vector<float> gpu((size_t) cols, 0.0f);
+    void* gout = nullptr;
+    if (cudaMalloc(&gout, (size_t) cols * sizeof(float)) != cudaSuccess) return 2;
+    strata::kernels::iq_dequant_f32((int) t->type, dev, cols, (float*) gout, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("the GPU dequant kernel failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 2;
+    }
+    cudaMemcpy(gpu.data(), gout, (size_t) cols * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(dev);
+    cudaFree(gout);
+    double worst = 0.0;
+    int64_t bad = 0;
+    for (int64_t i = 0; i < cols; ++i) {
+        const double scale = std::max(1.0, std::max(std::fabs((double) cpu[(size_t) i]), std::fabs((double) gpu[(size_t) i])));
+        const double rel = std::fabs((double) cpu[(size_t) i] - (double) gpu[(size_t) i]) / scale;
+        if (rel > worst) worst = rel;
+        if (rel > 1e-5) ++bad;
+    }
+    std::printf("%s (type %u, %lld values): worst relative dequant difference %.3g, %lld values over 1e-5\n",
+                name.c_str(), t->type, (long long) cols, worst, (long long) bad);
+    return worst > 1e-5 ? 1 : 0;
+}
+#endif
+
+/// --dot-check FILE TENSOR [ROWS]: the first ROWS rows of a real tensor, dotted with one activation,
+/// by the CPU reference (full row dequant, double accumulation) and by the GPU's quantized matvec
+/// (q8_1 activation + iq_mmvq): the arithmetic difference the two engine paths carry, per matrix.
+int dot_check(const std::string& path, const std::string& name, int64_t nrows) {
+    using strata::quant::Type;
+    const strata::GgufModel model = strata::GgufModel::open(path);
+    size_t shard = 0;
+    const strata::TensorInfo* t = model.find(name, &shard);
+    if (t == nullptr) {
+        std::printf("no tensor %s\n", name.c_str());
+        return 2;
+    }
+    const int64_t cols = (int64_t) t->shape[0];
+    int64_t rows = 1;
+    for (size_t i = 1; i < t->shape.size(); ++i) rows *= (int64_t) t->shape[i];
+    nrows = std::min(nrows, rows);
+    const uint8_t* src = model.shard(shard).tensor_data(*t);
+    const size_t row_bytes = strata::quant::row_bytes((int) t->type, cols);
+    std::vector<float> x((size_t) cols);
+    for (int64_t i = 0; i < cols; ++i) x[(size_t) i] = 0.1f * std::sin(0.01f * (float) i) + 0.05f * std::cos(0.03f * (float) i);
+    std::vector<float> cpu((size_t) nrows);
+    std::vector<float> row((size_t) cols);
+    for (int64_t r = 0; r < nrows; ++r) {
+        if (!strata::quant::dequant_row((Type) t->type, src + (size_t) r * row_bytes, row.data(), cols)) return 2;
+        double acc = 0.0;
+        for (int64_t i = 0; i < cols; ++i) acc += (double) row[(size_t) i] * (double) x[(size_t) i];
+        cpu[(size_t) r] = (float) acc;
+    }
+    void* wdev = nullptr;
+    void* xdev = nullptr;
+    void* xq = nullptr;
+    void* ydev = nullptr;
+    if (cudaMalloc(&wdev, row_bytes * (size_t) nrows) != cudaSuccess ||
+        cudaMalloc(&xdev, (size_t) cols * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&xq, (size_t) (cols / 32) * 36) != cudaSuccess ||
+        cudaMalloc(&ydev, (size_t) nrows * sizeof(float)) != cudaSuccess)
+        return 2;
+    cudaMemcpy(wdev, src, row_bytes * (size_t) nrows, cudaMemcpyHostToDevice);
+    cudaMemcpy(xdev, x.data(), (size_t) cols * sizeof(float), cudaMemcpyHostToDevice);
+    strata::kernels::quantize_q8_1_rows((const float*) xdev, 1, cols, xq, nullptr);
+    strata::kernels::iq_mmvq((int) t->type, wdev, xq, (float*) ydev, (int) cols, (int) nrows, 1, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("the GPU matvec failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 2;
+    }
+    std::vector<float> gpu((size_t) nrows);
+    cudaMemcpy(gpu.data(), ydev, (size_t) nrows * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(wdev);
+    cudaFree(xdev);
+    cudaFree(xq);
+    cudaFree(ydev);
+    double worst = 0.0;
+    for (int64_t r = 0; r < nrows; ++r) {
+        const double scale = std::max(1.0, std::max(std::fabs((double) cpu[(size_t) r]), std::fabs((double) gpu[(size_t) r])));
+        worst = std::max(worst, std::fabs((double) cpu[(size_t) r] - (double) gpu[(size_t) r]) / scale);
+    }
+    std::printf("%s (type %u, %lld rows x %lld): worst relative dot difference (q8_1 activation + iq_mmvq vs the CPU dequant dot) %.3g\n",
+                name.c_str(), t->type, (long long) nrows, (long long) cols, worst);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+    if (argc == 4 && std::string(argv[1]) == "--dequant-check") return dequant_check(argv[2], argv[3]);
+    if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--dot-check")
+        return dot_check(argv[2], argv[3], argc == 5 ? std::atoll(argv[4]) : 64);
+#endif
     if (argc == 3 && std::string(argv[1]) == "--emit-model") {
         // a tiny muse-glimmer GGUF of real F32 values, for the runner (strata-muse-glimmer --model FILE ...)
         TempDir tmp;
@@ -534,6 +720,25 @@ int main(int argc, char** argv) {
         MapWeights W;
         fill_from_layout(W, cfg.g);
         write_gguf(argv[2], metadata(kTiny, kTinyVocab), fixture_tensors(W));
+        std::printf("wrote %s\n", argv[2]);
+        return 0;
+    }
+    if (argc == 3 && std::string(argv[1]) == "--emit-model-moe") {
+        // the MoE-4 tiny model (a uniform router, four identical experts), for the runner's serve mode
+        TempDir tmp;
+        Config cfg = config_with(tmp.path, "muse-glimmer-moe-meta.gguf", kTiny, kTinyVocab, 4, 4);
+        MapWeights W;
+        fill_from_layout(W, cfg.g);
+        for (int64_t l = 0; l < cfg.g.n_layers; ++l) {
+            for (const char* s : {"ffn_gate", "ffn_up", "ffn_down"}) {
+                Tensor& ex = W.mats.at(tn(l, (std::string(s) + "_exps.weight").c_str()));
+                const int64_t unit = (int64_t) ex.shape[1] / 4;
+                for (int e = 1; e < 4; ++e) put_rows(ex, e * unit, slice_rows(ex, 0, unit));
+            }
+            std::vector<float>& router = W.mats.at(tn(l, "ffn_gate_inp.weight")).values;
+            std::fill(router.begin(), router.end(), 0.0f);
+        }
+        write_gguf(argv[2], metadata(kTiny, kTinyVocab, true, true, 4, 4), fixture_tensors(W));
         std::printf("wrote %s\n", argv[2]);
         return 0;
     }
@@ -767,6 +972,114 @@ int main(int argc, char** argv) {
               "a missing tensor is refused, naming it: " + err);
     }
     {
+        // ---- the routing itself: softmax, top-k, renormalize, stable ties ----
+        std::vector<float> lo = {1.0f, 1.0f}, hi = {0.0f, 2.0f};
+        const auto r = strata::muse_glimmer::route_token(lo.data(), nullptr, 2, 2);
+        check(r.experts.size() == 2 && r.experts[0] == 0 && r.experts[1] == 1 && r.weights[0] == 0.5 && r.weights[1] == 0.5,
+              "route_token: a uniform router gives 1/E each, in expert order");
+        const auto t1 = strata::muse_glimmer::route_token(hi.data(), nullptr, 2, 1);
+        check(t1.experts.size() == 1 && t1.experts[0] == 1 && t1.weights[0] == 1.0,
+              "route_token: top-1 keeps the best, renormalized to 1");
+        const auto tie = strata::muse_glimmer::route_token(lo.data(), nullptr, 2, 1);
+        check(tie.experts[0] == 0, "route_token: a tie takes the lower expert id");
+    }
+    {
+        // ---- MoE-4: an exactly uniform router over four identical experts is the dense path, bit for bit ----
+        Config moe_cfg = config_with(d.path, "muse-glimmer-moe4-meta.gguf", kTiny, kTinyVocab, 4, 4);
+        check(moe_cfg.g.n_expert == 4 && moe_cfg.g.n_expert_used == 4,
+              "geometry: expert_count 4 and expert_used_count 4");
+        MapWeights W;
+        fill_from_layout(W, moe_cfg.g);
+        for (int64_t l = 0; l < moe_cfg.g.n_layers; ++l) {
+            for (const char* s : {"ffn_gate", "ffn_up", "ffn_down"}) {
+                Tensor& ex = W.mats.at(tn(l, (std::string(s) + "_exps.weight").c_str()));
+                const int64_t unit = (int64_t) ex.shape[1] / 4;   // rows a expert
+                for (int e = 1; e < 4; ++e) put_rows(ex, e * unit, slice_rows(ex, 0, unit));
+                Tensor dense = slice_rows(ex, 0, unit);
+                dense.name = tn(l, (std::string(s) + ".weight").c_str());
+                W.mats[dense.name] = std::move(dense);
+            }
+            std::vector<float>& router = W.mats.at(tn(l, "ffn_gate_inp.weight")).values;
+            std::fill(router.begin(), router.end(), 0.0f);       // a uniform router
+        }
+        Config dense_cfg = moe_cfg;
+        dense_cfg.g.n_expert = 1;
+        dense_cfg.g.n_expert_used = 1;
+        Model dense(dense_cfg, W), moe(moe_cfg, W);
+        std::vector<float> a, b;
+        std::string err;
+        const bool ran = run_tokens(dense, {3, 1, 4, 2}, a, err) && run_tokens(moe, {3, 1, 4, 2}, b, err);
+        check(ran && a == b, "MoE-4: a uniform router over identical experts is the dense path bit for bit" +
+                                (ran ? std::string() : ": " + err));
+        {
+            // the MoE layout as a file: the exps and the router, the optional router bias accepted
+            std::vector<Tensor> ts = tensors_of(moe_cfg.g);
+            ts.push_back({tn(0, "exp_probs_b.bias"), {(uint64_t) moe_cfg.g.n_expert},
+                          std::vector<float>((size_t) moe_cfg.g.n_expert, 0.1f), 0, {}});
+            const fs::path model = d.path / "muse-glimmer-moe4.gguf";
+            write_gguf(model, metadata(kTiny, kTinyVocab, true, true, 4, 4), ts);
+            const strata::GgufModel m({model.string()});
+            std::string lerr;
+            check(strata::core::check_gguf_layout(m, moe_cfg.g, lerr),
+                  "the MoE-4 file passes its layout (the router, the experts, the optional router bias)" +
+                      (lerr.empty() ? std::string() : ": " + lerr));
+        }
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+        {
+            int only = -1;
+            if (const char* e = std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) only = std::atoi(e);
+            for (const strata::muse_glimmer::CudaDevice& dev : strata::muse_glimmer::cuda_devices()) {
+                if (only >= 0 && dev.index != only) continue;
+                const std::string label = "CUDA device " + std::to_string(dev.index) + " (" + dev.name + ")";
+                std::unique_ptr<strata::muse_glimmer::Runner> gpu =
+                    strata::muse_glimmer::make_cuda_model(moe_cfg, W, dev.index, err);
+                if (!gpu) {
+                    check(false, label + " MoE-4: " + err);
+                    continue;
+                }
+                std::vector<float> got;
+                const bool ran_gpu = run_tokens(*gpu, {3, 1, 4, 2}, got, err);
+                const bool same_size = ran_gpu && b.size() == got.size();
+                double worst = 0.0;
+                if (same_size)
+                    for (size_t i = 0; i < b.size(); ++i) {
+                        const double scale = std::max(1.0, std::max(std::fabs((double) b[i]), std::fabs((double) got[i])));
+                        worst = std::max(worst, std::fabs((double) b[i] - (double) got[i]) / scale);
+                    }
+                char num[32];
+                std::snprintf(num, sizeof num, "%.3g", worst);
+                check(same_size && worst < 5e-4, label + " MoE-4: worst relative logit difference against the CPU reference " + num);
+            }
+        }
+#endif
+    }
+    {
+        // ---- MoE top-1: a biased router that always takes expert 1 is that expert's dense path ----
+        Config moe_cfg = config_with(d.path, "muse-glimmer-moe2-meta.gguf", kTiny, kTinyVocab, 2, 1);
+        MapWeights W;
+        fill_from_layout(W, moe_cfg.g);
+        for (int64_t l = 0; l < moe_cfg.g.n_layers; ++l) {
+            for (const char* s : {"ffn_gate", "ffn_up", "ffn_down"}) {
+                Tensor& ex = W.mats.at(tn(l, (std::string(s) + "_exps.weight").c_str()));
+                const int64_t unit = (int64_t) ex.shape[1] / 2;
+                std::fill(ex.values.begin(), ex.values.begin() + (ptrdiff_t) (unit * (int64_t) ex.shape[0]), 0.0f);   // expert 0: zero
+                Tensor dense = slice_rows(ex, unit, unit);
+                dense.name = tn(l, (std::string(s) + ".weight").c_str());
+                W.mats[dense.name] = std::move(dense);
+            }
+            W.setvec(tn(l, "exp_probs_b.bias"), {0.0f, 100.0f});   // the router's bias decides
+        }
+        Config dense_cfg = moe_cfg;
+        dense_cfg.g.n_expert = 1;
+        dense_cfg.g.n_expert_used = 1;
+        Model dense(dense_cfg, W), moe(moe_cfg, W);
+        std::vector<float> a, b;
+        std::string err;
+        const bool ran = run_tokens(dense, {5, 2}, a, err) && run_tokens(moe, {5, 2}, b, err);
+        check(ran && a == b, "MoE top-1: the biased router takes expert 1, and that is its dense path bit for bit" +
+                                (ran ? std::string() : ": " + err));
+    }
+    {
         // ---- the placement planner: no budget, the tier fill order, determinism, overflow ----
         using strata::muse_glimmer::MatFootprint;
         using strata::muse_glimmer::PlacementPlan;
@@ -965,6 +1278,23 @@ int main(int argc, char** argv) {
             check(same_size && worst < 5e-2,
                   label + " tiered (VRAM 0, RAM 1 MiB, NVMe spill): worst relative logit difference against the CPU reference " +
                       num + " (tolerance 5e-2)" + (same_size ? std::string() : ": " + err));
+            // the slot-exhaustion hook: both slots look occupied by not-yet-used tensors, so every
+            // streamed use must cancel one instead of failing - and the answer must not change
+#ifdef _WIN32
+            _putenv_s("STRATA_MUSE_GLIMMER_TEST_OCCUPY", "1");
+#else
+            setenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY", "1", 1);
+#endif
+            std::unique_ptr<strata::muse_glimmer::Runner> forced =
+                strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err, &po);
+#ifdef _WIN32
+            _putenv_s("STRATA_MUSE_GLIMMER_TEST_OCCUPY", "");
+#else
+            unsetenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY");
+#endif
+            std::vector<float> forced_logits;
+            check(forced && run_tokens(*forced, toks, forced_logits, err) && forced_logits == got,
+                  label + ": forced slot exhaustion gives the same logits" + (forced ? std::string() : ": " + err));
         }
         check(spill_seen, "the NVMe tier wrote its spill file");
     }

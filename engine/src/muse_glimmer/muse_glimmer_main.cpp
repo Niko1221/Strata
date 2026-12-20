@@ -8,9 +8,14 @@
 // Modes:
 //   --model FILE --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]
 //       prints the greedy continuations ("gen: id id ..."); --dump-logits writes the last step's logits.
+//   --model FILE --serve [--ctx N]
+//       the line protocol serve/server.py drives an engine with (the same one the NemoChonk runner
+//       speaks): READY <ctx> stop at start; then GEN <max_new> [key=value ...] <id,id,...> per request,
+//       answered with PP <done> <total> <ms> <tok/s> progress, one T <id> per token, and a final
+//       DONE <produced> <prompt> <prompt_ms> <decode_ms> <finish> ... line; STOP cancels.
 //
 // The sandwich attention block, the 3 sliding : 1 full pattern and the head are documented in
-// forward.hpp.  Batching, sampling options and session reuse are not implemented yet.
+// forward.hpp.  Batching and session reuse are not implemented yet.
 
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
@@ -19,15 +24,24 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::muse_glimmer {
@@ -138,6 +152,266 @@ private:
     mutable std::map<std::string, std::vector<float>> vecs_;
 };
 
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+// ---- the sampler (the GEN key=value options serve sends), as the NemoChonk runner has it -------------
+struct Sampler {
+    float temperature = 0.0f;   // <= 0: greedy
+    float top_p = 1.0f;
+    int top_k = 0;
+    float min_p = 0.0f;
+    float repeat = 1.0f;
+    float freq = 0.0f;
+    float present = 0.0f;
+    int last_n = 64;
+    uint64_t seed = 0;
+
+    bool needs_logits() const { return temperature > 0.0f; }
+
+    int64_t pick(std::vector<float> logits, const std::vector<int32_t>& hist, std::mt19937_64& rng) const {
+        const int64_t n = (int64_t) logits.size();
+        if (repeat != 1.0f || freq != 0.0f || present != 0.0f) {
+            const int64_t begin = std::max<int64_t>(0, (int64_t) hist.size() - last_n);
+            for (int64_t i = begin; i < (int64_t) hist.size(); ++i) {
+                const int32_t t = hist[(size_t) i];
+                if (t < 0 || t >= n) continue;
+                float& s = logits[(size_t) t];
+                if (repeat != 1.0f) s = s < 0 ? s * repeat : s / repeat;
+                s -= freq;
+                s -= present;
+            }
+        }
+        if (!needs_logits()) {
+            int64_t best = 0;
+            for (int64_t i = 1; i < n; ++i) if (logits[(size_t) i] > logits[(size_t) best]) best = i;
+            return best;
+        }
+        std::vector<std::pair<float, int64_t>> ord((size_t) n);
+        float best = -std::numeric_limits<float>::infinity();
+        for (int64_t i = 0; i < n; ++i) {
+            ord[(size_t) i] = {logits[(size_t) i], i};
+            best = std::max(best, logits[(size_t) i]);
+        }
+        std::stable_sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        double sum = 0.0;
+        for (auto& o : ord) {
+            o.first = std::exp((o.first - best) / temperature);
+            sum += o.first;
+        }
+        const int k = top_k > 0 ? std::min<int>(top_k, (int) n) : (int) n;
+        const float top = ord[0].first / (float) sum;
+        double cum = 0.0;
+        int keep = 0;
+        for (int i = 0; i < k; ++i) {
+            const float p = ord[(size_t) i].first / (float) sum;
+            if (i > 0 && p < min_p * top) break;
+            cum += p;
+            ++keep;
+            if (cum >= top_p) break;
+        }
+        std::uniform_real_distribution<double> u(0.0, cum);
+        double r = u(rng);
+        for (int i = 0; i < keep; ++i) {
+            r -= ord[(size_t) i].first / (float) sum;
+            if (r <= 0.0) return ord[(size_t) i].second;
+        }
+        return ord[0].second;
+    }
+};
+
+/// The GEN line's key=value options; unknown keys are ignored, as the NemoChonk runner does.
+Sampler parse_sampler(const std::string& token) {
+    Sampler s;
+    const size_t eq = token.find('=');
+    if (eq == std::string::npos) return s;
+    const std::string key = token.substr(0, eq);
+    const char* v = token.c_str() + eq + 1;
+    if (key == "temperature") s.temperature = std::strtof(v, nullptr);
+    else if (key == "top_p") s.top_p = std::strtof(v, nullptr);
+    else if (key == "top_k") s.top_k = std::atoi(v);
+    else if (key == "min_p") s.min_p = std::strtof(v, nullptr);
+    else if (key == "penalty_last_n") s.last_n = std::atoi(v);
+    else if (key == "penalty_repeat") s.repeat = std::strtof(v, nullptr);
+    else if (key == "penalty_freq") s.freq = std::strtof(v, nullptr);
+    else if (key == "penalty_present") s.present = std::strtof(v, nullptr);
+    else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
+    return s;
+}
+
+/// The ids after the key=value options: "1,2,3" (the NemoChonk runner's parse_ids).
+std::vector<int32_t> parse_ids(const char* p) {
+    std::vector<int32_t> ids;
+    while (*p == ' ') ++p;
+    while (*p) {
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p) break;
+        ids.push_back((int32_t) v);
+        p = end;
+        if (*p == ',') ++p;
+        else break;
+    }
+    return ids;
+}
+
+/// The serve loop: the line protocol of engine/src/nemochonk/nemochonk_main.cpp (and what
+/// terminal/serve/nemochonk_kind.py documents).  One request at a time on the one backend.
+struct Serve {
+    Runner& m;
+    int64_t ctx;
+    int64_t eos;   // -1: none
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> lines;
+    bool eof = false;
+
+    void emit(int32_t t) {
+        std::printf("T %d\n", t);
+        std::fflush(stdout);
+    }
+
+    void request(const std::string& line) {
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+            std::fflush(stdout);
+            return;
+        }
+        const char* p = line.c_str() + 4;
+        char* end = nullptr;
+        const long long max_new = std::strtoll(p, &end, 10);
+        p = end;
+        Sampler smp;
+        for (;;) {
+            while (*p == ' ') ++p;
+            const char* st0 = p;
+            while (*p && *p != ' ') ++p;
+            const std::string tk(st0, (size_t) (p - st0));
+            if (tk.empty() || tk.find('=') == std::string::npos) {
+                p = st0;
+                break;
+            }
+            const Sampler s = parse_sampler(tk);
+            if (tk.rfind("temperature=", 0) == 0) smp.temperature = s.temperature;
+            else if (tk.rfind("top_p=", 0) == 0) smp.top_p = s.top_p;
+            else if (tk.rfind("top_k=", 0) == 0) smp.top_k = s.top_k;
+            else if (tk.rfind("min_p=", 0) == 0) smp.min_p = s.min_p;
+            else if (tk.rfind("penalty_last_n=", 0) == 0) smp.last_n = s.last_n;
+            else if (tk.rfind("penalty_repeat=", 0) == 0) smp.repeat = s.repeat;
+            else if (tk.rfind("penalty_freq=", 0) == 0) smp.freq = s.freq;
+            else if (tk.rfind("penalty_present=", 0) == 0) smp.present = s.present;
+            else if (tk.rfind("seed=", 0) == 0) smp.seed = s.seed;
+            // anything else (cache_scope, ...) is accepted and has no effect yet
+        }
+        const std::vector<int32_t> ids = parse_ids(p);
+        if (max_new < 1 || ids.empty() || (int64_t) ids.size() + max_new > ctx) {
+            std::printf("ERR bad request: max_new, the ids, or prompt + max_new exceeds the context (%lld)\n",
+                        (long long) ctx);
+            std::fflush(stdout);
+            return;
+        }
+        for (int32_t t : ids)
+            if (t < 0 || t >= (int32_t) m.config().g.n_vocab) {
+                std::printf("ERR a token id is outside the vocabulary\n");
+                std::fflush(stdout);
+                return;
+            }
+        stop.store(false);
+        m.reset();   // no session reuse yet
+        const auto t0 = Clock::now();
+        std::vector<float> logits;
+        std::string err;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (!m.step(ids[i], logits, err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            const double ms = ms_since(t0);
+            std::printf("PP %lld %lld %.0f %.1f\n", (long long) (i + 1), (long long) ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (i + 1) / ms : 0.0);
+            std::fflush(stdout);
+            if (stop.load()) break;
+        }
+        const double prompt_ms = ms_since(t0);
+        if (stop.load()) {
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 0 0 0 0 0 0.0 %zu 0\n", ids.size(), prompt_ms, ids.size());
+            std::fflush(stdout);
+            return;
+        }
+        std::mt19937_64 rng(smp.seed);
+        std::vector<int32_t> hist(ids.begin(), ids.end());
+        long long produced = 0;
+        const char* finish = "length";
+        const auto d0 = Clock::now();
+        for (;;) {
+            const int64_t nx = smp.pick(logits, hist, rng);
+            emit((int32_t) nx);
+            ++produced;
+            hist.push_back((int32_t) nx);
+            if (eos >= 0 && nx == eos) {
+                finish = "stop";
+                break;
+            }
+            if (stop.load()) {
+                finish = "cancel";
+                break;
+            }
+            if (produced >= max_new) break;
+            if (!m.step(nx, logits, err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                return;
+            }
+        }
+        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms,
+                    ms_since(d0), finish, ids.size());
+        std::fflush(stdout);
+    }
+
+    int run() {
+        std::printf("READY %lld stop\n", (long long) ctx);
+        std::fflush(stdout);
+        std::thread reader([&] {
+            std::string l;
+            while (std::getline(std::cin, l)) {
+                if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (l == "STOP") {
+                    stop.store(true);
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                lines.push_back(l);
+                cv.notify_one();
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            eof = true;
+            cv.notify_one();
+        });
+        reader.detach();   // lives as long as the process (the NemoChonk runner detaches too)
+        for (;;) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return eof || !lines.empty(); });
+                if (lines.empty()) return 0;
+                line = lines.front();
+                lines.pop_front();
+            }
+            if (line.empty()) continue;
+            if (line.rfind("GEN", 0) == 0) request(line);
+            else {
+                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+                std::fflush(stdout);
+            }
+        }
+        return 0;
+    }
+};
+
 void usage() {
     std::printf("usage: strata-muse-glimmer --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
                 "                          [--device N | --gpus N] [--list-devices]\n"
@@ -151,7 +425,9 @@ void usage() {
                 "  --vram-budget-mib N caps the weights' VRAM (default: the card's free memory), --reserve-mib N\n"
                 "  keeps N MiB free beside them (default 1024), --ram-budget-mib N is the host RAM for the\n"
                 "  streamed weights (a quarter pinned, the rest pageable) and --nvme-dir DIR holds the overflow\n"
-                "  spill file.  --print-placement prints the decision table and exits without serving.\n");
+                "  spill file.  --print-placement prints the decision table and exits without serving.\n"
+                "  --serve speaks the engine line protocol (READY, then GEN requests answered with PP / T / DONE;\n"
+                "  STOP cancels), the same one the NemoChonk runner speaks; --ctx caps its context.\n");
 }
 
 }  // namespace
@@ -159,7 +435,8 @@ void usage() {
 int run(int argc, char** argv) {
     std::string model_path, dump;
     std::vector<int64_t> tokens;
-    int64_t max_new = 0, device = -1;
+    int64_t max_new = 0, device = -1, ctx_flag = 0;
+    bool serve_mode = false;
     PlacementOptions placement;
     bool placement_flags = false;
     for (int i = 1; i < argc; ++i) {
@@ -188,6 +465,10 @@ int run(int argc, char** argv) {
             }
         } else if (a == "--n") {
             max_new = std::atoll(next("--n"));
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--ctx") {
+            ctx_flag = std::atoll(next("--ctx"));
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
         } else if (a == "--device" || a == "--gpus" || a == "--gpu") {
@@ -232,7 +513,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-muse-glimmer: --model is required (--help)\n");
         return 2;
     }
-    if (tokens.empty()) {
+    if (tokens.empty() && !serve_mode && !placement.print_placement) {
         std::fprintf(stderr, "strata-muse-glimmer: --tokens is required: this runner takes token ids, not text\n");
         return 2;
     }
@@ -285,6 +566,17 @@ int run(int argc, char** argv) {
             backend = std::make_unique<Model>(cfg, weights);
         }
         Runner& m = *backend;
+        if (serve_mode) {
+            int64_t ctx = ctx_flag;
+            if (ctx <= 0) {
+                if (const MetaValue* v = model.meta().get("muse-glimmer.context_length")) ctx = (int64_t) v->u;
+            }
+            if (ctx <= 0) ctx = 32768;
+            int64_t eos = -1;
+            if (const MetaValue* v = model.meta().get("tokenizer.ggml.eos_token_id")) eos = (int64_t) v->u;
+            Serve s{m, ctx, eos};
+            return s.run();
+        }
         std::vector<float> logits;
         for (int64_t t : tokens)
             if (!m.step(t, logits, err)) {
