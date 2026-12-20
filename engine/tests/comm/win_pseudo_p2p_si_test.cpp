@@ -170,7 +170,22 @@ int test_win32_env_and_mem() {
 #if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
 int run_cuda_live_test() {
     apply_win32_pci_bus_order("0,1");
+    int before = -1, after = -1;
+    CHECK(cudaGetDevice(&before) == cudaSuccess);
     const auto devs = discover_cuda_devices();
+    CHECK(cudaGetDevice(&after) == cudaSuccess && before == after);
+    for (const auto& d : devs) {
+        char pci[32]{};
+        CHECK(cudaDeviceGetPCIBusId(pci, sizeof pci, d.device_id) == cudaSuccess);
+        CHECK(d.pci_bus_id == pci);
+#if defined(_WIN32)
+        if (!d.tcc_driver) {
+            const auto expected = !d.display_known || d.display_attached
+                ? kDisplayWddmReserveBytes : kSecondaryWddmReserveBytes;
+            CHECK(d.wddm_reserve_bytes == expected);
+        }
+#endif
+    }
     std::fprintf(stderr, "Discovered %zu CUDA devices:\n", devs.size());
     for (const auto& d : devs) {
         std::fprintf(stderr, "  GPU %d: %s (sm_%d%d, free %.1f MiB, usable %.1f MiB)\n",

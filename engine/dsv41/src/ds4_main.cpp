@@ -39,6 +39,7 @@
 #if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
 #define STRATA_ENABLE_CUDA_PSEUDO_P2P 1
 #include "strata/comm/win_pseudo_p2p_si.hpp"
+#include "ds4_batch_relay.cuh"
 #endif
 #include "ds4_packinfo.hpp"
 #include "ds4_gguf_cpu.hpp"
@@ -2506,9 +2507,6 @@ int strata_dsv41_run(int argc, char** argv) {
         }
     };
     set_default_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-#if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
-    strata::comm::win_p2p_si::apply_win32_pci_bus_order();
-#endif
     const char* evolve_env = std::getenv("STRATA_HAKUA_EVOLVE");
     const bool hakua_evolve = !evolve_env || std::strcmp(evolve_env, "0") != 0;
     if (hakua_evolve) {
@@ -2652,20 +2650,32 @@ int strata_dsv41_run(int argc, char** argv) {
             strata::comm::win_p2p_si::PseudoSIFabric fab;
             fab.init(devs, 40, 1u << 20);
             const auto c135 = strata::comm::win_p2p_si::query_cuda135_capabilities(devs.empty() ? 0 : devs[0].device_id);
-            std::printf("CUDA Runtime: %d.%d (Driver %d.%d) | MemPool=%s | GreenCtxAPI=%s | cuBLASLt-MXFP8=ON\n",
+            std::printf("CUDA Runtime: %d.%d (Driver %d.%d) | MemPool=%s | GreenCtxAPI=%s | cuBLASLt-MXFP8 build=%s\n",
                         c135.runtime_version / 1000, (c135.runtime_version % 1000) / 10,
                         c135.driver_version / 1000, (c135.driver_version % 1000) / 10,
                         c135.mempool_supported ? "ON" : "OFF",
-                        c135.green_ctx_runtime_api ? "ON" : "OFF");
+                        c135.green_ctx_runtime_api ? "ON" : "OFF",
+#if defined(STRATA_CUBLASLT_MXFP8) && STRATA_CUBLASLT_MXFP8
+                        "ON");
+#else
+                        "OFF");
+#endif
             std::printf("CPU Runtime ISA: %s (hw_threads=%u, portable baseline x86-64 + AVX2 + AVX-512 dispatch)\n",
                         strata::ds4::gguf::mx_cpu_isa_name(), std::thread::hardware_concurrency());
-            std::printf("Pseudo-SI (SLI) Fabric: %zu GPU(s), total_usable=%.2f GiB\n",
+            std::printf("Pseudo-SI software layer plan: %zu GPU(s), sum of budgets=%.2f GiB\n",
                         devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0));
+            const char* auto_si = std::getenv("STRATA_PSEUDO_SI");
+            const char* auto_evolve = std::getenv("STRATA_HAKUA_EVOLVE");
+            std::printf("Automatic Pseudo-SI: %s (explicit --gpus takes precedence)\n",
+                        ((!auto_evolve || std::strcmp(auto_evolve, "0") != 0) &&
+                         (!auto_si || std::strcmp(auto_si, "0") != 0)) ? "enabled" : "disabled");
             const auto split = fab.plan_layer_split(40);
             const auto rsplit = fab.plan_roofline_layer_split(40);
             for (size_t gi = 0; gi < devs.size(); ++gi) {
                 const auto& d = devs[gi];
-                const char* drv = d.tcc_driver ? "TCC" : (d.display_attached ? "WDDM-Display" : "WDDM/Linux");
+                const char* drv = d.tcc_driver ? "TCC" : (!d.display_known ? "display unknown" :
+                                                         (d.display_attached ? "WDDM-Display" : "WDDM-Secondary"));
+                std::printf("  CUDA %d PCI %s\n", d.device_id, d.pci_bus_id.empty() ? "unknown" : d.pci_bus_id.c_str());
                 std::printf("  GPU %d: %s (sm_%d%d, %s) TC=[%s] bw=%.0f GB/s L2=%.0f MiB (persist<=%.1f MiB) total=%.2f GiB usable=%.2f GiB reserve=%llu MiB cap_layers=%d roofline_layers=%d\n",
                             d.device_id, d.name.c_str(), d.cc_major, d.cc_minor, drv,
                             strata::comm::win_p2p_si::tensor_core_tier_name(d.cc_major, d.cc_minor),
@@ -2681,17 +2691,22 @@ int strata_dsv41_run(int argc, char** argv) {
             if (devs.size() >= 2) {
                 for (size_t i = 0; i < devs.size(); ++i) {
                     for (size_t j = i + 1; j < devs.size(); ++j) {
-                        int can_ij = 0, can_ji = 0;
-                        (void) cudaDeviceCanAccessPeer(&can_ij, devs[i].device_id, devs[j].device_id);
-                        (void) cudaDeviceCanAccessPeer(&can_ji, devs[j].device_id, devs[i].device_id);
-                        const bool native_p2p = (can_ij != 0 && can_ji != 0);
-                        const auto plan_small = strata::comm::win_p2p_si::plan_transfer(devs[i].device_id, devs[j].device_id, 32768, native_p2p);
-                        const auto plan_large = strata::comm::win_p2p_si::plan_transfer(devs[i].device_id, devs[j].device_id, 16u << 20, native_p2p);
-                        const auto pcie4 = strata::comm::win_p2p_si::plan_pseudo_pcie4_wire(4096, strata::comm::win_p2p_si::WireCompressionMode::BF16HalfWire);
-                        std::printf("  P2P Link GPU %d <-> GPU %d: native_p2p=%s | <=64KiB mode=%u | 16MiB mode=%u (chunks=%zu depth=%zu) | Pseudo-PCIe4(BF16 wire)=%.1fx (%zu->%zu B)\n",
-                                    devs[i].device_id, devs[j].device_id, native_p2p ? "YES (NVLink/PCIe P2P)" : "NO (Pinned Pseudo-P2P)",
-                                    (unsigned) plan_small.mode, (unsigned) plan_large.mode, plan_large.num_chunks, plan_large.ring_depth,
-                                    pcie4.effective_multiplier, pcie4.logical_bytes, pcie4.wire_bytes);
+                        const int a = devs[i].device_id, b = devs[j].device_id;
+                        auto can_copy = [](int from, int to) {
+                            int peer = 0;
+                            if (cudaDeviceCanAccessPeer(&peer, from, to) == cudaSuccess)
+                                return peer ? "yes" : "no";
+                            (void) cudaGetLastError();
+                            return "unknown";
+                        };
+                        bool grouped = false;
+#if defined(STRATA_DSV41_BATCH_RELAY)
+                        grouped = strata::ds4::batch_relay_enabled(10 * devs[i].cc_major + devs[i].cc_minor) &&
+                                  strata::ds4::batch_relay_enabled(10 * devs[j].cc_major + devs[j].cc_minor);
+#endif
+                        std::printf("  CUDA peer access %d->%d=%s %d->%d=%s. "
+                                    "DS4 serial handoff: pinned host, lossless, batch eligible=%s\n",
+                                    a, b, can_copy(a, b), b, a, can_copy(b, a), grouped ? "yes" : "no");
                     }
                 }
             }
@@ -2764,17 +2779,26 @@ int strata_dsv41_run(int argc, char** argv) {
         ms.dwLength = sizeof(ms);
         if (!cli_mmap && GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys <= (68ull << 30)) o.mmap_experts = 1;
 #if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
-        // 4) Pseudo-SI (SLI) Unified Multi-GPU Fabric: auto-bind all visible GPUs in PCI_BUS_ID order
-        //    when --gpus is omitted so RTX 5060 Ti 16GB + RTX 3080 10GB operate as one unified 26GB fabric.
-        const auto si_devs = strata::comm::win_p2p_si::discover_cuda_devices();
+        // Only auto-select visible cards when the user enabled the planner.
+        // Explicit CUDA ordinals keep their requested order.
+        const char* si = std::getenv("STRATA_PSEUDO_SI");
+        const bool auto_si = !si || std::strcmp(si, "0") != 0;
+        const auto si_devs = auto_si && (o.gpus.empty() || o.verbose)
+            ? strata::comm::win_p2p_si::discover_cuda_devices()
+            : std::vector<strata::comm::win_p2p_si::DeviceDescriptor>{};
         if (o.gpus.empty() && si_devs.size() >= 2) {
             for (const auto& d : si_devs) o.gpus.push_back(d.device_id);
         }
         if (o.verbose && !si_devs.empty()) {
+            std::vector<strata::comm::win_p2p_si::DeviceDescriptor> selected;
+            for (const auto id : o.gpus)
+                for (const auto& d : si_devs)
+                    if (d.device_id == id) selected.push_back(d);
+            if (o.gpus.empty()) selected = si_devs;
             strata::comm::win_p2p_si::PseudoSIFabric fab;
-            fab.init(si_devs, 40, 1u << 20);
+            fab.init(selected, 40, 1u << 20);
             std::fprintf(stderr, "ds4: [hakua-p2p-si] %zu GPU(s) unified usable=%.2f GiB reserve=%lld MiB cpu_threads=%d ssd_policy=%d mmap=%d\n",
-                         si_devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                         selected.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                          (long long) o.reserve_mib, o.cpu_threads, o.ssd_policy, o.mmap_experts);
         }
 #endif

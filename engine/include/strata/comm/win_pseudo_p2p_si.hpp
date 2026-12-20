@@ -119,7 +119,9 @@ enum class TransferMode : uint8_t {
 
 /// Describe the primary CUDA Tensor Core generation & precision capabilities for (major, minor).
 inline const char* tensor_core_tier_name(int cc_major, int cc_minor) noexcept {
-    if (cc_major >= 10) return "Blackwell 5th-gen tcgen05 (NVFP4/MXFP4/FP8/BF16)";
+    if (cc_major == 12) return "Blackwell RTX mma.sync (INT8/FP8/BF16)";
+    if (cc_major == 10 || cc_major == 11) return "Blackwell Tensor Cores";
+    if (cc_major > 12) return "unclassified";
     if (cc_major == 9) return "Hopper 4th-gen wgmma (FP8/BF16/TF32)";
     if (cc_major == 8 && cc_minor >= 9) return "Ada 4th-gen mma.sync (FP8/BF16/TF32)";
     if (cc_major == 8) return "Ampere 3rd-gen mma.sync (BF16/TF32/FP16)";
@@ -140,6 +142,8 @@ struct DeviceDescriptor {
     bool display_attached = false;
     bool tcc_driver = false;
     std::string name;
+    std::string pci_bus_id;
+    bool display_known = false;
 
     uint64_t usable_vram_bytes() const noexcept {
         return free_vram_bytes > wddm_reserve_bytes ? (free_vram_bytes - wddm_reserve_bytes) : 0;
@@ -722,11 +726,58 @@ inline Cuda135Capabilities query_cuda135_capabilities(int dev = 0) noexcept {
     return caps;
 }
 
-/// Enumerate all visible CUDA GPUs in PCI_BUS_ID order as DeviceDescriptors.
+#if defined(_WIN32)
+// CUDA and NVML need not agree on ordinals. Use the driver's PCI mapping.
+// The optional NVML DLL is opened only from Windows' system directory.
+class DisplayProbe {
+    using Init = int (*)();
+    using ByPci = int (*)(const char*, void**);
+    using Active = int (*)(void*, unsigned*);
+    HMODULE dll_ = nullptr;
+    Init shutdown_ = nullptr;
+    ByPci by_pci_ = nullptr;
+    Active active_ = nullptr;
+public:
+    DisplayProbe() noexcept {
+        dll_ = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll_) return;
+        auto init = reinterpret_cast<Init>(GetProcAddress(dll_, "nvmlInit_v2"));
+        auto stop = reinterpret_cast<Init>(GetProcAddress(dll_, "nvmlShutdown"));
+        by_pci_ = reinterpret_cast<ByPci>(GetProcAddress(dll_, "nvmlDeviceGetHandleByPciBusId_v2"));
+        active_ = reinterpret_cast<Active>(GetProcAddress(dll_, "nvmlDeviceGetDisplayActive"));
+        if (init && stop && by_pci_ && active_ && init() == 0) shutdown_ = stop;
+    }
+    DisplayProbe(const DisplayProbe&) = delete;
+    DisplayProbe& operator=(const DisplayProbe&) = delete;
+    ~DisplayProbe() {
+        if (shutdown_) shutdown_();
+        if (dll_) FreeLibrary(dll_);
+    }
+    bool query(const std::string& pci, bool& active) const noexcept {
+        void* handle = nullptr;
+        unsigned value = 0;
+        if (!shutdown_ || pci.empty() || by_pci_(pci.c_str(), &handle) || !handle ||
+            active_(handle, &value) || value > 1) return false;
+        active = value != 0;
+        return true;
+    }
+};
+#endif
+
+// Respect CUDA_VISIBLE_DEVICES and any explicit order. Device discovery
+// must not switch the caller's current device to the last card visited.
 inline std::vector<DeviceDescriptor> discover_cuda_devices() {
     std::vector<DeviceDescriptor> out;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return out;
+    struct RestoreDevice {
+        int id = -1;
+        ~RestoreDevice() { if (id >= 0) (void) cudaSetDevice(id); }
+    } restore;
+    if (cudaGetDevice(&restore.id) != cudaSuccess) return out;
+#if defined(_WIN32)
+    DisplayProbe displays;
+#endif
     for (int i = 0; i < count; ++i) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) continue;
@@ -736,16 +787,19 @@ inline std::vector<DeviceDescriptor> discover_cuda_devices() {
         }
         DeviceDescriptor d{};
         d.device_id = i;
+        char bus[32]{};
+        if (cudaDeviceGetPCIBusId(bus, sizeof(bus), i) == cudaSuccess) d.pci_bus_id = bus;
+        else (void) cudaGetLastError();
         d.cc_major = prop.major;
         d.cc_minor = prop.minor;
         d.total_vram_bytes = total_b > 0 ? static_cast<uint64_t>(total_b) : static_cast<uint64_t>(prop.totalGlobalMem);
         d.free_vram_bytes = static_cast<uint64_t>(free_b);
         d.tcc_driver = (prop.tccDriver != 0);
 #if defined(_WIN32)
-        d.display_attached = (!d.tcc_driver) && (i == 0);
-        d.wddm_reserve_bytes = d.tcc_driver
-            ? kNonWddmReserveBytes
-            : (d.display_attached ? kDisplayWddmReserveBytes : kSecondaryWddmReserveBytes);
+        d.display_known = !d.tcc_driver && displays.query(d.pci_bus_id, d.display_attached);
+        // An unknown display must not be treated as an idle secondary card.
+        d.wddm_reserve_bytes = d.tcc_driver ? kNonWddmReserveBytes :
+            (d.display_known && !d.display_attached ? kSecondaryWddmReserveBytes : kDisplayWddmReserveBytes);
 #else
         d.display_attached = false;
         d.wddm_reserve_bytes = kNonWddmReserveBytes;

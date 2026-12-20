@@ -157,3 +157,49 @@ python tools/evolution/muse_small_compare.py "$bin/strata-muse-glimmer.exe" fixt
 The scripts retain protocol transcripts and raw scores. Use a fresh
 PowerShell process for the environment changes. Check placements in the
 logs before comparing a different system.
+
+## DeepSeek V4.1 Flash 1214 handoff
+
+In the Windows CUDA build use `strata.exe --dsv41 --p2p-si-info` or
+`strata-dsv41.exe --p2p-si-info` to see the CUDA ordinals, PCI IDs,
+display identities, hardware peer capabilities and the serial relay
+policy. The Pseudo-SI estimates use 1,536 MiB of headroom on the
+display GPU and 600 MiB on a secondary WDDM card. The engine's own
+reserve and explicit GPU selection still apply. NVML display state
+is matched by [PCI ID](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html).
+When unknown, the estimate keeps the larger WDDM reserve. Both
+enumeration orders identified the 5060 Ti as the display GPU and the
+3080 as the secondary GPU. The diagnostics also passed with both
+software switches disabled.
+
+The Windows CUDA 13 serial layer handoff can now submit the four
+disjoint buffers for the residual, pre-state, indices and candidates
+together. The two directions stay on their original streams, separated
+by the original event. The [CUDA batch copy API](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-runtime-api/cuda_runtime_api/group__CUDART____MEMORY.html)
+orders the batch in the stream. Individual copies may run in any
+order, so no copy in a batch reads another's result. No BF16 rounding
+is introduced. `STRATA_DSV41_BATCH_RELAY=0`, `STRATA_PSEUDO_P2P=0`
+or `STRATA_HAKUA_EVOLVE=0` selects individual copies. The separate
+parallel window path is unchanged.
+
+The optional `ds4_relay_1214` target uses the production copy helper
+with synthetic buffers. Wall times below include the destination
+stream wait. Each direction used three warmup rounds and the median
+of thirteen rounds of six calls with rotating order. Every round also
+compared all bytes. The separate gather/scatter experiment was slower
+in every case and stays in the test program.
+
+| Direction | Total bytes | Four individual copies per side (µs) | One batch per side (µs) |
+| --- | ---: | ---: | ---: |
+| 3080 to 5060 Ti | 67,744 | 102.33 | 87.40 |
+| 5060 Ti to 3080 | 67,744 | 119.68 | 94.22 |
+| 3080 to 5060 Ti | 541,952 | 532.55 | 521.73 |
+| 5060 Ti to 3080 | 541,952 | 551.65 | 542.33 |
+| 3080 to 5060 Ti | 2,167,808 | 2012.18 | 1996.73 |
+| 5060 Ti to 3080 | 2,167,808 | 2104.90 | 2096.00 |
+
+The transfer test says nothing about the numerical effect of the
+optional four-stream residual mixing. A nonzero mixing coefficient
+can change logits. The DeepSeek indexer guard rejects non-finite
+scores. Muse's page-bound optimization is a separate implementation.
+No 1214 model pack was needed for the relay or diagnostic checks.

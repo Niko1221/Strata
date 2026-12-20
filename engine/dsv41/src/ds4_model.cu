@@ -48,6 +48,7 @@
 #include "strata/dsv41/sampler.hpp"
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL)
 #include "strata/kernels/greedy_plan.h"
+#include "ds4_batch_relay.cuh"
 #endif
 #if defined(STRATA_USE_HIP)
 #include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
@@ -645,6 +646,7 @@ struct Dev {
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
+    bool batch_relay = false;
     strata_greedy_row* greedy_rows = nullptr;    // head device, kWin rows, ordered on st
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     uint8_t* eg_rows = nullptr;
@@ -2724,8 +2726,11 @@ struct Model::Impl {
                 }
                 // Hakua L2 Persisting Cache (CC >= 8.0 only; gracefully skipped under Turing / MIG / MPS):
                 cudaDeviceProp l2prop{};
-                if (cudaGetDeviceProperties(&l2prop, d.id) == cudaSuccess &&
-                    l2prop.major >= 8 && l2prop.persistingL2CacheMaxSize > 0 && l2prop.l2CacheSize > 0) {
+                const bool have_props = cudaGetDeviceProperties(&l2prop, d.id) == cudaSuccess;
+#if defined(STRATA_DSV41_BATCH_RELAY)
+                d.batch_relay = have_props && batch_relay_enabled(10 * l2prop.major + l2prop.minor);
+#endif
+                if (have_props && l2prop.major >= 8 && l2prop.persistingL2CacheMaxSize > 0 && l2prop.l2CacheSize > 0) {
                     const size_t l2_pin = std::min<size_t>(
                         std::min<size_t>(static_cast<size_t>(l2prop.persistingL2CacheMaxSize) / 2u,
                                          static_cast<size_t>(l2prop.l2CacheSize) / 2u),
@@ -13579,6 +13584,16 @@ struct Model::Impl {
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
                 cudaSetDevice(a.id);
+#if defined(STRATA_DSV41_BATCH_RELAY)
+                const bool batch = a.batch_relay && b.batch_relay;
+                const auto send = hand_xfer(a.bounce, a, T, true);
+                const auto receive = hand_xfer(a.bounce, b, T, false);
+                CK(relay_four(send.dst, send.src, send.bytes, cudaMemcpyDeviceToHost, a.st, batch));
+                CK(cudaEventRecord(a.ev_out, a.st));
+                CK(cudaSetDevice(b.id));
+                CK(cudaStreamWaitEvent(b.st, a.ev_out, 0));
+                CK(relay_four(receive.dst, receive.src, receive.bytes, cudaMemcpyHostToDevice, b.st, batch));
+#else
                 const size_t nh = (size_t) T * H * D * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                              nc = (size_t) T * cand_stride() * 4;
                 uint8_t* bb = a.bounce;
@@ -13593,6 +13608,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+#endif
                 cur = l.dev;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err)) return false;
