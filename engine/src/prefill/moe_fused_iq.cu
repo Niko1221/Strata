@@ -3162,6 +3162,9 @@ const DevInfo& dev_info() {
 #if defined(PP890_ALLOW_GFX1151)   // (only the microbench's objects on a Strix Halo: correctness runs of this path off the 890M; no engine build defines it)
         d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName));
 #endif
+#if defined(PP890_ALLOW_GFX1103)    // (STRATA_HIP_PP890_GFX1103=ON only: the PP890 kernels on the Radeon 780M, which has the same gfx11 WMMA)
+        d.g1150 = d.g1150 || (props && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1103"));
+#endif
 #endif
         d.g11_wmma = props && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         d.g11 = props && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName);
