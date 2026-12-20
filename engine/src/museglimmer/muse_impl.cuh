@@ -700,6 +700,81 @@ __global__ void k_attn8_b(const float* q, const int8_t* kc, const int8_t* vc, co
     if (has) out[((size_t) t * H + h) * D + threadIdx.x] = a / l * sigm(gate[((size_t) t * H + h) * D + threadIdx.x]);
 }
 
+/// A whole warp per position of the q8 cache (32 lanes x 4 values): the score is one full-warp shuffle reduce,
+/// where k_attn8 has each of its 128 threads load all D values of the position itself.
+__device__ __forceinline__ float lane_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return __shfl_sync(0xffffffffu, v, 0);
+}
+
+/// One query head and row per block (grid = heads x rows), eight warps scoring positions independently. Each lane owns
+/// four adjacent values of this model's 128-wide head. Decode has one implicit row. Per-warp online softmax states are
+/// merged with log-sum-exp rescaling; raw accumulators cannot be summed across different softmax normalizations.
+__global__ void k_attn8_w(const float* q, const int8_t* kc, const int8_t* vc, const float* gate, float* out, int H,
+                          int HKV, int D, int pos0, int swa, int ring, float scale) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int h = blockIdx.x, t = blockIdx.y, kvh = h / (H / HKV), nv = HKV * D;
+    const int pos = pos0 + t;
+    const int p0 = swa && pos + 1 > swa ? pos + 1 - swa : 0;
+    const size_t qoff = ((size_t) t * H + h) * D;
+    const float* qh = q + qoff;
+    const int n_pos = pos + 1 - p0;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float qv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) qv[j] = qh[4 * lane + j];
+    float l = 0.f, m = -INFINITY, a[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int p = warp; p < n_pos; p += kWarps) {
+        const int c = ring ? (p0 + p) % ring : p0 + p;
+        const int8_t* kcell = kc + (size_t) c * kv8_stride(HKV, D);
+        const int8_t* kp = kcell + kvh * D;
+        float d = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) d += qv[j] * (float) (int8_t) kp[4 * lane + j];
+        const int g = (kvh * D + 4 * lane) >> 5;
+        // A q8 scale covers 32 values (eight lanes), so it must be applied before the cross-lane reduction.
+        const float ks = __half2float(((const __half*) (kcell + nv))[g]);
+        const float s = lane_sum(d * ks) * scale;
+        const float nm = fmaxf(m, s), corr = expf(m - nm), e = expf(s - nm);
+        l = l * corr + e;
+        m = nm;
+        const int8_t* vcell = vc + (size_t) c * kv8_stride(HKV, D);
+        const int8_t* vp = vcell + kvh * D;
+        const float vs = __half2float(((const __half*) (vcell + nv))[g]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] = a[j] * corr + e * (float) (int8_t) vp[4 * lane + j] * vs;
+    }
+    __shared__ float sh[kWarps][kWidth], sm[kWarps], sl[kWarps], sw[kWarps];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sh[warp][4 * lane + j] = a[j];
+    if (lane == 0) {
+        sm[warp] = m;
+        sl[warp] = l;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = sm[0], denom = 0.f;
+#pragma unroll
+        for (int w = 1; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            sw[w] = expf(sm[w] - mx);
+            denom += sl[w] * sw[w];
+        }
+        sl[0] = denom;
+    }
+    __syncthreads();
+    if (threadIdx.x < kWidth) {
+        const int d = threadIdx.x;
+        float v = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) v += sh[w][d] * sw[w];
+        out[qoff + d] = v / sl[0] * sigm(gate[qoff + d]);
+    }
+}
+
+/// The batched form of the same blocked-prefill attention: grid = heads x tokens, the warp reduction of the score.
 template <class KV>
 __global__ void k_attn_b(const float* q, const KV* kc, const KV* vc, const float* gate, float* out, int H, int HKV,
                          int D, int pos0, int swa, int ring, float scale) {
@@ -933,18 +1008,27 @@ int8_t* g_xqb = nullptr;  // the batched form: g_xqb_rows rows of n_ff, with the
 float* g_dxqb = nullptr;
 size_t g_xqb_rows = 0;
 
+bool can_gemv_q(const Tensor& w) { return (w.type == T_IQ4_XS || w.type == T_Q6_K) && g_xq; }
+
+/// A projection whose activation is already in g_xq/g_dxq. Keeping this separate from gemv_rows lets Q/K/V/gate and
+/// the two FFN input projections share one quantization without changing the generic-type fallback.
+void gemv_rows_q(const Tensor& w, float* y) {
+    const int n_in = (int) w.shape[0];
+    if (w.type == T_IQ4_XS)
+        k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
+                                                                                      g_dxq, y, (int) w.shape[1],
+                                                                                      g_iq4rp);
+    else
+        k_gemv_q6<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
+                                                                                     g_dxq, y, (int) w.shape[1]);
+    CK(cudaGetLastError());
+}
+
 void gemv_rows(const Tensor& w, const float* x, float* y) {
-    if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && g_xq) {
+    if (can_gemv_q(w)) {
         const int n_in = (int) w.shape[0];
         k_quant_x<<<n_in / 32, 32>>>(x, g_xq, g_dxq, n_in);
-        if (w.type == T_IQ4_XS)
-            k_gemv_iq4<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
-                                                                                          g_dxq, y, (int) w.shape[1],
-                                                                                          g_iq4rp);
-        else
-            k_gemv_q6<<<((int) w.shape[1] + kGemvRows - 1) / kGemvRows, 32 * kGemvRows>>>(w.d, w.row_bytes, n_in, g_xq,
-                                                                                         g_dxq, y, (int) w.shape[1]);
-        CK(cudaGetLastError());
+        gemv_rows_q(w, y);
         return;
     }
     if (w.type == T_IQ4_XS && g_iq4rp) {
@@ -1112,17 +1196,27 @@ __global__ void k_gemm_q6(const uint8_t* W, size_t row_bytes, int n_in, const in
     }
 }
 
+bool can_gemm_q(const Tensor& w, int nt) {
+    return (w.type == T_IQ4_XS || w.type == T_Q6_K) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows;
+}
+
+/// The batched form of gemv_rows_q: g_xqb/g_dxqb already contain all nt rows of the activation.
+void gemm_rows_q(const Tensor& w, float* y, int nt) {
+    const int n_in = (int) w.shape[0];
+    const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
+    if (w.type == T_IQ4_XS)
+        k_gemm_iq4<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt, g_iq4rp);
+    else
+        k_gemm_q6<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt);
+    CK(cudaGetLastError());
+}
+
 /// y[t][o] = W[o] . x[t] for nt tokens (x [nt][n_in], y [nt][n_out]); the same dot as a gemv per row.
 void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
-    if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && nt >= 1 && g_xqb && (size_t) nt <= g_xqb_rows) {
+    if (can_gemm_q(w, nt)) {
         const int n_in = (int) w.shape[0];
         k_quant_xb<<<nt * (n_in / 32), 32>>>(x, g_xqb, g_dxqb, n_in);
-        const dim3 grid((nt + kGemmToks - 1) / kGemmToks, (int) ((w.shape[1] + kGemmRows - 1) / kGemmRows));
-        if (w.type == T_IQ4_XS)
-            k_gemm_iq4<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt, g_iq4rp);
-        else
-            k_gemm_q6<<<grid, 256>>>(w.d, w.row_bytes, n_in, g_xqb, g_dxqb, y, (int) w.shape[1], nt);
-        CK(cudaGetLastError());
+        gemm_rows_q(w, y, nt);
         return;
     }
     const dim3 grid((nt + kGemvT - 1) / kGemvT, (int) ((w.shape[1] + kGemvR - 1) / kGemvR));
@@ -1662,10 +1756,25 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         if (btl) (void) cudaEventRecord(ev[0]);   // MUSE_BTIME: best-effort timing
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "attn_norm.weight")), s.h, N, m.eps);
         dump3("attn_norm", (int) l, s.h);
-        gemv(m, m.W(L(l, "attn_q.weight")), s.h, s.q);
-        gemv(m, m.W(L(l, "attn_k.weight")), s.h, s.k);
-        gemv(m, m.W(L(l, "attn_v.weight")), s.h, s.v);
-        gemv(m, m.W(L(l, "attn_gate.weight")), s.h, s.gate);
+        Tensor wq = m.W(L(l, "attn_q.weight")), wk = m.W(L(l, "attn_k.weight"));
+        Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
+        const int nq = can_gemv_q(wq) + can_gemv_q(wk) + can_gemv_q(wv) + can_gemv_q(wg);
+        if (nq >= 2) {
+            k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
+            auto proj = [&](const Tensor& w, float* y) {
+                if (can_gemv_q(w)) gemv_rows_q(w, y);
+                else gemv(m, w, s.h, y);
+            };
+            proj(wq, s.q);
+            proj(wk, s.k);
+            proj(wv, s.v);
+            proj(wg, s.gate);
+        } else {
+            gemv(m, wq, s.h, s.q);
+            gemv(m, wk, s.h, s.k);
+            gemv(m, wv, s.h, s.v);
+            gemv(m, wg, s.h, s.gate);
+        }
         if (btl) (void) cudaEventRecord(ev[1]);
         dump3("Qcur", (int) l, s.q);
         dump3("Kcur", (int) l, s.k);
@@ -1697,10 +1806,13 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         if (s.kv4)
             k_attn4<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const uint8_t*) s.kc[l], (const uint8_t*) s.vc[l],
                                                s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
+        else if (s.kv8 && D == 128)
+            k_attn8_w<<<H, 256>>>((const float*) s.q, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l], s.gate,
+                                  s.att, H, HKV, D, s.pos, windowed && m.swa > 0 ? (int) m.swa : 0, ring,
+                                  1.0f / sqrtf((float) D));
         else if (s.kv8)
-            k_attn8<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l], s.gate,
-                                               s.att, H, HKV, D, s.pos,
-                                               p0, s.ctx, ring, 1.0f / sqrtf((float) D));
+            k_attn8<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l],
+                                               s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
         else if (s.kv16)
             k_attn16<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const __half*) s.kc[l], (const __half*) s.vc[l],
                                                 s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
@@ -1722,20 +1834,25 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
             CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
             prefetch((size_t) (l - m.hot_ffn) + m.kSlots - 1);
         }
-        auto gv = [&](const char* s, const float* x, float* y) {
+        auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
             if (!tiered) {
-                gemv(m, m.W(L(l, s)), x, y);
+                if (quantized) gemv_rows_q(w, y);
+                else gemv_rows(w, x, y);
                 return;
             }
-            const std::string n = L(l, s);
-            Tensor r = m.W(n);
+            const std::string n = L(l, name);
+            Tensor r = w;
             r.d = m.sbuf[sl] + off_of(n);
-            gemv_rows(r, x, y);
+            if (quantized) gemv_rows_q(r, y);
+            else gemv_rows(r, x, y);
         };
-        gv("ffn_gate.weight", s.h, s.fg);
-        gv("ffn_up.weight", s.h, s.fu);
+        Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
+        const bool pair_q = can_gemv_q(wfg) && can_gemv_q(wfu);
+        if (pair_q) k_quant_x<<<N / 32, 32>>>(s.h, g_xq, g_dxq, N);
+        gv("ffn_gate.weight", wfg, s.h, s.fg, pair_q);
+        gv("ffn_up.weight", wfu, s.h, s.fu, pair_q);
         k_swiglu<<<(FF + B - 1) / B, B>>>(s.fg, s.fu, s.fh, FF);
-        gv("ffn_down.weight", s.fh, s.y);
+        gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fh, s.y, false);
         if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
         k_rms<<<1, kThreads>>>(s.y, m.F(L(l, "post_ffw_norm.weight")), s.y, N, m.post_eps);
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
@@ -1817,10 +1934,25 @@ struct BTime {
     k_rms<<<n, kThreads>>>(s.xb, nullptr, s.xb, N, m.eps);
     for (int64_t l = 0; l < m.n_layers; ++l) {
         k_rms<<<n, kThreads>>>(s.xb, m.F(L(l, "attn_norm.weight")), s.hb, N, m.eps);
-        gemm_rows(m.W(L(l, "attn_q.weight")), s.hb, s.qb, n);
-        gemm_rows(m.W(L(l, "attn_k.weight")), s.hb, s.kb, n);
-        gemm_rows(m.W(L(l, "attn_v.weight")), s.hb, s.vb, n);
-        gemm_rows(m.W(L(l, "attn_gate.weight")), s.hb, s.gateb, n);
+        Tensor wq = m.W(L(l, "attn_q.weight")), wk = m.W(L(l, "attn_k.weight"));
+        Tensor wv = m.W(L(l, "attn_v.weight")), wg = m.W(L(l, "attn_gate.weight"));
+        const int nq = can_gemm_q(wq, n) + can_gemm_q(wk, n) + can_gemm_q(wv, n) + can_gemm_q(wg, n);
+        if (nq >= 2) {
+            k_quant_xb<<<n * (N / 32), 32>>>(s.hb, g_xqb, g_dxqb, N);
+            auto proj = [&](const Tensor& w, float* y) {
+                if (can_gemm_q(w, n)) gemm_rows_q(w, y, n);
+                else gemm_rows(w, s.hb, y, n);
+            };
+            proj(wq, s.qb);
+            proj(wk, s.kb);
+            proj(wv, s.vb);
+            proj(wg, s.gateb);
+        } else {
+            gemm_rows(wq, s.hb, s.qb, n);
+            gemm_rows(wk, s.hb, s.kb, n);
+            gemm_rows(wv, s.hb, s.vb, n);
+            gemm_rows(wg, s.hb, s.gateb, n);
+        }
         k_qk_norm_b<<<dim3(H, n), kThreads>>>(s.qb, m.F(L(l, "attn_q_norm.weight")), D, H, m.eps);
         k_qk_norm_b<<<dim3(HKV, n), kThreads>>>(s.kb, m.F(L(l, "attn_k_norm.weight")), D, HKV, m.eps);
         const bool windowed = m.is_swa(l);
@@ -1847,6 +1979,9 @@ struct BTime {
             k_attn4_b<<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const uint8_t*) s.kc[l],
                                                           (const uint8_t*) s.vc[l], s.gateb, s.attb, H, HKV, D, pos0, swa,
                                                           ring, 1.0f / sqrtf((float) D));
+        else if (s.kv8 && D == 128)
+            k_attn8_w<<<dim3(H, n), 256>>>((const float*) s.qb, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l],
+                                           s.gateb, s.attb, H, HKV, D, pos0, swa, ring, 1.0f / sqrtf((float) D));
         else if (s.kv8)
             k_attn8_b<<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const int8_t*) s.kc[l],
                                                           (const int8_t*) s.vc[l], s.gateb, s.attb, H, HKV, D, pos0, swa, ring, 1.0f / sqrtf((float) D));
@@ -1869,20 +2004,25 @@ struct BTime {
             CK(cudaStreamWaitEvent(nullptr, m.sready[sl], 0));
             prefetch((size_t) (l - m.hot_ffn) + m.kSlots - 1);
         }
-        auto gv = [&](const char* nm, const float* x, float* y) {
+        auto gv = [&](const char* name, const Tensor& w, const float* x, float* y, bool quantized) {
             if (!tiered) {
-                gemm_rows(m.W(L(l, nm)), x, y, n);
+                if (quantized) gemm_rows_q(w, y, n);
+                else gemm_rows(w, x, y, n);
                 return;
             }
-            const std::string fn = L(l, nm);
-            Tensor r = m.W(fn);
+            const std::string fn = L(l, name);
+            Tensor r = w;
             r.d = m.sbuf[sl] + off_of(fn);
-            gemm_rows(r, x, y, n);
+            if (quantized) gemm_rows_q(r, y, n);
+            else gemm_rows(r, x, y, n);
         };
-        gv("ffn_gate.weight", s.hb, s.fgb);
-        gv("ffn_up.weight", s.hb, s.fub);
+        Tensor wfg = m.W(L(l, "ffn_gate.weight")), wfu = m.W(L(l, "ffn_up.weight"));
+        const bool pair_q = can_gemm_q(wfg, n) && can_gemm_q(wfu, n);
+        if (pair_q) k_quant_xb<<<n * (N / 32), 32>>>(s.hb, g_xqb, g_dxqb, N);
+        gv("ffn_gate.weight", wfg, s.hb, s.fgb, pair_q);
+        gv("ffn_up.weight", wfu, s.hb, s.fub, pair_q);
         k_swiglu<<<(n * FF + B - 1) / B, B>>>(s.fgb, s.fub, s.fhb, n * FF);
-        gv("ffn_down.weight", s.fhb, s.yb);
+        gv("ffn_down.weight", m.W(L(l, "ffn_down.weight")), s.fhb, s.yb, false);
         if (tiered) CK(cudaEventRecord(m.sfree[sl], nullptr));
         k_rms<<<n, kThreads>>>(s.yb, m.F(L(l, "post_ffw_norm.weight")), s.yb, N, m.post_eps);
         k_add<<<(n * N + B - 1) / B, B>>>(s.xb, s.yb, n * N);
