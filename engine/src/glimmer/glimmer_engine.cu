@@ -199,6 +199,8 @@ struct GlimmerEngine::Impl {
     int64_t oldest_swa = 0;
     float* h_stage_res = nullptr;
     float* h_stage_xnorm = nullptr;
+    bool p2p_ok = false;
+    cudaEvent_t ev_tap = nullptr;
     cudaGraphExec_t graph_t1 = nullptr;
     bool graph_t1_tried = false;
     cudaGraphExec_t graph_t16 = nullptr;
@@ -216,6 +218,21 @@ struct GlimmerEngine::Impl {
         const int max_k = std::max(I, cfg.n_embd * 5);
 
         if (model.num_gpus == 2) {
+            int can01 = 0, can10 = 0;
+            cudaDeviceCanAccessPeer(&can01, 0, 1);
+            cudaDeviceCanAccessPeer(&can10, 1, 0);
+            if (can01 && can10) {
+                cudaSetDevice(0);
+                cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+                if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                cudaSetDevice(1);
+                cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+                if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
+                         (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
+            }
+            cudaSetDevice(0);
+            GLIMMER_CUDA_CHECK(cudaEventCreateWithFlags(&ev_tap, cudaEventDisableTiming));
             GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_stage_res, static_cast<size_t>(kMaxChunk) * H * sizeof(float), cudaHostAllocPortable));
             GLIMMER_CUDA_CHECK(cudaHostAlloc(&h_stage_xnorm, static_cast<size_t>(kMaxChunk) * H * sizeof(float), cudaHostAllocPortable));
         }
@@ -318,6 +335,7 @@ struct GlimmerEngine::Impl {
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
+        if (ev_tap) { cudaSetDevice(0); cudaEventDestroy(ev_tap); ev_tap = nullptr; }
         if (h_stage_res) cudaFreeHost(h_stage_res);
         if (h_stage_xnorm) cudaFreeHost(h_stage_xnorm);
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
@@ -685,7 +703,9 @@ struct GlimmerEngine::Impl {
                         static_cast<size_t>(H) * sizeof(float), T,
                         cudaMemcpyDeviceToDevice, w.stream));
                 } else {
-                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap, 0));
                     GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
                         tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
                         w.res, static_cast<size_t>(H) * sizeof(float),
