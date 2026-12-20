@@ -297,8 +297,12 @@ def qwen4_loop_adapter_missing(cfg: dict, s: S.LaunchSettings) -> bool:
     if s.loop != "on":
         return False
     build = q4.build_of_config(cfg)
-    if cfg.get(q4.LOOP_CONFIG_KEY):
-        return False                                          # the adapter is already installed
+    configured_loop = cfg.get(q4.LOOP_CONFIG_KEY)
+    if configured_loop:
+        lp = Path(str(configured_loop))
+        want_size = q4.FILES.get(q4.LOOP_FILE, (0,))[0]
+        if lp.is_file() and (not want_size or lp.stat().st_size == want_size):
+            return False                                      # the adapter is already installed and intact
     if not q4.loop_ready(build, cfg.get("backend")):
         return False                                          # a Loop this build / backend cannot run stays as it is (setup would only warn)
     return q4.find_file(q4.LOOP_FILE, q4.model_arg(cfg.get("args"))) is None   # a properly-sized adapter beside the pack is reused (build_config activates it): only a missing one needs setup

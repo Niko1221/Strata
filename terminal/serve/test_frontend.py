@@ -412,8 +412,25 @@ class QuotedThinkEndPrefixed(unittest.TestCase):
             ('say "clear"</think>Answer.', "Answer."),
             ('say "r"</think>Answer.', "Answer."),
             ('x = r""</think>Answer.', "Answer."),
+            ('x = "use r"</think>Answer.', "Answer."),
+            ("say 'use `a`'</think>Answer.", "Answer."),
+            ('x = ""</think>Answer.', "Answer."),
+            ("x = ''</think>Answer.", "Answer."),
+            ('pattern = x+r"</think>" done.</think>Answer.', "Answer."),
+            ('prefix = "a\\"b"; x=r"</think>" done.</think>Answer.', "Answer."),
         ):
             for chunk in (len(raw), 1):
                 with self.subTest(raw=raw, chunk=chunk):
                     _, c = self.run_parser(raw, chunk)
                     self.assertEqual(c, expected_c)
+
+    def test_finish_length_preserves_closing_tag_stub(self):
+        from serve.frontend import OutputParser
+        for raw in ("prefix</", "</tool", "abc</t"):
+            with self.subTest(raw=raw):
+                p = OutputParser(thinking=False, tools=[])
+                out = "".join(ev.text for ev in (p.feed(raw) + p.finish("length")) if ev.kind == "content")
+                self.assertEqual(out, raw)
+        p = OutputParser(thinking=False, tools=[])
+        stop_out = "".join(ev.text for ev in (p.feed("done\n</") + p.finish("stop")) if ev.kind == "content")
+        self.assertEqual(stop_out, "done")

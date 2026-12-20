@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "engine/sycl/include")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")

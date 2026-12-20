@@ -1252,6 +1252,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ARENA_ALIAS_CHECK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARENA_COPY_REGISTER",
    "backends": [
     "sycl"
@@ -5088,6 +5121,39 @@
    "status": "research",
    "owner": "sycl/program",
    "note": "[reviewed] Swap-copy verification switch tied to a SYCL bug fix; diagnostic. [release-v0.1.43.1.md:32]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_CHUNKED_FILL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -10283,6 +10349,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DOORBELL_PLAIN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DOORBELL_STORE",
    "backends": [
     "hip",
@@ -11503,6 +11602,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Override the bounded device-spin read limit for --expert-parallel-device inter-card flag waits (default 2000000; engine/sycl/src/core/verify.cpp, #3273).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP_VERIFY",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -21933,7 +22065,7 @@
    "last_date": "2026-12-20",
    "status": "default",
    "owner": "core",
-   "note": "[reviewed] Used where device supports VMM; \"STRATA_HIP_VMM=0 turns it off\". [src/core/vmm.cpp:156]",
+   "note": "HIP virtual memory management. Off by default on Windows HIP and Linux gfx103x; STRATA_HIP_VMM=1 opts in, STRATA_HIP_VMM=0 turns it off elsewhere.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22217,6 +22349,39 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:1097), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HOST_UNCACHED",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37602,6 +37767,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INTEL_GEN",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IO_PF_AHEAD",
    "backends": [
     "cuda-hip"
@@ -38927,7 +39125,7 @@
   {
    "name": "STRATA_IQ_SUB64",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
@@ -38953,7 +39151,7 @@
    "last_date": "2026-12-20",
    "status": "opt-in",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "CUDA-only opt-in sub-64 IQ kernel path (excluded on HIP).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39183,6 +39381,105 @@
    "status": "research",
    "owner": "core",
    "note": "=0 leaves GPU_PINNED_MIN_XFER_SIZE unset on an integrated gfx11 GPU under Linux (the engine sets it to 1000000 before HIP starts, so pageable copies go through the HIP runtime's staging buffers; a value the caller set wins); automatic on that class, nothing on other devices; for A/B runs only, not for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KPROF",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include/dpct/device.hpp",
+     "line": 704,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL kernel profiler switch (in engine/sycl/include/dpct/device.hpp and kprof.hpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KPROF_EVERY",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KPROF_TOP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45451,7 +45748,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -45467,7 +45764,7 @@
    "last_date": "2026-12-20",
    "status": "opt-in",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "Opt-in CPU list or ranges for pinning host graph launch threads.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46464,7 +46761,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -46482,7 +46779,7 @@
    "last_date": "2026-12-20",
    "status": "rollback",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "Set to `asis` to roll back Loop adapter V-head ordering.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49581,7 +49878,7 @@
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "262144",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -49595,7 +49892,7 @@
    "last_date": "2026-12-20",
    "status": "opt-in",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "Minimum context threshold for Metal split top-k (default 262144).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50874,7 +51171,7 @@
    "last_date": "2026-11-17",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "[auto] on unless set to 0 (src/kernels/cuda/native_mmvq.cu:3859)",
+   "note": "Default on for existing measured architectures (sm_70/80/861/120/1201); set to 0 to disable. Ada (sm_89) remains opt-in via STRATA_MMVQ_IL_89.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -65785,6 +66082,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PRIVATE_B60_DECODE_LAYOUT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PRIVATE_B60_NEXT_POOL",
    "backends": [
     "sycl"
@@ -65838,6 +66168,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Private opt-in (=1), off by default: the 'B60 next pool' path of the fused GR and IQ kernels (the name is the code's); read at sycl/src/kernels/cuda/fused_gr.dp.cpp:2895 and iq_kernels.dp.cpp:5191 and only effective on the main actor. Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PRIVATE_BMG_SINGLE_ACTOR",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66594,6 +66957,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Private micro-benchmark switch of the demand-driven MTP path (a number; replays the last chain's staging, no model or device allocation; sycl/src/program/generate.cpp:12153). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PRIVATE_MTP_Q8_SOA",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67363,7 +67759,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -67379,7 +67775,7 @@
    "last_date": "2026-12-20",
    "status": "rollback",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "Metal prompt tile override (`0` to roll back, or a tile pair).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -74849,6 +75245,39 @@
    "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [reviewed] \"No gain measured; keep the defaults\"; documented tuning pair. [docs/DETAILS.md:1119]",
    "retire_after": "",
    "retired_in": "0.2.16"
+  },
+  {
+   "name": "STRATA_QUEUE_PROFILING",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include/dpct/device.hpp",
+     "line": 704,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Opt-in SYCL queue profiling telemetry (in engine/sycl/include/dpct/device.hpp).",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_QUEUE_START",
@@ -87866,6 +88295,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPIN_LOG",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPIN_MAX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_CHUNK16K",
    "backends": [
     "cuda-hip"
@@ -89924,6 +90419,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_A770_FAST",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_ADAPT_WINDOW_PRESENCE",
    "backends": [
     "sycl"
@@ -90741,6 +91269,39 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: metadata-quartet gate/up dequantization for type 16 with n_ff 640 and n_embd 2560 (sycl/src/kernels/cuda/iq_kernels.dp.cpp:6547). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_IQ2_XXS_I8",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -91959,6 +92520,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TEST_MAX_ALLOC_MIB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TEST_MMPROJ",
    "backends": [
     "cuda-hip"
@@ -92869,7 +93463,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -92887,7 +93481,7 @@
    "last_date": "2026-12-20",
    "status": "opt-in",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "Opt-in positive cell-count threshold for splitting QSA top-k.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -93630,6 +94224,72 @@
    "status": "default",
    "owner": "spec",
    "note": "Default 1 on desktop sm_120 (opt-in elsewhere; 0 disables): zero-retrain T<=8 UBTree DFlash2 selector + 0-ULP DFS GDN tree verify with piecewise Dinkelbach prefix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_POISON",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_PROBE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -96237,6 +96897,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_WORKLOAD_TRACE_DECODE_ONLY",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WORKLOAD_TRACE_FILE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WORKLOAD_TRACE_MIN_POSITION",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/include",
+     "line": 1,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "sycl",
+   "note": "SYCL header environment switch scanned from engine/sycl/include.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_WS_FAST",
    "backends": [
     "cuda-hip"
@@ -96309,7 +97068,7 @@
   {
    "name": "STRATA_XTX_Q4",
    "backends": [
-    "cuda-hip"
+    "hip"
    ],
    "reads": [
     {
@@ -96338,7 +97097,7 @@
    "last_date": "2026-12-20",
    "status": "opt-in",
    "owner": "",
-   "note": "Added via consolidated community Qwen4 PR stack.",
+   "note": "HIP RX 7900 XTX only opt-in Q4 path (ignored on non-HIP builds).",
    "retire_after": "",
    "retired_in": ""
   },

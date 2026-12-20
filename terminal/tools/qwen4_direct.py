@@ -92,15 +92,29 @@ class Map:
         self.literal += want
 
     def write(self) -> None:
+        import os
         lines = [MAGIC, "size %d" % self.size, "src %d %s" % (self.mm.size, self.src)]
         lit = self.path.with_name(self.path.stem + ".literal.bin")
         if self.literal:
-            lit.write_bytes(self.literal)
+            tmp_lit = lit.with_name(f"{lit.name}.tmp.{os.getpid()}")
+            try:
+                tmp_lit.write_bytes(self.literal)
+                os.replace(tmp_lit, lit)
+            except BaseException:
+                tmp_lit.unlink(missing_ok=True)
+                raise
             lines.append("src %d %s" % (len(self.literal), lit.name))
             print("%s: %.1f MB kept as bytes in %s (no map line gives them)" % (self.path.name, len(self.literal) / 1e6, lit.name))
         else:
             lit.unlink(missing_ok=True)
-        self.path.write_text("\n".join(lines + self.segs) + "\n", encoding="utf-8", newline="\n")
+        payload = "\n".join(lines + self.segs) + "\n"
+        tmp_map = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}")
+        try:
+            tmp_map.write_text(payload, encoding="utf-8", newline="\n")
+            os.replace(tmp_map, self.path)
+        except BaseException:
+            tmp_map.unlink(missing_ok=True)
+            raise
 
 
 def split_view(model: P.Model) -> None:
@@ -132,6 +146,13 @@ def write_pack(model: P.Model, src: Path, mm, out: Path) -> int:
     layout, text, _, _ = got
     if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts) or "prism.hadamard.version" in model.files[0].metadata:
         print("this file needs a full pack (tools/iq_pack.py)")
+        return 1
+    stale_experts = out / "experts.bin"
+    if stale_experts.exists():
+        print(
+            f"{stale_experts} already exists: the engine reads experts.bin instead of the GGUF. "
+            "Delete it or use a fresh output directory before running qwen4_direct.py."
+        )
         return 1
     (out / "native_experts.txt").unlink(missing_ok=True)      # the completion marker: written last
     dense = Map(out / "dense.bin", src, mm)

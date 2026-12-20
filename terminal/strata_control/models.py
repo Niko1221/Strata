@@ -1171,23 +1171,52 @@ def plan_import(raw_path: str) -> dict:
             total = int(match.group(3))
             if not 1 <= total <= MAX_IMPORT_SHARDS:
                 raise ProfileError("GGUF shard count must be in 1..128", 5)
-            shards = [path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
-                      for i in range(1, total + 1)]
+            shards = []
+            missing_slots = []
+            for i in range(1, total + 1):
+                cand = path.with_name(f"{match.group(1)}-{i:05d}-of-{total:05d}.gguf")
+                if cand.exists():
+                    shards.append(cand)
+                else:
+                    missing_slots.append(cand)
+            if missing_slots:
+                try:
+                    standalone_tables = sorted(
+                        (
+                            c for c in path.parent.iterdir()
+                            if c.is_file() and c.suffix.lower() == ".gguf"
+                            and not SHARD.fullmatch(c.name)
+                            and _is_ple_table(c)
+                        ),
+                        key=lambda item: item.name,
+                    )
+                except OSError:
+                    standalone_tables = []
+                used_tables = standalone_tables[:len(missing_slots)]
+                shards.extend(used_tables)
+                shards.extend(missing_slots[len(used_tables):])
         else:
             shards = [path]
     else:
         raise ProfileError("model import needs a GGUF or .strata file or directory", 5)
     if not shards:
         raise ProfileError("no GGUF files found at the model import path", 5)
-    shards.sort(key=lambda item: item.name)
+
+    def _member_sort_key(item: Path) -> tuple[int, int, str]:
+        m = SHARD.fullmatch(item.name)
+        role_rank = 1 if (item.exists() and _is_ple_table(item)) else 0
+        shard_idx = int(m.group(2)) if m else 0
+        return (role_rank, shard_idx, item.name)
+
+    shards.sort(key=_member_sort_key)
     groups = _split_groups(shards)
     if len(groups) != 1 and "multiple_model_groups" not in issues:
         known_sets = [key for key, members in groups.items() if _known(members)]
         if len(known_sets) == 1:
             # one set in the folder is a model Strata knows: use it and say what else is there
             keep = known_sets[0]
-            others = sorted(sorted(m, key=lambda x: x.name)[0].name for k, m in groups.items() if k != keep)
-            shards = sorted(groups[keep], key=lambda item: item.name)
+            others = sorted(sorted(m, key=_member_sort_key)[0].name for k, m in groups.items() if k != keep)
+            shards = sorted(groups[keep], key=_member_sort_key)
             notes.append("The folder also holds " + ", ".join(others[:6]) + (" and more" if len(others) > 6 else "") +
                          f"; Strata uses {shards[0].name} and leaves the others alone.")
             groups = {keep: shards}
@@ -1196,8 +1225,22 @@ def plan_import(raw_path: str) -> dict:
             folder_holds = _holds([(shards[0].parent, groups)])
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
-        shards = sorted(members, key=lambda item: item.name)
+        shards = sorted(members, key=_member_sort_key)
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
+        # Reject duplicate physical files occupying multiple shard slots (symlink/hardlink aliasing).
+        seen_phys: dict[tuple[int, int], str] = {}
+        for item in shards:
+            if not item.exists():
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            phys = (int(st.st_dev), int(st.st_ino))
+            if phys in seen_phys and seen_phys[phys] != item.name:
+                issues.append(f"duplicate_physical_shard:{seen_phys[phys]}={item.name}")
+            else:
+                seen_phys[phys] = item.name
         # A separately published n-gram table stands in for the numbered slot it replaces: shard 1 declares two files,
         # and the second is the table under a name that carries no -0000i-of-0000N at all.
         tables = sum(1 for item in members if not SHARD.fullmatch(item.name) and _is_ple_table(item))

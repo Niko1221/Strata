@@ -2587,16 +2587,19 @@ class OutputParser:
             return None
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
-        # String-prefixed opening quotes (e.g. r"</think>", rb'</think>', F"</think>"): judge by the character before the prefix.
-        if before in ('"', "'") and run % 2 == 1 and len(head) > run:
-            stem = head[:-run]
-            low = stem.lower()
-            for pfx in ("rb", "br", "fr", "rf", "r", "b", "u", "f"):
-                if low.endswith(pfx):
-                    before_pfx = stem[-len(pfx) - 1] if len(stem) > len(pfx) else ""
-                    if not before_pfx or before_pfx.isspace() or before_pfx in "([{<=:,;`":
-                        prev = before_pfx
-                        break
+        # Count unescaped delimiters (handling consecutive backslashes like \\" vs \").
+        def _count_unescaped(text: str, ch: str) -> int:
+            total = 0
+            bs = 0
+            for c in text:
+                if c == "\\":
+                    bs += 1
+                    continue
+                if c == ch and bs % 2 == 0:
+                    total += 1
+                bs = 0
+            return total
+
         *done, last = head.split("\n")
         fence, ticks = self.fence, self.ticks
         for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
@@ -2611,9 +2614,25 @@ class OutputParser:
                 ticks = (ticks + line.count("`")) % 2
             else:
                 ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
-        pair_closed = before == '"' and last.count('"') % 2 == 0 and prev and not prev.isspace()
+        # Even-length quote runs (e.g. `x = ""</think>Answer.` or `x = ''</think>Answer.`) close themselves.
+        if before in ('"', "'") and run % 2 == 0:
+            return False
+        # String-prefixed opening quotes (e.g. r"</think>", x+r"</think>", `r"</think>"`): only apply when this quote
+        # actually OPENS a quote on the line (odd unescaped count), never when closing an earlier quote like `x = "use r"`.
+        prefixed_open = False
+        if before in ('"', "'") and run % 2 == 1 and len(head) > run and _count_unescaped(last, before) % 2 == 1:
+            stem = head[:-run]
+            low = stem.lower()
+            for pfx in ("rb", "br", "fr", "rf", "r", "b", "u", "f"):
+                if low.endswith(pfx):
+                    before_pfx = stem[-len(pfx) - 1] if len(stem) > len(pfx) else ""
+                    if not before_pfx or not (before_pfx.isalnum() or before_pfx == "_"):
+                        prev = before_pfx
+                        prefixed_open = True
+                        break
+        pair_closed = before in ('"', "'") and _count_unescaped(last, before) % 2 == 0 and prev and not prev.isspace()
         code_closed = before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev and not prev.isspace()
-        if pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;`"):
+        if pair_closed or code_closed or (not prefixed_open and prev and not prev.isspace() and prev not in "([{<=:,;"):
             return False
         return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
 
@@ -3530,7 +3549,7 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
-        if self.state == "content" and _closing_tag_stub(self.buf):
+        if self.state == "content" and reason in (None, "stop") and _closing_tag_stub(self.buf):
             # a reply that ends on the first characters of a closing tag it never wrote out ("\n</" after its calls, seen
             # with Qwen4-35B-A3B through OpenCode): held as a possible tag, it would come out here as the answer's last
             # text, a lone "</" in the chat; an answer never ends on a bare closing tag's first characters
