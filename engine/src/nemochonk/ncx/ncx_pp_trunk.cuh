@@ -1,12 +1,5 @@
-// ncx_pp_trunk.cuh - INT8 tensor-core prefill GEMM for the S8_K trunk (sp-pp-trunk lane). Included by ncx_kernels.cu after ncx_hip_trunk.cuh.
-//
-// Prefill (M >= 32 rows) used to dequantise the whole weight matrix to BF16 scratch for every call and run a BF16 cuBLAS GEMM. This path
-// keeps the weights as they are (int8 q[N][K], float scale per 64 columns, stored FWHT128-rotated: W x = W' (H x)) and
-//   1. k_pp_xq   : x (bf16) -> [clamped relu^2] -> FWHT128 -> int8 planes + a float scale per 128 columns, ONCE per call (the planes are read by
-//                  every output tile; X16 keeps two planes, q = hi * 256 + lo, the same 16-bit activation as the dp4a decode GEMV);
-//   2. k_pp_gemm : mma.sync m16n8k32 s8 (sm_80+): block tile 128 x 128, K step 64 = one weight scale group, 3-stage cp.async pipeline,
-//                  XOR-swizzled shared memory read with ldmatrix, int32 sum per 64 columns, then float FMA with sx[m] * sw[n].
-// Decode (M < 32) never gets here: the launcher is only used for M >= 32.
+// ncx_pp_trunk.cuh - INT8 tensor-core prefill GEMM for the S8_K trunk (sp-pp-trunk + M2 kGrpM=8 swizzle + Ampere 64x128x64 2-stage + zero-I2F).
+// Included by ncx_kernels.cu after ncx_hip_trunk.cuh.
 //
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
@@ -69,6 +62,15 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint
 
 constexpr int PP_BM = 128, PP_BN = 128, PP_THREADS = 256;
 constexpr int PP_TILE = 128 * 64;  // bytes of one int8 operand tile (128 rows x 64 K)
+constexpr int PP_GRP_M = 8;        // CTA L2 swizzle group size along M
+
+// Fast int32->float for 1-plane (!X16): |t| <= 64 * 127 * 127 = 1,032,256 < 2^22 -> IEEE-754 0x4B400000 zero-I2F bias is exact.
+// For X16 (t <<= 8), |t| can reach 264M > 2^22, so fall back to exact (float)t.
+template <bool X16>
+__device__ __forceinline__ float pp_i2f(int v) {
+    if constexpr (X16) return (float)v;
+    else return sm86q::i2f_fast(v);
+}
 
 // ---- activation prep: one warp per (row, 128-column block) ----
 template <bool X16, bool ACT>
@@ -100,7 +102,7 @@ __global__ void __launch_bounds__(256) k_pp_xq(const __nv_bfloat16* __restrict__
     }
 }
 
-// ---- GEMM: y[M,N] (bf16) = (planes x) . (q * sc)^T ----
+// ---- GEMM (128x128x64, kGrpM=8 CTA L2 swizzle): y[M,N] (bf16) = (planes x) . (q * sc)^T ----
 template <bool X16, int PP_STAGES>
 __global__ void __launch_bounds__(PP_THREADS, 1)
     k_pp_gemm(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
@@ -112,7 +114,17 @@ __global__ void __launch_bounds__(PP_THREADS, 1)
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;
     const int g = lane >> 2, t4 = lane & 3;
-    const int m0 = blockIdx.x * PP_BM, n0 = blockIdx.y * PP_BN;
+    // kGrpM=8 CTA swizzle: 8 consecutive M-tiles share each N-tile weight block in L2 while keeping their A-strip hot
+    const int num_m = (M + PP_BM - 1) / PP_BM;
+    const int num_n = (N + PP_BN - 1) / PP_BN;
+    const int grp_sz = PP_GRP_M * num_n;
+    const int grp_id = blockIdx.x / grp_sz;
+    const int first_m = grp_id * PP_GRP_M;
+    const int cur_m = min(PP_GRP_M, num_m - first_m);
+    const int in_grp = blockIdx.x - grp_id * grp_sz;
+    const int bm = first_m + (in_grp % cur_m);
+    const int bn = in_grp / cur_m;
+    const int m0 = bm * PP_BM, n0 = bn * PP_BN;
     const int KB = K >> 6, ldsx = K >> 7;
     const uint32_t sbase0 = smem_u32(pp_smem);
 
@@ -223,10 +235,10 @@ __global__ void __launch_bounds__(PP_THREADS, 1)
             const float s0 = sxs[r], s1 = sxs[r + 8];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc[i][j][0] = fmaf((float)t[i][j][0], s0 * swc[j][0], acc[i][j][0]);
-                acc[i][j][1] = fmaf((float)t[i][j][1], s0 * swc[j][1], acc[i][j][1]);
-                acc[i][j][2] = fmaf((float)t[i][j][2], s1 * swc[j][0], acc[i][j][2]);
-                acc[i][j][3] = fmaf((float)t[i][j][3], s1 * swc[j][1], acc[i][j][3]);
+                acc[i][j][0] = fmaf(pp_i2f<X16>(t[i][j][0]), s0 * swc[j][0], acc[i][j][0]);
+                acc[i][j][1] = fmaf(pp_i2f<X16>(t[i][j][1]), s0 * swc[j][1], acc[i][j][1]);
+                acc[i][j][2] = fmaf(pp_i2f<X16>(t[i][j][2]), s1 * swc[j][0], acc[i][j][2]);
+                acc[i][j][3] = fmaf(pp_i2f<X16>(t[i][j][3]), s1 * swc[j][1], acc[i][j][3]);
             }
         }
     }
@@ -251,6 +263,169 @@ __global__ void __launch_bounds__(PP_THREADS, 1)
 #endif
 }
 
+// ---- Ampere sm_80/86 high-occupancy 64x128x64 2-stage GEMM (25.5-33.5 KiB SMEM -> 2-3 CTAs/SM, 32 acc regs, kGrpM=8 swizzle) ----
+constexpr int PP86_BM = 64, PP86_BN = 128;
+constexpr int PP86_ATILE = 64 * 64, PP86_BTILE = 128 * 64;
+
+template <bool X16>
+__global__ void __launch_bounds__(PP_THREADS, 2)
+    k_pp_gemm_sm86(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
+                   const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NA = X16 ? 2 : 1;
+    constexpr int STAGE_BYTES = NA * PP86_ATILE + PP86_BTILE + (64 + 128) * 4;
+    extern __shared__ __align__(128) uint8_t pp_smem[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;  // 2 warps along M (32 each), 4 warps along N (32 each)
+    const int g = lane >> 2, t4 = lane & 3;
+    const int num_m = (M + PP86_BM - 1) / PP86_BM;
+    const int num_n = (N + PP86_BN - 1) / PP86_BN;
+    const int grp_sz = PP_GRP_M * num_n;
+    const int grp_id = blockIdx.x / grp_sz;
+    const int first_m = grp_id * PP_GRP_M;
+    const int cur_m = min(PP_GRP_M, num_m - first_m);
+    const int in_grp = blockIdx.x - grp_id * grp_sz;
+    const int bm = first_m + (in_grp % cur_m);
+    const int bn = in_grp / cur_m;
+    const int m0 = bm * PP86_BM, n0 = bn * PP86_BN;
+    const int KB = K >> 6, ldsx = K >> 7;
+    const uint32_t sbase0 = smem_u32(pp_smem);
+
+    auto load_stage = [&](int s, int kb) {
+        const uint32_t sb = sbase0 + s * STAGE_BYTES;
+        // A: 64 rows x 4 uint4 = 256 vectors (1 per thread)
+        {
+            const int row = tid >> 2, c = tid & 3;
+            const uint32_t so = row * 64 + ((c ^ ((row >> 1) & 3)) << 4);
+            const int gm = m0 + row;
+            const bool okm = gm < M;
+            const size_t ao = (size_t)(okm ? gm : 0) * K + (size_t)kb * 64 + c * 16;
+            cp16(sb + so, ah + ao, okm);
+            if constexpr (X16) cp16(sb + PP86_ATILE + so, al + ao, okm);
+        }
+        // B: 128 rows x 4 uint4 = 512 vectors (2 per thread)
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * PP_THREADS, row = idx >> 2, c = idx & 3;
+            const uint32_t so = row * 64 + ((c ^ ((row >> 1) & 3)) << 4);
+            const int gn = n0 + row;
+            const bool okn = gn < N;
+            cp16(sb + NA * PP86_ATILE + so, wq + (size_t)(okn ? gn : 0) * K + (size_t)kb * 64 + c * 16, okn);
+        }
+        const uint32_t sc_base = sb + NA * PP86_ATILE + PP86_BTILE;
+        if (tid < 64) {
+            const int gm = m0 + tid;
+            const bool ok = gm < M;
+            cp4(sc_base + tid * 4, xs + (size_t)(ok ? gm : 0) * ldsx + (kb >> 1), ok);
+        } else if (tid >= 128) {
+            const int r = tid - 128, gn = n0 + r;
+            const bool ok = gn < N;
+            cp4(sc_base + 256 + r * 4, wsc + (size_t)(ok ? gn : 0) * KB + kb, ok);
+        }
+    };
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
+
+    if (KB > 0) load_stage(0, 0);
+    cp_commit();
+
+    const int lr = lane & 7, lmi = lane >> 3;
+    for (int kb = 0; kb < KB; ++kb) {
+        cp_wait<0>();
+        __syncthreads();
+        if (kb + 1 < KB) load_stage((kb + 1) & 1, kb + 1);
+        cp_commit();
+        const uint32_t sb = sbase0 + (kb & 1) * STAGE_BYTES;
+        const float* sxs = reinterpret_cast<const float*>(pp_smem + (kb & 1) * STAGE_BYTES + NA * PP86_ATILE + PP86_BTILE);
+        const float* sws = sxs + 64;
+
+        int t[2][4][4];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) t[i][j][e] = 0;
+
+        uint32_t b[2][4][2];
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks)
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const int row = wn * 32 + np * 16 + (lmi >> 1) * 8 + lr;
+                const int c = ks * 2 + (lmi & 1);
+                const uint32_t addr = sb + NA * PP86_ATILE + row * 64 + ((c ^ ((row >> 1) & 3)) << 4);
+                ldsm_x4(addr, b[ks][2 * np][0], b[ks][2 * np][1], b[ks][2 * np + 1][0], b[ks][2 * np + 1][1]);
+            }
+        #pragma unroll
+        for (int p = 0; p < NA; ++p) {
+            if (p == 1) {
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) t[i][j][e] <<= 8;
+            }
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    uint32_t a[4];
+                    const int row = wm * 32 + i * 16 + (lmi & 1) * 8 + lr;
+                    const int c = ks * 2 + (lmi >> 1);
+                    ldsm_x4(sb + p * PP86_ATILE + row * 64 + ((c ^ ((row >> 1) & 3)) << 4), a[0], a[1], a[2], a[3]);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) mma_s8(t[i][j], a, b[ks][j][0], b[ks][j][1]);
+                }
+        }
+        float swc[4][2];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = wn * 32 + j * 8 + 2 * t4;
+            swc[j][0] = sws[c];
+            swc[j][1] = sws[c + 1];
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = wm * 32 + i * 16 + g;
+            const float s0 = sxs[r], s1 = sxs[r + 8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j][0] = fmaf(pp_i2f<X16>(t[i][j][0]), s0 * swc[j][0], acc[i][j][0]);
+                acc[i][j][1] = fmaf(pp_i2f<X16>(t[i][j][1]), s0 * swc[j][1], acc[i][j][1]);
+                acc[i][j][2] = fmaf(pp_i2f<X16>(t[i][j][2]), s1 * swc[j][0], acc[i][j][2]);
+                acc[i][j][3] = fmaf(pp_i2f<X16>(t[i][j][3]), s1 * swc[j][1], acc[i][j][3]);
+            }
+        }
+    }
+    cp_wait<0>();
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = n0 + wn * 32 + j * 8 + 2 * t4;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * 32 + i * 16 + g + h * 8;
+                if (row < M && col < N) {
+                    __nv_bfloat162 o;
+                    o.x = __float2bfloat16_rn(acc[i][j][2 * h]);
+                    o.y = __float2bfloat16_rn(acc[i][j][2 * h + 1]);
+                    *reinterpret_cast<__nv_bfloat162*>(y + (size_t)row * N + col) = o;
+                }
+            }
+        }
+#endif
+}
+
 }  // namespace pptrunk
 
 static int8_t* g_pp_ah = nullptr;
@@ -259,18 +434,17 @@ static float* g_pp_xs = nullptr;
 static size_t g_pp_rows = 0, g_pp_k = 0;
 static int g_pp_x16 = 1;
 static int g_pp_major = 0;
+static int g_pp_minor = 0;
 
 bool pp_trunk_init(int max_rows, int max_k, int x16) {
-    int dev = 0, major = 0;
+    int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     if (major < 7) return false;
-    if (major == 7) {
-        int minor = 0;
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        if (minor < 5) return false;  // sm_70 has no int8 MMA
-    }
+    if (major == 7 && minor < 5) return false;  // sm_70 has no int8 MMA
     g_pp_major = major;
+    g_pp_minor = minor;
     g_pp_x16 = x16 ? 1 : 0;
     if (g_pp_ah && g_pp_rows >= (size_t)max_rows && g_pp_k >= (size_t)max_k) return true;
     if (g_pp_ah) { cudaFree(g_pp_ah); g_pp_ah = nullptr; }
@@ -290,7 +464,7 @@ bool pp_trunk_init(int max_rows, int max_k, int x16) {
     g_pp_k = (size_t)max_k;
     return true;
 }
-bool pp_trunk_ready(int M, int K) { return g_pp_ah && (size_t)M <= g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0; }
+bool pp_trunk_ready(int M, int K) { return g_pp_ah && M >= 9 && (size_t)M <= g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0; }
 int pp_trunk_tile_rows(int M, int K) {
     return g_pp_ah && (size_t)M > g_pp_rows && (size_t)K <= g_pp_k && (K % 128) == 0 ? (int)g_pp_rows : 0;
 }
@@ -304,27 +478,50 @@ static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, in
         cudaFuncSetAttribute(pptrunk::k_pp_gemm<X16, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         attr = true;
     }
-    const dim3 grid((M + 127) / 128, (N + 127) / 128);
-    pptrunk::k_pp_gemm<X16, NS><<<grid, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y);
+    const int nblk = ((M + 127) / 128) * ((N + 127) / 128);
+    pptrunk::k_pp_gemm<X16, NS><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y);
 }
+
+template <bool X16>
+static void pp_gemm_launch_sm86(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    constexpr int NA = X16 ? 2 : 1;
+    constexpr int SMEM = 2 * (NA * pptrunk::PP86_ATILE + pptrunk::PP86_BTILE + (64 + 128) * 4);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(pptrunk::k_pp_gemm_sm86<X16>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+        attr = true;
+    }
+    const int nblk = ((M + 63) / 64) * ((N + 127) / 128);
+    pptrunk::k_pp_gemm_sm86<X16><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y);
+}
+
 template <bool X16>
 static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
-    if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
+    static const int sm86_env = std::getenv("NCX_PP_SM86") ? std::atoi(std::getenv("NCX_PP_SM86")) : -1;
+    const bool use_sm86 = (sm86_env >= 0) ? (sm86_env != 0) : (g_pp_major == 8 && g_pp_minor < 9);
+    if (use_sm86) pp_gemm_launch_sm86<X16>(q, sc, M, N, K, y, st);
+    else if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
     else pp_gemm_launch_ns<X16, 2>(q, sc, M, N, K, y, st);  // Turing: 64 KB of shared memory per block at most
 }
 
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
                          __nv_bfloat16* y, cudaStream_t st) {
-    const long long items = (long long)M * (K / 128);
-    const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
-    if (g_pp_x16) {
-        if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        pp_gemm_launch<true>(q, sc, M, N, K, y, st);
-    } else {
-        if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-        pp_gemm_launch<false>(q, sc, M, N, K, y, st);
+    const int step = (int)std::max<size_t>(128, g_pp_rows);
+    for (int m0 = 0; m0 < M; m0 += step) {
+        const int mc = std::min(step, M - m0);
+        const __nv_bfloat16* xm = x + (size_t)m0 * K;
+        __nv_bfloat16* ym = y + (size_t)m0 * N;
+        const long long items = (long long)mc * (K / 128);
+        const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
+        if (g_pp_x16) {
+            if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            pp_gemm_launch<true>(q, sc, mc, N, K, ym, st);
+        } else {
+            if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
+            pp_gemm_launch<false>(q, sc, mc, N, K, ym, st);
+        }
     }
 }
 #else

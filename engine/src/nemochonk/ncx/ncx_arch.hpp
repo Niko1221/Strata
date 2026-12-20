@@ -89,6 +89,7 @@ struct ArchConfig {
     bool pp_dp4a = false;          // CUDA sm_61+, DP4A S8_K trunk prefill GEMM (ncx_pp_trunk_dp4a.cuh); Pascal default = true, NCX_PP_DP4A=0|1
     bool bf16_f32 = false;         // CUDA pre-Volta (sm < 70), reuse d_wscratch for FP32 cuBLAS on BF16 prefill linears; Pascal default = true, NCX_BF16_F32=0|1
     int grouped_i8 = 0;            // sp-pp: INT8 mma.sync m16n8k32 grouped prefill experts (ncx_expert_grouped_i8.inc): 0 = TF32 grouped, 1 = int8 activation plane, 2 = two planes; sm_80+ only
+    int pp_x16 = 1;                // sp-pp-trunk: 1 = two int8 planes (X16), 0 = one int8 plane (X8, +6-8% PP, golden-clean on sm_80/86/89/120); NCX_PP_X16 overrides
     bool grouped_f16 = false;      // sp-pp-old: FP16 wmma grouped prefill of the routed experts (ncx_oldtc_experts.cuh), Turing / Volta (no TF32 there); NCX_GROUPED_F16=0|1
     bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
     bool wmma_gemm = false;        // AMD: native Wave32 INT8 WMMA (gfx11/gfx12) or zero-spill fdot2 (gfx103x) trunk GEMM; NCX_WMMA_GEMM overrides
@@ -158,7 +159,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.shortcut_overlap = true;  // nc-fastmtp 12-18: measured on an RTX 5090 (Compact, pool mode)
             k.grouped_prefill = true;   // sp-trunk 12-19: TF32 tensor-core grouped experts for prefill (nc/spark ef143e83de): PRO 6000 Compact 4096 prefill 783 -> 2403 tok/s
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
-            k.bw_experts = false;       // sp-pp-bw 12-19: block-scaled MMA (mxf8f6f4) experts for the grouped prefill, see ncx_expert_bw.inc // sp-pp integrator: OFF by default (NCX_BW=1 turns it on); the INT8 grouped path is the sm_120 default (same-box e2e 4852 / 6233 vs 4770 / 6078)
+            k.bw_experts = true;        // M2: fused relu2+MXFP8 epilogue, BT4=96 (2 CTAs/SM), 1D grid (5090 32K 6505 tok/s, 128K 4832 tok/s; NCX_BW=0 disables)
+            k.pp_x16 = 0;               // M2: 1-plane X8 trunk GEMM with kGrpM=8 swizzle + 0x4B400000 zero-I2F (+6-8% PP, gen8 6/8 bit-exact)
             k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench";
             // sp-moe 12-19: the dp4a expert path (ncx_sm86_experts.cuh, 16-bit activation planes) was Ampere-only; on the PRO 6000 it is 2x faster than the float
             // kernels per layer call (kbench T=1 mixed 70 -> 25.5 us, T=5 173 -> 64 us) and moves pool-mode decode (30 GiB cap, ~5090) 137 -> 172 tok/s, prefill 601 -> 1269.
@@ -186,7 +188,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as BW-big (same sm_120 ISA; golden per class below)
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
-            k.bw_experts = false;      // sp-pp-bw 12-19, see BW-big // OFF by default, see BW-big
+            k.bw_experts = true;       // M2: fused relu2+MXFP8 epilogue, BT4=96 (2 CTAs/SM), 1D grid (sm_120a)
+            k.pp_x16 = 0;              // M2: 1-plane X8 trunk GEMM with kGrpM=8 swizzle + zero-I2F
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; sp-moe 12-19: dp4a experts";
             break;
@@ -197,6 +200,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.expert_i8 = 1;  // sp-moe 12-19: dp4a experts as Ampere / BW-big
             k.grouped_prefill = true;  // sp-moe 12-19, see BW-big
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
+            k.pp_x16 = 0;      // M2: 1-plane X8 trunk GEMM (4090 32K 5678 -> 6032 tok/s, gen8 6/8 bit-exact)
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
             k.spec_mtp = true;
@@ -213,6 +217,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.expert_i8 = 1;
             k.grouped_prefill = true;  // sp-moe 12-19: 3090 4096-token prefill 745 -> 1192 (tmax 1024), 1469 (tmax 4096); PCIe bound after that
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
+            k.pp_x16 = 0;      // M2: Ampere 64x128x64 2-stage X8 trunk GEMM with kGrpM=8 swizzle + zero-I2F
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
             k.w1_rows_per_warp = 2;
@@ -244,8 +249,13 @@ inline ArchConfig arch_table(ArchClass c) {
         case ArchClass::VOLTA:
             k.w1_rows_per_warp = 2; k.w2_passes = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
             k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
-            k.expert_i8 = 2;  // sp-fleet 05:15 (V100):decode +14%, prefill +54%, golden 92.09 / 0.0839; chunk 1024 (07:36: 2048 costs 3% decode, prefill flat)
-            k.source = "Tesla V100-SXM2 16 GB (Vast, PCIe 3.0) 12-18: tmax 2048 + int8 experts prefill 109 -> 160 tok/s (+46%), decode +1-3%, W1R=2/W2P=2 +2%; DMTP-5 x0.74 so off";
+            k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_70 has native __dp4a)
+            k.expert_i8 = 2;       // sp-fleet 05:15 (V100): decode +14%, prefill +54%, golden 92.09 / 0.0839
+            k.cpu_on_pool_frac = 0.40;
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 0.35f;
+            k.source = "Tesla V100-SXM2 16 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K) & grouped experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
@@ -391,7 +401,7 @@ inline void arch_apply_env(ArchConfig& k) {
 inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
     std::fprintf(stderr,
                  "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
-                 "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d\n",
+                 "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
                  k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,

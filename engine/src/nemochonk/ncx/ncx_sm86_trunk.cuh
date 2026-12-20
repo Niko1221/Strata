@@ -70,11 +70,12 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
             if (m < M) {
                 const uint4 h4 = *reinterpret_cast<const uint4*>(xh + m * K + base);
                 const uint4 l4 = *reinterpret_cast<const uint4*>(xl + m * K + base);
-                int sh = __dp4a((int)qq[c].x, (int)h4.x, 0), sl = __dp4a((int)qq[c].x, (int)l4.x, 0);
+                int sh = __dp4a((int)qq[c].x, (int)h4.x, 0x4B400000), sl = __dp4a((int)qq[c].x, (int)l4.x, 0x4B400000);
                 sh = __dp4a((int)qq[c].y, (int)h4.y, sh); sl = __dp4a((int)qq[c].y, (int)l4.y, sl);
                 sh = __dp4a((int)qq[c].z, (int)h4.z, sh); sl = __dp4a((int)qq[c].z, (int)l4.z, sl);
                 sh = __dp4a((int)qq[c].w, (int)h4.w, sh); sl = __dp4a((int)qq[c].w, (int)l4.w, sl);
-                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], (float)(sh * 256 + sl), acc[m]);
+                const float fv = fmaf(__uint_as_float((uint32_t)sh) - 12582912.0f, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], fv, acc[m]);
             }
         }
     }
@@ -167,11 +168,12 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg(const int8_t* __restrict__ q,
             if (m < M) {
                 const uint4 h4 = *reinterpret_cast<const uint4*>(xh + (size_t)m * K + base);
                 const uint4 l4 = *reinterpret_cast<const uint4*>(xl + (size_t)m * K + base);
-                int sh = __dp4a((int)qq[c].x, (int)h4.x, 0), sl = __dp4a((int)qq[c].x, (int)l4.x, 0);
+                int sh = __dp4a((int)qq[c].x, (int)h4.x, 0x4B400000), sl = __dp4a((int)qq[c].x, (int)l4.x, 0x4B400000);
                 sh = __dp4a((int)qq[c].y, (int)h4.y, sh); sl = __dp4a((int)qq[c].y, (int)l4.y, sl);
                 sh = __dp4a((int)qq[c].z, (int)h4.z, sh); sl = __dp4a((int)qq[c].z, (int)l4.z, sl);
                 sh = __dp4a((int)qq[c].w, (int)h4.w, sh); sl = __dp4a((int)qq[c].w, (int)l4.w, sl);
-                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], (float)(sh * 256 + sl), acc[m]);
+                const float fv = fmaf(__uint_as_float((uint32_t)sh) - 12582912.0f, 256.0f, __uint_as_float((uint32_t)sl) - 12582912.0f);
+                acc[m] = fmaf(e[c] * xsc[m * NCH + (base >> 7)], fv, acc[m]);
             }
         }
     }

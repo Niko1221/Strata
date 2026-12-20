@@ -188,9 +188,10 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int tid = threadIdx.x;
 
-    if (!tab[ids[p]].base) return;  // owned by the other GPU
-    if (skip_mx && ncx_bw_ok(tab[ids[p]])) return;  // sp-pp-bw: that expert's activation is made by k_bw_act
-    const bool fw = (tab[ids[p]].flags & 2) != 0;
+    const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;
+    if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: that expert's activation is made by k_bw_act
+    const bool fw = (d.flags & 2) != 0;
     {
         const int cb = blockIdx.x * 128;
         const float x = h[(size_t)p * 4096 + cb + tid];
@@ -396,6 +397,26 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+__global__ void k_expert_combine_accum(const ExpDesc* __restrict__ tab, const int32_t* __restrict__ ids,
+                                       const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                       float* __restrict__ z_acc, int first_group) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        float acc = first_group ? 0.f : z_acc[(size_t)t * 768 + j];
+        for (int k = 0; k < K10; ++k) {
+            const size_t p = (size_t)t * K10 + k;
+            if (tab[ids[p]].base != nullptr) acc = fmaf(y[p * 768 + j], wts[p], acc);
+        }
+        z_acc[(size_t)t * 768 + j] = acc;
+    }
+}
+
+__global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
 // int8 dp4a expert kernels (Ampere class); on AMD they run on v_dot4 (sudot4) through the hip_compat __dp4a, MXFP4 decode through v_perm
 #include "ncx_sm86_experts.cuh"
 
@@ -408,7 +429,7 @@ static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
 static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
-static int g_bw_x2 = 1;       // sp-pp-bw: 1 = activations as two fp8 planes (value + residual), 2x the MMAs, ~5 more bits (default; NCX_BW_X2=0 = one plane, per-pair relL2 0.034 instead of 0.0009)
+static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
 #if defined(STRATA_USE_HIP)
 void set_grouped_f16(bool) {}
@@ -499,6 +520,14 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
     k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     if (g_probe) g_probe("x_combine");
+}
+void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
+                                 float* z_acc, bool first_group, cudaStream_t st) {
+    k_expert_combine_accum<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
+}
+void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
+    const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
+    k_f32_to_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
 }
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
@@ -1178,4 +1207,45 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #include "ncx_mtp_kernels.cuh"
 
 // Section 5 helper: decode n elements of a [1, n] row into floats (and the fwht'ed x dot) - used by ncx s5check
+}  // namespace ncx
+
+#include "ncx_gdp_prefill.cuh"
+#include "ncx_dsa_prefill.cuh"
+
+namespace ncx {
+
+void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
+                              const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
+                              float* ssm, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                              void* wy_ws, size_t wy_ws_bytes,
+                              int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    gdppp::launch_gdp_prefill_fused_impl(d_fused, q_conv, k_conv, v_conv, conv_w, A_log, dt_bias, ssm, o_norm_w, d_o, d_onorm,
+                                         wy_ws, wy_ws_bytes, T, H, decay_lower_bound, eps, st);
+}
+
+void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+}
+
+void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
+    gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
+}
+
+bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                    const __nv_bfloat16* idx_k_cache, float* scores,
+                                    int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
+    return dsapp::launch_dsa_indexer_scores_fast_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, sm_ver, st);
+}
+
+void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
+    dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
+}
+
+bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                                  const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+}
+
 }  // namespace ncx

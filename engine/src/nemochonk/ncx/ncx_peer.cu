@@ -288,10 +288,8 @@ PeerExperts::~PeerExperts() {
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
-    cudaFree(xs1_.h); cudaFree(xs1_.y);
-    if (xs1_.a) cudaFree(xs1_.a);
-    if (xs1_.aq) cudaFree(xs1_.aq);
-    if (xs1_.as) cudaFree(xs1_.as);
+    cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
+    cudaFree(xs1_.aq); cudaFree(xs1_.as);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
@@ -337,14 +335,14 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMemcpy(d_e8p1_, pack.e8p, 2048, cudaMemcpyHostToDevice));
     PCK(cudaMalloc(&d_ids1_, sz_ids_));
     PCK(cudaMalloc(&d_lat1_, sz_lat_));
+    PCK(cudaMalloc(&xs1_.zp, (size_t)tmax * 768 * 4));
+    PCK(cudaMalloc(&xs1_.zh, (size_t)tmax * 768 * 4));
     PCK(cudaMalloc(&xs1_.h, (size_t)tmax * 10 * 4096 * 4));
+    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));
     PCK(cudaMalloc(&xs1_.y, sz_y_));
-    if (pool) {  // match primary grouped / quantized kernels before measuring peer headroom
-        const size_t pairs = (size_t)tmax * 10;
-        PCK(cudaMalloc(&xs1_.a, pairs * 4096 * sizeof(float)));
-        PCK(cudaMalloc(&xs1_.aq, pairs * 8192));
-        PCK(cudaMalloc(&xs1_.as, pairs * 32 * sizeof(float)));
-    }
+    (void)pool;
+    PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
+    PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
@@ -386,7 +384,7 @@ void PeerExperts::begin_token(int T, float clamp) {
         PCK_FATAL(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal));
         for (int slot = 0; slot < n_moe_; ++slot) {
             k_pm_recv<<<1, 256, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, T);
-            xs1_.z = d_lat1_;
+            launch_expert_prep(d_lat1_, T, xs1_, s1_);
             { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
               set_expert_rows(T);
               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
@@ -561,7 +559,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         PCK_FATAL(cudaMemcpyAsync(d_ids1_, h_disp_, nid, cudaMemcpyHostToDevice, s1_));
         PCK_FATAL(cudaMemcpyAsync(d_lat1_, h_disp_ + sz_ids_, nlat, cudaMemcpyHostToDevice, s1_));
     }
-    xs1_.z = d_lat1_;
+    launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
       set_expert_rows(T);

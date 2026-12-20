@@ -93,11 +93,17 @@ __global__ void k_relayout_s3(const uint8_t* __restrict__ raw, uint8_t* __restri
 }
 
 // ------------------------------------------------------------------------------------------------
-// Fallback dequant-to-BF16 kernel (for 9 <= M <= 15, pre-sm_75, or HIP)
+// Fallback dequant-to-BF16 / FP16 kernel (for 9 <= M <= 15, pre-sm_75, Volta/Turing FP16 TC, or HIP)
 // ------------------------------------------------------------------------------------------------
-template <int CODE>
+template <typename OutT> __device__ __forceinline__ OutT qsub_cvt_deq(float v);
+template <> __device__ __forceinline__ __nv_bfloat16 qsub_cvt_deq<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
+#if !defined(STRATA_USE_HIP)
+template <> __device__ __forceinline__ __half qsub_cvt_deq<__half>(float v) { return __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)); }
+#endif
+
+template <int CODE, typename OutT = __nv_bfloat16>
 __global__ void k_dequant_qsub(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
-                               const uint32_t* __restrict__ su, int K, int fwht, __nv_bfloat16* __restrict__ out) {
+                               const uint32_t* __restrict__ su, int K, int fwht, OutT* __restrict__ out) {
     __shared__ float s[128];
     const int row = blockIdx.x, tid = threadIdx.x;
     const size_t row_off = (size_t)row * K;
@@ -127,7 +133,7 @@ __global__ void k_dequant_qsub(const uint8_t* __restrict__ raw, const uint8_t* _
             fwht128_smem(s, tid);
             v = s[tid];
         }
-        out[idx] = __float2bfloat16_rn(v);
+        out[idx] = qsub_cvt_deq<OutT>(v);
         __syncthreads();
     }
 }
@@ -691,10 +697,18 @@ void launch_relayout_s3(const uint8_t* raw, size_t nsb, uint8_t* q3_lo, uint8_t*
 }
 void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                          int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st) {
-    if (code == DC_S4) qsub::k_dequant_qsub<DC_S4><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-    else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-    else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+    if (code == DC_S4) qsub::k_dequant_qsub<DC_S4, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+    else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+    else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
 }
+#if !defined(STRATA_USE_HIP)
+void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                           int N, int K, bool fwht, __half* out, cudaStream_t st) {
+    if (code == DC_S4) qsub::k_dequant_qsub<DC_S4, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+    else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+    else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
+}
+#endif
 void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                               const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
 #if !defined(STRATA_USE_HIP)

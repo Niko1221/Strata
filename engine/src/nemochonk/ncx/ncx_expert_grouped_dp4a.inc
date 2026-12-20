@@ -144,7 +144,7 @@ static bool launch_grouped_dp4a(const ExpDesc* tab, const int* ids, const int* p
     int* e = gs.wl;
     int* s = e + gs.cap2;
     int* c = s + gs.cap2;
-    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(ids, pairs, np, gs.order, e, s, c, gs.ng);
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(tab, ids, pairs, np, gs.order, e, s, c, gs.ng);
     Dp4aWork work{tab, gs.order, e, s, c, gs.ng, e8p};
     if (g_grouped_dp4a == 2) launch_dp4a_chain<true>(work, groups, ids, pairs, np, K10, clamp_scale, sc, st);
     else launch_dp4a_chain<false>(work, groups, ids, pairs, np, K10, clamp_scale, sc, st);

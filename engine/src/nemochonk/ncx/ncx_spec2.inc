@@ -14,36 +14,50 @@
 // The window size follows measured times: expected tokens / (window cost + draft cost) against a plain step.
 
 
-// GDP state history + rollback descriptors for verify windows (the same buffers load_dmtp makes), for runs without the DMTP-5 pack
+// Milestone 4: compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (zero ssm_hist, saves ~142-217 MiB VRAM!)
 static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
-    if (m.d_rb) return;
-    std::vector<NcRollbackDesc> desc;
+    if (m.d_gdp_commit) return;
+    std::vector<ncx::GdpCommitDesc> cdesc;
     for (auto& L2 : e.L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ssm_hist) {
-            g.q_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DQ * 3, &e.bytes_state);
-            g.k_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DK * 3, &e.bytes_state);
-            g.v_hist = e.dalloc<bf16>((size_t)HIST_SLOTS * DV * 3, &e.bytes_state);
-            g.ssm_hist = e.dalloc<float>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK, &e.bytes_state);
-        }
-        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2});
-        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2});
-        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2});
-        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
+        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &e.bytes_state);
+        cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
-    m.n_rb = (int)desc.size();
-    m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;
-    m.d_rb = e.dalloc<NcRollbackDesc>(desc.size());
-    CK(cudaMemcpy(m.d_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+    m.n_gdp_commit = (int)cdesc.size();
+    m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
+    CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
     if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
 }
-struct NgramLast {  // most recent end position of each n-gram of a growing token history
+
+// Milestone 4: Cleanroom dual-table stateful cursor SuffixDrafter.
+// Separates immutable prompt index (indexed once in reset()) from growing generated-token index (O(1) incremental sync),
+// stores bounded multi-position candidate slots per 3-gram to find longest suffix match up to 64 tokens, and maintains
+// a live stateful cursor that tracks contiguous matches across verify cycles with zero re-hashing.
+struct SuffixDrafter {
+    static constexpr int MAX_SLOTS = 4;
+    struct PosList {
+        int pos[MAX_SLOTS];
+        uint8_t count = 0;
+        uint8_t head = 0;
+        void push(int p) {
+            pos[head] = p;
+            head = (uint8_t)((head + 1) & (MAX_SLOTS - 1));
+            if (count < MAX_SLOTS) ++count;
+        }
+    };
     int n = 3;
-    std::unordered_map<uint64_t, int> last;
-    size_t done = 0;  // n-grams ending before this position are indexed
+    std::unordered_map<uint64_t, PosList> prompt_idx;
+    std::unordered_map<uint64_t, PosList> gen_idx;
+    size_t prompt_len = 0;
+    size_t gen_done = 0;
+    // Live stateful cursor: cur_pos is the next predicted token index in H (valid when cur_pos >= 0)
+    int cur_pos = -1;
+    int cur_len = 0;
+    bool cur_in_prompt = false;
+
     static uint64_t mix(uint64_t x) {
         x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
         return x;
@@ -53,16 +67,80 @@ struct NgramLast {  // most recent end position of each n-gram of a growing toke
         for (int i = 0; i < n; ++i) h = mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
         return h;
     }
-    // index every n-gram that ends at or before `upto` (inclusive); the newest suffix is looked up before it is indexed
-    void sync(const std::vector<int>& h, size_t upto) {
-        for (; done <= upto && done < h.size(); ++done) {
-            if ((int)done + 1 >= n) last[key(h.data() + done + 1 - n)] = (int)done;
+    void reset(const std::vector<int>& prompt, int look_min) {
+        n = std::max(2, look_min);
+        prompt_idx.clear();
+        gen_idx.clear();
+        prompt_len = prompt.size();
+        gen_done = prompt_len;
+        cur_pos = -1;
+        cur_len = 0;
+        cur_in_prompt = false;
+        if (prompt_len >= (size_t)n) {
+            prompt_idx.reserve(prompt_len);
+            for (size_t i = (size_t)(n - 1); i < prompt_len; ++i) {
+                prompt_idx[key(prompt.data() + i + 1 - (size_t)n)].push((int)i);
+            }
         }
     }
-    int find(const std::vector<int>& h) const {  // end position of the previous occurrence of the suffix, or -1
+    void sync_gen(const std::vector<int>& h, size_t upto) {
+        for (; gen_done <= upto && gen_done < h.size(); ++gen_done) {
+            if ((int)gen_done + 1 >= n) gen_idx[key(h.data() + gen_done + 1 - (size_t)n)].push((int)gen_done);
+        }
+    }
+    // Advance stateful cursor on each committed token (O(1), zero hashing while riding a match!)
+    void note_committed(const std::vector<int>& h, int tok) {
+        if (cur_pos >= 0 && cur_pos + 1 < (int)h.size() && h[(size_t)cur_pos] == tok) {
+            ++cur_pos;
+            cur_len = std::min(64, cur_len + 1);
+            return;
+        }
+        cur_pos = -1;
+        cur_len = 0;
+    }
+    // Returns end-position in H of the best suffix match (draft starts at end + 1), and sets match_len.
+    int find(const std::vector<int>& h, int& match_len) {
+        match_len = 0;
         if ((int)h.size() < n) return -1;
-        auto it = last.find(key(h.data() + h.size() - n));
-        return it == last.end() ? -1 : it->second;
+        // Fast path: live stateful cursor still valid and has remaining continuation tokens
+        if (cur_pos >= 1 && cur_pos < (int)h.size() - 1 && cur_len >= n) {
+            const int end = cur_pos - 1;
+            if (h[(size_t)end] == h.back()) {
+                match_len = cur_len;
+                return end;
+            }
+            cur_pos = -1;
+            cur_len = 0;
+        }
+        const uint64_t k = key(h.data() + h.size() - (size_t)n);
+        int best_end = -1;
+        int best_len = 0;
+        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl) {
+            auto it = tbl.find(k);
+            if (it == tbl.end()) return;
+            const PosList& pl = it->second;
+            for (int c = 0; c < (int)pl.count; ++c) {
+                const int end = pl.pos[c];
+                if (end < 0 || end + 1 >= (int)h.size()) continue;
+                int L = 0;
+                while (L < 64 && end - L >= 0 && (int)h.size() - 1 - L >= 0 &&
+                       h[(size_t)(end - L)] == h[h.size() - 1 - (size_t)L]) ++L;
+                if (L < n) continue;
+                if (L > best_len || (L == best_len && end > best_end)) {
+                    best_len = L;
+                    best_end = end;
+                }
+            }
+        };
+        scan(gen_idx);
+        scan(prompt_idx);
+        if (best_end >= 0) {
+            cur_pos = best_end + 1;
+            cur_len = best_len;
+            cur_in_prompt = ((size_t)best_end < prompt_len);
+            match_len = best_len;
+        }
+        return best_end;
     }
 };
 
@@ -87,7 +165,7 @@ struct Spec2 {
     std::vector<int> P;
     std::unordered_map<uint64_t, std::vector<int>> pidx;
     int pcur = -1, plast = 0, prun = 0;  // cursor, last valid cursor, tokens matched since the cursor was set
-    NgramLast look;
+    SuffixDrafter look;
     // measured costs (ms): verify window of t rows (forward + argmax + rollback), by t
     double cw[9] = {0};
     int cn[9] = {0};
@@ -120,7 +198,7 @@ struct Spec2 {
 
     static uint64_t pkey(const int* p) {
         uint64_t h = 0x9E3779B97F4A7C15ull;
-        for (int i = 0; i < 3; ++i) h = NgramLast::mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
+        for (int i = 0; i < 3; ++i) h = SuffixDrafter::mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
         return h;
     }
     void set_prediction(const std::vector<int>& pred) {
@@ -133,8 +211,7 @@ struct Spec2 {
         H = prompt;
         H.push_back(y0);
         gen_start = prompt.size();
-        look = NgramLast();
-        look.n = cfg.look_min;
+        look.reset(prompt, cfg.look_min);
         pcur = P.empty() ? -1 : 0;
         plast = 0;
         prun = 0;
@@ -232,13 +309,12 @@ struct Spec2 {
     Cand cand_look(double plain_rate) {
         Cand c;
         if (!cfg.use_look) return c;
-        look.sync(H, H.size() >= 2 ? H.size() - 2 : 0);
+        look.sync_gen(H, H.size() >= 2 ? H.size() - 2 : 0);
         ++st.look_try;
-        const int end = look.find(H);
+        int L = 0;
+        const int end = look.find(H, L);
         if (end < 0 || end + 1 >= (int)H.size()) return c;
         ++st.look_found;
-        int L = 0;
-        while (L < 64 && end - L >= 0 && H[(size_t)(end - L)] == H[H.size() - 1 - (size_t)L]) ++L;
         if (L < cfg.look_min) return c;
         ++st.look_minlen;
         st.look_Lsum += (uint64_t)L;
@@ -462,7 +538,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
     for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, e.st);
+    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
@@ -501,8 +577,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         }
     }
-    // the next position: history, cursors, MTP dynamic context arena + catch-up
-    for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); }
+    // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up
+    for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); S.look.note_committed(S.H, t); }
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
     // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.

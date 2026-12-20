@@ -81,6 +81,13 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// Cleanroom IEEE-754 zero-I2F conversion for signed |v| <= 4194303 (2^22 - 1):
+// 0x4B400000u is 1.5 * 2^23 = 12582912.0f; adding signed v never overflows the mantissa,
+// yielding bit-exact (float)v using full-rate ops instead of quarter-rate I2F on sm_86.
+__device__ __forceinline__ float i2f_fast(int v) {
+    return __uint_as_float(0x4B400000u + (uint32_t)v) - 12582912.0f;
+}
+
 // S3_K table: index = (low 8 bits: 4 two-bit fields) | (4 high bits) << 8 -> 4 signed bytes 2q-7, q = field + 4 * highbit
 __device__ __forceinline__ void init_s3_lut(uint32_t* lut) {
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
@@ -113,21 +120,23 @@ __device__ __forceinline__ int unit_int(const SbRaw& r, int x0, int x1, const ui
 }
 template <int C, bool X16>
 __device__ __forceinline__ float unit_val(const SbRaw& r, int2 xh, int2 xl, const uint32_t* lut) {
-    int s = unit_int<C>(r, xh.x, xh.y, lut);
-    if constexpr (X16) s = s * 256 + unit_int<C>(r, xl.x, xl.y, lut);
-    return (float)s * (C == DC_S3 ? 0.5f * r.eff : r.eff);
+    const float sh = i2f_fast(unit_int<C>(r, xh.x, xh.y, lut));
+    float fs = sh;
+    if constexpr (X16) fs = fmaf(sh, 256.0f, i2f_fast(unit_int<C>(r, xl.x, xl.y, lut)));
+    return fs * (C == DC_S3 ? 0.5f * r.eff : r.eff);
 }
 template <bool X16>
 __device__ __forceinline__ float mx_val(uint32_t w, int2 xh, int2 xl, uint32_t e) {
     const int m0 = mx4_i8(w), m1 = mx4_i8(w >> 16);
-    int s = __dp4a(m0, xh.x, 0);
+    int s = __dp4a(m0, xh.x, 0x4B400000);
     s = __dp4a(m1, xh.y, s);
+    float fs = __uint_as_float((uint32_t)s) - 12582912.0f;
     if constexpr (X16) {
-        int t = __dp4a(m0, xl.x, 0);
+        int t = __dp4a(m0, xl.x, 0x4B400000);
         t = __dp4a(m1, xl.y, t);
-        s = s * 256 + t;
+        fs = fmaf(fs, 256.0f, __uint_as_float((uint32_t)t) - 12582912.0f);
     }
-    return (float)s * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));  // the pack defines UE8M0 255 as 0 (not inf)
+    return fs * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));  // the pack defines UE8M0 255 as 0 (not inf)
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -267,33 +267,27 @@ bool Engine::load_dmtp(const std::string& path) {
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
 #endif
-    // GDP state history + rollback descriptors
-    std::vector<NcRollbackDesc> desc;
+    // Zero-history compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (saves ~208 MiB VRAM)
+    std::vector<ncx::GdpCommitDesc> cdesc;
     for (auto& L2 : L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        g.q_hist = dalloc<bf16>((size_t)HIST_SLOTS * DQ * 3, &bytes_state);
-        g.k_hist = dalloc<bf16>((size_t)HIST_SLOTS * DK * 3, &bytes_state);
-        g.v_hist = dalloc<bf16>((size_t)HIST_SLOTS * DV * 3, &bytes_state);
-        g.ssm_hist = dalloc<float>((size_t)HIST_SLOTS * GDP_HEADS * GDP_V * GDP_QK, &bytes_state);
-        desc.push_back({g.q_conv, g.q_hist, (unsigned long long)DQ * 3 * 2});
-        desc.push_back({g.k_conv, g.k_hist, (unsigned long long)DK * 3 * 2});
-        desc.push_back({g.v_conv, g.v_hist, (unsigned long long)DV * 3 * 2});
-        desc.push_back({g.ssm, g.ssm_hist, (unsigned long long)GDP_HEADS * GDP_V * GDP_QK * 4});
+        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+        cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
-    m.n_rb = (int)desc.size();
-    m.rb_max = (size_t)GDP_HEADS * GDP_V * GDP_QK * 4;
-    m.d_rb = dalloc<NcRollbackDesc>(desc.size());
-    CK(cudaMemcpy(m.d_rb, desc.data(), desc.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
+    m.n_gdp_commit = (int)cdesc.size();
+    m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
+    CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;
     size_t fb_after = 0, tb_after = 0;
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy 16K+512 (15.5 MiB), INT8 KV ring W=%d (%.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy 16K+512 (15.5 MiB), INT8 KV ring W=%d (%.1f MiB), zero-history gdp_commit (%d GDP layers, %.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
                  n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, m.W_mtp,
-                 ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
+                 ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, m.n_gdp_commit,
+                 (double)m.n_gdp_commit * HIST_SLOTS * GDP_FUSED * 2.0 / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
 }
 
@@ -654,8 +648,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         m.accepted += (uint64_t)n_acc;
         m.emitted += (uint64_t)n_acc + 1;
         const double tcp = now_s(); m.t_verify += tcp - tcv;
-        // roll the GDP state and the KV position back to "after y_cur + n_acc drafts"
-        nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, st);
+        // commit the accepted GDP state (y_cur + n_acc drafts) in ONE single 2D-grid launch across all GDP layers
+        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, st);
         pos = pos0 + n_acc + 1;
         // MTP cache sync: pairs (chain[j], h after token j) for the accepted drafts
         if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);

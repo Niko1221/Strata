@@ -215,9 +215,36 @@ static size_t pp_scratch_elems(int rows, bool x16) {
     return ncx::pp_dp4a_bytes(rows, 12288, x16) / sizeof(bf16);
 }
 
-// Exact device bytes allocated by load_dmtp/gdp_hist_setup for every GDP layer's rollback history.
+// Exact device bytes allocated by load_dmtp for every GDP layer's compact ver_fused buffer (zero ssm_hist, saves ~208 MiB VRAM).
 static constexpr size_t gdp_history_bytes(size_t ngdp) {
-    return ngdp * (size_t)HIST_SLOTS * ((size_t)(DQ + DK + DV) * 3 * sizeof(bf16) + (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float));
+    return ngdp * (size_t)HIST_SLOTS * (size_t)GDP_FUSED * sizeof(bf16);
+}
+
+// Per-layer non-uniform slot priority weights for the 28 MoE layers: layers 0..5 receive ~1.3-1.4x priority
+// during hot-pool seeding and LRU eviction (NCX_LAYER_WEIGHT=0 disables).
+static constexpr float kLayerSlotWeights[28] = {
+    1.40f, 1.38f, 1.35f, 1.32f, 1.30f, 1.28f,
+    1.15f, 1.12f, 1.10f, 1.08f, 1.05f, 1.03f,
+    1.00f, 1.00f, 1.00f, 1.00f, 0.98f, 0.98f,
+    0.96f, 0.96f, 0.94f, 0.94f, 0.92f, 0.92f,
+    0.90f, 0.90f, 0.88f, 0.88f
+};
+static constexpr float kLayerSlotInvWeights[28] = {
+    1.0f / 1.40f, 1.0f / 1.38f, 1.0f / 1.35f, 1.0f / 1.32f, 1.0f / 1.30f, 1.0f / 1.28f,
+    1.0f / 1.15f, 1.0f / 1.12f, 1.0f / 1.10f, 1.0f / 1.08f, 1.0f / 1.05f, 1.0f / 1.03f,
+    1.0f / 1.00f, 1.0f / 1.00f, 1.0f / 1.00f, 1.0f / 1.00f, 1.0f / 0.98f, 1.0f / 0.98f,
+    1.0f / 0.96f, 1.0f / 0.96f, 1.0f / 0.94f, 1.0f / 0.94f, 1.0f / 0.92f, 1.0f / 0.92f,
+    1.0f / 0.90f, 1.0f / 0.90f, 1.0f / 0.88f, 1.0f / 0.88f
+};
+static inline float layer_slot_weight(int moe_layer) {
+    static const bool on = !std::getenv("NCX_LAYER_WEIGHT") || std::atoi(std::getenv("NCX_LAYER_WEIGHT")) != 0;
+    if (!on || moe_layer < 0) return 1.0f;
+    return kLayerSlotWeights[moe_layer < 28 ? moe_layer : 27];
+}
+static inline float layer_slot_inv_weight(int moe_layer) {
+    static const bool on = !std::getenv("NCX_LAYER_WEIGHT") || std::atoi(std::getenv("NCX_LAYER_WEIGHT")) != 0;
+    if (!on || moe_layer < 0) return 1.0f;
+    return kLayerSlotInvWeights[moe_layer < 28 ? moe_layer : 27];
 }
 
 // A trunk linear [N,K]: S8_K (int8 + per-64 float scale), native sub-byte (S4_K / S3_K / MXFP4), or plain BF16
@@ -241,7 +268,8 @@ struct Gdp {
     float *A_log = nullptr, *dt_bias = nullptr;
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
-    // speculative verify: state after each of the first HIST_SLOTS tokens of a verify pass (allocated on demand)
+    // speculative verify: compact raw verify inputs [HIST_SLOTS, GDP_FUSED] BF16 (~6 MiB total across all GDP layers, replaces ~142-217 MiB ssm_hist)
+    bf16* ver_fused = nullptr;
     bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr;
     float* ssm_hist = nullptr;
 };
@@ -490,6 +518,28 @@ struct Engine {
     int pp_evicted = 0, pp_old_nslots = 0, pp_old_nscratch = 0;
     size_t pp_fb0 = 0;
     long pp_miss0 = 0;
+    // Layer-major multi-chunk pool prefill + zero-host-sync static ExpDesc staging plan (built once in pp_begin)
+    struct PPStgGroup {
+        int moe_slot = 0;
+        int half = 0;
+        std::vector<int> gs;
+        std::vector<int> slots;
+    };
+    bool pp_lm_on = false;
+    bool pp_super_had_prev = false;
+    int pp_super_T = 0;              // super-batch token capacity (>= pp_T; S = ceil(pp_super_T / pp_T) chunks)
+    size_t pp_borrow_start = 0;      // byte offset of borrowed tail in tier.d_pool
+    size_t pp_arena_lo = 0, pp_arena_hi = 0;
+    int pp_stg_used_hi = 0;          // max staging slot index written in [pp_old_nslots, tier.nslots)
+    ncx::ExpDesc* d_pp_res_tab = nullptr;
+    ncx::ExpDesc* d_pp_stg_tabs = nullptr;
+    std::vector<PPStgGroup> pp_stg_groups;
+    std::vector<int> pp_layer_g0, pp_layer_gn;
+    float* d_lm_streams = nullptr;
+    bf16* d_lm_latent = nullptr;
+    float* d_lm_zacc = nullptr;
+    int32_t* d_lm_ids = nullptr;
+    float* d_lm_wts = nullptr;
     template <class F> void row_ptrs(F f) {
         f(d_emb_raw); f(d_streams); f(d_ids); f(d_emb); f(d_normed); f(d_shortcut); f(d_mixer); f(d_ffn_in); f(d_ffn_out); f(d_shared_out); f(d_routed_out); f(d_shared_inter); f(d_dense_inter);
         f(d_gdp_fused); f(d_gdp_q); f(d_gdp_k); f(d_gdp_v); f(d_gdp_qc); f(d_gdp_kc); f(d_gdp_vc); f(d_gdp_gate); f(d_gdp_decay); f(d_gdp_beta); f(d_gdp_o); f(d_gdp_onorm);
@@ -497,11 +547,11 @@ struct Engine {
         f(d_router); f(d_topk_ids); f(d_topk_wts); f(d_latent); f(d_zroute); f(d_znorm);
         f(xs.zp); f(xs.zh); f(xs.h); f(xs.a); f(xs.y); f(xs.aq); f(xs.as); f(d_final_h); f(d_pairs);
     }
-    // sp-pp-pool: the borrowed prefill chunk + deferred prefill experts are measured on Ampere / Ada / Blackwell / RDNA3 pool cards; Turing / Volta / Pascal and the rest keep the old prefill unless NCX_PP_CHUNK / NCX_PP_DEFER ask
+    // sp-pp-pool: the borrowed prefill chunk + deferred prefill experts are measured on Ampere / Ada / Blackwell / Volta / RDNA3 pool cards; Turing / Pascal keep the old prefill unless NCX_PP_CHUNK / NCX_PP_DEFER ask
     bool pp_cls_ok(const char* env) const {
         if (std::getenv(env)) return true;
         return arch.cls == ncx::ArchClass::AMPERE || arch.cls == ncx::ArchClass::ADA || arch.cls == ncx::ArchClass::BW_SMALL || arch.cls == ncx::ArchClass::BW_BIG
-               || arch.cls == ncx::ArchClass::RDNA3;
+               || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA3;
     }
     int idx_tile() const {
         if (max_ctx >= 524288) return 8;
@@ -511,6 +561,9 @@ struct Engine {
     void alloc_row_scratch(size_t T);
     int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
+    void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
+    void prefill_super(const int* ids, int M_tot, bool want_last_logits);
+    void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
@@ -548,6 +601,7 @@ struct Engine {
     bf16 *d_dsa_q = nullptr, *d_dsa_k = nullptr, *d_dsa_v = nullptr, *d_dsa_o = nullptr, *d_idx_qin = nullptr, *d_idx_q = nullptr,
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
+    size_t idx_scores_elems = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
     float* d_router = nullptr;
@@ -920,20 +974,24 @@ struct Engine {
         (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
         return false;
 #else
-        if (!f16tc || !d_a16 || !d_c32 || !wscr || M > Tmax || w.K > 12288 || (w.K & 7)) return false;
+        __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
+        float* c32 = xs.h ? xs.h : d_c32;
+        const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
+        if (!f16tc || !a16 || !c32 || !wscr || M > Tcap || w.K > 12288 || (w.K & 7)) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
-        ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
-        ncx::launch_bf16_to_h(x, d_a16, (size_t)M * w.K, st);
+        if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
+        else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
+        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
-        const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_elems / (size_t)M) & ~(size_t)7);
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_cap / (size_t)M) & ~(size_t)7);
         for (int n0 = 0; n0 < w.N; n0 += nsl) {
             const int nn = std::min(nsl, w.N - n0);
-            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, d_a16, CUDA_R_16F, w.K, &zero,
-                                                  d_c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
-            if (yb) ncx::launch_slice_out_bf16(d_c32, M, nn, w.N, n0, yb, st);
-            else ncx::launch_slice_out_f32(d_c32, M, nn, w.N, n0, yf, st);
+            if (yb) ncx::launch_slice_out_bf16(c32, M, nn, w.N, n0, yb, st);
+            else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
         }
         return true;
 #endif
@@ -964,6 +1022,7 @@ struct Engine {
             if (w.code == ncx::C_S4_K && ncx::launch_gemm_q4_wmma_bf16(w.raw, w.sd, w.su, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st)) return;
 #endif
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+            if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_wscratch, st);
             nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
             return;
@@ -1193,7 +1252,7 @@ struct Engine {
             if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
-        if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // nc-fastmtp: verify-window state history
+        if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
@@ -1313,6 +1372,8 @@ struct Engine {
         NcRollbackDesc* d_rb = nullptr;
         int n_rb = 0;
         size_t rb_max = 0;
+        ncx::GdpCommitDesc* d_gdp_commit = nullptr;
+        int n_gdp_commit = 0;
         void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; anchor_ready = false; }
     } mtp;
     bool load_dmtp(const std::string& path);
@@ -1622,7 +1683,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     Tcap = Tmax;
     gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
     CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
-    d_idx_scores = dalloc<float>((size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx);
+    idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
+    d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
@@ -1643,7 +1705,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const char* ppx = std::getenv("NCX_PP_X16");
-        if (!use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : 1);
+        if (!use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
     }
     // On sm_75+ with use_pp && pp_tile active, every S8_K prefill GEMM (M >= 9) runs directly from int8 weights without dequant scratch (saves ~109 MiB VRAM).
     if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc)) d_wscratch = dalloc<bf16>(wscratch_elems);
@@ -1697,6 +1759,19 @@ void Engine::alloc_row_scratch(size_t T) {
     d_shared_out = dalloc<bf16>(T * H);
     d_routed_out = dalloc<bf16>(T * H);
     const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
+    static const bool gdp_fast_env = (!std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0) && !std::getenv("NCX_NO_WY");
+    static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
+    const bool skip_gdp_split = pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+    const bool skip_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16);
+    const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
+                           (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
+    const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
+#if !defined(STRATA_USE_HIP)
+    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
+#else
+    const bool skip_xs_ha = false;
+#endif
     const bool aq_two_plane = (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
@@ -1713,15 +1788,15 @@ void Engine::alloc_row_scratch(size_t T) {
         // GDP and DSA mixers are mutually exclusive per layer.
         const size_t base_mix = arena_used;
         d_gdp_fused = dalloc<bf16>(T * GDP_FUSED);
-        d_gdp_q = dalloc<bf16>(T * DQ);
-        d_gdp_k = dalloc<bf16>(T * DK);
-        d_gdp_v = dalloc<bf16>(T * DV);
-        d_gdp_qc = dalloc<bf16>(T * DQ);
-        d_gdp_kc = dalloc<bf16>(T * DK);
-        d_gdp_vc = dalloc<bf16>(T * DV);
-        d_gdp_gate = dalloc<bf16>(T * DG);
-        d_gdp_decay = dalloc<bf16>(T * DD);
-        d_gdp_beta = dalloc<bf16>(T * DB);
+        d_gdp_q = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
+        d_gdp_k = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
+        d_gdp_v = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
+        d_gdp_qc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
+        d_gdp_kc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
+        d_gdp_vc = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
+        d_gdp_gate = skip_gdp_split ? nullptr : dalloc<bf16>(T * DG);
+        d_gdp_decay = skip_gdp_split ? nullptr : dalloc<bf16>(T * DD);
+        d_gdp_beta = skip_gdp_split ? nullptr : dalloc<bf16>(T * DB);
         d_gdp_o = dalloc<bf16>(T * DG);
         d_gdp_onorm = dalloc<bf16>(T * DG);
         const size_t gdp_end = arena_used;
@@ -1736,8 +1811,8 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
         d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-        d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
-        d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
+        d_split_o = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
+        d_split_ml = skip_split ? nullptr : dalloc<float>(split_slots * ATT_HEADS * 2);
         arena_used = std::max(gdp_end, arena_used);
         mix_ffn_end = arena_used;
     } else {
@@ -1783,7 +1858,7 @@ void Engine::alloc_row_scratch(size_t T) {
         if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
-        xs.h = dalloc<float>(T * TOPK * IDIM);
+        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
@@ -1805,8 +1880,8 @@ void Engine::alloc_row_scratch(size_t T) {
             arena_used = after_perm;
         }
     } else {
-        xs.h = dalloc<float>(T * TOPK * IDIM);
-        xs.a = f16tc ? dalloc<float>(T * TOPK * IDIM) : xs.h;  // k_expert_act operates block-independently in place; saves 160 KiB/tok on sm_80+
+        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
+        xs.a = skip_xs_ha ? nullptr : (f16tc ? dalloc<float>(T * TOPK * IDIM) : xs.h);
         xs.y = dalloc<float>(T * TOPK * LAT);
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
@@ -1932,17 +2007,19 @@ void Engine::setup_experts() {
     size_t pool_bytes = avail & ~(size_t)16383;
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
-    // Traffic-density sorting (p_hit / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
+    // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
     static const bool sort_density = !std::getenv("NCX_SORT_DENSITY") || std::atoi(std::getenv("NCX_SORT_DENSITY")) != 0;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         const auto& xa = pack.experts[(size_t)a];
         const auto& xb = pack.experts[(size_t)b];
+        const double wa = (double)xa.p_hit * (double)layer_slot_weight(a / NEXP);
+        const double wb = (double)xb.p_hit * (double)layer_slot_weight(b / NEXP);
         if (sort_density) {
-            const double da = (double)xa.p_hit / (double)std::max<uint32_t>(1u, xa.bytes);
-            const double db = (double)xb.p_hit / (double)std::max<uint32_t>(1u, xb.bytes);
+            const double da = wa / (double)std::max<uint32_t>(1u, xa.bytes);
+            const double db = wb / (double)std::max<uint32_t>(1u, xb.bytes);
             if (da != db) return da > db;
         }
-        return xa.p_hit > xb.p_hit;
+        return wa > wb;
     });
     // One filtered order drives slot sizing, RAM pinning, calibration and seeding in --peer-pool mode.
     if (peer) order.erase(std::remove_if(order.begin(), order.end(), [&](int g) { return peer_own1[(size_t)g] != 0; }), order.end());
@@ -2508,42 +2585,78 @@ bool Engine::ensure_kv_for(int tokens) {
     return true;
 }
 
-// sp-pp-pool: borrow the row scratch of a big prefill chunk from the coldest hot expert slots (see the members of Engine). Returns the chunk the caller should use.
+// sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
+// from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
+    if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || pp_max <= tmax || n_tokens <= tmax || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    if (n_tokens <= tmax && pp_max <= tmax) return tmax;
+    if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = (double)arch.vram_bytes < 10.5 * 1073741824.0;
     const double frac = std::getenv("NCX_PP_FRAC") ? std::atof(std::getenv("NCX_PP_FRAC")) : (small_vram ? 0.78 : 0.8);
     const size_t hot_base = tier.slot_off[0];
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;  // extra uniform staging slots for the missing experts of a layer
+    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
-    int T = std::min(pp_max, n_tokens);
-    size_t need = 0;
+    int T = std::min(std::max(pp_max, tmax), n_tokens);
+    // Align chunk size T to multiple of 64 when > tmax
+    if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
+    size_t row_need = 0;
     pp_saved.clear();
-    row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
+    row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });
     pp_aliasing = true;
     for (;;) {
         dmode = 1; arena_used = 0;
         alloc_row_scratch((size_t)T);
         dmode = 0;
-        need = arena_used + 512 + extra;
-        if ((double)need <= frac * (double)hot_span || T <= 2 * tmax) break;
-        T = std::max(2 * tmax, (T * 3 / 4) & ~63);
+        row_need = arena_used + 512;
+        if ((double)(row_need + extra) <= frac * (double)hot_span || T <= tmax) break;
+        T = std::max(tmax, (T * 3 / 4) & ~63);
     }
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if (T <= tmax || (double)need > frac * (double)hot_span) return tmax;
-    int k = tier.nhot_active - 1;  // evict the tail slots [k, nhot_active): the largest k whose tail holds the arena
+    if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+
+    // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
+    const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
+    const size_t n_moe = pack.moe_ids.size();
+    const int nscr_total = tier.nscratch + std::max(0, stage_n);
+    const int pf_half_est = std::max(1, nscr_total / 2);
+    const size_t max_stg_groups = n_moe * (size_t)((NEXP + pf_half_est - 1) / pf_half_est);
+    const size_t tab_need = (n_moe + max_stg_groups) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
+    const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + (size_t)LAT * 4 + (size_t)TOPK * 4 + (size_t)TOPK * 4;
+    const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
+
+    int super_T = T;
+    if (lm_env && n_tokens > T) {
+        const double hot_gib = (double)hot_span / 1073741824.0;
+        int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
+        if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
+        const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : 0.35;
+        const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
+        int cand = std::min(n_tokens, default_cap);
+        while (cand > T) {
+            const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
+            if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
+            cand = std::max(T, ((cand / T) - 1) * T);
+        }
+    }
+    const bool use_multi = (super_T > T);
+    const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
+    const size_t need = row_need + extra + tab_need + lm_need;
+
+    int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
     if (hot_end - start < need) return tmax;
+
     const double t0 = now_s();
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamSynchronize(stc));
@@ -2556,7 +2669,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_evicted = tier.nhot_active - k;
     pp_old_nslots = tier.nslots;
     pp_old_nscratch = tier.nscratch;
-    for (int i = 0; i < std::max(0, stage_n); ++i) {  // the staging slots are appended to the scratch region (uniform, never kept)
+    pp_borrow_start = start;
+    pp_stg_used_hi = pp_old_nslots;
+    for (int i = 0; i < std::max(0, stage_n); ++i) {
         tier.slot_off.push_back(start + (size_t)i * tier.slot_bytes);
         tier.slot_cap.push_back((uint32_t)tier.slot_bytes);
         tier.slot_g.push_back(-1);
@@ -2572,21 +2687,102 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_aliasing = true;
     alloc_row_scratch((size_t)T);
     pp_aliasing = false;
+    // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
+    d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
+    // Build static resident & off-card staging plan for ALL MoE layers ONCE (zero host sync during prefill!)
+    const int pf_half = std::max(1, tier.nscratch / 2);
+    const int pf_sbase = tier.nslots - tier.nscratch;
+    std::vector<ncx::ExpDesc> h_res(n_moe * NEXP);
+    pp_stg_groups.clear();
+    pp_layer_g0.assign(n_moe, 0);
+    pp_layer_gn.assign(n_moe, 0);
+    for (size_t m = 0; m < n_moe; ++m) {
+        std::vector<int> off_e;
+        off_e.reserve(NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t g = m * NEXP + (size_t)e;
+            ncx::ExpDesc d = h_tab_meta[g];
+            const int r = tier.res[g];
+            if (r >= 0 && r < tier.nhot_active) {
+                d.base = tier.d_pool + tier.slot_off[(size_t)r];
+            } else {
+                d.base = nullptr;
+                off_e.push_back(e);
+            }
+            h_res[g] = d;
+        }
+        pp_layer_g0[m] = (int)pp_stg_groups.size();
+        for (size_t idx = 0; idx < off_e.size(); idx += (size_t)pf_half) {
+            const int gi = (int)pp_stg_groups.size();
+            const int half = gi & 1;
+            PPStgGroup grp;
+            grp.moe_slot = (int)m;
+            grp.half = half;
+            const size_t cnt = std::min((size_t)pf_half, off_e.size() - idx);
+            grp.gs.reserve(cnt);
+            grp.slots.reserve(cnt);
+            for (size_t j = 0; j < cnt; ++j) {
+                const int e = off_e[idx + j];
+                grp.gs.push_back((int)(m * NEXP) + e);
+                grp.slots.push_back(pf_sbase + half * pf_half + (int)j);
+            }
+            pp_stg_groups.push_back(std::move(grp));
+        }
+        pp_layer_gn[m] = (int)pp_stg_groups.size() - pp_layer_g0[m];
+    }
+    const size_t n_stg = pp_stg_groups.size();
+    d_pp_stg_tabs = n_stg ? dalloc<ncx::ExpDesc>(n_stg * NEXP) : nullptr;
+    if (use_multi) {
+        d_lm_streams = dalloc<float>((size_t)super_T * R * H);
+        d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);
+        d_lm_zacc = dalloc<float>((size_t)super_T * LAT);
+        d_lm_ids = dalloc<int32_t>((size_t)super_T * TOPK);
+        d_lm_wts = dalloc<float>((size_t)super_T * TOPK);
+    } else {
+        d_lm_streams = d_streams;
+        d_lm_latent = d_latent;
+        d_lm_zacc = dalloc<float>((size_t)T * LAT);
+        d_lm_ids = d_topk_ids;
+        d_lm_wts = d_topk_wts;
+    }
     dmode = 0;
+    pp_arena_lo = start + extra;
+    pp_arena_hi = start + extra + arena_used;
     pp_arena_bytes = arena_used;
+    // Upload static resident + staging ExpDesc tables ONCE (sync memcpy from local stack vectors)
+    CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+    if (n_stg > 0) {
+        std::vector<ncx::ExpDesc> h_stg(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        for (size_t gi = 0; gi < n_stg; ++gi) {
+            const PPStgGroup& grp = pp_stg_groups[gi];
+            for (size_t j = 0; j < grp.gs.size(); ++j) {
+                const int g = grp.gs[j];
+                const int e = g % NEXP;
+                ncx::ExpDesc d = h_tab_meta[(size_t)g];
+                d.base = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                h_stg[gi * NEXP + (size_t)e] = d;
+            }
+        }
+        CK(cudaMemcpy(d_pp_stg_tabs, h_stg.data(), h_stg.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+    }
     pp_on = true;
+    pp_lm_on = lm_env && (tier.nscratch >= 2);
+    pp_super_had_prev = false;
     pp_T = T;
+    pp_super_T = super_T;
     Tcap = T;
     pp_t_begin = now_s();
     pp_fb0 = tier.fetch_bytes;
     pp_miss0 = (long)tier.misses;
-    std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d): %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
-                 pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), 1e3 * (now_s() - t0));
-    std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots\n", std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch);
+    std::fprintf(stderr, "[pp-pool] prefill chunk %d (super %d, S=%d, decode %d): %.2f GiB borrowed from %d hot slots (%d evicted, %.0f%%), %zu stg groups, %.0f ms\n",
+                 T, super_T, (super_T + T - 1) / T, tmax, pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(),
+                 100.0 * (double)(hot_end - start) / (double)std::max<size_t>(1, hot_span), n_stg, 1e3 * (now_s() - t0));
+    std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots (%d/half)\n",
+                 std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch, pf_half);
     return T;
 }
 
-// give the slots back: the evicted experts are copied into the very same slots, the small row scratch is current again
+// give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
 void Engine::pp_end() {
     if (!pp_on) return;
     const double t0 = now_s();
@@ -2596,9 +2792,23 @@ void Engine::pp_end() {
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
     d_arena = nullptr;
+    d_pp_res_tab = nullptr;
+    d_pp_stg_tabs = nullptr;
+    d_lm_streams = nullptr;
+    d_lm_latent = nullptr;
+    d_lm_zacc = nullptr;
+    d_lm_ids = nullptr;
+    d_lm_wts = nullptr;
+    pp_stg_groups.clear();
     pp_on = false;
+    pp_lm_on = false;
+    pp_super_T = 0;
     Tcap = Tmax;
     CK(cudaStreamSynchronize(stc));
+    const size_t stg_written_lo = pp_borrow_start;
+    const size_t stg_written_hi = (pp_stg_used_hi > pp_old_nslots)
+        ? (pp_borrow_start + (size_t)(pp_stg_used_hi - pp_old_nslots) * tier.slot_bytes)
+        : pp_borrow_start;
     tier.slot_off.resize((size_t)pp_old_nslots);
     tier.slot_cap.resize((size_t)pp_old_nslots);
     tier.slot_g.resize((size_t)pp_old_nslots);
@@ -2607,20 +2817,36 @@ void Engine::pp_end() {
     tier.nslots = pp_old_nslots;
     tier.nscratch = pp_old_nscratch;
     const size_t fb = tier.fetch_bytes;
+    std::vector<int> r_gs, r_slots;
+    r_gs.reserve(pp_ev.size());
+    r_slots.reserve(pp_ev.size());
+    size_t reused_untouched = 0;
     for (const PPEvict& v : pp_ev) {
-        fetch_expert(v.g, v.slot, stc);
+        const size_t slo = tier.slot_off[(size_t)v.slot];
+        const size_t shi = slo + tier.slot_cap[(size_t)v.slot];
+        const bool hit_stg = (stg_written_hi > stg_written_lo) && (slo < stg_written_hi && shi > stg_written_lo);
+        const bool hit_arena = (slo < pp_arena_hi && shi > pp_arena_lo);
+        if (hit_stg || hit_arena) {
+            r_gs.push_back(v.g);
+            r_slots.push_back(v.slot);
+        } else {
+            ++reused_untouched;
+        }
         tier.res[(size_t)v.g] = v.slot;
         tier.slot_g[(size_t)v.slot] = v.g;
         tier.last[(size_t)v.slot] = v.last;
     }
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    if (!r_gs.empty()) fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
     tier.fetch_bytes = fb;
     CK(cudaEventRecord(ev_copy, stc));
     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
     pp_t_end = now_s();
-    std::fprintf(stderr, "[pp-pool] restored %zu experts into their hot slots, %.0f ms issue (prefill %.2fs since begin)\n", pp_ev.size(), 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
-    std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n", pf_gib, pf_s, pf_gib / pf_s, pf_gib * 1.073741824 / pf_s, (long)tier.misses - pp_miss0);
+    std::fprintf(stderr, "[pp-pool] restored %zu experts (%zu reused untouched, zero copy), %.0f ms issue (prefill %.2fs since begin)\n",
+                 r_gs.size(), reused_untouched, 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
+    std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n",
+                 pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
     pp_ev.clear();
 }
 
@@ -2656,6 +2882,198 @@ bool Engine::ensure_stage() {
     tier.h_stage = stage;
     for (int i = 0; i < Tier::NSTAGE; ++i) tier.stage_ev[i] = events[i];
     return true;
+}
+
+void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs) {
+    if (count <= 0) return;
+    if (!cs) cs = st;
+    std::vector<void*> dsts;
+    std::vector<const void*> srcs;
+    std::vector<size_t> sizes;
+    dsts.reserve((size_t)count);
+    srcs.reserve((size_t)count);
+    sizes.reserve((size_t)count);
+    for (int i = 0; i < count; ++i) {
+        const int g = gs[i], slot = slots[i];
+        const ncx::Expert& x = pack.experts[(size_t)g];
+        if (tier.pin_off[(size_t)g] >= 0) {
+            dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
+            srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
+            sizes.push_back(x.bytes);
+            tier.fetch_bytes += x.bytes;
+        } else {
+            fetch_expert(g, slot, cs);
+        }
+    }
+    if (dsts.empty()) return;
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    static const bool use_batch = !std::getenv("NCX_DMA_BATCH") || std::atoi(std::getenv("NCX_DMA_BATCH")) != 0;
+    if (use_batch && dsts.size() > 1) {
+        cudaMemcpyAttributes attr{};
+        attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+        attr.srcLocHint.type = cudaMemLocationTypeHost;
+        attr.dstLocHint.type = cudaMemLocationTypeDevice;
+        attr.dstLocHint.id = 0;
+        size_t attrIdx = 0;
+        cudaError_t be = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attrIdx, 1, cs);
+        if (be == cudaSuccess) return;
+        (void)cudaGetLastError();
+    }
+#endif
+    for (size_t i = 0; i < dsts.size(); ++i) {
+        CK(cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyHostToDevice, cs));
+    }
+}
+
+void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
+    const int C = pp_T;
+    const int S = (M_tot + C - 1) / C;
+    if (pos + M_tot > max_ctx) { std::fprintf(stderr, "prefill_super: pos=%d + M=%d exceeds max_ctx=%d\n", pos, M_tot, max_ctx); std::exit(4); }
+    if (kv_elastic) {
+        if (!ensure_kv_for(pos + M_tot)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + M_tot); std::exit(5); }
+    }
+    kv_ensure(pos + M_tot);
+    // Step 0: embed all S chunks into d_lm_streams (synchronize before reusing pinned h_emb_raw on c > 0)
+    for (int c = 0; c < S; ++c) {
+        const int off = c * C;
+        const int Tc = std::min(C, M_tot - off);
+        if (c > 0) CK(cudaStreamSynchronize(st));
+        embed_rows(ids + off, Tc);
+        nc_embed_to_wide_streams(d_emb, d_lm_streams + (size_t)off * R * H, Tc, H, R, st);
+    }
+    // Step 1: inter-layer double-buffered staging runner across ALL MoE layers (zero host sync!)
+    static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;
+    const int n_stg = (int)pp_stg_groups.size();
+    int next_stg = 0;
+    auto issue_stg = [&]() {
+        if (next_stg >= n_stg) return;
+        const int gi = next_stg++;
+        const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
+        const int h = grp.half;
+        if (gi >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
+        if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+        for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
+        tier.misses += grp.gs.size();
+        tier.scratch_fetch += grp.gs.size();
+        CK(cudaEventRecord(ev_cp[h], stc));
+    };
+#if !defined(STRATA_USE_HIP)
+    issue_stg();
+    issue_stg();
+#endif
+    float* const saved_streams = d_streams;
+    const int nl = (int)L.size();
+    for (int li = 0; li < nl; ++li) {
+        Layer& l = L[(size_t)li];
+        if (l.ffn != 2) {
+            for (int c = 0; c < S; ++c) {
+                const int off = c * C;
+                const int Tc = std::min(C, M_tot - off);
+                d_streams = d_lm_streams + (size_t)off * R * H;
+                if (l.mixer) {
+                    nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
+                    if (l.mixer == 1) run_gdp(l, Tc, true);
+                    else run_dsa(l.dsa, pos + off, Tc, true);
+                    qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                }
+                if (l.ffn == 1) {
+                    nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
+                    qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
+                    nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
+                    qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                }
+            }
+            continue;
+        }
+        // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
+        for (int c = 0; c < S; ++c) {
+            const int off = c * C;
+            const int Tc = std::min(C, M_tot - off);
+            d_streams = d_lm_streams + (size_t)off * R * H;
+            nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, false, nullptr);
+            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
+            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            if (l.mixer) {
+                nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
+                if (l.mixer == 1) run_gdp(l, Tc, true);
+                else run_dsa(l.dsa, pos + off, Tc, true);
+                qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            }
+        }
+        // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
+        const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+        for (int c = 0; c < S; ++c) {
+            const int off = c * C;
+            const int Tc = std::min(C, M_tot - off);
+            ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+            ncx::set_expert_rows(Tc);
+            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+            ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+        }
+#if defined(STRATA_USE_HIP)
+        if (next_stg == 0) { issue_stg(); issue_stg(); }
+#endif
+        const int g0 = pp_layer_g0[(size_t)l.moe_slot];
+        const int gn = pp_layer_gn[(size_t)l.moe_slot];
+        for (int gi = g0; gi < g0 + gn; ++gi) {
+            while (next_stg <= gi) issue_stg();
+            const int h = pp_stg_groups[(size_t)gi].half;
+            CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
+            const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
+            for (int c = 0; c < S; ++c) {
+                const int off = c * C;
+                const int Tc = std::min(C, M_tot - off);
+                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+                ncx::set_expert_rows(Tc);
+                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+            }
+            CK(cudaEventRecord(ev_comp[h], st));
+            issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
+        }
+        // B3 = up projection + shared expert + wide write for all S chunks
+        for (int c = 0; c < S; ++c) {
+            const int off = c * C;
+            const int Tc = std::min(C, M_tot - off);
+            d_streams = d_lm_streams + (size_t)off * R * H;
+            ncx::launch_f32_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
+            nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, Tc, LAT, EPS, st);
+            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
+            qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
+            qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
+            nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, false);
+        }
+    }
+    d_streams = saved_streams;
+    if (want_last_logits) {
+        const int off = (S - 1) * C;
+        const int Tc = M_tot - off;
+        nc_wide_read_rmsnorm(d_lm_streams + (size_t)off * R * H, readout, final_norm, d_final_h, Tc, H, R, EPS, st, false, nullptr);
+        logits(Tc - 1, 1);
+    }
+    pos += M_tot;
+    if (n_stg > 0) pp_super_had_prev = true;
+}
+
+void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
+    const int ppc = pp_begin(n_tokens, tmax);
+    if (pp_on && pp_lm_on && !prof) {
+        const int step_cap = std::max(pp_T, pp_super_T);
+        for (int o = 0; o < n_tokens; o += step_cap) {
+            const int step = std::min(step_cap, n_tokens - o);
+            prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+        }
+        return;
+    }
+    for (int o = 0; o < n_tokens; o += ppc) {
+        const int T = std::min(ppc, n_tokens - o);
+        forward(ids + o, T);
+        if (want_last_logits && o + T == n_tokens) logits(T - 1, 1);
+    }
 }
 
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
@@ -2742,21 +3160,28 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
     }
 }
 
-// least recently used slot that is not protected (hot region only unless allow_scratch)
+// least recently used slot that is not protected, weighted by kLayerSlotWeights[28] (hot region only unless allow_scratch)
 int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need) {
     const int lo = hot_region ? 0 : tier.nhot;
     const int hi = hot_region ? tier.nhot_active : tier.nslots;
-    // slots are exact-size: take the LRU slot of the same size class first, else the LRU of any slot that is large enough
+    // slots are exact-size: take the highest weighted-age slot of the same size class first, else any slot that is large enough
     int best = -1, best_any = -1;
-    uint64_t bl = ~0ull, bl_any = ~0ull;
+    double ba = -1.0, ba_any = -1.0;
     for (int s = lo; s < hi; ++s) {
         if (protect[(size_t)s]) continue;
         if (hot_region && (size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
         const uint32_t cap = tier.slot_cap[(size_t)s];
         if (cap < need) continue;
-        const uint64_t lu = tier.last[(size_t)s];
-        if (cap == need) { if (lu < bl) { bl = lu; best = s; } }
-        else if (lu < bl_any) { bl_any = lu; best_any = s; }
+        const int g = tier.slot_g[(size_t)s];
+        double age = 1e30;  // free slot always wins
+        if (g >= 0) {
+            const uint64_t lu = tier.last[(size_t)s];
+            const double raw_age = (tier.clock > lu) ? (double)(tier.clock - lu) : 0.0;
+            const double inv_w = hot_region ? (double)layer_slot_inv_weight(g / NEXP) : 1.0;
+            age = raw_age * inv_w;
+        }
+        if (cap == need) { if (age > ba) { ba = age; best = s; } }
+        else if (age > ba_any) { ba_any = age; best_any = s; }
     }
     return best >= 0 ? best : best_any;
 }
@@ -3017,6 +3442,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int g = base_g + e;
             const int s = pf_sbase + h * pf_half + n;
             if (!nocopy) fetch_expert(g, s, stc);
+            if (pp_on && s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
             tier.res[(size_t)g] = s;
             tier.slot_g[(size_t)s] = g;
             ++tier.misses;
@@ -3221,6 +3647,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 if (hot) tab_dirty[(size_t)(gv / NEXP)] = 1;
             }
             fetch_expert(g, s, cc ? stc : st);
+            if (pp_on && !hot && s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
             tier.res[(size_t)g] = s;
             if (hot) tab_dirty[(size_t)l.moe_slot] = 1;
             tier.slot_g[(size_t)s] = g;
@@ -3306,8 +3733,31 @@ void Engine::reset() {
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     Gdp& g = l.gdp;
     pmark("g_pre");
+    const bool rec_commit = record_hist && T <= HIST_SLOTS && g.ver_fused != nullptr && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+    if (rec_commit) {
+        qlin(g.w_in, d_normed, T, g.ver_fused);
+        pmark("g_in");
+        ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
+        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        pmark("g_ver_ro");
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
     qlin(g.w_in, d_normed, T, d_gdp_fused);
     pmark("g_in");
+    const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
+    static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
+    static const bool gdp_fast = !std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0;
+    if (gdp_fast && T > 1 && !rec && !sub_cb && !no_wy && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+        ncx::launch_gdp_prefill_fused(d_gdp_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias,
+                                      g.ssm, g.o_norm, d_gdp_o, d_gdp_onorm, d_gdp_wy, gdp_wy_bytes,
+                                      T, GDP_HEADS, -1e30f, EPS, st);
+        pmark("g_fast_pp");
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
     const bf16 *pq = d_gdp_q, *pk = d_gdp_k, *pv = d_gdp_v, *pg = d_gdp_gate, *pd = d_gdp_decay, *pb = d_gdp_beta;
     if (T == 1) {
         pq = d_gdp_fused;
@@ -3319,7 +3769,6 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     } else {
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
     }
-    const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
     // sp-mega: conv + recurrence + o-norm of a decode token in one launch (bit-identical; NCX_GDP_FUSE=0 = the three launches)
     static const bool gdp_fuse = !std::getenv("NCX_GDP_FUSE") || std::atoi(std::getenv("NCX_GDP_FUSE")) != 0;
     if (gdp_fuse && T == 1 && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
@@ -3340,7 +3789,6 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st, rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr,
                            rec ? g.v_hist : nullptr);
     pmark("g_conv");
-    static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
     const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
@@ -3367,21 +3815,43 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
-        const bool det_topk = (p0 + T <= 8192);  // nc-fastmtp: tie-stable ordered selection (see k_topk_det); longer contexts keep the library selection + a sort
-        const int tile_k = idx_tile();
-        for (int t0 = 0; t0 < T; t0 += tile_k) {
-            const int tc = std::min(tile_k, T - t0);
-            nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
-                                d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                nc_device_sm_version(0) >= 80, det_topk);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
-            if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+        static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
+        const bool det_topk = topk_fast || (p0 + T <= 8192);
+        const int base_tile = idx_tile();
+        int dyn_tile = base_tile;
+        if (idx_scores_elems > 0 && p0 + T > 0) {
+            const size_t fit = idx_scores_elems / (size_t)(p0 + T);
+            dyn_tile = std::max(base_tile, (int)std::min<size_t>((size_t)T, fit));
+            if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
         }
-        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // nc-fastmtp: a fixed key order, so the bits do not depend on thread timing or the window
+        static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
+        const int smv = nc_device_sm_version(0);
+        for (int t0 = 0; t0 < T; t0 += dyn_tile) {
+            const int tc = std::min(dyn_tile, T - t0);
+            const bool did_fast_idx = det_topk && idx_fast &&
+                ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+            if (!did_fast_idx) {
+                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                    smv >= 80, det_topk);
+            }
+            if (det_topk) {
+                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+            }
+        }
+        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
         sparse = d_idx_topk;
     }
+    pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
-    nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                     kv_type, nc_device_sm_version(0) >= 80);  // tiled cp.async+mma MQA prefill is sm_80+ only
+    static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+                         kv_type, nc_device_sm_version(0) >= 80);
+    }
+    pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
     if (skip_wo) return;
     qlin(d.wo, d_dsa_o, T, d_mixer);
@@ -4512,12 +4982,7 @@ int main(int argc, char** argv) {
             CK(cudaDeviceSynchronize());
             e.pacc.clear();
             double t0 = now_s();
-            const int ppc = e.pp_begin(sz, tmax);
-            for (int o = 0; o < sz; o += ppc) {
-                int T = std::min(ppc, sz - o);
-                e.forward(ids.data() + o, T);
-                if (o + T == sz) { e.logits(T - 1, 1); }
-            }
+            e.prefill_prompt(ids.data(), sz, tmax, true);
             e.pp_end();  // the restore of the borrowed slots is part of the prefill time
             CK(cudaDeviceSynchronize());
             double dt = now_s() - t0;
@@ -4587,15 +5052,8 @@ int main(int argc, char** argv) {
             const std::string id = j.arr[pi].get("id") ? j.arr[pi].get("id")->str : std::to_string(pi);
             e.reset();
             double t0 = now_s();
-            const int ppc = e.pp_begin((int)ids.size(), tmax);
-            for (size_t o = 0; o < ids.size(); o += (size_t)ppc) {
-                int T = (int)std::min<size_t>((size_t)ppc, ids.size() - o);
-                e.forward(ids.data() + o, T);
-                if (o + T == ids.size()) {
-                    e.logits(T - 1, 1);
-                    CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-                }
-            }
+            e.prefill_prompt(ids.data(), (int)ids.size(), tmax, true);
+            CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
     double t1 = now_s();
             int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
             std::vector<int> outv;
@@ -4620,15 +5078,8 @@ int main(int argc, char** argv) {
         double t0 = now_s();
         std::vector<float> row(VOCAB);
         int last = 0;
-        const int ppc = e.pp_begin((int)ids.size(), tmax);
-        for (size_t o = 0; o < ids.size(); o += (size_t)ppc) {
-            int T = (int)std::min<size_t>((size_t)ppc, ids.size() - o);
-            e.forward(ids.data() + o, T);
-            if (o + T == ids.size()) {
-                e.logits(T - 1, 1);
-                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-            }
-        }
+        e.prefill_prompt(ids.data(), (int)ids.size(), tmax, true);
+        CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
         last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
     double t1 = now_s();
         std::printf("prefill %zu tokens: %.3fs (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() / (t1 - t0));
