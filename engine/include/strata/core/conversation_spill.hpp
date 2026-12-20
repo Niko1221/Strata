@@ -17,6 +17,7 @@
 #include "strata/core/conversation_file.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <cstdint>
@@ -476,18 +477,15 @@ public:
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
                                         const std::vector<ConversationCheckpoint>& checks = {}) {
 #endif
-        SavedConversation image_live;   // (tokens and pictures only)
-        image_live.live.ids = ids;
-        image_live.live.imgs = imgs;
-        image_live.cvec = cvec;
-#ifdef STRATA_WITH_LOOP
-        image_live.loop_key = loop_key;
-#endif
-        image_live.checkpoints = checks;
         std::lock_guard<std::mutex> lk(mu_);
+        if (entries_.empty()) return {};
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
-            if (superseded_by(entries_[i], image_live)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#ifdef STRATA_WITH_LOOP
+            if (superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#else
+            if (superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+#endif
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
@@ -519,28 +517,40 @@ private:
             if (entries_[i].used < entries_[b].used) b = i;
         return b;
     }
-    /// `e` is a prefix (equal or shorter) of `image`'s live tokens, same steering and pictures: `image` serves every resume `e` could
-    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+    /// `e` is a prefix (equal or shorter) of `ids`, same steering and pictures: the newer snapshot serves every resume `e` could
+    static bool superseded_by(const Entry& e, const std::vector<int32_t>& ids,
+                              const std::vector<ConversationImageKey>& imgs, bool cvec,
+#ifdef STRATA_WITH_LOOP
+                              uint64_t loop_key,
+#endif
+                              const std::vector<ConversationCheckpoint>& checks) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
-        if (n != 0 && e.cvec == image.cvec && e.loop_key == image.loop_key &&
-            conversation_rewritten_tail_held(e, image.live.ids, image.live.imgs, image.checkpoints))
+        if (n != 0 && e.cvec == cvec && e.loop_key == loop_key &&
+            conversation_rewritten_tail_held(e, ids, imgs, checks))
             return true;   // the same conversation, its tail re-rendered by the client
-        if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
+        if (n == 0 || e.cvec != cvec || e.loop_key != loop_key || n > ids.size() ||
 #else
-        if (n != 0 && e.cvec == image.cvec && conversation_rewritten_tail_held(e, image.live.ids, image.live.imgs, image.checkpoints))
+        if (n != 0 && e.cvec == cvec && conversation_rewritten_tail_held(e, ids, imgs, checks))
             return true;   // the same conversation, its tail re-rendered by the client
-        if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
+        if (n == 0 || e.cvec != cvec || n > ids.size() ||
 #endif
-            !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
+            !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) return false;
         for (const auto& k : e.live.imgs) {   // its pictures are the first ones of the image's
             bool found = false;
-            for (const auto& m : image.live.imgs) if (m == k) { found = true; break; }
+            for (const auto& m : imgs) if (m == k) { found = true; break; }
             if (!found) return false;
         }
         size_t within = 0;
-        for (const auto& m : image.live.imgs) if (m.start < (int64_t) n) ++within;
+        for (const auto& m : imgs) if (m.start < (int64_t) n) ++within;
         return within == e.live.imgs.size();
+    }
+    static bool superseded_by(const Entry& e, const SavedConversation& image) {
+#ifdef STRATA_WITH_LOOP
+        return superseded_by(e, image.live.ids, image.live.imgs, image.cvec, image.loop_key, image.checkpoints);
+#else
+        return superseded_by(e, image.live.ids, image.live.imgs, image.cvec, image.checkpoints);
+#endif
     }
     // The index file beside a persistent entry (`conv-N.meta`): what matching needs, so a restart adopts the entry without reading
     // its session file.  Written after the session file is complete, by a temporary name and a rename.
@@ -755,6 +765,13 @@ public:
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+    }
+    /// Waits until the queue is drained and no write is in flight, or `deadline` passes.
+    /// Returns true only when idle before `deadline`.
+    bool wait_idle_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_.wait_until(lk, deadline, [&] { return (queue_.empty() && !busy_) || stop_; }) &&
+               queue_.empty() && !busy_;
     }
     bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
     /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already

@@ -339,6 +339,7 @@ int main() {
         check(sp.put(img({30, 31}, 2), id, err) && sp.put(img({40, 41}, 2), id, err) && sp.size() == 2, "two more entries");
         const fs::path c0 = sp.entry(0).file, c1 = sp.entry(1).file;
         check(sp.clear() == 2 && sp.size() == 0 && sp.bytes() == 0 && !fs::exists(c0) && !fs::exists(c1), "clear() drops them and their files");
+        check(sp.drop_superseded({30, 31, 32}, {}, true).empty(), "drop_superseded on an empty tier returns empty");
         check(sp.enabled() && fs::is_directory(sp.dir()) && sp.put(img({50}, 1), id, err) && sp.size() == 1, "the tier stays open after clear()");
         sp.close();
     }
@@ -397,7 +398,7 @@ int main() {
             check(held == 2 && !w.idle(), "the queued one and the one in flight are held");
             gate.release();
             t.join();
-            w.wait_idle();
+            check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s), "wait_idle_until returns true once drained");
             check(third_in.load() && w.idle(), "the queue drains");
             auto done = w.take_done();
             check(done.size() == 3 && done[0].item == 1 && done[0].serial == 10 && done[1].item == 2 && done[1].serial == 20 &&
@@ -436,6 +437,15 @@ int main() {
             g4.release();
             check(w.wait_done() && w.take_done().size() == 1, "and again for the second");
             check(!w.wait_done(), "then nothing is left to wait for");
+        }
+        {   // wait_idle_until returns false when a write is still active past the deadline, then true after release
+            Gate g5;
+            BackgroundWriter<int> w([&](const int&) -> uint64_t { g5.enter(); return 1; });
+            w.push(42);
+            g5.wait_entered(1);
+            check(!w.wait_idle_until(std::chrono::steady_clock::now() + 50ms), "wait_idle_until times out while busy");
+            g5.release();
+            check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s) && w.idle(), "wait_idle_until succeeds once idle");
         }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
