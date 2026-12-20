@@ -49,6 +49,9 @@ public:
     // directly into the target KV cache starting at pos0.
     void ingest_embeddings(const float* emb_f32, int T, int pos0);
 
+    // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.
+    bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
+
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
     // returning false from on_delta stops generation early.
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,

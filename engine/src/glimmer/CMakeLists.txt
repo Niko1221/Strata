@@ -6,6 +6,7 @@ endif()
 add_executable(strata-glimmer
   glimmer_main.cpp
   glimmer_engine.cu
+  glimmer_vision.cpp
   nc_kquant_kernels.cu
 )
 strata_utf8_manifest(strata-glimmer)

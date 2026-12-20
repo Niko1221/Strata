@@ -3,6 +3,7 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
 #include "glimmer_tc16.cuh"
+#include "glimmer_vision.hpp"
 #include "nc_kernels.cuh"
 
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -269,6 +270,7 @@ struct GlimmerEngine::Impl {
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
+    std::unique_ptr<GlimmerVision> vision;
     static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
@@ -294,6 +296,15 @@ struct GlimmerEngine::Impl {
         : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
+        if (!mmproj_path.empty()) {
+            vision = std::make_unique<GlimmerVision>();
+            std::string verr;
+            if (!vision->load(mmproj_path, verr)) {
+                throw std::runtime_error("Failed to load --mmproj: " + verr);
+            }
+            std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
+                         mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
+        }
         model.load(target_gguf, draft_gguf, gpus);
 
         const auto& cfg = model.cfg;
@@ -1120,6 +1131,24 @@ size_t GlimmerEngine::device_bytes(int dev) const {
 }
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+
+bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
+                                            int& out_tokens, std::string& err) {
+    if (!impl_->vision || !impl_->vision->loaded()) {
+        err = "no_mmproj";
+        return false;
+    }
+    VisionImageResult res;
+    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    if (res.proj_dim != impl_->model.cfg.n_embd) {
+        err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
+              " expected " + std::to_string(impl_->model.cfg.n_embd);
+        return false;
+    }
+    ingest_embeddings(res.emb.data(), res.n_tokens, pos0);
+    out_tokens = res.n_tokens;
+    return true;
+}
 
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (T <= 0 || !emb_f32) return;

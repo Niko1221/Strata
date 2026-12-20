@@ -308,6 +308,26 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;
+        if (line.rfind("ENC_IMG ", 0) == 0) {
+            std::istringstream iss(line.substr(8));
+            int pos0 = 0;
+            std::string ipath;
+            if (!(iss >> pos0 >> ipath) || pos0 < 0 || ipath.empty()) {
+                std::printf("ERR ENC_IMG requires <pos0> <image_path>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            int n_tok = 0;
+            std::string verr;
+            if (!engine.encode_and_ingest_image(ipath, pos0, n_tok, verr)) {
+                std::printf("ERR %s\n", verr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("IMG_OK %d\n", n_tok);
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("IMG ", 0) == 0) {
             if (!engine.has_mmproj()) {
                 std::printf("ERR no_mmproj\n");
