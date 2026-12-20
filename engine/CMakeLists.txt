@@ -1271,6 +1271,12 @@ endif()
 option(STRATA_ENABLE_Q38 "Build the fork's dedicated Qwen3.8 dense engine with Spin8 KV" OFF)
 if(STRATA_ENABLE_Q38 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q38/CMakeLists.txt")
   add_subdirectory(q38)
+  if(STRATA_BUILD_TESTS AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+     AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+    add_executable(q38_readout_test EXCLUDE_FROM_ALL tests/q38_readout_test.cu)
+    target_include_directories(q38_readout_test PRIVATE include)
+    set_target_properties(q38_readout_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
+  endif()
 endif()
 
 # ---- strata-ergo: opt-in Amazon-FMR/Ergo (1.1T / 55B active MoE) 12 GB VRAM streaming engine ----

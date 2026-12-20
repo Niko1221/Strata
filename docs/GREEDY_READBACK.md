@@ -100,6 +100,79 @@ compare.exe
 compare.exe graph
 ~~~
 
+## Qwen3.8 finite check and token readback
+
+On SM86 and SM120, a greedy request with 248,320 words now checks every
+logit and picks the first maximum in one pass. A pinned transfer returns
+the sticky error word and one to four IDs. Only the requested rows travel
+to the CPU. The same stream also checks KV state separately on decode.
+A sampled request reuses a separate head graph. Penalties, Japanese
+orthography, forced tokens, conservative runs and dumps keep the previous
+selection path. Set `STRATA_Q38_SEPARATE_PICK=1` before loading to compare.
+
+Windows, CUDA 13.5, FP32 synthetic logits. Each GPU passed 224 ordinary
+and graph cases including ties, mixed signed zeros, NaNs outside the
+winning lane, infinities, errors from earlier layers and recovery after
+reset. The table measures wall time from error reset to ID availability.
+Both paths use pinned host output. The separate variant applies a
+per-element finite check, then calls the original two-pass reduction once
+per row. The combined version uses 64 blocks per row. The medians use
+nine alternating samples of 30 calls after three warmups. No weights, KV
+cost, projection or decoding loop enter these times.
+
+| GPU | Rows | Separate µs | Combined µs | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 3080 | 1 | 83.963 | 41.287 | 2.03× |
+| RTX 3080 | 4 | 214.127 | 43.687 | 4.90× |
+| RTX 5060 Ti | 1 | 117.170 | 58.283 | 2.01× |
+| RTX 5060 Ti | 4 | 313.537 | 66.950 | 4.68× |
+
+Build the optional `q38_readout_test` target with Q38, CUDA 12.8 or
+later, and tests enabled. Run it directly on a CUDA host.
+
+### Comparison with YASAKANI
+
+The external reference is [YASAKANI launch_argmax](https://github.com/yasakani-dev/yasakani/blob/8e993b122509308a73b38e8ad4ea565ff5b9a1ff/src/misc_kernels.cu#L253-L260).
+The comparison uses a single FP32 input per vocabulary item, a nonuniform
+multiplier for each item, no suppression and no XSM. Both implementations
+multiply, write all scores and select IDs. The Strata test adapter adds
+the multiplication and full output store to the shared reduction. Production
+Q38 already has its logits and uses the finite check above. Only the
+reduction is shared. This comparison does not measure a Muse implementation.
+
+The table uses 64 blocks per Strata row and the lowest median among the
+reference's one- and two-kernel variants. On SM120 the test also includes
+both variants with [programmatic dependent launch](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html)
+enabled. For each GPU, shape and launch mode, all input matrices stay
+resident. One CUDA event interval covers 100 calls, either issued directly
+or captured in one graph. The test rotates order, discards three warmups
+and reports nine-sample medians. Each case checks every output float
+bitwise against CPU multiplication and verifies every selected ID,
+including a tied first row. These timings exclude host readback.
+
+| GPU | Rows | Launch | YASAKANI µs | Strata µs | Ratio |
+| --- | ---: | --- | ---: | ---: | ---: |
+| RTX 3080 | 1 | Direct | 10.650 | 10.578 | 1.01× |
+| RTX 3080 | 1 | Graph | 5.386 | 3.164 | 1.70× |
+| RTX 3080 | 4 | Direct | 22.118 | 18.473 | 1.20× |
+| RTX 3080 | 4 | Graph | 17.869 | 14.326 | 1.25× |
+| RTX 5060 Ti | 1 | Direct | 10.739 | 9.907 | 1.08× |
+| RTX 5060 Ti | 1 | Graph | 4.802 | 2.742 | 1.75× |
+| RTX 5060 Ti | 4 | Direct | 24.176 | 14.743 | 1.64× |
+| RTX 5060 Ti | 4 | Graph | 13.692 | 6.859 | 2.00× |
+
+For the model-free comparison, point `YAS` at the external checkout's
+`src` directory at commit `8e993b122509308a73b38e8ad4ea565ff5b9a1ff`.
+Keep its Apache 2.0 license with the external source. From the Strata root
+in a Windows developer command prompt, run
+
+~~~bat
+nvcc -O3 -std=c++20 -DNOMINMAX -Xcompiler=/MD -Xcompiler=/utf-8 ^
+  -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_120,code=sm_120 ^
+  -Iengine/include -I"%YAS%" engine/tests/compare_q38_readout.cu -o compare_q38.exe
+compare_q38.exe
+~~~
+
 ## Validation before rollout
 
 Run the standalone CUDA test in engine/tests/greedy_top1_test.cu and the Muse tests on both GPUs. Compare the complete sequence of generated IDs with the full-logit baseline. Check ties, early stopping, cancellation, reset, Japanese masking, seeded sampling, penalties, MTP acceptance and dump bytes. Use a separate full-logit comparison to compute KL. ID equality alone cannot establish KL equality. Measure prefill and decode after warmup on identical prompts, weights, context and hardware. No cross-engine speed ranking has been established.

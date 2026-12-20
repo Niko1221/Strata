@@ -1,4 +1,5 @@
 #include "strata/kernels/greedy_top1.cuh"
+#include "strata/kernels/q38_readout.cuh"
 // Strata-owned dense Qwen35/Q38 inference. No external inference runtime.
 #include "strata/qwen38/admission.hpp"
 #include "strata/qwen38/universal_layer.hpp"
@@ -79,6 +80,8 @@ struct Engine {
     bool fp32_prefill=false;
     bool fp16_gemv=false;  // policy-B opt-in: FP16 dequant + cuBLAS GEMM for decode-sized batches
     int sm=0,greedy_blocks=1;
+    using Readout = ::strata::greedy::Q38Readout;
+    bool readout_enabled=false,pack_picks=false;
     bool rh_opt=false;  // opt-in: STRATA_Q38_RH_OPT=1 (RH-tuned fused & SM-aware decode kernels)
     int spec_draft_n_max=0;
     bool mtp_present=false;
@@ -86,7 +89,7 @@ struct Engine {
     cudaGraphExec_t gdn_graphs[16]={};
     cudaGraphExec_t ffn_graphs[16]={};
     cudaGraphExec_t attn_proj_graphs[16]={};
-    cudaGraphExec_t head_graph=nullptr;
+    cudaGraphExec_t head_graph=nullptr,pick_graph=nullptr;
     bool graphs_ready=false;
     bool h_q8_valid=false;
     int* pinned_error=nullptr;
@@ -105,6 +108,7 @@ struct Engine {
     ~Engine(){
         for(int g=0;g<16;++g){if(gdn_graphs[g])cudaGraphExecDestroy(gdn_graphs[g]);if(ffn_graphs[g])cudaGraphExecDestroy(ffn_graphs[g]);if(attn_proj_graphs[g])cudaGraphExecDestroy(attn_proj_graphs[g]);}
         if(head_graph)cudaGraphExecDestroy(head_graph);
+        if(pick_graph)cudaGraphExecDestroy(pick_graph);
         if(pinned_embrow)cudaFreeHost(pinned_embrow);
         if(pinned_error)cudaFreeHost(pinned_error);
     }
@@ -118,7 +122,7 @@ struct Engine {
             std::fprintf(stderr,"control_vector=loaded path=%s layers=%d..%d mode=%s hidden=%d\n",
                 cvec_path.c_str(),cvec_first,last,cvec_mode?"add":"project",G.hidden);
         }
-        Q::ck(cudaHostAlloc(&pinned_error,sizeof(int),cudaHostAllocDefault));
+        Q::ck(cudaHostAlloc(&pinned_error,sizeof(Readout::words),cudaHostAllocDefault));
         *pinned_error=0;
         japanese=ja;
         const Q::KvShape shape{G.q_heads,G.kv_heads,G.head_dim};
@@ -156,8 +160,10 @@ struct Engine {
         o_bfu=size_t(G.ffn);
         o_sub=std::max({o_be+size_t(G.rank),o_batt+size_t(G.attn_out_rows()),o_bfu+size_t(G.ffn)});
         greedy_blocks=strata_greedy_blocks(sm,G.vocab,256);
+        readout_enabled=!conservative && Readout::supports(sm,G.vocab) &&
+                        !std::getenv("STRATA_Q38_SEPARATE_PICK");
         uint64_t base_scratch=(uint64_t(G.hidden)*3+uint64_t(G.gdn_qkv_channels())*2+uint64_t(G.inner)*5+uint64_t(G.rank)*2+uint64_t(G.attn_q_rows())+uint64_t(G.attn_kv_rows())*2+uint64_t(G.ffn)*2+uint64_t(G.vocab))*4
-            +uint64_t(scores_elems)*4+4+uint64_t(G.ffn)*4+emb_stride+uint64_t(greedy_blocks)*sizeof(int);
+            +uint64_t(scores_elems)*4+sizeof(Readout)+uint64_t(G.ffn)*4+emb_stride+uint64_t(greedy_blocks)*sizeof(int);
         for(const auto& entry:admission.signs)base_scratch+=entry.second.size()*4;
         // Include measured 2 MiB backing slack for large cudaMalloc buffers.
         // The retained 16 MiB safety allowance also covers small-buffer pools.
@@ -263,7 +269,7 @@ struct Engine {
         auto a=[](Q::Buffer& b,size_t n){b.allocate(n*4);};
         a(x,G.hidden);a(h,G.hidden);a(y,G.hidden);a(qkv,G.gdn_qkv_channels());a(hc,G.gdn_qkv_channels());a(z,G.inner);a(gdn,G.inner);a(al,G.rank);a(be,G.rank);
         a(qg,G.attn_q_rows());a(k,G.attn_kv_rows());a(v,G.attn_kv_rows());a(q,G.attn_out_rows());a(gate,G.attn_out_rows());a(att,G.attn_out_rows());a(fg,G.ffn);a(fu,G.ffn);
-        a(scores,scores_elems);a(logits,G.vocab);a(greedy_id,greedy_blocks);a(error,1);
+        a(scores,scores_elems);a(logits,G.vocab);a(greedy_id,greedy_blocks);error.allocate(sizeof(Readout));
         embrow.allocate(emb_stride);
         if(emb_stride>0){
             const int want_slots=(size_t(prefill_chunk)*emb_stride<=16ull*1024*1024)?std::max(1,prefill_chunk):1;
@@ -437,6 +443,7 @@ struct Engine {
         prefill_ws.matmul_batch(qt,input,out,n_tokens,stream.s);
     }
     void reset(){
+        pack_picks=false;
         fp32_decode=conservative||(std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr);
         fp16_gemv=std::getenv("STRATA_Q38_FP16_GEMV")!=nullptr&&std::getenv("STRATA_Q38_FP16_GEMV")[0]=='1';
         rh_opt=!conservative&&Q::rh_opt_enabled();
@@ -528,6 +535,35 @@ struct Engine {
         cudaGraphDestroy(graph);
         return exec;
     }
+    void check_logits(const float* values,int rows,bool greedy){
+#ifdef STRATA_HAS_PARALLEL_GREEDY
+        if(greedy){
+            Q::require(rows>0 && rows<=Readout::max_rows,"invalid greedy row count");
+            Readout::launch(values,rows,error.as<Readout>(),stream.s);
+            Q::ck(cudaGetLastError());
+            return;
+        }
+#endif
+        Q::finite(values,size_t(rows)*G.vocab,error.as<int>(),stream.s);
+    }
+    void emit_head(bool greedy){
+        rms_h(x.as(),"output_norm.weight");
+        mm("output.weight",h,logits);
+        check_logits(logits.as(),1,greedy);
+    }
+    void receive(int rows,bool check_kv){
+        const size_t words=1+(pack_picks?rows:0);
+        Q::ck(cudaMemcpyAsync(pinned_error,error.data,words*sizeof(int),cudaMemcpyDeviceToHost,stream.s));
+        // KvCache::check validates its sticky status and synchronizes this
+        // same stream. It also completes the error and ID readback above.
+        if(check_kv)kv->check();
+        else Q::ck(cudaStreamSynchronize(stream.s));
+    }
+    int picked(int row)const{
+        const int id=pinned_error[1+row];
+        Q::require(id>=0 && id<G.vocab,"invalid greedy token");
+        return id;
+    }
     void ensure_decode_graphs(){
         if(graphs_ready||conservative||fp32_decode)return;
         Q::ck(cudaStreamSynchronize(stream.s));
@@ -543,7 +579,10 @@ struct Engine {
                 mm_triple_h(n("attn_q.weight"),qg,n("attn_k.weight"),k,n("attn_v.weight"),v);
             });
         }
-        head_graph=capture_graph([&]{rms_h(x.as(),"output_norm.weight");mm("output.weight",h,logits);Q::finite(logits.as(),G.vocab,error.as<int>(),stream.s);});
+        // One engine can alternate between greedy and sampled requests.
+        // Never capture a request's sampling decision as a session default.
+        head_graph=capture_graph([&]{emit_head(false);});
+        if(readout_enabled)pick_graph=capture_graph([&]{emit_head(true);});
         graphs_ready=true;
     }
     void step(int token,std::atomic<bool>& stop,bool head){
@@ -583,7 +622,7 @@ struct Engine {
             }
             if(head){
                 auto t0=prof?Clock::now():Clock::time_point{};
-                Q::ck(cudaGraphLaunch(head_graph,stream.s));h_q8_valid=false;
+                Q::ck(cudaGraphLaunch(pack_picks?pick_graph:head_graph,stream.s));h_q8_valid=false;
                 if(prof){Q::ck(cudaStreamSynchronize(stream.s));prof_head_ms+=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();}
             }
         }else{
@@ -602,10 +641,9 @@ struct Engine {
                 // Bounded synchronization makes STOP/resource checks effective during a long token.
                 fences.after(i,stop,check);
             }
-            if(head){rms_h(x.as(),"output_norm.weight");mm("output.weight",h,logits);Q::finite(logits.as(),G.vocab,error.as<int>(),stream.s);}
+            if(head)emit_head(pack_picks);
         }
-        *pinned_error=0;Q::ck(cudaMemcpyAsync(pinned_error,error.data,4,cudaMemcpyDeviceToHost,stream.s));Q::ck(cudaStreamSynchronize(stream.s));
-        kv->check();
+        receive(head?1:0,true);
         if(prof)std::fprintf(stderr,"PROF_STEP pos=%d gdn=%.2f attn_mm=%.2f kv=%.2f ffn=%.2f head=%.2f fence=%.2f\n",position,prof_gdn_ms,prof_attn_mm_ms,prof_kv_ms,prof_ffn_ms,prof_head_ms,prof_fence_ms);
         Q::require(!*pinned_error,"non-finite activation/state/logit");fences.before(stop);++position;
     }
@@ -747,20 +785,21 @@ struct Engine {
             prefill_ws.reset_l2_window(stream.s);
             rms_h(bx_p+size_t(n_tokens-1)*size_t(G.hidden),"output_norm.weight");
             mm("output.weight",h,logits);
-            Q::finite(logits.as(),G.vocab,error.as<int>(),stream.s);
+            check_logits(logits.as(),1,pack_picks);
         }
-        int bad=0;Q::ck(cudaMemcpyAsync(&bad,error.data,4,cudaMemcpyDeviceToHost,stream.s));Q::ck(cudaStreamSynchronize(stream.s));
+        receive(head?1:0,false);
         if(prof)std::fprintf(stderr,"PROF_PREFILL n=%d gdn_mm=%.2f gdn_core=%.2f attn_mm=%.2f attn_kv=%.2f ffn=%.2f fence=%.2f\n",n_tokens,prof_gdn_mm,prof_gdn_core,prof_attn_mm,prof_attn_kv,prof_ffn_mm,prof_fence);
-        Q::require(!bad,"non-finite activation/state/logit");fences.before(stop);position+=n_tokens;
+        Q::require(!*pinned_error,"non-finite activation/state/logit");fences.before(stop);position+=n_tokens;
     }
     void prefill_chunk_all_logits(const int32_t* tokens,int n_tokens,std::atomic<bool>& stop){
+        Q::require(n_tokens>0 && n_tokens<=Readout::max_rows,"invalid MTP verify row count");
         run_prefill_chunk(tokens,n_tokens,stop,false);
         Q::rms_batch(bx_ptr(),f("output_norm.weight"),bh_ptr(),n_tokens,G.hidden,admission.eps,stream.s);
         mm_batch("output.weight",weights.at("output.weight").quant(),bh_ptr(),mtp_logits.as(),n_tokens);
         prefill_ws.reset_l2_window(stream.s);
-        Q::finite(mtp_logits.as(),size_t(n_tokens)*G.vocab,error.as<int>(),stream.s);
-        int bad=0;Q::ck(cudaMemcpyAsync(&bad,error.data,4,cudaMemcpyDeviceToHost,stream.s));Q::ck(cudaStreamSynchronize(stream.s));
-        Q::require(!bad,"non-finite MTP verify logits");
+        check_logits(mtp_logits.as(),n_tokens,pack_picks);
+        receive(n_tokens,false);
+        Q::require(!*pinned_error,"non-finite MTP verify logits");
     }
     int pick_gpu(const float* row) {
         int id = -1;
@@ -794,6 +833,9 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
     Q::require(force.empty()||force.size()+1==size_t(count),"force requires one more logits row than forced tokens");
     if(e.orthography)e.orthography->reset(e.japanese,exceptions);
     e.reset();e.prefill_ws.reset_stats();
+    const bool gpu_pick = sampling.temperature <= 0 && !sampling.needs_logits() &&
+                          !e.japanese && !std::getenv("STRATA_Q38_FULL_LOGITS");
+    e.pack_picks=e.readout_enabled && gpu_pick && force.empty() && dump.empty() && count>0;
     auto start=Clock::now(),prefill=start;int produced=0;size_t read=0;const char* finish="length";
     int decode_steps=0;double decode_forward_ms=0.0,sampling_ms=0.0,reset_ms=0.0;
     std::ofstream out;if(!dump.empty()){out.open(dump,std::ios::binary|std::ios::trunc);Q::require(bool(out),"cannot open logits output");}
@@ -825,9 +867,8 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
             if(force.empty()&&(token==e.admission.eos||token==248044)){finish="eos";return false;}
             return true;
         };
-        const bool gpu_pick = sampling.temperature <= 0 && !sampling.needs_logits() &&
-                              !e.japanese && !std::getenv("STRATA_Q38_FULL_LOGITS");
         auto select_token = [&](int row) {
+            if (e.pack_picks) return e.picked(row<0?0:row);
             if (gpu_pick) return e.pick_gpu(row < 0 ? e.logits.as() : e.mtp_logits.as()+size_t(row)*e.G.vocab);
             return Q::sample(row < 0 ? e.read_logits() : e.read_mtp_logits(row),sampling,hist,rng,e.orthography.get());
         };

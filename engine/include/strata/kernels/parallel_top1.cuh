@@ -27,15 +27,30 @@ static __device__ __forceinline__ Rank warp_best(Rank a) {
 #endif
 }
 
-// One row per 32 CTAs. Each lane scans float4 values in increasing ID
+struct ReadLogits {
+    __device__ __forceinline__ float4 operator()(float4 v, int, int) const { return v; }
+};
+
+// Finite checks must cover every value, not just the winner. Preserve
+// existing errors from earlier layers; only the request owner clears them.
+struct CheckFinite {
+    int* error;
+    __device__ __forceinline__ float4 operator()(float4 v, int, int) const {
+        if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w)))
+            atomicExch(error, 1);
+        return v;
+    }
+};
+
+// One row per CTA group. Each lane scans float4 values in increasing ID
 // order. Preserve the first maximum on ties, including mixed signed zeros.
 // The DS4 sampler ignores NaNs. The host scan used by Muse instead starts
 // at the first logit, so a leading NaN must win there.
-template<int Vocab, bool KeepFirstNaN>
+template<int Vocab, bool KeepFirstNaN, int Blocks, class Read>
 static __global__ void parallel_top1(const float* __restrict__ logits, int* __restrict__ ids,
-                                     strata_greedy_row* __restrict__ work, float* scores) {
-    static_assert(Vocab % 4 == 0);
-    constexpr int threads = 256, stride = threads * 32;
+                                     strata_greedy_row* __restrict__ work, float* scores, Read read) {
+    static_assert(Vocab > 0 && Vocab % 4 == 0 && Blocks > 0);
+    constexpr int threads = 256, stride = threads * Blocks;
     const int t = threadIdx.x;
     const float* row = logits + size_t(blockIdx.y) * Vocab;
     const auto* vectors = reinterpret_cast<const float4*>(row);
@@ -43,7 +58,7 @@ static __global__ void parallel_top1(const float* __restrict__ logits, int* __re
     int id = 0;
 #pragma unroll
     for (int i = int(blockIdx.x) * threads + t; i < Vocab / 4; i += stride) {
-        const float4 v = vectors[i];
+        const float4 v = read(vectors[i], i, blockIdx.y);
         const float m = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
         if (m > hi) {
             id = i * 4 + (m == v.x ? 0 : m == v.y ? 1 : m == v.z ? 2 : 3);
@@ -68,7 +83,7 @@ static __global__ void parallel_top1(const float* __restrict__ logits, int* __re
     atomicMax(&slot.best, key64);
     // The last CTA acquires all prior publications. No CTA waits for its
     // peers. Only the last CTA resets the slot for the next stream launch.
-    if (__nv_atomic_fetch_add(&slot.done, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == 31) {
+    if (__nv_atomic_fetch_add(&slot.done, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == Blocks - 1) {
         const int pick = KeepFirstNaN && isnan(row[0]) ? 0 : int(~unsigned(slot.best));
         ids[blockIdx.y] = pick;
         if (scores) scores[blockIdx.y] = row[pick];
@@ -80,7 +95,16 @@ static __global__ void parallel_top1(const float* __restrict__ logits, int* __re
 template<int Vocab, bool KeepFirstNaN>
 static inline void parallel_select(const float* logits, int n, int* ids, strata_greedy_row* work,
                                    cudaStream_t stream, float* scores = nullptr) {
-    parallel_top1<Vocab, KeepFirstNaN><<<dim3(32, n), 256, 0, stream>>>(logits, ids, work, scores);
+    parallel_top1<Vocab, KeepFirstNaN, 32><<<dim3(32, n), 256, 0, stream>>>(
+        logits, ids, work, scores, ReadLogits{});
+}
+
+// Layout returned to the host: one sticky error word then a token per row.
+template<int Vocab, int Blocks>
+static inline void checked_select(const float* logits, int n, int* packet, strata_greedy_row* work,
+                                  cudaStream_t stream) {
+    parallel_top1<Vocab, true, Blocks><<<dim3(Blocks, n), 256, 0, stream>>>(
+        logits, packet + 1, work, nullptr, CheckFinite{packet});
 }
 
 }  // namespace strata::greedy
