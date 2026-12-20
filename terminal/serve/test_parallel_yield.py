@@ -477,6 +477,16 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertLess(max(r["tok_s"] for r in rows), 1.5 / 0.02, rows)       # the fake engine: a token per 0.02 s
 
     def test_a_leaked_busy_slot_does_not_hang_the_next_request(self):
+        self._check_leaked_busy_slot()
+
+    def test_metrics_count_a_slot_wait_on_the_engine(self):
+        with mock.patch.object(tp.server, "PAR_COUNTERS", True):
+            self._check_leaked_busy_slot()
+            counts = self.get("/metrics")["live"]["par_counters"]
+            self.assertEqual(counts["queued"], 1)
+            self.assertGreater(counts["queue_wait_s"], 0)
+
+    def _check_leaked_busy_slot(self):
         """#1603: a slot whose busy flag has no owner (no request holds it, no BDONE wait is running) kept every later
         request waiting for a slot nothing would free: running 0, queued 0, and the frozen-engine check never looked.
         The waiting request is now counted (admitting), the slot is given back after ORPHAN_SLOT_S, and it is
