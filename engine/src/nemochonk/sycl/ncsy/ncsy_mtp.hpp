@@ -92,6 +92,8 @@ struct MtpState {
     // Activation scratch buffers (sized for scratch_rows=128 batched prefill & N=1 graph steps)
     int32_t* tok_d = nullptr;
     int32_t* tok_h = nullptr;  // pinned
+    uint8_t* emb_raw_d = nullptr;
+    uint8_t* emb_raw_h = nullptr;  // pinned [scratch_rows * emb_row_bytes] for host-resident embeddings!
     float *emb = nullptr, *pe = nullptr, *ph = nullptr;
     float *u0_e = nullptr, *u0 = nullptr, *u1 = nullptr;
     float *out = nullptr, *out_b = nullptr, *h_prev = nullptr;

@@ -77,6 +77,8 @@ public:
     void submit(const CpuMoeJob* jobs, int n);
 
     // Help drain any remaining work items and wait until all submitted jobs finish.
+    static constexpr int MAX_JOBS = 32;
+
     void wait();
 
     bool busy() const { return active_batch_.load(std::memory_order_acquire); }
@@ -101,8 +103,8 @@ private:
     // Per-job intermediate hidden buffer [njobs][4096] and sparse non-zero 8-group index list [njobs][512]
     std::vector<float> h_buf_;
     std::vector<int> nz8_buf_;
-    std::atomic<int> nnz8_[16];
-    std::atomic<int> p1_left_[16];
+    std::atomic<int> nnz8_[MAX_JOBS];
+    std::atomic<int> p1_left_[MAX_JOBS];
     std::atomic<int> p1_done_jobs_{0};
 
     void worker_loop(int tid);

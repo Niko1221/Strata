@@ -45,58 +45,99 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
     if (o.prof) { prof.t["stage_host"] += now_s() - t0; prof.n["stage_host"] += 1; }
 }
 
-// Early ShortcutMoE phase 1 (called BEFORE mixer in run_block when T==1 && cpu_moe_on):
-// Routes from pre-mixer xsc, reads back idx + zin, and immediately submits any non-VRAM experts to CpuMoePool!
-void Engine::moe_early_start(int lid) {
+// Early ShortcutMoE phase 1 (called BEFORE mixer in run_block when Tn=1..8 && cpu_moe_on):
+// Routes from pre-mixer xsc and initiates async D2H of idx + zin with ZERO q.wait() so GPU immediately runs mixer!
+void Engine::moe_early_start(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".";
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     const double t0 = now_s();
-    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, glog, 1); }
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, 1, 3.16f);
-    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, zin, 1); }
-    q.memcpy(idx_h, idx_d, 10 * sizeof(int32_t));
-    q.memcpy(zin_h, zin, 768 * sizeof(float));
-    q.wait();
+    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, glog, Tn); }
+    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xsc, zin, Tn); }
+    if (Tn == 1 || (Tn >= 7 && n_resident + n_ram < 4096)) {
+        q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
+        early_moe.ev_route = q.memcpy(zin_h, zin, static_cast<size_t>(Tn) * 768 * sizeof(float));
+    } else {
+        early_moe.ev_route = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
+    }
+    early_moe.active = true;
+    early_moe.slot = slot;
+    early_moe.Tn = Tn;
     tick("moe_route", t0);
+}
 
+// Early ShortcutMoE phase 2 (called AFTER mixer & ffn_norm in run_block for Tn=1..8):
+// Enqueues shared expert FIRST, waits ONLY on pre-mixer ev_route (zero GPU drain!).
+// - Tn==1: offloads Tier 2/3 misses to concurrent AVX2 CpuMoePool in parallel with GPU mixer + shared + Tier 0/1!
+// - Tn=2..8: immediately starts deduplicated qc PCIe DMA staging into 2-bank ping-pong scratch[] RIGHT AFTER ev_route
+//   so cold slabs transfer 100% in parallel with GPU mixer + shared + Tier 0/1 W1, with ZERO q.wait()!
+void Engine::moe_early_finish(int lid, int Tn) {
+    const std::string pf = "layers." + std::to_string(lid) + ".";
     EarlyMoeState& em = early_moe;
-    em.active = true;
-    em.slot = slot;
-    em.nh = 0;
-    em.nm = 0;
-    bool need_rot1 = false;
-    for (int j = 0; j < 10; ++j) {
-        const int ei = slot * 512 + idx_h[j];
-        em.eidx[j] = ei;
+    em.active = false;
+    const int slot = em.slot;
+    const int ntot = Tn * 10;
+    double t0 = now_s();
+
+    // Enqueue shared expert BEFORE waiting on ev_route so GPU queue stays completely full!
+    GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
+    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
+    GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+
+    // Wait ONLY for the pre-mixer route + D2H copy (GPU is busy executing mixer + shared_expert right now!)
+    em.ev_route.wait();
+
+    // Acquire a 4-slot pinned host ring slot (4 layers old -> already completed on GPU)
+    const int vslot = vring_idx;
+    vring_idx = (vring_idx + 1) % kVring;
+    if (vring_used[vslot]) vring_ev[vslot].wait();
+
+    int ord_gpu[80], cpu_p[CpuMoePool::MAX_JOBS], ord_ovf[80];
+    int ngpu = 0, nm_cpu = 0, novf = 0;
+    bool need_rot1[8] = {};
+    // For Tn==1: AVX2 CPU miss compute hides latency behind GPU mixer+shared+Tier0/1.
+    // For Tn>=2: deduplicated qc PCIe DMA into ping-pong scratch[] + GPU gemv_multi_batch is ~3x faster than CPU!
+    const int cpu_cap = (Tn == 1) ? 10 : 0;
+    for (int p = 0; p < ntot; ++p) {
+        const int ei = slot * 512 + idx_h[p];
         if (exp_dev[ei]) {
-            em.order[em.nh++] = j;
+            ord_gpu[ngpu++] = p;
             touch_vram_expert(ei);
             ++n_hit;
         } else if (exp_host[ei]) {
-            // Tier 1 (Pinned RAM): read directly by GPU gemv_multi over PCIe (zero staging copy, zero CPU bottleneck!)
-            em.order[em.nh++] = j;
+            // Tier 1 (Pinned RAM): read directly by GPU over PCIe (zero staging copy!)
+            ord_gpu[ngpu++] = p;
             record_miss_expert(ei);
             ++n_miss;
             ++n_ram_hit;
         } else {
-            // Tier 2 (Pageable RAM) / Tier 3 (Pack file): compute concurrently on AVX2 CPU pool while GPU runs mixer + shared + Tier 0/1!
-            em.miss_j[em.nm++] = j;
+            // Tier 2 (Pageable RAM) / Tier 3 (Pack file)
             record_miss_expert(ei);
             ++n_miss;
-            const ExpertEntry& e = ents[ei];
-            if ((e.flags & 1) && e.w1_code != C_MXFP4) need_rot1 = true;
+            if (nm_cpu < cpu_cap || (novf >= kScratch && nm_cpu < CpuMoePool::MAX_JOBS)) {
+                cpu_p[nm_cpu++] = p;
+                const ExpertEntry& e = ents[ei];
+                if ((e.flags & 1) && e.w1_code != C_MXFP4) need_rot1[p / 10] = true;
+            } else {
+                ord_ovf[novf++] = p;
+            }
         }
     }
 
-    if (em.nm > 0) {
-        if (need_rot1) {
-            std::memcpy(em.z_rot, zin_h, 768 * sizeof(float));
-            cpu_fwht128_buf(em.z_rot, 6);
+    // Kick off CPU miss compute NOW so it runs completely in parallel with GPU mixer + shared + Tier 0/1 experts!
+    if (nm_cpu > 0) {
+        for (int t = 0; t < Tn; ++t) {
+            if (need_rot1[t]) {
+                std::memcpy(em.z_rot[t], zin_h + static_cast<size_t>(t) * 768, 768 * sizeof(float));
+                cpu_fwht128_buf(em.z_rot[t], 6);
+            }
         }
-        for (int m = 0; m < em.nm; ++m) {
-            const int j = em.miss_j[m];
-            const int ei = em.eidx[j];
+        float* eo_cpu = eo_cpu_ring_h[vslot];
+        for (int m = 0; m < nm_cpu; ++m) {
+            const int p = cpu_p[m];
+            const int t = p / 10;
+            const int ei = slot * 512 + idx_h[p];
             const ExpertEntry& e = ents[ei];
             int tier = 3;
             const uint8_t* ptr = expert_host_ptr(ei, &tier);
@@ -109,65 +150,171 @@ void Engine::moe_early_start(int lid) {
             job.w2_code = e.w2_code;
             job.rot1 = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
             job.rot2 = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
-            job.x_raw = zin_h;
-            job.x_rot = em.z_rot;
-            job.out = eo_cpu_h + static_cast<size_t>(m) * 768;
+            job.x_raw = zin_h + static_cast<size_t>(t) * 768;
+            job.x_rot = em.z_rot[t];
+            job.out = eo_cpu + static_cast<size_t>(m) * 768;
         }
-        // Kick off CPU miss compute NOW so it runs completely in parallel with GPU mixer + shared + Tier 0/1 experts!
-        cpu_moe->submit(em.jobs, em.nm);
+        cpu_moe->submit(em.jobs, nm_cpu);
     }
-}
 
-// Early ShortcutMoE phase 2 (called AFTER mixer & ffn_norm in run_block):
-// Runs shared expert + Tier 0/1 (VRAM + Pinned RAM direct-PCIe) on GPU, joins Tier 2/3 CPU misses, uploads tiny outputs, and combines.
-void Engine::moe_early_finish(int lid) {
-    const std::string pf = "layers." + std::to_string(lid) + ".";
-    EarlyMoeState& em = early_moe;
-    em.active = false;
-    double t0 = now_s();
-
-    // Shared expert runs on GPU while CPU workers finish any Tier 2/3 missed routed experts
-    GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, 1);
-    relu2(q, hbuf, static_cast<size_t>(T(pf + "shared_experts.w1.weight").rows));
-    GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, 1);
-
-    // Tier 0 (VRAM) + Tier 1 (Pinned RAM direct-PCIe) routed experts run together in ONE GPU launch!
-    if (em.nh > 0) {
-        uint32_t m1 = 0, m2 = 0;
-        for (int p = 0; p < em.nh; ++p) {
-            const int j = em.order[p];
-            const int ei = em.eidx[j];
-            const ExpertEntry& e = ents[ei];
-            const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
-            if ((e.flags & 1) && e.w1_code != C_MXFP4) m1 |= 1u << p;
-            if ((e.flags & 2) && e.w2_code != C_MXFP4) m2 |= 1u << p;
-            items_h[p] = MultiItem{slab, xin10 + p * 768, h10 + p * 4096, e.w1_code, 0};
-            items_h[10 + p] = MultiItem{slab + e.w2_off, h10 + p * 4096, eo + static_cast<size_t>(j) * 768, e.w2_code, 0};
+    if (Tn == 1) {
+        // Fast T=1 decode path: Tier 0+1 in one gemv_multi launch using pinned ring slot
+        if (ngpu > 0) {
+            MultiItem* ih = items_ring_h[vslot];
+            uint32_t m1 = 0, m2 = 0;
+            for (int k = 0; k < ngpu; ++k) {
+                const int j = ord_gpu[k];
+                const int ei = slot * 512 + idx_h[j];
+                const ExpertEntry& e = ents[ei];
+                const uint8_t* slab = exp_dev[ei] ? exp_dev[ei] : exp_host[ei];
+                if ((e.flags & 1) && e.w1_code != C_MXFP4) m1 |= 1u << k;
+                if ((e.flags & 2) && e.w2_code != C_MXFP4) m2 |= 1u << k;
+                ih[k] = MultiItem{slab, xin10 + k * 768, h10 + k * 4096, e.w1_code, 0};
+                ih[10 + k] = MultiItem{slab + e.w2_off, h10 + k * 4096, eo + static_cast<size_t>(j) * 768, e.w2_code, 0};
+            }
+            q.memcpy(items_d, ih, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+            q.memcpy(items_d + 10, ih + 10, static_cast<size_t>(ngpu) * sizeof(MultiItem));
+            replicate_row(q, zin, xin10, ngpu, 768);
+            fwht128(q, xin10, static_cast<size_t>(ngpu) * 6, m1, 6);
+            gemv_multi(q, items_d, ngpu, 4096, 768, e8p);
+            relu2(q, h10, static_cast<size_t>(ngpu) * 4096);
+            fwht128(q, h10, static_cast<size_t>(ngpu) * 32, m2, 32);
+            gemv_multi(q, items_d + 10, ngpu, 768, 4096, e8p);
         }
-        q.memcpy(items_d, items_h, static_cast<size_t>(em.nh) * sizeof(MultiItem));
-        q.memcpy(items_d + 10, items_h + 10, static_cast<size_t>(em.nh) * sizeof(MultiItem));
-        replicate_row(q, zin, xin10, em.nh, 768);
-        fwht128(q, xin10, static_cast<size_t>(em.nh) * 6, m1, 6);
-        gemv_multi(q, items_d, em.nh, 4096, 768, e8p);
-        relu2(q, h10, static_cast<size_t>(em.nh) * 4096);
-        fwht128(q, h10, static_cast<size_t>(em.nh) * 32, m2, 32);
-        gemv_multi(q, items_d + 10, em.nh, 768, 4096, e8p);
+    } else if (ngpu > 0 || novf > 0) {
+        // Deduplicated T=2..8 verify path: Tier 0+1 on GPU (+ rare >32 overflow via 2-bank ping-pong scratch, ZERO q.wait()!)
+        BatchMultiItem* bh = bitems_ring_h[vslot];
+        uint8_t* f1h = rf1_ring_h[vslot];
+        uint8_t* f2h = rf2_ring_h[vslot];
+        std::memset(f1h, 0, static_cast<size_t>(ntot));
+        std::memset(f2h, 0, static_cast<size_t>(ntot));
+
+        int seen_ei[80], nu_gpu = 0, nu_ovf = 0;
+        auto append_item = [&](int base_off, int& nu, int ei, const uint8_t* slab, int p) {
+            const ExpertEntry& e = ents[ei];
+            f1h[p] = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
+            f2h[p] = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
+            for (int u = 0; u < nu; ++u) {
+                if (seen_ei[base_off + u] == ei && bh[base_off + u].cnt < 4) {
+                    const int c = bh[base_off + u].cnt;
+                    bh[base_off + u].x[c] = xin10 + static_cast<size_t>(p) * 768;
+                    bh[base_off + u].y[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bh[base_off + u].cnt = c + 1;
+                    bh[ntot + base_off + u].x[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bh[ntot + base_off + u].y[c] = eo + static_cast<size_t>(p) * 768;
+                    bh[ntot + base_off + u].cnt = c + 1;
+                    return;
+                }
+            }
+            const int idx_u = base_off + nu;
+            seen_ei[idx_u] = ei;
+            BatchMultiItem m1{};
+            m1.W = slab;
+            m1.x[0] = xin10 + static_cast<size_t>(p) * 768;
+            m1.y[0] = h10 + static_cast<size_t>(p) * 4096;
+            m1.code = e.w1_code;
+            m1.cnt = 1;
+            bh[idx_u] = m1;
+            BatchMultiItem m2{};
+            m2.W = slab + e.w2_off;
+            m2.x[0] = h10 + static_cast<size_t>(p) * 4096;
+            m2.y[0] = eo + static_cast<size_t>(p) * 768;
+            m2.code = e.w2_code;
+            m2.cnt = 1;
+            bh[ntot + idx_u] = m2;
+            ++nu;
+        };
+
+        for (int k = 0; k < ngpu; ++k) {
+            const int p = ord_gpu[k];
+            const int ei = slot * 512 + idx_h[p];
+            append_item(0, nu_gpu, ei, exp_dev[ei] ? exp_dev[ei] : exp_host[ei], p);
+        }
+
+        std::vector<std::pair<int, const ExpertEntry*>> st;
+        int bank = -1;
+        bool use_both_banks = false;
+        if (novf > 0) {
+            int sl_map[80];
+            int n_unique_ovf = 0;
+            for (int c = 0; c < novf; ++c) {
+                const int ei = slot * 512 + idx_h[ord_ovf[c]];
+                int found = -1;
+                for (int k = 0; k < n_unique_ovf; ++k) if (st[k].second == &ents[ei]) { found = k; break; }
+                if (found >= 0) sl_map[c] = found;
+                else {
+                    sl_map[c] = n_unique_ovf;
+                    st.push_back({n_unique_ovf, &ents[ei]});
+                    ++n_unique_ovf;
+                }
+            }
+            if (n_unique_ovf <= 32) {
+                bank = vbank_idx;
+                vbank_idx ^= 1;
+                if (vbank_used[bank]) vbank_ev[bank].wait();
+                for (auto& pr : st) pr.first += bank * 32;
+                for (int c = 0; c < novf; ++c) {
+                    const int p = ord_ovf[c];
+                    const int ei = slot * 512 + idx_h[p];
+                    append_item(nu_gpu, nu_ovf, ei, scratch[bank * 32 + sl_map[c]], p);
+                }
+            } else {
+                use_both_banks = true;
+                if (vbank_used[0]) vbank_ev[0].wait();
+                if (vbank_used[1]) vbank_ev[1].wait();
+                for (int c = 0; c < novf; ++c) {
+                    const int p = ord_ovf[c];
+                    const int ei = slot * 512 + idx_h[p];
+                    append_item(nu_gpu, nu_ovf, ei, scratch[sl_map[c]], p);
+                }
+            }
+        }
+
+        const int nu_tot = nu_gpu + nu_ovf;
+        q.memcpy(rf1_d, f1h, static_cast<size_t>(ntot));
+        q.memcpy(rf2_d, f2h, static_cast<size_t>(ntot));
+        q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        fwht128_verify_in(q, zin, xin10, Tn, rf1_d);
+        if (nu_gpu > 0) gemv_multi_batch(q, bitems_d, nu_gpu, nullptr, 4096, 768, e8p);
+        if (nu_ovf > 0) {
+            sycl::event ev_st;
+            stage_slots(st, 0, &ev_st);
+            q.ext_oneapi_submit_barrier({ev_st});
+            gemv_multi_batch(q, bitems_d + nu_gpu, nu_ovf, nullptr, 4096, 768, e8p);
+        }
+        fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, rf2_d);
+        gemv_multi_batch(q, bitems_d + ntot, nu_tot, nullptr, 768, 4096, e8p);
+        if (nu_ovf > 0) {
+            sycl::event ev_done = q.ext_oneapi_submit_barrier();
+            if (use_both_banks) {
+                vbank_ev[0] = vbank_ev[1] = ev_done;
+                vbank_used[0] = vbank_used[1] = true;
+            } else {
+                vbank_ev[bank] = ev_done;
+                vbank_used[bank] = true;
+            }
+        }
     }
 
     // Join concurrent CPU miss workers and upload only their tiny 768-float output vectors (3 KB each)
-    if (em.nm > 0) {
+    if (nm_cpu > 0) {
         cpu_moe->wait();
-        for (int m = 0; m < em.nm; ++m) {
-            q.memcpy(eo + static_cast<size_t>(em.miss_j[m]) * 768, eo_cpu_h + static_cast<size_t>(m) * 768, 768 * sizeof(float));
+        const float* eo_cpu = eo_cpu_ring_h[vslot];
+        for (int m = 0; m < nm_cpu; ++m) {
+            q.memcpy(eo + static_cast<size_t>(cpu_p[m]) * 768, eo_cpu + static_cast<size_t>(m) * 768, 768 * sizeof(float));
         }
     }
+    vring_ev[vslot] = q.ext_oneapi_submit_barrier();
+    vring_used[vslot] = true;
     tick("moe_experts", t0);
 
     t0 = now_s();
     const float* rnw = has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr;
-    moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
-    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, 1); }
-    add_out(q, uf, ur, us, static_cast<size_t>(D));
+    if (Tn == 1) moe_combine_rms1(q, eo, wts, zr, rnw, zn, 1e-5f);
+    else { moe_combine(q, eo, wts, zr, Tn); rms_rows(q, zr, rnw, zn, Tn, 768, 1e-5f); }
+    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
+    add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);
 }
 
@@ -215,8 +362,15 @@ void Engine::moe_layer(int lid, int Tn) {
         fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, f2_d);
         gemv_multi_batch(q, bitems_d + ntot, ntot, d_nuniq, 768, 4096, e8p);
     } else if (Tn >= 2 && Tn <= 8 && uniform_flags) {
-        // ---- deduplicated lossless verify MoE on Ultra (Tier 0 VRAM + Tier 1 Pinned RAM direct-PCIe, rare Tier 2/3 staged, bit-exact to T=1!) ----
+        // ---- deduplicated lossless verify MoE fallback (NCSY_CPU_MOE=0): 4-slot pinned ring + 2-bank ping-pong scratch, ZERO q.wait()! ----
         const int ntot = Tn * 10;
+        const int vslot = vring_idx;
+        vring_idx = (vring_idx + 1) % kVring;
+        if (vring_used[vslot]) vring_ev[vslot].wait();
+        BatchMultiItem* bh = bitems_ring_h[vslot];
+        uint8_t* f1h = rf1_ring_h[vslot];
+        uint8_t* f2h = rf2_ring_h[vslot];
+
         int ord_gpu[80], ord_cold[80], ngpu = 0, ncold = 0;
         for (int p = 0; p < ntot; ++p) {
             const int ei = slot * 512 + idx_h[p];
@@ -235,7 +389,6 @@ void Engine::moe_layer(int lid, int Tn) {
                 ++n_miss;
             }
         }
-        // Build deduplicated Tier 0+1 items [0..nu_gpu) and deduplicated Tier 2/3 staged items [nu_gpu..nu_tot)
         std::vector<std::pair<int, const ExpertEntry*>> st;
         int sl_map[80];
         int n_unique_cold = 0;
@@ -250,26 +403,40 @@ void Engine::moe_layer(int lid, int Tn) {
                 ++n_unique_cold;
             }
         }
+        int bank = -1;
+        bool use_both_banks = false;
+        if (n_unique_cold > 0) {
+            if (n_unique_cold <= 32) {
+                bank = vbank_idx;
+                vbank_idx ^= 1;
+                if (vbank_used[bank]) vbank_ev[bank].wait();
+                for (auto& pr : st) pr.first += bank * 32;
+            } else {
+                use_both_banks = true;
+                if (vbank_used[0]) vbank_ev[0].wait();
+                if (vbank_used[1]) vbank_ev[1].wait();
+            }
+        }
         for (int p = 0; p < ntot; ++p) {
             const ExpertEntry& e = ents[slot * 512 + idx_h[p]];
-            rf1_h[p] = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
-            rf2_h[p] = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
+            f1h[p] = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
+            f2h[p] = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
         }
-        q.memcpy(rf1_d, rf1_h, static_cast<size_t>(ntot));
-        q.memcpy(rf2_d, rf2_h, static_cast<size_t>(ntot));
+        q.memcpy(rf1_d, f1h, static_cast<size_t>(ntot));
+        q.memcpy(rf2_d, f2h, static_cast<size_t>(ntot));
 
         int seen_ei[80], nu_gpu = 0, nu_cold = 0;
         auto append_item = [&](int base_off, int& nu, int ei, const uint8_t* slab, int p) {
             const ExpertEntry& e = ents[ei];
             for (int u = 0; u < nu; ++u) {
-                if (seen_ei[base_off + u] == ei && bitems_h[base_off + u].cnt < 4) {
-                    const int c = bitems_h[base_off + u].cnt;
-                    bitems_h[base_off + u].x[c] = xin10 + static_cast<size_t>(p) * 768;
-                    bitems_h[base_off + u].y[c] = h10 + static_cast<size_t>(p) * 4096;
-                    bitems_h[base_off + u].cnt = c + 1;
-                    bitems_h[ntot + base_off + u].x[c] = h10 + static_cast<size_t>(p) * 4096;
-                    bitems_h[ntot + base_off + u].y[c] = eo + static_cast<size_t>(p) * 768;
-                    bitems_h[ntot + base_off + u].cnt = c + 1;
+                if (seen_ei[base_off + u] == ei && bh[base_off + u].cnt < 4) {
+                    const int c = bh[base_off + u].cnt;
+                    bh[base_off + u].x[c] = xin10 + static_cast<size_t>(p) * 768;
+                    bh[base_off + u].y[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bh[base_off + u].cnt = c + 1;
+                    bh[ntot + base_off + u].x[c] = h10 + static_cast<size_t>(p) * 4096;
+                    bh[ntot + base_off + u].y[c] = eo + static_cast<size_t>(p) * 768;
+                    bh[ntot + base_off + u].cnt = c + 1;
                     return;
                 }
             }
@@ -281,14 +448,14 @@ void Engine::moe_layer(int lid, int Tn) {
             m1.y[0] = h10 + static_cast<size_t>(p) * 4096;
             m1.code = e.w1_code;
             m1.cnt = 1;
-            bitems_h[idx_u] = m1;
+            bh[idx_u] = m1;
             BatchMultiItem m2{};
             m2.W = slab + e.w2_off;
             m2.x[0] = h10 + static_cast<size_t>(p) * 4096;
             m2.y[0] = eo + static_cast<size_t>(p) * 768;
             m2.code = e.w2_code;
             m2.cnt = 1;
-            bitems_h[ntot + idx_u] = m2;
+            bh[ntot + idx_u] = m2;
             ++nu;
         };
         for (int k = 0; k < ngpu; ++k) {
@@ -296,14 +463,15 @@ void Engine::moe_layer(int lid, int Tn) {
             const int ei = slot * 512 + idx_h[p];
             append_item(0, nu_gpu, ei, exp_dev[ei] ? exp_dev[ei] : exp_host[ei], p);
         }
+        const int bank_off = (bank >= 0) ? (bank * 32) : 0;
         for (int c = 0; c < ncold; ++c) {
             const int p = ord_cold[c];
             const int ei = slot * 512 + idx_h[p];
-            append_item(nu_gpu, nu_cold, ei, scratch[sl_map[c]], p);
+            append_item(nu_gpu, nu_cold, ei, scratch[bank_off + sl_map[c]], p);
         }
         const int nu_tot = nu_gpu + nu_cold;
-        q.memcpy(bitems_d, bitems_h, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
-        q.memcpy(bitems_d + ntot, bitems_h + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        q.memcpy(bitems_d, bh, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
+        q.memcpy(bitems_d + ntot, bh + ntot, static_cast<size_t>(nu_tot) * sizeof(BatchMultiItem));
         fwht128_verify_in(q, zin, xin10, Tn, rf1_d);
         if (nu_gpu > 0) gemv_multi_batch(q, bitems_d, nu_gpu, nullptr, 4096, 768, e8p);
         shared_expert();
@@ -316,7 +484,13 @@ void Engine::moe_layer(int lid, int Tn) {
         }
         fwht128_flagged_src<true>(q, h10, 4096, h10, ntot, 32, rf2_d);
         gemv_multi_batch(q, bitems_d + ntot, nu_tot, nullptr, 768, 4096, e8p);
-        if (ncold > 0) q.wait();  // protect scratch[] before next layer reuses it
+        sycl::event ev_done = q.ext_oneapi_submit_barrier();
+        vring_ev[vslot] = ev_done;
+        vring_used[vslot] = true;
+        if (nu_cold > 0) {
+            if (use_both_banks) { vbank_ev[0] = vbank_ev[1] = ev_done; vbank_used[0] = vbank_used[1] = true; }
+            else { vbank_ev[bank] = ev_done; vbank_used[bank] = true; }
+        }
     } else if (Tn == 1 && uniform_flags) {
         // ---- decode fallback (NCSY_CPU_MOE=0): hits first, misses staged on copy queue + dynamic cache ----
         const ExpertEntry* en[10];

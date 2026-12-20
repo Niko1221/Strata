@@ -475,9 +475,9 @@ CpuMoePool::CpuMoePool(const uint8_t* e8p_table, int threads) {
     }
     if (threads <= 0) threads = (int)std::min<unsigned>(16u, std::max<unsigned>(2u, hw / 2));
     nthreads = std::max(1, std::min(32, threads));
-    h_buf_.resize(16 * (size_t)W1_N);
-    nz8_buf_.resize(16 * (size_t)(W1_N / 8));
-    for (int i = 0; i < 16; ++i) {
+    h_buf_.resize((size_t)MAX_JOBS * (size_t)W1_N);
+    nz8_buf_.resize((size_t)MAX_JOBS * (size_t)(W1_N / 8));
+    for (int i = 0; i < MAX_JOBS; ++i) {
         p1_left_[i].store(0, std::memory_order_relaxed);
         nnz8_[i].store(-1, std::memory_order_relaxed);
     }
@@ -578,7 +578,7 @@ void CpuMoePool::worker_loop(int) {
 
 void CpuMoePool::submit(const CpuMoeJob* jobs, int n) {
     if (n <= 0) return;
-    if (n > 16) n = 16;
+    if (n > MAX_JOBS) n = MAX_JOBS;
     jobs_ = jobs;
     njobs_ = n;
     p1_total_ = n * P1_ITEMS;

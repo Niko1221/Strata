@@ -1535,7 +1535,7 @@ inline void embed_code(sycl::queue& q, const uint8_t* W, const int32_t* ids, flo
     const size_t n = static_cast<size_t>(T) * K;
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
         const int t = static_cast<int>(id[0] / K), k = static_cast<int>(id[0] % K);
-        const size_t row = static_cast<size_t>(ids[t]);
+        const size_t row = ids ? static_cast<size_t>(ids[t]) : static_cast<size_t>(t);
         if constexpr (CODE >= 2 && CODE <= 8) {
             constexpr int BS = (CODE == 2) ? 70 : (CODE == 3) ? 102 : (CODE == 4) ? 134 : (CODE == 5) ? 166 : (CODE == 6) ? 198 : (CODE == 7) ? 70 : 262;
             const int nsb = K >> 8;

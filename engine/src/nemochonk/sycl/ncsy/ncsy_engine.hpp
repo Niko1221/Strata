@@ -304,13 +304,24 @@ public:
     void launch_pending_promos();
     void complete_active_promos();
 
-    // Concurrent CPU miss compute + persistent pinned host staging buffers
+    // Concurrent CPU miss compute + ring-buffered pinned host staging (zero q.wait() across verify/decode layers!)
     CpuMoePool* cpu_moe = nullptr;
     bool cpu_moe_on = true;
-    float* xsc = nullptr;           // [3072] device buffer for early ShortcutMoE norm output
+    float* xsc = nullptr;           // [8 * D] device buffer for early ShortcutMoE norm output (T=1..8)
     int32_t* idx_h = nullptr;       // pinned host [CH * 10]
-    float* zin_h = nullptr;         // pinned host [768]
-    float* eo_cpu_h = nullptr;      // pinned host [10 * 768]
+    float* zin_h = nullptr;         // pinned host [8 * 768]
+    static constexpr int kVring = 4;
+    MultiItem* items_ring_h[kVring] = {};        // 4-slot ring of pinned MultiItem[20] for T=1 zero-wait
+    BatchMultiItem* bitems_ring_h[kVring] = {};  // 4-slot ring of pinned BatchMultiItem[160]
+    uint8_t* rf1_ring_h[kVring] = {};            // 4-slot ring of pinned uint8_t[80]
+    uint8_t* rf2_ring_h[kVring] = {};            // 4-slot ring of pinned uint8_t[80]
+    float* eo_cpu_ring_h[kVring] = {};           // 4-slot ring of pinned float[32 * 768]
+    sycl::event vring_ev[kVring];
+    bool vring_used[kVring] = {};
+    int vring_idx = 0;
+    sycl::event vbank_ev[2];
+    bool vbank_used[2] = {};
+    int vbank_idx = 0;
     int32_t* rows_h = nullptr;      // pinned host [CH * 10]
     int32_t* pos_h = nullptr;       // pinned host [CH * 10]
     uint8_t* rf1_h = nullptr;       // pinned host [CH * 10]
@@ -318,19 +329,17 @@ public:
     int32_t* am_h = nullptr;        // pinned host [16]
     ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
 
-    // Early ShortcutMoE state for overlapped CPU miss compute during mixer+shared
+    // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
     struct EarlyMoeState {
         bool active = false;
         int slot = 0;
-        int nh = 0, nm = 0;
-        int order[10]{};
-        int miss_j[10]{};
-        int eidx[10]{};
-        CpuMoeJob jobs[10]{};
-        alignas(32) float z_rot[768]{};
+        int Tn = 1;
+        sycl::event ev_route;
+        CpuMoeJob jobs[32];
+        alignas(32) float z_rot[8][768]{};
     } early_moe;
-    void moe_early_start(int lid);
-    void moe_early_finish(int lid);
+    void moe_early_start(int lid, int Tn);
+    void moe_early_finish(int lid, int Tn);
 
     // state
     int past = 0;
@@ -342,6 +351,12 @@ public:
     MtpState mtp;
     bool record_hist = false;
     float* hfin_raw = nullptr;
+
+    // Host-resident tok_embeddings.weight gather buffers (reclaims ~786 MiB VRAM for hot experts!)
+    size_t emb_row_bytes = 0;
+    uint8_t* emb_raw_d = nullptr;
+    uint8_t* emb_raw_h = nullptr;  // pinned [CH * emb_row_bytes]
+    void gather_embed(const int32_t* ids, int n, float* dst_emb);
 
     // activation buffers
     int CH = 1024;

@@ -145,12 +145,20 @@ void Engine::load(const Opts& op) {
         }
     }
     size_t total = 0;
-    for (auto& kv : tens) if (kv.second.code != 21 || kv.first == "sq.e8p_tables") total += (kv.second.bytes + 255) & ~size_t(255);
+    for (auto& kv : tens) {
+        if (kv.first == "tok_embeddings.weight") continue;  // stays host-resident (~786 MiB VRAM reclaimed for experts!)
+        if (kv.second.code != 21 || kv.first == "sq.e8p_tables") total += (kv.second.bytes + 255) & ~size_t(255);
+    }
     uint8_t* arena = dalloc<uint8_t>(total);
     trunk_bytes = total;
     size_t cur_off = 0;
     for (auto& kv : tens) {
         Tensor& t = kv.second;
+        if (kv.first == "tok_embeddings.weight") {
+            t.dev = nullptr;
+            emb_row_bytes = mat_bytes(t.code, 1, static_cast<size_t>(D));
+            continue;
+        }
         if (t.code == 21 && kv.first != "sq.e8p_tables") continue;
         t.dev = arena + cur_off;
         cur_off += (t.bytes + 255) & ~size_t(255);
@@ -244,10 +252,16 @@ void Engine::load(const Opts& op) {
     d_nuniq = dalloc<int32_t>(1);
     xin10 = dalloc<float>(80 * 768);
     h10 = dalloc<float>(80 * 4096);
-    xsc = dalloc<float>(D);
+    xsc = dalloc<float>(8 * D);
     idx_h = static_cast<int32_t*>(sycl::malloc_host(static_cast<size_t>(CH) * 10 * sizeof(int32_t), q));
-    zin_h = static_cast<float*>(sycl::malloc_host(768 * sizeof(float), q));
-    eo_cpu_h = static_cast<float*>(sycl::malloc_host(10 * 768 * sizeof(float), q));
+    zin_h = static_cast<float*>(sycl::malloc_host(8 * 768 * sizeof(float), q));
+    for (int r = 0; r < kVring; ++r) {
+        items_ring_h[r] = static_cast<MultiItem*>(sycl::malloc_host(20 * sizeof(MultiItem), q));
+        bitems_ring_h[r] = static_cast<BatchMultiItem*>(sycl::malloc_host(160 * sizeof(BatchMultiItem), q));
+        rf1_ring_h[r] = static_cast<uint8_t*>(sycl::malloc_host(80, q));
+        rf2_ring_h[r] = static_cast<uint8_t*>(sycl::malloc_host(80, q));
+        eo_cpu_ring_h[r] = static_cast<float*>(sycl::malloc_host(32 * 768 * sizeof(float), q));
+    }
     rows_h = static_cast<int32_t*>(sycl::malloc_host(static_cast<size_t>(CH) * 10 * sizeof(int32_t), q));
     pos_h = static_cast<int32_t*>(sycl::malloc_host(static_cast<size_t>(CH) * 10 * sizeof(int32_t), q));
     rf1_h = static_cast<uint8_t*>(sycl::malloc_host(static_cast<size_t>(CH) * 10, q));
@@ -290,7 +304,8 @@ void Engine::load(const Opts& op) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), density_cmp);
-        const size_t chunk_sz = 1u << 30;
+        // 64 MiB chunks with tail clamping to remaining budget -> eliminates up to 0.95 GiB stranded VRAM!
+        const size_t chunk_sz = 64u << 20;
         uint8_t* cur_chunk = nullptr;
         size_t used = 0, cap = 0;
         const size_t bud = static_cast<size_t>(budget * 1073741824.0);
@@ -299,9 +314,16 @@ void Engine::load(const Opts& op) {
             const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
             if (pool_bytes + abb > bud) continue;
             if (!cur_chunk || used + abb > cap) {
-                cap = std::max(chunk_sz, abb);
-                try { cur_chunk = dalloc<uint8_t>(cap); } catch (...) { break; }
-                used = 0;
+                const size_t rem_bud = (bud > pool_bytes) ? (bud - pool_bytes) : 0;
+                size_t req = std::max(abb, std::min(chunk_sz, rem_bud));
+                cur_chunk = nullptr;
+                while (req >= abb) {
+                    try { cur_chunk = dalloc<uint8_t>(req); cap = req; used = 0; break; } catch (...) {
+                        if (req == abb) break;
+                        req = std::max(abb, req / 2);
+                    }
+                }
+                if (!cur_chunk) break;
             }
             exp_dev[i] = cur_chunk + used;
             used += abb;  // 16-byte aligned slabs (vector loads in the expert GEMV)
@@ -372,7 +394,7 @@ void Engine::load(const Opts& op) {
         size_t ord_pos = 0;
         if (pinned_budget > 0.1) {
             const size_t bud = static_cast<size_t>(pinned_budget * 1073741824.0);
-            const size_t chunk_sz = 256u << 20;
+            const size_t chunk_sz = 64u << 20;
             uint8_t* cur = nullptr;
             size_t used = 0, cap = 0;
             std::vector<std::pair<uint8_t*, int>> todo;
@@ -382,7 +404,8 @@ void Engine::load(const Opts& op) {
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (ram_bytes + abb > bud) break;
                 if (!cur || used + abb > cap) {
-                    cap = std::max(chunk_sz, abb);
+                    const size_t rem_bud = (bud > ram_bytes) ? (bud - ram_bytes) : 0;
+                    cap = std::max(abb, std::min(chunk_sz, rem_bud));
                     cur = static_cast<uint8_t*>(sycl::malloc_host(cap, q));
                     if (!cur) break;
                     used = 0;
@@ -399,7 +422,7 @@ void Engine::load(const Opts& op) {
         }
         if (page_budget > 0.1 && ord_pos < order.size()) {
             const size_t bud = static_cast<size_t>(page_budget * 1073741824.0);
-            const size_t chunk_sz = 256u << 20;
+            const size_t chunk_sz = 64u << 20;
             uint8_t* cur = nullptr;
             size_t used = 0, cap = 0;
             std::vector<std::pair<uint8_t*, int>> todo;
@@ -409,7 +432,8 @@ void Engine::load(const Opts& op) {
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (page_bytes + abb > bud) continue;
                 if (!cur || used + abb > cap) {
-                    cap = std::max(chunk_sz, abb);
+                    const size_t rem_bud = (bud > page_bytes) ? (bud - page_bytes) : 0;
+                    cap = std::max(abb, std::min(chunk_sz, rem_bud));
                     cur = static_cast<uint8_t*>(std::malloc(cap + 64));
                     if (!cur) break;
                     page_chunks.push_back(cur);
@@ -501,6 +525,10 @@ void Engine::alloc_state() {
     ur = dalloc<float>(C * 3072); us = dalloc<float>(C * 3072); um = dalloc<float>(C * 3072); uf = dalloc<float>(C * 3072);
     hbuf = dalloc<float>(C * 12288); xin = dalloc<float>(C * 768); obuf = dalloc<float>(C * 768);
     emb = dalloc<float>(C * 3072); hfin = dalloc<float>(C * 3072);
+    if (emb_row_bytes > 0) {
+        emb_raw_d = dalloc<uint8_t>(C * emb_row_bytes);
+        emb_raw_h = static_cast<uint8_t*>(sycl::malloc_host(C * emb_row_bytes, q));
+    }
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
@@ -528,6 +556,8 @@ void Engine::reset() {
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
+    for (int r = 0; r < kVring; ++r) vring_used[r] = false;
+    vbank_used[0] = vbank_used[1] = false;
 }
 
 uint8_t* Engine::expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot) {
@@ -853,14 +883,14 @@ void Engine::run_block(int bi, int Tn, int) {
     const bool has_attn = has(pf + "attention_norm.weight");
     const bool has_ffn = has(pf + "ffn_norm.weight");
     const bool has_moe = has_ffn && !has(pf + "ffn.ffn.w1.weight");
-    const bool do_early_moe = (Tn == 1 && has_attn && has_moe && uniform_flags && !async_ok && cpu_moe_on && !(g_abl & 32));
+    const bool do_early_moe = (Tn >= 1 && Tn <= 8 && has_attn && has_moe && uniform_flags && !async_ok && cpu_moe_on && !(g_abl & 32));
 
     if (do_early_moe) {
-        // ShortcutMoE reads `pre` (pre-mixer state): route early & dispatch CPU misses BEFORE mixer runs on GPU!
+        // ShortcutMoE reads `pre` (pre-mixer state): route early BEFORE mixer runs on GPU (zero q.wait()!).
         float sa[3];
         for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
-        wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xsc, 1, D, 1e-5f);
-        moe_early_start(lid);
+        wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xsc, Tn, D, 1e-5f);
+        moe_early_start(lid, Tn);
     }
 
     if (has_attn) {
@@ -882,7 +912,7 @@ void Engine::run_block(int bi, int Tn, int) {
             dense_ffn(lid, Tn);
             tick("dense", t0);
         } else if (do_early_moe) {
-            moe_early_finish(lid);
+            moe_early_finish(lid, Tn);
         } else {
             float sa[3], sw[3], sg[3];
             for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
@@ -911,13 +941,26 @@ static void trace_state(Engine& E, int lid, int Tn, const char* what) {
     std::fprintf(stderr, "TRACE %s lid=%d meanabs=%.6f last_s0=[%.5f %.5f %.5f %.5f] last_s1=[%.5f %.5f]\n", what, lid, s / h.size(), last[0], last[1], last[2], last[3], last[E.D], last[E.D + 1]);
 }
 
+void Engine::gather_embed(const int32_t* ids, int n, float* dst_emb) {
+    const Tensor& te = T("tok_embeddings.weight");
+    if (te.dev) {
+        q.memcpy(ids_d, ids, static_cast<size_t>(n) * 4);
+        embed_rows(q, te.code, te.dev, ids_d, dst_emb, n, D, e8p);
+    } else {
+        for (int i = 0; i < n; ++i) {
+            std::memcpy(emb_raw_h + static_cast<size_t>(i) * emb_row_bytes,
+                        te.host + static_cast<size_t>(ids[i]) * emb_row_bytes, emb_row_bytes);
+        }
+        q.memcpy(emb_raw_d, emb_raw_h, static_cast<size_t>(n) * emb_row_bytes);
+        embed_rows(q, te.code, emb_raw_d, nullptr, dst_emb, n, D, e8p);
+    }
+    if (te.fwht) fwht128(q, dst_emb, static_cast<size_t>(n) * (D / 128));
+}
+
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
     complete_active_promos();
     ++cache_tick;
-    q.memcpy(ids_d, ids, n * 4);
-    const Tensor& te = T("tok_embeddings.weight");
-    embed_rows(q, te.code, te.dev, ids_d, emb, n, D, e8p);
-    if (te.fwht) fwht128(q, emb, static_cast<size_t>(n) * (D / 128));
+    gather_embed(ids, n, emb);
     spread3(q, emb, cur, n, D);
     static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
     if (trace) trace_state(*this, -1, n, "embed");

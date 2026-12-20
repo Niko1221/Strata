@@ -123,7 +123,8 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out) {
     const Tensor& te = E.T("tok_embeddings.weight");
     const Tensor& lm = E.T("output.weight");
 
-    embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, 1, D, E.e8p);
+    if (te.dev) embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, 1, D, E.e8p);
+    else embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, 1, D, E.e8p);
     if (te.fwht) fwht128(E.q, m.emb, static_cast<size_t>(D / 128));
 
     // Split W_e / W_h: u0 = W_e(norm_e(emb)) + W_h(norm_h(h_in))
@@ -352,6 +353,10 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     const size_t T = static_cast<size_t>(m.scratch_rows);
     m.tok_d = E.dalloc<int32_t>(T);
     m.tok_h = static_cast<int32_t*>(sycl::malloc_host(T * sizeof(int32_t), E.q));
+    if (E.emb_row_bytes > 0) {
+        m.emb_raw_d = E.dalloc<uint8_t>(T * E.emb_row_bytes);
+        m.emb_raw_h = static_cast<uint8_t*>(sycl::malloc_host(T * E.emb_row_bytes, E.q));
+    }
     m.emb = E.dalloc<float>(T * D);
     m.pe = E.dalloc<float>(T * D);
     m.ph = E.dalloc<float>(T * D);
@@ -474,9 +479,18 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
     int done = 0;
     while (done < N) {
         const int c = std::min(m.scratch_rows, N - done);
-        std::memcpy(m.tok_h, tok + done, static_cast<size_t>(c) * sizeof(int32_t));
-        E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
-        embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, c, D, E.e8p);
+        if (te.dev) {
+            std::memcpy(m.tok_h, tok + done, static_cast<size_t>(c) * sizeof(int32_t));
+            E.q.memcpy(m.tok_d, m.tok_h, static_cast<size_t>(c) * sizeof(int32_t));
+            embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, c, D, E.e8p);
+        } else {
+            for (int i = 0; i < c; ++i) {
+                std::memcpy(m.emb_raw_h + static_cast<size_t>(i) * E.emb_row_bytes,
+                            te.host + static_cast<size_t>(tok[done + i]) * E.emb_row_bytes, E.emb_row_bytes);
+            }
+            E.q.memcpy(m.emb_raw_d, m.emb_raw_h, static_cast<size_t>(c) * E.emb_row_bytes);
+            embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, c, D, E.e8p);
+        }
         if (te.fwht) fwht128(E.q, m.emb, static_cast<size_t>(c) * (D / 128));
         rms_rows(E.q, m.emb, m.norm_e, m.pe, c, D, 1e-5f);
         if (m.lin_e.fwht) fwht128(E.q, m.pe, static_cast<size_t>(c) * (D / 128));
@@ -540,7 +554,13 @@ MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kin
     m.h_ring_meta->pos_lo = m.mpos_lo;
     m.h_ring_meta->n_tiles = MtpState::PROXY_TILES;
     m.h_ring_meta->pad = 0;
-    E.q.memcpy(m.tok_d, m.tok_h, sizeof(int32_t));
+    const Tensor& te = E.T("tok_embeddings.weight");
+    if (te.dev) {
+        E.q.memcpy(m.tok_d, m.tok_h, sizeof(int32_t));
+    } else {
+        std::memcpy(m.emb_raw_h, te.host + static_cast<size_t>(tok) * E.emb_row_bytes, E.emb_row_bytes);
+        E.q.memcpy(m.emb_raw_d, m.emb_raw_h, E.emb_row_bytes);
+    }
     E.q.memcpy(m.d_ring_meta, m.h_ring_meta, sizeof(MtpRingMeta));
 
     if (m.graph_on) {
@@ -623,8 +643,8 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const double tp0 = now_s();
     m.t_verify += tp0 - tv0;
 
-    // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc + rewind DSA KV position!
-    if (K > 0) gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
+    // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
+    if (K > 0 && n_acc < K) gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
     E.past = pos0 + n_acc + 1;
 
     // Emit accepted drafts + bonus target token
