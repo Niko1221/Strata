@@ -3402,6 +3402,60 @@ static bool test_mtp_spec_sampling_single_step() {
     return ok;
 }
 
+// nc_sampling_dist() picks the top_k candidates with a min-heap when min_p is off; the result must match a full
+// sort of the vocabulary (same token weights; a swap between tokens with equal logits is allowed). CPU only.
+static bool test_sampling_dist_topk_heap() {
+    const int V = 262144;
+    std::mt19937_64 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> lg((size_t)V);
+    for (auto& x : lg) x = nd(rng);
+    for (int i = 0; i < V; i += 7919) lg[(size_t)i] = -std::numeric_limits<float>::infinity();
+    const NcSamplingParams cfgs[] = {{0.7f, 1.0f, 0.0f, 20}, {0.7f, 0.95f, 0.0f, 20}, {0.8f, 1.0f, 0.01f, 40},
+                                     {1.0f, 1.0f, 0.0f, 0}, {0.8f, 0.99f, 0.02f, 25}};
+    bool ok = true;
+    double worst_w = 0.0;
+    int cases = 0;
+    for (const auto& sp : cfgs) {
+        NcSamplingDist d;
+        nc_sampling_dist(lg.data(), V, sp, d);
+        // Reference: collect candidates and sort the whole vocabulary (the pre-heap behaviour).
+        float max_l = lg[0];
+        for (int i = 1; i < V; ++i) if (lg[i] > max_l) max_l = lg[i];
+        float cut = -1e30f;
+        if (sp.min_p > 0.0f && sp.min_p < 1.0f) cut = max_l + sp.temp * std::log(sp.min_p);
+        std::vector<std::pair<float, int>> c;
+        c.reserve(4096);
+        for (int i = 0; i < V; ++i) if (lg[i] >= cut) c.push_back({lg[i], i});
+        std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (sp.top_k > 0 && (int)c.size() > sp.top_k) c.resize((size_t)sp.top_k);
+        const float inv_t = 1.0f / sp.temp;
+        double sum = 0.0;
+        std::vector<double> p(c.size());
+        for (size_t i = 0; i < c.size(); ++i) { p[i] = std::exp((double)((c[i].first - max_l) * inv_t)); sum += p[i]; }
+        const double inv_sum = 1.0 / sum;
+        for (auto& w : p) w *= inv_sum;
+        size_t keep = p.size();
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            for (size_t i = 0; i < p.size(); ++i) { cum += p[i]; if (cum >= (double)sp.top_p) { keep = i + 1; break; } }
+        }
+        bool e = (d.ids.size() == keep);
+        for (size_t i = 0; i < keep && e; ++i) {
+            const double w = p[i];
+            const double dw = std::fabs(d.w[i] - w);
+            worst_w = std::max(worst_w, dw);
+            if (dw > 1e-12) e = false;
+            if (d.ids[i] != c[i].second && lg[(size_t)d.ids[i]] != lg[(size_t)c[i].second]) e = false;
+        }
+        if (!e) ok = false;
+        ++cases;
+    }
+    std::printf("[%s] sampling_dist top_k heap vs full sort (%d configs, V=%d, max |dw| %.2e)\n",
+                ok ? "PASS/CHECK" : "FAIL", cases, V, worst_w);
+    return ok;
+}
+
 // Whole draft chains through nc_spec_verify_drafts on a toy model: the joint distribution of the first three emitted
 // tokens must equal the product of the target conditionals, whatever the draft depth.
 static bool test_mtp_spec_sampling_chain() {
@@ -5292,6 +5346,7 @@ int main() {
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
     ok &= test_gpu_topk_histogram_filter();
+    ok &= test_sampling_dist_topk_heap();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_moe_combine_determinism();
