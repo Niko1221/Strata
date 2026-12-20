@@ -387,7 +387,10 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     const int t = blockIdx.x;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) {
         float acc = 0.f;
-        for (int k = 0; k < K10; ++k) acc = fmaf(y[((size_t)t * K10 + k) * 768 + j], wts[t * K10 + k], acc);
+        for (int k = 0; k < K10; ++k) {
+            const float w = wts[t * K10 + k];
+            if (w != 0.f) acc = fmaf(y[((size_t)t * K10 + k) * 768 + j], w, acc);
+        }
         out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
     }
 }

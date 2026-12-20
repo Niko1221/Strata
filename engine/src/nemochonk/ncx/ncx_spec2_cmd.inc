@@ -7,6 +7,7 @@ static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_m
     Engine::Mtp& m = e.mtp;
     e.reset();
     m.reset_ring(0);
+    if (with_mtp) e.mtp_begin_request(prompt.data(), (int)prompt.size());
     const int Pn = (int)prompt.size();
     bool have_prev = false;
     for (int o = 0; o < Pn; o += e.Tmax) {
@@ -24,6 +25,7 @@ static int spec2_generate(Engine& e, Spec2& S, const std::vector<int>& prompt, i
     { const double tp0 = now_s(); spec2_prefill(e, prompt, e.mtp.loaded); CK(cudaStreamSynchronize(e.st)); g_last_prefill_s = now_s() - tp0; }
     int y = e.argmax_row0();
     out.push_back(y);
+    if (e.mtp.loaded) e.mtp_note_tokens(&y, 1);
     S.begin(prompt, y);
     std::vector<int> emitted;
     while ((int)out.size() < max_new && y != EOS) {

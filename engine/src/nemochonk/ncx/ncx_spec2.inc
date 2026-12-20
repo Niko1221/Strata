@@ -304,90 +304,15 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
     }
 }
 
-// Pass 1 (+ Pass 2 when confident) of the DMTP-5 draft: chain of drafts after y_cur; commits the MTP cell of (h_prev, y_cur).
-// Returns the chain; p1 = probability of the first draft.
+// Pass 1 of the Fast Partial-MTP draft via 2-bit unshrunk proxy head + <=64 exact S8_K rescore.
+// Commits the MTP cell of (h_prev, y_cur). Returns the chain; p1_out = calibrated top-1 probability.
 static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, float& p1_out) {
+    (void)rem;
     Engine::Mtp& m = e.mtp;
-    const int EOS = 2;
     e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
-    nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 1, 32768, H, e.st);
-    ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
-    CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 8 * 4, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaStreamSynchronize(e.st));
-    const int a1 = m.h_tp[0];
-    const float p1_max = m.h_pm[0];
-    p1_out = p1_max;
-    const int d0 = m.ids32k[(size_t)a1];
-    chain.assign(1, d0);
-    if (!(p1_max >= m.dcut && d0 != EOS && rem > 1)) return;
-    int d0x4[4] = {d0, d0, d0, d0};
-    e.embed_rows(&d0, 1);
-    nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, 1, H, EPS, e.st);
-    nc_rmsnorm_bf16(m.h_prev, m.norm_h, m.ph, 1, H, EPS, e.st);
-    nc_concat_bf16(m.pe, m.ph, m.pair1, 1, H, e.st);
-    nc_bf16_linear(e.cb, m.pair1, m.lora_A, m.hlow, 1, 4 * 64, 2 * H, e.st);
-    for (int s = 0; s < 4; ++s) nc_bf16_linear(e.cb, m.hlow + s * 64, m.lora_B + (size_t)s * H * 64, m.delta + (size_t)s * H, 1, H, 64, e.st);
-    nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, e.st);
-    for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-    e.mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
-    nc_bf16_linear_f32(e.cb, m.out, m.head, m.d_lg, 4, 32768, H, e.st);
-    ncx::launch_top8_softmax(m.d_lg, 4, 32768, m.d_tp, m.d_tv, m.d_pm, e.st);
-    std::vector<uint16_t> hs_host(4 * H);
-    CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 32 * 4, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(m.h_tv, m.d_tv, 32 * 4, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4 * 4, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(hs_host.data(), m.out, (size_t)4 * H * 2, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaStreamSynchronize(e.st));
-    const int max_extra = std::min(4, rem - 1);
-    int cand[4][8];
-    float cval[4][8], p_top[4];
-    for (int s = 0; s < 4; ++s) {
-        p_top[s] = m.h_pm[s];
-        for (int k = 0; k < 8; ++k) { cval[s][k] = m.h_tv[s * 8 + k]; cand[s][k] = m.ids32k[(size_t)m.h_tp[s * 8 + k]]; }
-    }
-    int ids33[33];
-    ids33[0] = d0;
-    for (int s = 0; s < 4; ++s) for (int k = 0; k < 8; ++k) ids33[1 + 8 * s + k] = (s < max_extra) ? cand[s][k] : d0;
-    e.embed_rows(ids33, 33);
-    nc_bf16_linear(e.cb, e.d_emb, m.w_tree, m.cproj, 33, 64, H, e.st);
-    for (int s = 0; s < 4; ++s) {
-        nc_bf16_linear(e.cb, m.out + (size_t)s * H, m.w_tree + (size_t)s * 64 * H, m.qbuf + s * 64, 1, 64, H, e.st);
-        nc_bf16_linear(e.cb, e.d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H, e.st);
-    }
-    std::vector<uint16_t> cp(33 * 64), qb(4 * 64), pa((size_t)4 * 33 * 64);
-    CK(cudaMemcpyAsync(cp.data(), m.cproj, cp.size() * 2, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(qb.data(), m.qbuf, qb.size() * 2, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaMemcpyAsync(pa.data(), m.pall, pa.size() * 2, cudaMemcpyDeviceToHost, e.st));
-    CK(cudaStreamSynchronize(e.st));
-    const float rs = 1.0f / std::sqrt(64.0f);
-    float cum_conf = std::max(p1_max, 0.5f);
-    int prev_row = 0;
-    for (int s = 0; s < max_extra; ++s) {
-        float cl = m.conf_b;
-        for (int i = 0; i < H; ++i) cl += m.conf_w[(size_t)i] * bf2f(hs_host[(size_t)s * H + i]);
-        const float conf_s = h_sigmoid(cl);
-        int best_k = 0;
-        float best_v = -1e30f;
-        for (int k = 0; k < 8; ++k) {
-            float sc = 0;
-            for (int r = 0; r < 64; ++r) {
-                const float q = bf2f(qb[(size_t)s * 64 + r]);
-                const float pp = bf2f(pa[((size_t)s * 33 + prev_row) * 64 + r]);
-                sc += h_silu(q) * (pp * rs) * bf2f(cp[(size_t)(1 + 8 * s + k) * 64 + r]);
-            }
-            sc *= rs;
-            const float tot = cval[s][k] + sc;
-            if (tot > best_v) { best_v = tot; best_k = k; }
-        }
-        const int best_c = cand[s][best_k];
-        const float step_conf = 0.5f * conf_s + 0.5f * p_top[s];
-        cum_conf *= std::max(step_conf, 0.35f);
-        if (cum_conf < m.dcut && s > 0) break;
-        chain.push_back(best_c);
-        prev_row = 1 + 8 * s + best_k;
-        if (best_c == EOS) break;
-    }
+    const ncx::MtpProxyResult pr = e.mtp_score_head(m.out);
+    p1_out = pr.prob;
+    chain.assign(1, pr.tok);
 }
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
@@ -508,8 +433,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
         }
     }
-    // the next position: history, cursors, MTP catch-up
+    // the next position: history, cursors, MTP dynamic context arena + catch-up
     for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); }
+    if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
     // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev
     if (have_mtp) {

@@ -26,7 +26,9 @@ bool Engine::load_dmtp(const std::string& path) {
 
     m.hot_experts = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
     if (m.hot_experts <= 0 || m.hot_experts >= NEXP) m.hot_experts = NEXP;
-    m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK")))) : 6;
+    m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
+    m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
+                                         : (m.router_mode == 1 ? TOPK : 6);
     {
         int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
                                                   : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
@@ -156,25 +158,65 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
     P = &pack;
-    // the 32K draft head lives in Section 2 of the TRUNK pack (draft32k_ids_i32 + draft32k_mxfp4_slab)
+    // Build the 15.47 MiB L2-resident 2-bit unshrunk proxy draft head (16,384 Base + 512 Dynamic Context)
+    // directly from target lm_head.q / lm_head.sc (replaces the 192 MiB BF16 32K draft head!).
     {
+        if (!lm_head.q || !lm_head.sc) {
+            std::fprintf(stderr, "dmtp5 proxy head requires S8_K target lm_head.q/lm_head.sc\n");
+            return false;
+        }
         const ncx::Json* lay = pack.manifest.get("section2_layout");
         const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
-        const ncx::Json* js = lay ? lay->get("draft32k_mxfp4_slab") : nullptr;
-        if (!ji || !js) { std::fprintf(stderr, "trunk pack has no draft32k head\n"); return false; }
+        if (!ji) { std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n"); return false; }
         const uint64_t oi = pack.sec_off[2] + (uint64_t)ji->get("offset")->i64();
-        const uint64_t os = pack.sec_off[2] + (uint64_t)js->get("offset")->i64();
-        const uint64_t bs = (uint64_t)js->get("bytes")->i64();
         m.ids32k.resize(32768);
         if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
-        std::vector<uint8_t> hb((size_t)bs);
-        if (!pack.pread_all(hb.data(), os, bs)) return false;
-        ensure_stage((size_t)bs);
-        CK(cudaMemcpy(d_stage, hb.data(), (size_t)bs, cudaMemcpyHostToDevice));
-        m.head = dalloc<bf16>((size_t)32768 * H, &bytes_trunk);
-        ncx::launch_decode_bf16(ncx::C_MXFP4, d_stage, 32768, H, false, d_e8p, m.head, st);
+
+        m.in_sub.assign((size_t)VOCAB, 0);
+        m.ctx_ids.assign((size_t)Mtp::PROXY_CTX, -1);
+        std::vector<int32_t> base_toks;
+        base_toks.reserve((size_t)Mtp::PROXY_BASE);
+        // Priority 1: all Tekken control/tool/ASCII/code tokens (< 5096) present in draft32k
+        for (int32_t id : m.ids32k) {
+            if (id >= 0 && id < 5096 && !m.in_sub[(size_t)id] && (int)base_toks.size() < Mtp::PROXY_BASE) {
+                m.in_sub[(size_t)id] = 1;
+                base_toks.push_back(id);
+            }
+        }
+        // Priority 2: remaining tokens from draft32k up to 16,384
+        for (int32_t id : m.ids32k) {
+            if (id >= 0 && id < VOCAB && !m.in_sub[(size_t)id] && (int)base_toks.size() < Mtp::PROXY_BASE) {
+                m.in_sub[(size_t)id] = 1;
+                base_toks.push_back(id);
+            }
+        }
+        while ((int)base_toks.size() < Mtp::PROXY_BASE) base_toks.push_back(-1);
+
+        m.d_dvocab = dalloc<int32_t>((size_t)Mtp::PROXY_ROWS, &bytes_trunk);
+        m.d_proxy_codes = dalloc<uint4>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+        m.d_proxy_scales = dalloc<__half2>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+        m.d_proxy_xrot = dalloc<float>((size_t)H);
+        m.d_proxy_act = dalloc<ncx::MtpActBlk32>(96);
+        m.d_proxy_tm = dalloc<float>((size_t)Mtp::PROXY_TILES);
+        m.d_proxy_tz = dalloc<float>((size_t)Mtp::PROXY_TILES);
+        m.d_proxy_cval = dalloc<float>((size_t)Mtp::PROXY_TILES * 4);
+        m.d_proxy_crow = dalloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
+        m.d_ctx_rows = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+        m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+        m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
+        CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
+
+        // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
+        CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+        int32_t* d_base_toks = nullptr;
+        CK(cudaMalloc(&d_base_toks, (size_t)Mtp::PROXY_BASE * sizeof(int32_t)));
+        CK(cudaMemcpyAsync(d_base_toks, base_toks.data(), (size_t)Mtp::PROXY_BASE * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        ncx::launch_mtp_proxy_pack_rows(lm_head.q, lm_head.sc, nullptr, d_base_toks, Mtp::PROXY_BASE,
+                                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
         CK(cudaStreamSynchronize(st));
-        if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
+        CK(cudaFree(d_base_toks));
     }
     m.pack.release_sec1();
     m.scratch_rows = std::max(8, std::min(Tmax, 256));
@@ -194,10 +236,6 @@ bool Engine::load_dmtp(const std::string& path) {
     m.qbuf = dalloc<bf16>(4 * 64 + 64);
     m.cproj = dalloc<bf16>(64 * 64);
     m.pall = dalloc<bf16>(4 * 64 * 64);
-    m.d_lg = dalloc<float>((size_t)4 * 32768);
-    m.d_tp = dalloc<int>(32);
-    m.d_tv = dalloc<float>(32);
-    m.d_pm = dalloc<float>(4);
     // GDP state history + rollback descriptors
     std::vector<NcRollbackDesc> desc;
     for (auto& L2 : L) {
@@ -222,10 +260,78 @@ bool Engine::load_dmtp(const std::string& path) {
     size_t fb_after = 0, tb_after = 0;
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
-    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d), INT8 KV ring W=%d (%.1f MiB, no indexer), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
-                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.W_mtp,
+    std::fprintf(stderr, "[ncx] DMTP-5 loaded: %d/%d experts (%.1f MiB, top_k=%d, rmode=%d), 2b proxy 16K+512 (15.5 MiB), INT8 KV ring W=%d (%.1f MiB), total delta %.1f MiB (%.3f GiB) in %.1fs\n",
+                 n_loaded_exp, NEXP, mtp_exp_bytes / 1048576.0, m.topk, m.router_mode, m.W_mtp,
                  ((size_t)m.W_mtp * (ATT_HD * 2 + 8)) / 1048576.0, mtp_delta_mib, mtp_delta_mib / 1024.0, now_s() - t0);
     return true;
+}
+
+void Engine::mtp_begin_request(const int* prompt, int n) {
+    Mtp& m = mtp;
+    if (!m.loaded) return;
+    for (int i = 0; i < Mtp::PROXY_CTX; ++i) {
+        if (m.ctx_ids[(size_t)i] >= 0) {
+            m.in_sub[(size_t)m.ctx_ids[(size_t)i]] = 0;
+            m.ctx_ids[(size_t)i] = -1;
+        }
+    }
+    m.ctx_prompt_used = 0;
+    m.ctx_reply_cursor = 0;
+    m.pend_rows.clear();
+    m.pend_toks.clear();
+    CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+    // Walk backwards from the end of the prompt to keep the latest <= 384 unique out-of-Tier-0 tokens
+    for (int i = n - 1; i >= 0 && m.ctx_prompt_used < Mtp::PROXY_PROMPT; --i) {
+        const int tok = prompt[i];
+        if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
+        const int slot = m.ctx_prompt_used++;
+        m.in_sub[(size_t)tok] = 2;
+        m.ctx_ids[(size_t)slot] = tok;
+        m.pend_rows.push_back(Mtp::PROXY_BASE + slot);
+        m.pend_toks.push_back(tok);
+    }
+    mtp_flush_ctx();
+}
+
+void Engine::mtp_note_tokens(const int* toks, int n) {
+    Mtp& m = mtp;
+    if (!m.loaded) return;
+    for (int i = 0; i < n; ++i) {
+        const int tok = toks[i];
+        if (tok < 0 || tok >= VOCAB || m.in_sub[(size_t)tok] != 0) continue;
+        const int slot = Mtp::PROXY_PROMPT + (m.ctx_reply_cursor++ & (Mtp::PROXY_CTX - Mtp::PROXY_PROMPT - 1));
+        if (m.ctx_ids[(size_t)slot] >= 0) m.in_sub[(size_t)m.ctx_ids[(size_t)slot]] = 0;
+        m.in_sub[(size_t)tok] = 2;
+        m.ctx_ids[(size_t)slot] = tok;
+        m.pend_rows.push_back(Mtp::PROXY_BASE + slot);
+        m.pend_toks.push_back(tok);
+    }
+}
+
+void Engine::mtp_flush_ctx() {
+    Mtp& m = mtp;
+    if (!m.loaded || m.pend_rows.empty()) return;
+    const int n = (int)std::min<size_t>(m.pend_rows.size(), (size_t)Mtp::PROXY_CTX);
+    std::memcpy(m.h_ctx_rows, m.pend_rows.data(), (size_t)n * sizeof(int32_t));
+    std::memcpy(m.h_ctx_toks, m.pend_toks.data(), (size_t)n * sizeof(int32_t));
+    CK(cudaMemcpyAsync(m.d_ctx_rows, m.h_ctx_rows, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(m.d_ctx_toks, m.h_ctx_toks, (size_t)n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    ncx::launch_mtp_proxy_pack_rows(lm_head.q, lm_head.sc, m.d_ctx_rows, m.d_ctx_toks, n,
+                                    m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, st);
+    m.pend_rows.clear();
+    m.pend_toks.clear();
+}
+
+ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
+    Mtp& m = mtp;
+    mtp_flush_ctx();
+    ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, lm_head.q, lm_head.sc,
+                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                               m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
+                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return *m.h_proxy_out;
 }
 
 // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072]
@@ -258,7 +364,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
     // shortcut MoE: routed experts read x_sc (resident-masked top-k), shared expert reads x_ffn
     nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
-    ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, st);
+    ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
@@ -323,6 +429,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         }
         if (o + T == Pn) logits(T - 1, 1);
     }
+    if (use_spec) mtp_begin_request(prompt.data(), Pn);
     int y_cur = argmax_row0();
     out.push_back(y_cur);
     if (!use_spec) {
@@ -334,97 +441,15 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         }
         return (int)out.size();
     }
-    // h_cur = hidden of the last prompt token = m.h_prev
-    std::vector<uint16_t> hs_host(4 * H), emb_host_rows((size_t)40 * H), tmp;
-    std::vector<float> lg((size_t)4 * 32768);
+    mtp_note_tokens(&y_cur, 1);
     while ((int)out.size() < max_new && y_cur != EOS) {
         ++m.cycles;
         const double tc0 = now_s();
-        // ---- Pass 1 ----
+        // ---- Pass 1 via 2-bit unshrunk proxy draft head + <=64 exact S8_K rescore ----
         mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
-        nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 1, 32768, H, st);
-        ncx::launch_top8_softmax(m.d_lg, 1, 32768, m.d_tp, m.d_tv, m.d_pm, st);
-        CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 8 * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
-        const int a1 = m.h_tp[0];
-        const float p1_max = m.h_pm[0];
-        const int d0 = m.ids32k[(size_t)a1];
+        const ncx::MtpProxyResult pr = mtp_score_head(m.out);
+        const int d0 = pr.tok;
         std::vector<int> chain{d0};
-        const int rem = max_new - (int)out.size();
-        if (p1_max >= m.dcut && d0 != EOS && rem > 1) {
-            // ---- Pass 2: 4 parallel slots on (d0, h_cur) ----
-            int d0x4[4] = {d0, d0, d0, d0};
-            // pair_1 = [norm_e(embed(d0)), norm_h(h_cur)]
-            embed_rows(&d0, 1);
-            nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, 1, H, EPS, st);
-            nc_rmsnorm_bf16(m.h_prev, m.norm_h, m.ph, 1, H, EPS, st);
-            nc_concat_bf16(m.pe, m.ph, m.pair1, 1, H, st);
-            nc_bf16_linear(cb, m.pair1, m.lora_A, m.hlow, 1, 4 * 64, 2 * H, st);  // [1, 256]
-            for (int s = 0; s < 4; ++s) nc_bf16_linear(cb, m.hlow + s * 64, m.lora_B + (size_t)s * H * 64, m.delta + (size_t)s * H, 1, H, 64, st);
-            nc_add_bf16(m.delta, m.slot_pos, m.slot_off, 4 * H, st);
-            for (int s = 0; s < 4; ++s) CK(cudaMemcpyAsync(m.hid4 + (size_t)s * H, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
-            mtp_forward(d0x4, m.hid4, 4, m.slot_off, false);
-            nc_bf16_linear_f32(cb, m.out, m.head, m.d_lg, 4, 32768, H, st);
-            ncx::launch_top8_softmax(m.d_lg, 4, 32768, m.d_tp, m.d_tv, m.d_pm, st);
-            CK(cudaMemcpyAsync(m.h_tp, m.d_tp, 32 * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(m.h_tv, m.d_tv, 32 * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(m.h_pm, m.d_pm, 4 * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(hs_host.data(), m.out, (size_t)4 * H * 2, cudaMemcpyDeviceToHost, st));
-            CK(cudaStreamSynchronize(st));
-            const int max_extra = std::min(4, rem - 1);
-            // top-8 candidates per slot (computed on the GPU)
-            int cand[4][8];
-            float cval[4][8];
-            float p_top[4];
-            for (int s = 0; s < 4; ++s) {
-                p_top[s] = m.h_pm[s];
-                for (int k = 0; k < 8; ++k) { cval[s][k] = m.h_tv[s * 8 + k]; cand[s][k] = m.ids32k[(size_t)m.h_tp[s * 8 + k]]; }
-            }
-            // embeddings: row 0 = d0, rows 1 + 8 s + k = candidate k of slot s; and LiteTree projections on the GPU
-            int ids33[33];
-            ids33[0] = d0;
-            for (int s = 0; s < 4; ++s) for (int k = 0; k < 8; ++k) ids33[1 + 8 * s + k] = (s < max_extra) ? cand[s][k] : d0;
-            embed_rows(ids33, 33);
-            nc_bf16_linear(cb, d_emb, m.w_tree, m.cproj, 33, 64, H, st);  // W_tree[0]: [33, 64]
-            for (int s = 0; s < 4; ++s) {
-                nc_bf16_linear(cb, m.out + (size_t)s * H, m.w_tree + (size_t)s * 64 * H, m.qbuf + s * 64, 1, 64, H, st);                   // q = W_tree[s] h_slot
-                nc_bf16_linear(cb, d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H, st);       // p rows
-            }
-            std::vector<uint16_t> cp(33 * 64), qb(4 * 64), pa((size_t)4 * 33 * 64);
-            CK(cudaMemcpyAsync(cp.data(), m.cproj, cp.size() * 2, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(qb.data(), m.qbuf, qb.size() * 2, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(pa.data(), m.pall, pa.size() * 2, cudaMemcpyDeviceToHost, st));
-            CK(cudaStreamSynchronize(st));
-            const float rs = 1.0f / std::sqrt(64.0f);
-            float cum_conf = std::max(p1_max, 0.5f);
-            int prev_row = 0;  // row of the previously chosen token in ids33
-            for (int s = 0; s < max_extra; ++s) {
-                float cl = m.conf_b;
-                for (int i = 0; i < H; ++i) cl += m.conf_w[(size_t)i] * bf2f(hs_host[(size_t)s * H + i]);
-                const float conf_s = h_sigmoid(cl);
-                int best_k = 0;
-                float best_v = -1e30f;
-                for (int k = 0; k < 8; ++k) {
-                    float sc = 0;
-                    for (int r = 0; r < 64; ++r) {
-                        const float q = bf2f(qb[(size_t)s * 64 + r]);
-                        const float pp = bf2f(pa[((size_t)s * 33 + prev_row) * 64 + r]);
-                        sc += h_silu(q) * (pp * rs) * bf2f(cp[(size_t)(1 + 8 * s + k) * 64 + r]);
-                    }
-                    sc *= rs;
-                    const float tot = cval[s][k] + sc;
-                    if (tot > best_v) { best_v = tot; best_k = k; }
-                }
-                const int best_c = cand[s][best_k];
-                const float step_conf = 0.5f * conf_s + 0.5f * p_top[s];
-                cum_conf *= std::max(step_conf, 0.35f);
-                if (cum_conf < m.dcut && s > 0) break;
-                chain.push_back(best_c);
-                prev_row = 1 + 8 * s + best_k;
-                if (best_c == EOS) break;
-            }
-        }
         const int K = (int)chain.size();
         m.drafted += (uint64_t)K;
         const double tcv = now_s(); m.t_draft += tcv - tc0;
@@ -450,6 +475,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         }
         const int bonus = am[n_acc];
         if (!stop && (int)out.size() < max_new) out.push_back(bonus);
+        if (n_acc > 0) mtp_note_tokens(chain.data(), n_acc);
+        mtp_note_tokens(&bonus, 1);
         m.accepted += (uint64_t)n_acc;
         m.emitted += (uint64_t)n_acc + 1;
         const double tcp = now_s(); m.t_verify += tcp - tcv;
