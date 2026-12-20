@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
+#include "glimmer_tc16.cuh"
 #include "nc_kernels.cuh"
 
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -54,6 +55,7 @@ struct DeviceWorkspace {
     size_t nc_deq_elems = 0;
     bool q8_1_valid = false;
     bool nc_img_valid = false;
+    bool pf_q8_valid = false;
 
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
     float* taps = nullptr;      // [max_t, 5 * H]
@@ -300,6 +302,7 @@ struct GlimmerEngine::Impl {
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.nc_img_valid = false;
+            w.pf_q8_valid = false;
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
@@ -350,20 +353,36 @@ struct GlimmerEngine::Impl {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
             }
+            if (mat.ggml_type == 12 &&
+                tc16::launch_tc16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
+            if ((mat.ggml_type == 18 || mat.ggml_type == 21) &&
+                tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
             if (strata::kernels::dense_i8_tc_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
         }
 
-        // Prefill T > 16: try dense_i8_tc_prefill_ex first, then Nemochonk BF16-TC dequant prefill
+        // Prefill T > 16: try dense_i8_tc_prefill_from_q8 with shared Q8_1 quantization
         if (T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
-            kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
-            const auto st = strata::kernels::dense_i8_tc_prefill_ex(
-                reinterpret_cast<const uint16_t*>(w.x_f16), mat.ggml_type, mat.d_ptr, y_f32,
-                T, N, K, N, 0.0f, w.pf_scratch,
-                strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, std::max(model.cfg.n_ff, model.cfg.n_embd * 5)),
-                w.stream);
-            if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+            const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(
+                kMaxChunk, std::max(model.cfg.n_ff, model.cfg.n_embd * 5));
+            if (!w.pf_q8_valid) {
+                kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                if (strata::kernels::dense_i8_tc_prefill_quantize_x(
+                        reinterpret_cast<const uint16_t*>(w.x_f16), T, K, w.pf_scratch, sc_bytes, w.stream) ==
+                    strata::kernels::DenseI8PrefillStatus::Submitted) {
+                    w.pf_q8_valid = true;
+                }
+            }
+            if (w.pf_q8_valid) {
+                const auto st = strata::kernels::dense_i8_tc_prefill_from_q8(
+                    w.pf_scratch, mat.ggml_type, mat.d_ptr, y_f32, T, N, K, N, 0.0f, w.stream);
+                if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
+            }
         }
 
         if (T > 16) {
@@ -509,11 +528,11 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
 
-            // Q, K, V, Gate (reuse x_norm quantization for T <= 8)
+            // Q, K, V, Gate (reuse x_norm quantization)
             project(w, lw.wq, w.x_norm, w.q, T, false);
-            project(w, lw.wk, w.x_norm, w.k, T, T <= 8);
-            project(w, lw.wv, w.x_norm, w.v, T, T <= 8);
-            project(w, lw.wgate, w.x_norm, w.attn_gate, T, T <= 8);
+            project(w, lw.wk, w.x_norm, w.k, T, true);
+            project(w, lw.wv, w.x_norm, w.v, T, true);
+            project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
 
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
@@ -535,7 +554,7 @@ struct GlimmerEngine::Impl {
 
             // FFN: gate, up, SwiGLU, down
             project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
-            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, T <= 8);
+            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
             kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
             project(w, lw.wffn_down, w.ffn_act, w.branch, T, false);
 
@@ -839,12 +858,27 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     // Prefill remaining prompt tokens in chunks of kMaxChunk (computing logits only on the last token)
     const bool use_dflash = (opts.temperature <= 0.0f && impl_->model.df_cfg.enabled);
+    const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
+    double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = cached;
     for (int off = cached; off < n_prompt; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
+        const double tp0 = prof ? now_sec() : 0.0;
         impl_->forward_target(prompt_ids.data() + off, chunk, pos, is_last, use_dflash);
+        if (prof) {
+            cudaSetDevice(impl_->model.num_gpus - 1);
+            cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream);
+        }
+        const double tp1 = prof ? now_sec() : 0.0;
         if (use_dflash) impl_->ingest_draft_taps(chunk, pos);
+        if (prof && use_dflash) {
+            cudaSetDevice(impl_->model.draft_device);
+            cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream);
+        }
+        const double tp2 = prof ? now_sec() : 0.0;
+        prof_pp_target_s += (tp1 - tp0);
+        prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
     }
 
@@ -853,6 +887,10 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     const double t_pp_done = now_sec();
     stats.pp_s = t_pp_done - t_setup_done;
+    if (prof) {
+        std::fprintf(stderr, "[PROFILE] pp_target=%.2fms pp_taps=%.2fms pp_total=%.2fms\n",
+                     prof_pp_target_s * 1000.0, prof_pp_taps_s * 1000.0, stats.pp_s * 1000.0);
+    }
 
     std::vector<int32_t> generated;
     generated.reserve(max_tokens);
@@ -868,7 +906,6 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     const double t_dec_start = now_sec();
-    const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
     if (use_dflash) {
         while (static_cast<int>(generated.size()) < max_tokens &&
