@@ -117,6 +117,23 @@ class Args(unittest.TestCase):
         self.assertEqual(C.model_mib(["--native", "/no/such/file.gguf"]), 0.0)
         self.assertEqual(C.model_mib(["--max-context", "4096"]), 0.0)
 
+    def test_relative_paths_resolve_against_cwd_and_deduplicate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            trunk = root / "trunk.gguf"
+            ple = root / "ple.gguf"
+            with open(trunk, "wb") as h:
+                h.truncate(1024 * (1 << 20))
+            with open(ple, "wb") as h:
+                h.truncate(2048 * (1 << 20))
+            self.assertAlmostEqual(C.model_mib(["--native", "trunk.gguf", "--ple-gguf", "ple.gguf"], cwd=root), 3072.0)
+            self.assertAlmostEqual(C.model_mib(["--native", "trunk.gguf", "--ple-gguf", str(trunk)], cwd=root), 1024.0)
+            args = ["--native", "trunk.gguf", "--ple-gguf", "ple.gguf"]
+            with_cwd = C.args_with_budget(args, ram=(128.0 * GIB, 40.0 * GIB), cwd=root)
+            self.assertEqual(with_cwd[-2], "--conversation-cache-mib")
+            without_cwd = C.args_with_budget(args, ram=(128.0 * GIB, 40.0 * GIB))
+            self.assertGreater(int(without_cwd[-1]), int(with_cwd[-1]))
+
 
 def _grow(fh, size: int) -> None:
     """Make an open file `size` bytes long without writing zeros on Windows NTFS."""

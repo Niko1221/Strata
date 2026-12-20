@@ -2196,20 +2196,75 @@ def main_paths(models_folder, build: str, *, out_dir=None, source_id: str | None
     }
 
 
+def _gguf_strata_experts_path(gguf: Path, scan_bytes: int = 192 << 20) -> str | None:
+    """Read `qwen4exp.strata_experts` from a converted dense GGUF header (length-prefixed UTF-8 string).
+    Returns None when absent or unreadable."""
+    key = b"qwen4exp.strata_experts"
+    try:
+        with open(gguf, "rb") as f:
+            head = b""
+            read = 0
+            while read < scan_bytes:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    return None
+                head += chunk
+                read += len(chunk)
+                at = head.find(key)
+                if at >= 0:
+                    p = at + len(key)
+                    if len(head) < p + 12 + 4096:
+                        head += f.read(8192)
+                    vtype = int.from_bytes(head[p:p + 4], "little")
+                    n = int.from_bytes(head[p + 4:p + 12], "little")
+                    if vtype != 8 or not 0 < n < 8192:
+                        return None
+                    return head[p + 12:p + 12 + n].decode("utf-8", "replace")
+                head = head[-len(key):]
+    except OSError:
+        return None
+    return None
+
+
+def _legacy_main_matches(gguf: Path, source_path) -> bool:
+    """Return False when a legacy `<source_folder>/main/<build>` conversion carries a conflicting source identity."""
+    if source_path is None:
+        return True
+    try:
+        from strata_control import prepared_files
+        if prepared_files.source_state(gguf, Path(source_path)) == "changed":
+            return False
+    except Exception:                                        # noqa: BLE001
+        pass
+    named = _gguf_strata_experts_path(gguf)
+    if named:
+        try:
+            a = os.path.normcase(str(Path(named).expanduser().resolve()))
+            b = os.path.normcase(str(Path(source_path).expanduser().resolve()))
+            if a != b:
+                return False
+        except (OSError, ValueError):
+            pass
+    return True
+
+
 def main_paths_for(source_folder, build: str, *, data_dir=None, source_path=None) -> dict:
-    """Resolve main-engine conversion paths: reuse an existing complete `<source_folder>/main/<build>` conversion in place,
+    """Resolve main-engine conversion paths: reuse an existing `<source_folder>/main/<build>` conversion in place
+    when its required output is present and its source identity does not conflict with `source_path`,
     otherwise write fresh `--model-path` prepared data into `data_dir` when a separate `data_dir` is given."""
     in_source = main_paths(source_folder, build)
-    if in_source["gguf"].is_file() and in_source["gguf"].stat().st_size > 0:
-        return in_source
+    separate_data = False
     if data_dir is not None:
         try:
-            same = Path(data_dir).expanduser().resolve() == Path(source_folder).expanduser().resolve()
+            separate_data = Path(data_dir).expanduser().resolve() != Path(source_folder).expanduser().resolve()
         except OSError:
-            same = False
-        if not same:
-            sid = main_source_id(source_path) if source_path is not None else None
-            return main_paths(source_folder, build, out_dir=Path(data_dir) / "packs" / FAMILY, source_id=sid)
+            separate_data = True
+    has_gguf = in_source["gguf"].is_file() and in_source["gguf"].stat().st_size > 0
+    if has_gguf and (not separate_data or _legacy_main_matches(in_source["gguf"], source_path)):
+        return in_source
+    if separate_data:
+        sid = main_source_id(source_path) if source_path is not None else None
+        return main_paths(source_folder, build, out_dir=Path(data_dir) / "packs" / FAMILY, source_id=sid)
     return in_source
 
 

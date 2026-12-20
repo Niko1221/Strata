@@ -511,6 +511,98 @@ class TestModelPathMainDataDir(unittest.TestCase):
             mp = F.main_paths_for(src, "Compact", data_dir=data_dir, source_path=src / "Qwen4-Compact.strata")
             self.assertEqual(mp["dir"], existing["dir"])
 
+    def test_legacy_conversion_with_conflicting_source_identity_is_isolated(self):
+        from strata_control import prepared_files
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            data_dir = root / "data"
+            src.mkdir()
+            data_dir.mkdir()
+            file_a = src / "Qwen4-Compact-A.strata"
+            file_b = src / "Qwen4-Compact-B.strata"
+            file_a.write_bytes(b"content-a")
+            file_b.write_bytes(b"content-b-different")
+
+            existing = F.main_paths(src, "Compact")
+            existing["dir"].mkdir(parents=True)
+            existing["gguf"].write_bytes(b"gguf-bytes")
+            prepared_files.stamp(existing["gguf"], "qwen4_main_gguf", version=1, source=prepared_files.source_identity(file_a))
+
+            mp_a = F.main_paths_for(src, "Compact", data_dir=data_dir, source_path=file_a)
+            mp_b = F.main_paths_for(src, "Compact", data_dir=data_dir, source_path=file_b)
+            self.assertEqual(mp_a["dir"], existing["dir"])
+            self.assertTrue(str(mp_b["dir"].resolve()).startswith(str(data_dir.resolve())))
+            self.assertIn(F.main_source_id(file_b), mp_b["dir"].name)
+
+    def test_legacy_conversion_with_conflicting_gguf_header_path_is_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            data_dir = root / "data"
+            src.mkdir()
+            data_dir.mkdir()
+            file_a = src / "Qwen4-Compact-A.strata"
+            file_b = src / "Qwen4-Compact-B.strata"
+            file_a.write_bytes(b"same-bytes")
+            file_b.write_bytes(b"same-bytes")
+
+            existing = F.main_paths(src, "Compact")
+            existing["dir"].mkdir(parents=True)
+            val = str(file_a).encode("utf-8")
+            hdr = b"qwen4exp.strata_experts" + (8).to_bytes(4, "little") + len(val).to_bytes(8, "little") + val
+            existing["gguf"].write_bytes(b"GGUF" + hdr)
+
+            mp_a = F.main_paths_for(src, "Compact", data_dir=data_dir, source_path=file_a)
+            mp_b = F.main_paths_for(src, "Compact", data_dir=data_dir, source_path=file_b)
+            self.assertEqual(mp_a["dir"], existing["dir"])
+            self.assertTrue(str(mp_b["dir"].resolve()).startswith(str(data_dir.resolve())))
+
+    def test_qwen4_optional_finds_published_mtp_alias(self):
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            published = folder / F.REMOTE_NAMES[F.MTP_FILE]
+            published.write_bytes(b"mtp")
+            with mock.patch.dict(F.FILES, {F.MTP_FILE: (3, "0" * 64)}):
+                got = setup.qwen4_optional(types.SimpleNamespace(), F.MTP_FILE, folder, True, None, (), "MTP")
+            self.assertEqual(got, published)
+
+    def test_qwen4_main_disk_probe_walks_up_data_dir_not_source_folder(self):
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            fresh_data = root / "bigdisk" / "nested" / "fresh-data"
+            (root / "bigdisk").mkdir()
+            model_file = src / F.build_file("Compact")
+            model_file.write_bytes(b"x")
+            probed = []
+            def fake_free(path):
+                probed.append(Path(path))
+                return 0.5
+            a = types.SimpleNamespace(
+                gguf_dir=str(model_file), model="Compact", ple="Q4", mtp="off", vision="off",
+                data_dir=str(fresh_data), backend="cuda", yes=True,
+            )
+            with mock.patch.object(setup, "data_folder_for", return_value=(fresh_data, True)), \
+                    mock.patch.object(setup, "free_gb", side_effect=fake_free), \
+                    mock.patch.object(setup, "own_strata_check", lambda *_: None), \
+                    mock.patch.object(setup, "qwen4_have", lambda *_: True), \
+                    mock.patch.object(setup, "qwen4_mtp_sidecar", lambda *_, **__: (None, None)), \
+                    mock.patch.object(F, "main_disk_check", return_value=(False, "disk short")), \
+                    mock.patch.object(F, "ple_on_disk", return_value=("Q4", None)), \
+                    mock.patch.object(setup.qwen4_fit, "advise", return_value={"kv_stepped": False, "kv": "int8", "ple": "Q4", "warnings": []}):
+                with self.assertRaises(SystemExit):
+                    setup.install_qwen4_main(
+                        a, F.FAMILY, {"title": "Qwen4"}, {"name": "GPU"}, False, False, None, 8080, False,
+                        model="Compact", ctx=32768, tag="qwen4-compact", folder=src, own=True,
+                        backend="cuda", vram_gib=24.0, ram_gib=64.0, unified=False,
+                        mtp_mode="off", effort="medium", ple_asked="Q4", kv="int8", vision=False, loop_on=False,
+                    )
+            self.assertEqual(probed, [root / "bigdisk"])
+
     def test_qwen4_main_prepare_if_needed_forwards_data_dir(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

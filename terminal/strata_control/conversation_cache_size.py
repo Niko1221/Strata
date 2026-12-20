@@ -54,19 +54,30 @@ def _value(args: list, name: str) -> str | None:
     return None
 
 
-def model_mib(args: list) -> float:
-    """The size of the model's files in MiB — the most RAM they can take: the trunk `--native` names and, when the start names one, the
+def model_mib(args: list, *, cwd: str | os.PathLike | None = None) -> float:
+    """The size of the model's files in MiB: the most RAM they can take: the trunk `--native` names and, when the start names one, the
     `--ple-gguf` n-gram table the engine's residency policy may lock whole in RAM (mlock: never returned, so it is not free RAM).  Each
-    distinct path counts once (one trunk view named on two flags is one file); a file that cannot be read adds 0."""
+    distinct path counts once (one trunk view named on two flags is one file); a file that cannot be read adds 0.  When `cwd` is given,
+    relative paths are resolved against it."""
     total = 0.0
     seen: set[str] = set()
+    base = Path(cwd) if cwd else None
     for flag in ("--native", "--ple-gguf"):
-        path = _value(list(args), flag)
-        if not path or path in seen:
+        raw = _value(list(args), flag)
+        if not raw:
             continue
-        seen.add(path)
+        p = Path(raw)
+        if not p.is_absolute() and base is not None:
+            p = base / p
         try:
-            total += Path(path).stat().st_size / (1 << 20)
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            total += p.stat().st_size / (1 << 20)
         except OSError:
             pass
     return total
@@ -94,9 +105,10 @@ def host_ram_mib() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None) -> list:
+def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None, cwd: str | os.PathLike | None = None) -> list:
     """`args` with `--conversation-cache-mib N` added when N is above the engine's 8 GiB and the start did not set it; else `args` as they are.
-    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set."""
+    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set.
+    When `cwd` is given, relative model paths are resolved against it."""
     if os.environ.get("STRATA_NO_AUTO_CONVERSATION_CACHE") == "1" or not wanted(list(args)):
         return args
     total, free = ram if ram is not None else host_ram_mib()
@@ -105,7 +117,7 @@ def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=
         floor_mib = float(floor) if floor is not None else DEFAULT_FLOOR_MIB
     except ValueError:
         floor_mib = DEFAULT_FLOOR_MIB
-    mib = budget_mib(total, free, model_mib(args), floor_mib)
+    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib)
     if mib is None:
         return args
     if say:

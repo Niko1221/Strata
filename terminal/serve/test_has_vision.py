@@ -33,6 +33,13 @@ class HasVision(unittest.TestCase):
     def test_no_reader(self):
         self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve", "--vision"]), vision=None)))
 
+    def test_hy4_flash_pictures_accepts_vision_shard(self):
+        reader = S.Hy4FlashPictures()
+        self.assertTrue(S.Service.has_vision(svc(strata_engine(["--serve", "--vision-shard", "v.strata"]), vision=reader)))
+        self.assertTrue(S.Service.has_vision(svc(strata_engine(["--serve", "--vision"]), vision=reader)))
+        self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve", "--native", "m.gguf"]), vision=reader)))
+        self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve", "--vision-shard", "v.strata"]))))
+
 
 if __name__ == "__main__":
     unittest.main()

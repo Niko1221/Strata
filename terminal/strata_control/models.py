@@ -1196,6 +1196,7 @@ def plan_import(raw_path: str) -> dict:
             folder_holds = _holds([(shards[0].parent, groups)])
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
+        shards = sorted(members, key=lambda item: item.name)
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
         # A separately published n-gram table stands in for the numbered slot it replaces: shard 1 declares two files,
         # and the second is the table under a name that carries no -0000i-of-0000N at all.
@@ -1333,7 +1334,7 @@ def plan_import(raw_path: str) -> dict:
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
-        expected = set(candidate["expected_expert_types"])
+        expected = set(candidate["expected_expert_types"] or ())
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:

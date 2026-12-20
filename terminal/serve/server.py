@@ -4187,7 +4187,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
         engine_exe = exe or cfg.get("exe")
         args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
-    args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
+    args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce, cwd=cfg.get("cwd"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
@@ -4212,14 +4212,14 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
     return [*args, "--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS_DEFAULT)]
 
 
-def conversation_cache_budget_args(args: list[str], exe: str | None, announce: bool = True) -> list[str]:
+def conversation_cache_budget_args(args: list[str], exe: str | None, announce: bool = True, cwd: str | os.PathLike | None = None) -> list[str]:
     """#7044: on a PC with a lot of RAM the conversation cache is sized from it, not capped at the engine's 8 GiB: the
     engine's own `--conversation-cache-mib N` (an option it has had since #3493), only for an engine program that has it, only when the start sets none of the cache's options itself, and
     only when N is above 8 GiB (strata_control/conversation_cache_size.py).  STRATA_NO_AUTO_CONVERSATION_CACHE=1 leaves it to the engine."""
     if not exe or engine_has_text(exe, b"--conversation-cache-mib") is not True:
         return args
     from strata_control import conversation_cache_size
-    return conversation_cache_size.args_with_budget(args, say=(lambda text: print(f"[strata] {text}", flush=True)) if announce else None)
+    return conversation_cache_size.args_with_budget(args, say=(lambda text: print(f"[strata] {text}", flush=True)) if announce else None, cwd=cwd)
 
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()    # "draft_costs": true / false in a config overrides it
@@ -5188,8 +5188,10 @@ class Service:
             # then said images were on.  The reader alone is not enough; an engine that keeps no start arguments
             # (a stand-in, a replica set) is taken at the config's word, as before.
             spawn = getattr(self.engine, "spawn", None)
-            if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list) and "--vision" not in spawn[1]:
-                return False
+            if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list):
+                flags = ("--vision", "--vision-shard") if isinstance(self.vision, Hy4FlashPictures) else ("--vision",)
+                if not any(flag in spawn[1] for flag in flags):
+                    return False
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 

@@ -374,3 +374,38 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+
+class QuotedThinkEndPrefixed(unittest.TestCase):
+    def run_parser(self, raw: str, chunk: int):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, tools=[])
+        reasoning, content = [], []
+        for i in range(0, len(raw), chunk):
+            for ev in p.feed(raw[i:i + chunk]):
+                (reasoning if ev.kind == "reasoning" else content).append(ev.text)
+        for ev in p.finish():
+            (reasoning if ev.kind == "reasoning" else content).append(ev.text)
+        return "".join(reasoning), "".join(content)
+
+    def test_string_prefixed_quotes_stay_in_reasoning(self):
+        for pfx in ("r", "R", "b", "u", "f", "rb", "br", "fr", "rf", "RB", "Rf"):
+            for quote in ('"', "'"):
+                raw = f"pat = {pfx}{quote}</think>{quote}\nDone.</think>\nAnswer."
+                for chunk in (len(raw), 1):
+                    with self.subTest(pfx=pfx, quote=quote, chunk=chunk):
+                        r, c = self.run_parser(raw, chunk)
+                        self.assertIn(f"{pfx}{quote}</think>{quote}", r)
+                        self.assertEqual(c, "Answer.")
+
+    def test_non_prefix_word_and_closed_empty_string_still_end_thinking(self):
+        for raw, expected_c in (
+            ('var"</think>Answer.', "Answer."),
+            ('say "clear"</think>Answer.', "Answer."),
+            ('say "r"</think>Answer.', "Answer."),
+            ('x = r""</think>Answer.', "Answer."),
+        ):
+            for chunk in (len(raw), 1):
+                with self.subTest(raw=raw, chunk=chunk):
+                    _, c = self.run_parser(raw, chunk)
+                    self.assertEqual(c, expected_c)

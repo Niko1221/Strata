@@ -13403,7 +13403,7 @@ def qwen4_backend(a, hip) -> str:
 def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, extra_dirs=(), what: str = "") -> Path | None:
     """An optional file of the family (the Vision shard, the MTP sidecar): beside the model, in the data folder's family folder, or downloaded from a configured source.  None (with one
     warning) when it is nowhere and cannot be fetched: a missing optional file never stops the install."""
-    found = qwen4_family.find_file(name, model, [folder, *extra_dirs])
+    found = qwen4_family.find_mtp(model, [folder, *extra_dirs]) if name == qwen4_family.MTP_FILE else qwen4_family.find_file(name, model, [folder, *extra_dirs])
     if found is not None and (own or qwen4_have(a, found)):
         if own:
             return found
@@ -14185,7 +14185,10 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     data, _ = data_folder_for(a)
     mp = qwen4_family.main_paths_for(folder, model, data_dir=data if own else None, source_path=local_native or (folder / model_name))
     disk_probe = mp["dir"].parent
-    free_val = free_gb(disk_probe) if disk_probe.exists() or disk_probe.parent.exists() else (free_gb(folder) if folder.exists() or folder.parent.exists() else None)
+    probe_existing = disk_probe
+    while not probe_existing.exists() and probe_existing != probe_existing.parent:
+        probe_existing = probe_existing.parent
+    free_val = free_gb(probe_existing) if probe_existing.exists() else None
     free_bytes = int(free_val * 1e9) if free_val is not None else None
     if not (mp["gguf"].is_file() and mp["gguf"].stat().st_size > 0):
         dl_left_bytes = 0
@@ -14225,9 +14228,9 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if sidecar_path is not None:
         mtp_strata = sidecar_path
     elif mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here) and not (
-            qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, *extra]) is None
+            qwen4_family.find_mtp(strata, [folder, *extra]) is None
             and qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, gpu.get("name") if isinstance(gpu, dict) else None)):
-        mtp_strata = qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, *extra])
+        mtp_strata = qwen4_family.find_mtp(strata, [folder, *extra])
         if mtp_strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
     else:

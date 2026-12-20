@@ -2587,6 +2587,16 @@ class OutputParser:
             return None
         run = len(head) - len(head.rstrip(before))
         prev = head[-run - 1:-run] if len(head) > run else ""
+        # String-prefixed opening quotes (e.g. r"</think>", rb'</think>', F"</think>"): judge by the character before the prefix.
+        if before in ('"', "'") and run % 2 == 1 and len(head) > run:
+            stem = head[:-run]
+            low = stem.lower()
+            for pfx in ("rb", "br", "fr", "rf", "r", "b", "u", "f"):
+                if low.endswith(pfx):
+                    before_pfx = stem[-len(pfx) - 1] if len(stem) > len(pfx) else ""
+                    if not before_pfx or before_pfx.isspace() or before_pfx in "([{<=:,;":
+                        prev = before_pfx
+                        break
         *done, last = head.split("\n")
         fence, ticks = self.fence, self.ticks
         for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them

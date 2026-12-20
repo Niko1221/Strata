@@ -120,3 +120,33 @@ def test_other_model_set_is_not_silently_selected(tmp_path, build):
     chosen = models.plan_import(str(paths[0]))
     assert chosen["issues"] == []
     assert chosen["candidate_selection"]["model"] == build
+
+
+def test_excluded_trunk40_does_not_break_published_pair_recognition(tmp_path, build):
+    files_in(tmp_path, build)
+    (tmp_path / "trunk40.gguf").write_bytes(gguf_bytes(["IQ4_NL", "Q8_0"]))
+    plan = models.plan_import(str(tmp_path))
+    assert plan["issues"] == []
+    assert (plan["candidate_selection"]["family"], plan["candidate_selection"]["model"]) == (q4.FAMILY, build)
+    assert [f["name"] for f in plan["files"]] == [
+        f"Qwen4-35B-A3B-{build}-00001-of-00002.gguf",
+        f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf",
+    ]
+
+
+def test_published_file_name_with_no_observed_experts_does_not_crash(tmp_path):
+    name = "Qwen4-35B-A3B-Custom.gguf"
+    path = tmp_path / name
+    path.write_bytes(gguf_bytes(["IQ4_NL", "Q8_0"]))
+    inspect = models.inspect_metadata
+
+    def empty_experts(p):
+        info = inspect(p)
+        info["expert_tensor_types"] = {}
+        return info
+
+    with mock.patch.object(models, "inspect_metadata", side_effect=empty_experts), \
+            mock.patch.object(q4, "build_for_shard1", return_value="CUSTOM-BUILD"), \
+            mock.patch.object(models, "_QWEN4_HEADERS", {}):
+        plan = models.plan_import(str(path))
+    assert "missing_or_unexpected_expert_quantization" in plan["issues"]
