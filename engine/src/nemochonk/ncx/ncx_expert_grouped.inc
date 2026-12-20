@@ -256,7 +256,13 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_gs.cap2 = cap2;
     }
 #if defined(STRATA_USE_HIP)
-    const size_t smem1 = 0, smem2 = 0;  // the WMMA kernels keep their half-precision activation tiles in static shared memory
+    const int hip_gen = hip_grouped_arch_gen();
+    const bool hip_use_i8 = (hip_gen == 11 || hip_gen == 12) && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+    const bool hip_use_r2 = (hip_gen == 10);
+    if (hip_gen != 10 && hip_gen != 11 && hip_gen != 12) return false;
+    { static bool said = false; if (!said) { said = true;
+        std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
+                     hip_use_r2 ? "AMD RDNA2 fdot2" : (hip_use_i8 ? "AMD INT8 WMMA" : "AMD f16 WMMA")); } }
 #else
     const size_t smem1 = (size_t)NCX_GPC * NCX_XST1 * sizeof(float), smem2 = (size_t)NCX_GPC * NCX_XST2 * sizeof(float);
     if (!g_grouped_attr) {
@@ -264,14 +270,8 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         cudaFuncSetAttribute(k_expert_w2_m, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
         g_grouped_attr = true;
     }
+    { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (TF32 mma)\n"); } }
 #endif
-    { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
-#if defined(STRATA_USE_HIP)
-        "AMD f16 WMMA"
-#else
-        "TF32 mma"
-#endif
-        ); } }
     const int* wl_e = g_gs.wl;
     const int* wl_s = g_gs.wl + g_gs.cap2;
     const int* wl_c = g_gs.wl + 2 * g_gs.cap2;
@@ -313,6 +313,33 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
 #else
+    if (hip_use_i8) {
+        static const int gpc_env = std::getenv("NCX_HIP_GPC") ? std::atoi(std::getenv("NCX_HIP_GPC")) : 0;
+        const int nt_m = (gpc_env >= 64) ? 4 : (gpc_env >= 32) ? 2 : (gpc_env > 0) ? 1 : ((g_cur_T >= 1024) ? 4 : 2);
+        const int gpc = 16 * nt_m;
+        const int need2_m = 512 + (np + gpc - 1) / gpc;
+#define NCX_HIP_I8_GO(NTM)                                                                                                                                      \
+    k_group_pairs_t<16 * (NTM)><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);            \
+    k_expert_w1_i8w<NTM><<<dim3(4096 / 128, need2_m), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);                          \
+    if (g_probe) g_probe("x_w1");                                                                                                                               \
+    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);                                           \
+    k_expert_w2_i8w<NTM><<<dim3(768 / 128, need2_m), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.aq, sc.as, e8p, sc.y);
+        if (nt_m >= 4) { NCX_HIP_I8_GO(4) }
+        else if (nt_m >= 2) { NCX_HIP_I8_GO(2) }
+        else { NCX_HIP_I8_GO(1) }
+#undef NCX_HIP_I8_GO
+        if (g_probe) g_probe("x_w2");
+        return true;
+    }
+    if (hip_use_r2) {
+        k_group_pairs_t<16><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+        k_expert_w1_r2<<<dim3(4096 / 64, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
+        if (g_probe) g_probe("x_w1");
+        k_expert_act<<<dim3(4096 / 128, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a);
+        k_expert_w2_r2<<<dim3(768 / 64, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.a, e8p, sc.y);
+        if (g_probe) g_probe("x_w2");
+        return true;
+    }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
 #endif
