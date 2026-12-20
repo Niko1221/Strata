@@ -190,3 +190,4 @@ namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const QsaSco
 namespace strata::kernels { bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&, const QsaScoreGroups&, const QsaScorePageTables&, const float*, const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; } }
 namespace strata::kernels { bool qsa_block_scores_slots_paged(const float* const*, const float* const*, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { return false; } }
 namespace strata::kernels { void qsa_block_scores_rows_paged(const QsaScoreRows&, const int32_t* const*, const float*, const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_rows_paged"); } }
+namespace strata::kernels { bool native_q8_0_is_inplace(const void*) { return false; } }
