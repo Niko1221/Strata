@@ -348,6 +348,24 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
         with self.assertRaises(ContextOverflow):
             svc.prepare(big_msg, None, {}, 4096, req={"strata_min_completion_tokens": 2048})
 
+    def test_qwen4_family_arms_tool_markup_hold(self):
+        tok = ByteTokenizer()
+        bad = "Let me check.\n<tool_call>\n<function=psh>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        good = "<tool_call>\n<function=pwsh>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>"
+        eng = Scripted(tok, ["</think>\n\n" + bad, good])
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.family = "qwen4"
+        evs, done = [], None
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+            if kind == "event":
+                evs.append(payload)
+            elif kind == "done":
+                done = payload
+        calls = [e.call.name for e in evs if e.kind == "tool_call"]
+        self.assertEqual(calls, ["pwsh"])
+        self.assertIsNotNone(done.get("tool_markup_retry"))
+        self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
+
 
 if __name__ == "__main__":
     unittest.main()
