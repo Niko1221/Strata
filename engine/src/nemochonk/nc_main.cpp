@@ -128,6 +128,7 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --pcie-frac F|auto     Share of cold host-RAM experts streamed over PCIe to the GPU (0..1, default 1 = all; auto = by chunk size); opens cold staging by itself on a slow link\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --conversation-cache-mib N  Park conversations' K/V rows in host RAM up to N MiB, so a conversation whose\n"
@@ -964,6 +965,7 @@ int main(int argc, char** argv) {
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--pcie-frac") { const std::string v = nx(); if (v == "auto") opts.pcie_frac = -1.0; else { double f = std::atof(v.c_str()); opts.pcie_frac = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f); } }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
