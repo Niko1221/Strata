@@ -18,9 +18,14 @@ namespace qsub {
 
 #if defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint2 ldcs_u2(const uint2* p) {
+#if defined(__GFX12__)
     typedef unsigned int u32x2 __attribute__((ext_vector_type(2)));
     const u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
     return make_uint2(v.x, v.y);
+#else
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+    return make_uint2(__builtin_nontemporal_load(q + 0), __builtin_nontemporal_load(q + 1));
+#endif
 }
 __device__ __forceinline__ uint32_t ldcs_u32(const uint32_t* p) { return __builtin_nontemporal_load(p); }
 __device__ __forceinline__ uint16_t ldcs_u16(const uint16_t* p) { return __builtin_nontemporal_load(p); }
@@ -689,18 +694,6 @@ void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const 
     if (code == DC_S4) qsub::k_dequant_qsub<DC_S4><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-}
-void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                           const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
-    if (code == DC_S4) qsub::launch_dg_code<DC_S4, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
-    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
-    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
-}
-void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
-    if (code == DC_S4) qsub::launch_dg_code<DC_S4, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
-    else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
 }
 void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                               const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {

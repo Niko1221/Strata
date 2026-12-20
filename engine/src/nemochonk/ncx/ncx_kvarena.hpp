@@ -20,6 +20,7 @@ public:
     void shrink(size_t) {}
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
+    size_t bytes_for(size_t) const { return 0; }
 };
 
 class PoolArena {

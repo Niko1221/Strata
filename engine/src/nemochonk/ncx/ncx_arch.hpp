@@ -91,7 +91,8 @@ struct ArchConfig {
     int grouped_i8 = 0;            // sp-pp: INT8 mma.sync m16n8k32 grouped prefill experts (ncx_expert_grouped_i8.inc): 0 = TF32 grouped, 1 = int8 activation plane, 2 = two planes; sm_80+ only
     bool grouped_f16 = false;      // sp-pp-old: FP16 wmma grouped prefill of the routed experts (ncx_oldtc_experts.cuh), Turing / Volta (no TF32 there); NCX_GROUPED_F16=0|1
     bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
-    bool wmma_gemm = false;        // AMD: f16 WMMA GEMM of the int8 trunk for prefill chunks (ncx_hip_gemm.cuh); NCX_WMMA_GEMM overrides
+    bool wmma_gemm = false;        // AMD: native Wave32 INT8 WMMA (gfx11/gfx12) or zero-spill fdot2 (gfx103x) trunk GEMM; NCX_WMMA_GEMM overrides
+    bool hip_lds_tb = false;       // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (gfx12 win, gfx11 off); NCX_HIP_LDS_TB overrides
     bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     bool bw_experts = false;       // sp-pp-bw: sm_120 block-scaled MXFP4 MMA (kind::mxf8f6f4) for the MXFP4 experts of the grouped prefill path; NCX_BW=1/0 overrides
     double cpu_on_pool_frac = 0;  // > 0: CPU experts for the misses even below 16 host threads while the pool holds less than this share of the experts (sp-fleet: 2080 Ti +47% decode)
@@ -253,40 +254,72 @@ inline ArchConfig arch_table(ArchClass c) {
             k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
             break;
-        // AMD (nc-hip / sp-hip lane): their own entries so that no AMD card falls into an NVIDIA class by its reported compute capability.
-        // The int8 dp4a expert + trunk kernels (ncx_sm86_*.cuh) run on v_dot4 (sudot4 on gfx11 / gfx12, sdot4 on gfx103x).
+        // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
-            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
-            k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true;  // sp-hip PP: f16 WMMA grouped experts for prefill chunks (ncx_expert_grouped_hip.inc): R9700 4K prefill 272 -> 343 tok/s. The int8 trunk GEMM (wmma_gemm, ncx_hip_gemm.cuh) is slower than dequant + hipBLAS on gfx12 (287 vs 343 with both) and stays off.  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            // sp-rdna4 12-19: lossless DMTP-5 drafting pays on this bandwidth-bound card: a 2-row verify window costs 15.9 ms against 12.9 ms for one row (the trunk is read once), so one
-            // draft per cycle (BW-big policy: gate 0, dcut 1.01) at tau 1.58 gives spec2 plain 72.6 -> 101.5 tok/s (x1.40), outputs identical 4/4; the default gate / dcut gave x1.18.
-            k.spec_mtp = true;
+            k.gdp_wy = false;          // per-token recurrence beats hipBLAS WY on gfx12
+            k.trunk_dp = true;
+            k.expert_i8 = 1;           // R9700 A/B: 1-plane int8 dp4a beats 2-plane (spec2 104.4 vs 101.4, golden 96.47% vs ref)
+            k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=72, kGrpM=8, s_setprio) for S8_K & S4_K
+            k.grouped_prefill = true;
+            k.grouped_i8 = 1;          // native Wave32 INT8 WMMA grouped prefill (Compact 4K PP 343 -> 1323 tok/s, Ultra 430 -> 956 tok/s)
+            k.hip_lds_tb = true;       // R9700 A/B: LDS-staged TB=8 multi-token decode wins on gfx12 (spec2 101.4 vs 99.5, T4 19.38 vs 20.15 ms)
+            k.default_tmax = 4096;     // R9700 32 GB A/B: tmax 4096 (no borrow) 1323 PP / 72.9 decode; <= 16 GB cards use 1024 (arch_vram_rules)
+            k.spec_mtp = true;         // Fast Partial-MTP (Hot-64, 2b proxy, depth 1-3): Compact 70.7 -> 104.4, Ultra 54.0 -> 79.5 (4/4 identical)
             k.spec_gate = 0.0;
-            k.dcut = 1.01f;
-            k.measured = true;  // R9700 (theompc, Windows) 12-19: Compact decode 47.5 -> 75.5 tok/s; the prefill chunk does not matter (tmax 512 / 1024 / 2048 / 4096: 260 / 253 / 266 / 262 prefill, 75.5 / 75.4 / 74.4 / 73.5 decode)
-            k.source = "R9700 gfx1201 (theompc, sp-hip 12-19): int8 dot4 experts + trunk, pinned RAM tier on Windows"; break;
+            k.dcut = 0.35f;
+            k.mtp_max_depth = 3;
+            k.shortcut_overlap = false; // R9700 A/B: overlap regressed 72.5 -> 61.1 tok/s vs defer_pool
+            k.measured = true;
+            k.source = "Radeon AI PRO R9700 gfx1201 (theompc, Win): INT8 WMMA GEMM+grouped, i8 dp4a, LDS TB=8, Fast Partial-MTP";
+            break;
         case ArchClass::RDNA3:
-            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
-            k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true;  // v_dot4 (sudot4) int8 experts + trunk with 16-bit activations
-            k.default_tmax = 2048;  // with the WMMA experts the prefill is bound by the 7.1 GB/s host link: one expert pass per chunk, so bigger chunks win (4K prefill: 1024 502, 2048 577, 4096 618 tok/s, decode 62.7 / 60.6 at 1024 / 2048). RX 7900 XT 12-19 (Compact, 4096-token prefill / decode 128, 19.6 GiB cap): tmax 512 350 / 63.4, 1024 480 / 62.7, 2048 558 / 60.6 tok/s
+            k.gdp_wy = false;
+            k.trunk_dp = true;
+            k.expert_i8 = 1;           // RX 7900 XT A/B: 1-plane int8 dp4a beats 2-plane (789.5/61.6 vs 778.9/61.2, golden 97.02% vs ref)
+            k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=80, kGrpM=8) for S8_K & S4_K
+            k.grouped_prefill = true;
+            k.grouped_i8 = 1;          // native Wave32 INT8 WMMA grouped prefill (Compact 4K PP 577 -> 1021 tok/s w/ PP chunk 4096)
+            k.hip_lds_tb = false;      // gfx11 A/B: non-LDS path faster than LDS TB=8 on RDNA3
+            k.default_tmax = 1024;     // RX 7900 XT 20 GB A/B: tmax 1024 + borrowed PP chunk 4096 -> 1021 PP & 62.4 decode
+            k.spec_mtp = true;         // Fast Partial-MTP: Compact 48.9 -> 63.3 tok/s (x1.29, 4/4 identical)
+            k.spec_gate = 0.0;
+            k.dcut = 0.35f;
+            k.mtp_max_depth = 3;
+            k.shortcut_overlap = false; // RX 7900 XT A/B: overlap regressed 61.2 -> 56.8 tok/s
             k.measured = true;
-            k.source = "RX 7900 XT gfx1100 (boxia, sp-hip 12-19): int8 dot4 experts + trunk, prefill chunk 1024"; break;
+            k.source = "RX 7900 XT gfx1100 (boxia, Linux): INT8 WMMA GEMM+grouped, i8 dp4a, PP chunk 4096, Fast Partial-MTP";
+            break;
         case ArchClass::RDNA35:
-            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
-            k.trunk_dp = true; k.expert_i8 = 2;
-            k.grouped_prefill = true;  // v_dot4 (sudot4/sdot4) int8 experts with 16-bit activations: golden-checked per row before this entry says measured
-            k.source = "sp-hip: int8 dot4 experts, not fully measured: Strix Halo gfx1151, UMA"; break;
-        case ArchClass::RDNA2:
-            k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
-            // gfx1030 / 1031 / 1032 have v_dot4_i32_i8 (sdot4, no sudot4 / WMMA); hip_compat __dp4a picks it, other gfx103x fall back to the emulation.
-            k.trunk_dp = true; k.expert_i8 = 2;
-            // RX 6700 XT 12 GB (gfx1031, boxia, pinned H2D only 2.8 GB/s, so most experts are computed on the CPU / streamed): the prefill chunk decides how often an expert
-            // is fetched: tmax 512 23.5 prefill / 19.8 decode, 1024 39 / 19.0, 2048 152 / 17.7, 4096 180 / 13.9 tok/s (4096-token prefill, 128 decode)
-            k.default_tmax = 2048;
+            k.gdp_wy = false;
+            k.trunk_dp = true;
+            k.expert_i8 = 1;           // Strix Halo A/B: 1-plane int8 dp4a wins (spec2 43.2 vs 41.4, golden 96.72% vs ref)
+            k.wmma_gemm = true;        // native Wave32 INT8 WMMA trunk GEMM (Ultra 4K PP 494 -> 1070 tok/s)
+            k.grouped_prefill = true;
+            k.grouped_i8 = 1;          // native Wave32 INT8 WMMA grouped prefill (Compact 4K PP 561 -> 864 tok/s)
+            k.hip_lds_tb = false;      // Strix Halo A/B: LDS TB=8 regressed 43.2 -> 41.4 tok/s (T2 35.1 vs 33.0 ms)
+            k.default_tmax = 4096;     // Strix Halo UMA FULL mode: tmax 4096 maximizes prefill with zero pool penalty
+            k.spec_mtp = true;         // Fast Partial-MTP: Compact 33.9 -> 43.2 tok/s, Ultra 31.7 -> 41.7 tok/s (4/4 identical)
+            k.spec_gate = 0.0;
+            k.dcut = 0.35f;
+            k.mtp_max_depth = 3;
+            k.shortcut_overlap = false; // Strix Halo A/B: overlap regressed 33.5 -> 29.4 tok/s
             k.measured = true;
-            k.source = "RX 6700 XT gfx1031 (boxia, sp-hip 12-19): int8 sdot4 experts + trunk, prefill chunk 2048"; break;
+            k.source = "Radeon 8060S Strix Halo gfx1151 (strix, Win UMA): INT8 WMMA GEMM+grouped, i8 dp4a, tmax 4096, Fast Partial-MTP";
+            break;
+        case ArchClass::RDNA2:
+            k.gdp_wy = false;
+            // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
+            k.trunk_dp = true;
+            k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)
+            k.wmma_gemm = true;        // selects zero-spill RDNA2 fdot2 64x64x32 double-buffered LDS GEMM
+            k.grouped_prefill = true;  // selects zero-spill RDNA2 fdot2 64x16 grouped prefill (4K PP 152.3 -> 204.2 tok/s)
+            k.grouped_i8 = 0;          // RDNA2 has no INT8 WMMA
+            k.hip_lds_tb = false;
+            k.default_tmax = 2048;     // RX 6700 XT 12 GB A/B: 204.2 PP / 20.73 decode, 0 SSD reads
+            k.shortcut_overlap = false;
+            k.measured = true;
+            k.source = "RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 2048";
+            break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
@@ -300,6 +333,9 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
+        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
         default: break;
     }
 }
@@ -338,6 +374,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_BW")) k.bw_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WY")) k.gdp_wy = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WMMA_GEMM")) k.wmma_gemm = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_HIP_LDS_TB")) k.hip_lds_tb = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
 #if !defined(STRATA_USE_HIP)

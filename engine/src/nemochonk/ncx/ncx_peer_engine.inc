@@ -16,7 +16,11 @@ void Engine::setup_experts_peer() {
         peer.reset();
         if (dev1 > 0 && cudaSetDevice(dev1) == cudaSuccess) {
             if (p2p && cudaSetDevice(0) == cudaSuccess) { cudaDeviceDisablePeerAccess(dev1); cudaSetDevice(dev1); }
+#if defined(STRATA_USE_HIP)
+            (void)hipDeviceReset();
+#else
             cudaDeviceReset();
+#endif
         }
         cudaGetLastError();
         peer_dev = -1;
