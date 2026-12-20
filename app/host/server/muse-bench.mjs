@@ -16,11 +16,11 @@ export async function benchmark(key, prompt = '', env = process.env, launch = ex
   if (running) throw new Error('Muse-Glimmer benchmark already running');
   const args = ['-I', env.STRATA_MUSE_SCRIPT, '--engine', env.STRATA_MUSE_ENGINE,
     '--model-path', env['STRATA_MUSE_' + key.toUpperCase()]];
-  for (const flag of ['device', 'vram-budget-mib', 'ram-budget-mib', 'nvme-dir']) {
+  for (const flag of ['device', 'gpus', 'qsa-index', 'vram-budget-mib', 'ram-budget-mib', 'nvme-dir']) {
     const value = env['STRATA_MUSE_' + flag.replaceAll('-', '_').toUpperCase()];
     if (value) args.push('--' + flag, value);
   }
-  if (typeof prompt !== 'string' || prompt.length > 512 || prompt.includes('\0')) throw new Error('Invalid prompt');
+  if (typeof prompt !== 'string' || prompt.length > 12000 || prompt.includes('\0')) throw new Error('Invalid prompt');
   if (prompt) args.push('--prompt-env');
   running = true;
   try {

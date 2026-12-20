@@ -9,7 +9,7 @@ This source build runs a short benchmark or completes a piece of text. It loads 
 | Original INT4 | 15,686,273,440 | Q4_K | Dense |
 | Mechanical MoE-4 | 45,496,213,376 | F16 | 4 of 4 |
 
-Each of the 52 layers splits 19,968 intermediate channels into four groups of 4,992. All four router weights are 0.25. Multiplying each down projection by four cancels the averaging in exact arithmetic. Converting Q4_K to F16 and changing the reduction order can change logits. This is a placement experiment. It does not train a sparse router or promise faster generation.
+Each of the 52 layers splits 19,968 intermediate channels into four groups of 4,992. All four router weights are 0.25. Multiplying each down projection by four cancels the averaging in exact arithmetic. The CUDA path requantizes the F16 expert matrices to Q8_0 on load. Both the conversion and the reduction order can change logits. This is a placement experiment. It does not train a sparse router or promise faster generation.
 
 Use the original GGUF or one complete converted GGUF. The unfinished part00, part01 and part02 byte ranges are not independently loadable GGUF shards.
 
@@ -20,21 +20,19 @@ Use Python with the Terminal dependencies and a CUDA build of the Muse runner. S
 ```powershell
 $env:STRATA_MUSE_PYTHON = (Get-Command python.exe).Source
 $env:STRATA_MUSE_SCRIPT = (Resolve-Path terminal/strata_cli/muse_bench.py).Path
-$env:STRATA_MUSE_ENGINE = 'C:\Strata\muse-glimmer-build\strata-muse-glimmer.exe'
+$env:STRATA_MUSE_ENGINE = 'C:\Strata\muse-check-20261220\muse-qsa.exe'
 $env:STRATA_MUSE_DENSE = 'C:\Strata\models\muse-glimmer-q4k\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf'
 $env:STRATA_MUSE_MOE4 = 'C:\Strata\models\muse-glimmer-q4k-moe4\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored-moe4.gguf'
 & $env:STRATA_MUSE_ENGINE --list-devices
 ```
 
-These example budgets are for the 16 GB test card. Choose an existing spill directory with space for the overflow and the system reserve.
+The GUI and Terminal select the first two CUDA devices when both are visible. Use a runner built from this branch. A legacy runner can silently ignore the second device. Check the layer ranges on stderr. Set STRATA_MUSE_DEVICE instead of STRATA_MUSE_GPUS for a single card. The RAM budget is shared equally. Each card keeps its own reserve and KV cache. Intermediate states cross the host once per token. This uses different layer ranges on the cards. The Qwen-specific strata-split engine distributes each layer across cards and has separate eligibility rules.
 
 ```powershell
-$env:STRATA_MUSE_DEVICE = '1'
-$env:STRATA_MUSE_VRAM_BUDGET_MIB = '12800'
+$env:STRATA_MUSE_GPUS = '0,1'
 $env:STRATA_MUSE_RAM_BUDGET_MIB = '12288'
 $env:STRATA_MUSE_NVME_DIR = 'C:\Strata'
-$opts = @('--engine', $env:STRATA_MUSE_ENGINE, '--device', $env:STRATA_MUSE_DEVICE,
-          '--vram-budget-mib', $env:STRATA_MUSE_VRAM_BUDGET_MIB,
+$opts = @('--engine', $env:STRATA_MUSE_ENGINE, '--gpus', $env:STRATA_MUSE_GPUS,
           '--ram-budget-mib', $env:STRATA_MUSE_RAM_BUDGET_MIB,
           '--nvme-dir', $env:STRATA_MUSE_NVME_DIR)
 python terminal/strata.py bench muse @opts --model-path $env:STRATA_MUSE_DENSE
@@ -42,9 +40,27 @@ python terminal/strata.py bench muse @opts --model-path $env:STRATA_MUSE_MOE4
 python terminal/strata.py bench muse @opts --model-path $env:STRATA_MUSE_DENSE --prompt '東京は'
 ```
 
-Start the source app from that same shell. Open Models and choose Expert mode. The Muse-Glimmer panel lists configured presets. Enter up to 96 tokens for raw text completion, or leave the input blank to benchmark. Completion stops after at most 32 new tokens.
+Start the source app from that same shell. Open Models and choose Expert mode. The Muse-Glimmer panel lists configured presets. Enter up to 8192 tokens for raw text completion, or leave the input blank to benchmark. Completion stops after at most 32 new tokens.
 
 The benchmark feeds token IDs 15 and 198, uses greedy sampling and returns four IDs. Prefill produces the first ID. Decode speed counts the remaining three steps and excludes loading time. Compare token IDs as well as timings. A single short run cannot establish general quality or throughput.
+
+## Compare two GPUs
+
+Run the following command with a new output directory. It records the native protocol, checks the two layer ranges and excludes one warmup. The median uses three runs with eight output tokens each. The first comes from prefill, leaving seven timed decode steps.
+
+```powershell
+python tools/evolution/compare_muse.py --engine $env:STRATA_MUSE_ENGINE --dense $env:STRATA_MUSE_DENSE --moe4 $env:STRATA_MUSE_MOE4 --out muse-comparison
+```
+
+## QSA indexer
+
+Use [tamanekokoro's indexer](https://huggingface.co/tamanekokoro/Muse-Glimmer-1.5-30B-QSA-Indexer/tree/fc97aa68ff2d75d56dc8699d5e116ee38484d62c). It supplies 39 BF16 tensors for 13 full-attention layers. The FFN conversion leaves these projections alone. Pack the sidecar once and place a copy beside each GGUF.
+
+```powershell
+python tools/evolution/pack_muse_qsa.py model-qsa-indexer.safetensors muse.qsa
+```
+
+CUDA discovers the adjacent muse.qsa automatically. The Terminal accepts --qsa-index off for a control run. The GUI reads STRATA_MUSE_QSA_INDEX. The reference implementation computes projections on CUDA and scores four-token pages on the host. It keeps up to 512 complete pages and the unfinished page. Short inputs exercise the projection but cannot demonstrate sparse attention speed. Long-context accuracy and compatibility with the original Shelf implementation are unverified.
 
 ## Reproduce and validate the conversion
 
@@ -56,3 +72,13 @@ python tools/evolution/publish_muse_moe4.py new-moe4.gguf
 ```
 
 The validator checks the tensor directory, all expert shapes and all router values. It only uploads with an explicit reviewed SHA-256 supplied to `--publish-sha256`. Confirm redistribution terms for the exact input before publishing. The target is [the existing model repository](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF). The uploader checks the remote size and LFS digest and refuses to replace a different file.
+
+## Local model provenance
+
+The input matches [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface.co/joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/tree/6f336a8c48a080c430df90e3987da1d4f4e41495). SHA-256 values measured on the test machine follow.
+
+| File | SHA-256 |
+|---|---|
+| Dense | `24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7` |
+| MoE-4 | `4ecc0619ef71805ed3185b7e7a791327b0591a5863cc5555189eeb4aaf794c11` |
+| Packed QSA | `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba` |

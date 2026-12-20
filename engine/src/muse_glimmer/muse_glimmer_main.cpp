@@ -19,6 +19,7 @@
 
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
+#include <filesystem>
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
@@ -414,7 +415,8 @@ struct Serve {
 
 void usage() {
     std::printf("usage: strata-muse-glimmer --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
-                "                          [--device N | --gpus N] [--list-devices]\n"
+                "                          [--device N | --gpus N[,M]] [--list-devices]\n"
+                "                          [--qsa-index FILE|off] (default: adjacent muse.qsa)\n"
                 "                          [--vram-budget-mib N] [--reserve-mib N] [--ram-budget-mib N]\n"
                 "                          [--nvme-dir DIR] [--print-placement]\n"
                 "  the Muse-Glimmer (muse-glimmer) reference path: the prompt's ids run through the model one at a\n"
@@ -436,6 +438,7 @@ int run(int argc, char** argv) {
     std::string model_path, dump;
     std::vector<int64_t> tokens;
     int64_t max_new = 0, device = -1, ctx_flag = 0;
+    int second = -1;
     bool serve_mode = false;
     PlacementOptions placement;
     bool placement_flags = false;
@@ -472,7 +475,21 @@ int run(int argc, char** argv) {
         } else if (a == "--dump-logits") {
             dump = next("--dump-logits");
         } else if (a == "--device" || a == "--gpus" || a == "--gpu") {
-            device = std::atoll(next("--device"));
+            const std::string ids = next("--device");
+            const auto comma = ids.find(',');
+            auto index = [](const std::string& id) -> int {
+                if (id.empty() || id.size() > 6 || id.find_first_not_of("0123456789") != std::string::npos)
+                    return -1;
+                return std::stoi(id);
+            };
+            device = index(ids.substr(0, comma));
+            second = comma == std::string::npos ? -1 : index(ids.substr(comma + 1));
+            if (device < 0 || (comma != std::string::npos && (a != "--gpus" || second < 0 || second == device))) {
+                std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices\n");
+                return 2;
+            }
+        } else if (a == "--qsa-index") {
+            placement.qsa_path = next("--qsa-index");
         } else if (a == "--vram-budget-mib") {
             placement.vram_budget_mib = std::atoll(next("--vram-budget-mib"));
             placement_flags = true;
@@ -518,6 +535,10 @@ int run(int argc, char** argv) {
         return 2;
     }
     try {
+        if (device < 0 && !placement.qsa_path.empty() && placement.qsa_path != "off") {
+            std::fprintf(stderr, "--qsa-index needs a CUDA device\n");
+            return 2;
+        }
         const GgufModel model = GgufModel::open(model_path);
         Config cfg;
         std::string err;
@@ -533,6 +554,10 @@ int run(int argc, char** argv) {
                      (long long) cfg.g.n_ff, (long long) cfg.sliding_window, (long long) cfg.g.n_qsa_layers(),
                      (long long) cfg.g.n_vocab);
         GgufWeights weights(model);
+        if (second >= 0 && placement.print_placement) {
+            std::fprintf(stderr, "--print-placement requires a single device\n");
+            return 2;
+        }
         if (placement.print_placement) {
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
             std::string terr;
@@ -551,13 +576,20 @@ int run(int argc, char** argv) {
         std::unique_ptr<Runner> backend;
         if (device >= 0) {
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
-            backend = make_cuda_model(cfg, weights, (int) device, err, placement_flags ? &placement : nullptr);
+            if (placement.qsa_path.empty()) {
+                const auto sidecar = std::filesystem::path(model_path).parent_path() / "muse.qsa";
+                if (std::filesystem::is_regular_file(sidecar)) placement.qsa_path = sidecar.string();
+            }
+            if (placement.qsa_path == "off") placement.qsa_path.clear();
+            if (!placement.qsa_path.empty()) placement_flags = true;
+            backend = make_cuda_model(cfg, weights, (int) device, err, placement_flags ? &placement : nullptr, second);
             if (!backend) {
                 std::fprintf(stderr, "strata-muse-glimmer: CUDA device %lld is not usable: %s\n",
                              (long long) device, err.c_str());
                 return 2;
             }
-            std::fprintf(stderr, "strata-muse-glimmer: running on CUDA device %lld\n", (long long) device);
+            if (second < 0)
+                std::fprintf(stderr, "strata-muse-glimmer: running on CUDA device %lld\n", (long long) device);
 #else
             std::fprintf(stderr, "strata-muse-glimmer: --device needs a CUDA build; this build has the CPU reference only\n");
             return 2;

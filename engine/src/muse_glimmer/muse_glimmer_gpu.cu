@@ -23,6 +23,7 @@
 #include <cuda_fp16.h>
 
 #include "placement.hpp"
+#include "muse_index.hpp"
 
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -151,13 +152,14 @@ __device__ float warp_all_sum(float v) {
 /// One warp a query head: GQA (KV head = head / (H / KVH)), causal over [lo, pos] (lo is the window's first
 /// position on a sliding layer, 0 on a full one), an online softmax with no score buffer, D <= 256.
 __global__ void k_attention(const float* q, const float* cache, float* out, int H, int KVH, int D, int pos, int lo,
-                            int kvw) {
+                            int kvw, const uint8_t* page_mask) {
     const int h = blockIdx.x, lane = threadIdx.x;
     const int kvh = h / (H / KVH);
     const float* qh = q + (size_t) h * D;
     float m = -INFINITY, s = 0.0f;
     float acc[8] = {};   // D <= 32 * 8, one value a lane; unrolled so the array lives in registers
     for (int p = lo; p <= pos; ++p) {
+        if (page_mask && !page_mask[p / 4]) continue;
         const float* kp = cache + (size_t) p * 2 * kvw + kvh * D;
         float dot = 0.0f;
 #pragma unroll
@@ -287,8 +289,9 @@ struct TieredMat {
 
 class CudaModel final : public Runner {
 public:
-    CudaModel(const Config& cfg, const WeightSource& w, int device, const PlacementOptions* placement)
-        : cfg_(cfg), dev_(device) {
+    CudaModel(const Config& cfg, const WeightSource& w, int device, const PlacementOptions* placement,
+              int64_t first = 0, int64_t last = -1)
+        : cfg_(cfg), dev_(device), first_(first), last_(last < 0 ? cfg.g.n_layers : last) {
         const core::ModelGeometry& g = cfg_.g;
         if (g.family != ModelFamily::MuseGlimmer)
             throw std::runtime_error("Muse-Glimmer CUDA: the geometry is not the Muse-Glimmer family");
@@ -310,12 +313,13 @@ public:
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
+        if (placement && !placement->qsa_path.empty()) load_index(placement->qsa_path);
         if (placement != nullptr) plan(*placement, w);
-        emb_ = make_tiered(w, "token_embd.weight", V, N);
-        out_ = make_tiered(w, "output.weight", V, N);
-        out_norm_ = upload_vec(w, "output_norm.weight", N);
+        if (!first_) emb_ = make_tiered(w, "token_embd.weight", V, N);
+        if (last_ == g.n_layers) out_ = make_tiered(w, "output.weight", V, N);
+        if (last_ == g.n_layers) out_norm_ = upload_vec(w, "output_norm.weight", N);
         layers_.resize((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = first_; l < last_; ++l) {
             Layer& L = layers_[(size_t) l];
             auto t = [&](const char* s) { return "blk." + std::to_string(l) + "." + s; };
             L.an = upload_vec(w, t("attn_norm.weight"), N);
@@ -343,19 +347,20 @@ public:
             }
         }
         // the order one step streams in: the placement prefetches one ahead of it
-        stream_order_.push_back(&emb_);
-        for (Layer& L : layers_) {
+        if (!first_) stream_order_.push_back(&emb_);
+        for (int64_t l = first_; l < last_; ++l) {
+            Layer& L = layers_[(size_t) l];
             for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo}) stream_order_.push_back(m);
             if (L.moe)
                 for (TieredMat* m : {&L.router, &L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
             else
                 for (TieredMat* m : {&L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
         }
-        stream_order_.push_back(&out_);
+        if (last_ == g.n_layers) stream_order_.push_back(&out_);
         for (size_t i = 0; i < stream_order_.size(); ++i) stream_order_[i]->order = (int64_t) i;
         kv_.resize((size_t) g.n_layers);
         kv_own_.resize((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = first_; l < last_; ++l) {
             kv_own_[(size_t) l].reset(alloc_raw((size_t) (2 * kInitialContext * KVW)));
             kv_[(size_t) l] = (float*) kv_own_[(size_t) l].get();
         }
@@ -378,6 +383,7 @@ public:
     }
 
     ~CudaModel() override {
+        cudaSetDevice(dev_);
         for (TieredMat* m : stream_order_)
             if (m->ready != nullptr) cudaEventDestroy(m->ready);
         if (copy_stream_ != nullptr) cudaStreamDestroy(copy_stream_);
@@ -400,6 +406,7 @@ public:
 
     void reset() override {
         pos_ = 0;
+        for (auto& item : index_) item.second.reset();
         cudaSetDevice(dev_);
         for (const DevPtr& p : kv_own_)
             if (p) cudaMemset(p.get(), 0, kv_bytes());
@@ -415,9 +422,13 @@ public:
             reserve(pos_ + 1);
             const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
             const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
+            use_seen_ = -1;
             prefetch_cursor_ = 0;
             prefetch_next();
-            {   // the embedding: a quantized table through iq_embed_rows, else its row copied
+            if (first_) {
+                if (logits.size() != (size_t) N) throw std::runtime_error("invalid layer handoff");
+                cuda_check(cudaMemcpy(x_, logits.data(), N * sizeof(float), cudaMemcpyHostToDevice), "receive hidden state");
+            } else {   // the embedding: a quantized table through iq_embed_rows, else its row copied
                 const GpuMat& E = use(emb_);
                 if (emb_.type >= 0 && E.raw != nullptr) {
                     const int32_t t32 = (int32_t) token;
@@ -436,10 +447,12 @@ public:
                 done(W);
                 prefetch_next();
             };
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            for (int64_t l = first_; l < last_; ++l) {
                 Layer& L = layers_[(size_t) l];
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.an, N, 1);
+                const auto it = index_.find(l);
+                const auto* mask = it == index_.end() ? nullptr : select_pages(it->second);
                 gemv_t(L.wq, h_, q_);
                 gemv_t(L.wk, h_, k_);
                 gemv_t(L.wv, h_, v_);
@@ -452,7 +465,7 @@ public:
                 cuda_check(cudaMemcpy(cache + 2 * pos_ * KVW, k_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the K cache");
                 cuda_check(cudaMemcpy(cache + (2 * pos_ + 1) * KVW, v_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the V cache");
                 const int lo = full_attention_layer(g, l) ? 0 : (int) std::max<int64_t>(0, pos_ - cfg_.sliding_window + 1);
-                k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW);
+                k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW, mask);
                 k_gate_sigmoid_mul<<<blocks_of(QW), kThreads>>>(o_, z_, (int) QW);
                 gemv_t(L.wo, o_, aout_);
                 launch_rms_norm(aout_, L.pa, N, 1);
@@ -497,6 +510,14 @@ public:
                 k_add<<<blocks_of(N), kThreads>>>(x_, fd_, (int) N);
                 dump_hidden(l, N);
             }
+            if (last_ < g.n_layers) {
+                logits.resize((size_t) N);
+                cuda_check(cudaGetLastError(), "first GPU kernels");
+                cuda_check(cudaMemcpy(logits.data(), x_, N * sizeof(float), cudaMemcpyDeviceToHost), "send hidden state");
+                ++pos_;
+                ++step_no_;
+                return true;
+            }
             launch_rms_norm(x_, out_norm_, N, 1);
             gemv_t(out_, x_, logits_);
             k_head_finalize<<<blocks_of(V), kThreads>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
@@ -514,6 +535,53 @@ public:
     }
 
 private:
+    std::map<int64_t, MuseIndex> index_;
+    float* projected_ = nullptr;
+    DevPtr page_mask_;
+    size_t mask_capacity_ = 0;
+
+    void load_index(const std::string& path) {
+        constexpr size_t weights = 640 * 6656;
+        constexpr size_t stride = weights + 256;
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        char magic[8];
+        if (cfg_.g.n_layers != 52 || cfg_.g.n_embd != 6656 || !f || f.tellg() != 8 + 13 * stride * 2
+            || !f.seekg(0).read(magic, 8) || std::memcmp(magic, "MGQSA001", 8))
+            throw std::runtime_error("invalid Muse QSA sidecar or incompatible geometry");
+        std::vector<uint16_t> raw(stride);
+        std::vector<float> decoded(stride);
+        for (int64_t l = first_; l < last_; ++l) {
+            if (!full_attention_layer(cfg_.g, l)) continue;
+            if (!f.seekg(8 + (l / 4) * stride * 2).read((char*)raw.data(), stride * 2))
+                throw std::runtime_error("truncated Muse QSA sidecar");
+            for (size_t i = 0; i < stride; ++i) {
+                const uint32_t bits = (uint32_t) raw[i] << 16;
+                std::memcpy(&decoded[i], &bits, sizeof(float));
+            }
+            auto& ix = index_[l];
+            ix.projection = (const float*) upload_bytes(decoded.data(), weights * sizeof(float), "QSA projection");
+            std::copy_n(decoded.data() + weights, 128, ix.qnorm.begin());
+            std::copy_n(decoded.data() + weights + 128, 128, ix.knorm.begin());
+        }
+        projected_ = alloc(640);
+        std::fprintf(stderr, "CUDA %d Muse QSA loaded %zu layers, 512 pages of 4 tokens\n", dev_, index_.size());
+    }
+
+    const uint8_t* select_pages(MuseIndex& ix) {
+        k_gemv<<<640, kThreads, kThreads * sizeof(float)>>>(ix.projection, h_, projected_, 6656);
+        float qk[640];
+        cuda_check(cudaMemcpy(qk, projected_, sizeof qk, cudaMemcpyDeviceToHost), "QSA projection");
+        if (!ix.select(qk, (int)pos_, cfg_.rms_eps)) return nullptr;
+        if (pos_ == 2051 && &ix == &index_.begin()->second)
+            std::fprintf(stderr, "CUDA %d Muse QSA active at position 2051, 512 of 513 full pages selected\n", dev_);
+        if (mask_capacity_ < ix.mask.size()) {
+            mask_capacity_ = ix.mask.size() * 2;
+            page_mask_.reset(alloc_raw((mask_capacity_ + 3) / 4));
+        }
+        cuda_check(cudaMemcpy(page_mask_.get(), ix.mask.data(), ix.mask.size(), cudaMemcpyHostToDevice), "QSA mask");
+        return (const uint8_t*) page_mask_.get();
+    }
+
     struct Layer {
         float* an = nullptr;
         TieredMat wq, wk, wv, wg;
@@ -534,7 +602,12 @@ private:
     /// the tensor count), two slots for the overlap.
     void plan(const PlacementOptions& o, const WeightSource& w) {
         nvme_dir_ = o.nvme_dir;
-        const std::vector<MatFootprint> feet = footprints_of(cfg_, w);
+        std::vector<MatFootprint> feet;
+        for (const auto& m : footprints_of(cfg_, w)) {
+            if (m.layer >= 0 ? (m.layer >= first_ && m.layer < last_)
+                             : (m.name == "token_embd.weight" ? !first_ : last_ == cfg_.g.n_layers))
+                feet.push_back(m);
+        }
         const TierBudget budget = budget_of(o, dev_);
         int64_t stage = 0;
         PlacementPlan best;
@@ -741,7 +814,7 @@ private:
         if (cap <= cap_) return;
         const int64_t want = std::max<int64_t>(cap, cap_ * 2);
         const int64_t kvw = cfg_.g.n_head_kv * cfg_.g.head_dim;
-        for (size_t l = 0; l < kv_.size(); ++l) {
+        for (size_t l = (size_t) first_; l < (size_t) last_; ++l) {
             DevPtr np(alloc_raw((size_t) (2 * want * kvw)));
             if (pos_ > 0)
                 cuda_check(cudaMemcpy(np.get(), kv_[l], (size_t) (2 * pos_ * kvw) * sizeof(float), cudaMemcpyDeviceToDevice), "the KV move");
@@ -946,6 +1019,7 @@ private:
 
     Config cfg_;
     int dev_ = 0;
+    int64_t first_, last_;
     std::string name_;
     int64_t pos_ = 0, cap_ = 0;
     std::vector<DevPtr> owned_;          // the weights and the scratch, freed at the end
@@ -999,6 +1073,34 @@ private:
     int64_t step_no_ = 0;        // the dump's file names
 };
 
+// Host staging works even on consumer cards without peer access. The second
+// stage consumes the residual vector before replacing it with vocabulary logits.
+class SplitRunner final : public Runner {
+    std::unique_ptr<CudaModel> a_, b_;
+public:
+    SplitRunner(const Config& cfg, const WeightSource& w, int a, int b, const PlacementOptions* options) {
+        cudaDeviceProp pa{}, pb{};
+        cuda_check(cudaGetDeviceProperties(&pa, a), "first CUDA device");
+        cuda_check(cudaGetDeviceProperties(&pb, b), "second CUDA device");
+        const int64_t layers = cfg.g.n_layers;
+        if (a == b || layers < 2) throw std::runtime_error("need two devices and at least two layers");
+        const int64_t cut = std::clamp<int64_t>(layers * pa.totalGlobalMem / (pa.totalGlobalMem + pb.totalGlobalMem), 1, layers - 1);
+        PlacementOptions local = options ? *options : PlacementOptions{};
+        if (local.ram_budget_mib > 0) local.ram_budget_mib /= 2;
+        a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
+        b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
+        std::fprintf(stderr, "CUDA %d %s layers [0,%lld), CUDA %d %s layers [%lld,%lld)\n",
+                     a, pa.name, (long long) cut, b, pb.name, (long long) cut, (long long) layers);
+    }
+    const Config& config() const override { return a_->config(); }
+    int64_t position() const override { return a_->position(); }
+    void reset() override { a_->reset(); b_->reset(); }
+    bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        if (a_->position() != b_->position()) { err = "reset required after incomplete CUDA step"; return false; }
+        return a_->step(token, logits, err) && b_->step(token, logits, err);
+    }
+};
+
 }  // namespace
 
 std::vector<CudaDevice> cuda_devices() {
@@ -1043,8 +1145,9 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
 }
 
 std::unique_ptr<Runner> make_cuda_model(const Config& cfg, const WeightSource& weights, int device, std::string& err,
-                                        const PlacementOptions* placement) {
+                                        const PlacementOptions* placement, int second) {
     try {
+        if (second >= 0) return std::make_unique<SplitRunner>(cfg, weights, device, second, placement);
         return std::make_unique<CudaModel>(cfg, weights, device, placement);
     } catch (const std::exception& e) {
         err = e.what();

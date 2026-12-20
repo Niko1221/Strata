@@ -31,10 +31,10 @@ export function MuseBench() {
   return <section className="st-card stack">
     <h2 className="h4">Muse-Glimmer 1.5 30B</h2>
     <label>Text completion (optional)
-      <textarea rows={3} value={prompt} maxLength={512} disabled={!!busy}
+      <textarea rows={3} value={prompt} maxLength={12000} disabled={!!busy}
         onChange={event => setPrompt(event.target.value)} placeholder="Leave empty for the benchmark" />
     </label>
-    <p>{prompt ? 'Up to 96 input tokens and 32 generated tokens' : 'Local benchmark · 2 input tokens · 4 generated tokens'}</p>
+    <p>{prompt ? 'Up to 8192 input tokens and 32 generated tokens' : 'Local benchmark · 2 input tokens · 4 generated tokens'}</p>
     {options.map(key => <Btn key={key} disabled={!!busy} onClick={() => run(key)}>
       {key === 'dense' ? 'Run Dense' : 'Run MoE-4'}
     </Btn>)}

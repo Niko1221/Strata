@@ -27,3 +27,16 @@ class MuseBenchTests(unittest.TestCase):
         tokenizer.decode.assert_called_once_with([27, 157938, 1165])
         with self.assertRaises(ValueError):
             completion(self.sample.replace('length', 'cancel'), tokenizer, 2)
+
+    def test_auto_pair_and_explicit_override(self):
+        import argparse
+        from unittest.mock import patch
+        from strata_cli.muse_bench import configure, gpu_flags
+        parser = configure(argparse.ArgumentParser())
+        base = ["--engine", __file__, "--model-path", __file__]
+        with patch("strata_cli.muse_bench.subprocess.run") as run:
+            run.return_value.stdout = "device 0: RTX 3080\ndevice 1: RTX 5060 Ti\n"
+            run.return_value.stderr = ""
+            self.assertEqual(gpu_flags(parser.parse_args(base)), ["--gpus", "0,1"])
+            self.assertEqual(gpu_flags(parser.parse_args(base + ["--device", "1"])), ["--device", "1"])
+            run.assert_called_once()

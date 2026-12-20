@@ -33,6 +33,7 @@ std::vector<CudaDevice> cuda_devices();
 /// A matrix that does not fit VRAM is streamed to the card per use from pinned RAM, pageable RAM, or an
 /// NVMe spill file with a 64-bit seek index; the plan is ms/GiB-priced (placement.hpp).
 struct PlacementOptions {
+    std::string qsa_path;
     int64_t vram_budget_mib = -1;   ///< the weights' VRAM; < 0: the card's free memory
     int64_t reserve_mib = -1;       ///< kept free beside the weights; < 0: 1024 when a budget is given
     int64_t ram_budget_mib = -1;    ///< host RAM for streamed weights (a quarter pinned, the rest pageable); < 0: none
@@ -50,7 +51,7 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
 /// device is not there or its memory cannot hold the model.  `placement` (nullptr: the default path) spreads
 /// the weights over VRAM, host RAM and an NVMe spill file; it is also what --print-placement prices.
 std::unique_ptr<Runner> make_cuda_model(const Config& cfg, const WeightSource& weights, int device, std::string& err,
-                                       const PlacementOptions* placement = nullptr);
+                                       const PlacementOptions* placement = nullptr, int second = -1);
 
 }  // namespace strata::muse_glimmer
 

@@ -16,6 +16,7 @@
 #include "forward.hpp"
 #include "muse_glimmer_cuda.hpp"
 #include "placement.hpp"
+#include "muse_index.hpp"
 
 #include "strata/quant/dequant.hpp"
 
@@ -1024,6 +1025,34 @@ int main(int argc, char** argv) {
                   "the MoE-4 file passes its layout (the router, the experts, the optional router bias)" +
                       (lerr.empty() ? std::string() : ": " + lerr));
         }
+        {
+            strata::muse_glimmer::MuseIndex ix;
+            float qk[640] = {};
+            bool early = false;
+            for (int pos = 0; pos < 2051; ++pos) early |= ix.select(qk, pos, 1e-6f);
+            check(!early && ix.select(qk, 2051, 1e-6f) && ix.mask.size() == 514 &&
+                  std::count(ix.mask.begin(), ix.mask.end(), 1) == 513 && !ix.mask[512] && ix.mask.back(),
+                  "Muse QSA selects 512 complete blocks and retains the open block");
+            ix.reset();
+            check(ix.keys.empty() && ix.mask.empty(), "Muse QSA reset clears the request");
+        }
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+        if (strata::muse_glimmer::cuda_devices().size() >= 2 && !std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) {
+            for (const auto* c : {&dense_cfg, &moe_cfg}) {
+                auto split = strata::muse_glimmer::make_cuda_model(*c, W, 0, err, nullptr, 1);
+                std::vector<float> got;
+                bool ok = split && run_tokens(*split, {3,1,4,2}, got, err) && got.size() == b.size();
+                if (ok) {
+                    for (size_t k = 0; k < got.size(); ++k)
+                        ok &= std::abs(got[k] - b[k]) < 1e-4f;
+                    split->reset();
+                    std::vector<float> again;
+                    ok &= run_tokens(*split, {3,1,4,2}, again, err) && again == got;
+                }
+                check(ok, std::string(c == &dense_cfg ? "Dense" : "MoE-4") + " two-card split and reset " + err);
+            }
+        }
+#endif
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
         {
             int only = -1;
