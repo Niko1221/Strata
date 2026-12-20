@@ -31,7 +31,7 @@ if(NOT NEMOCHONK_VERSION)
   set(NEMOCHONK_VERSION "0.0.0")
 endif()
 
-set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_engine.cu)
+set(_nc_cu ${_nc_dir}/nc_kernels.cu ${_nc_dir}/nc_kquant_kernels.cu ${_nc_dir}/nc_strata_kernels.cu ${_nc_dir}/nc_engine.cu)
 set_source_files_properties(${_nc_cu} PROPERTIES LANGUAGE HIP)
 
 set(_nc_cpp ${_nc_dir}/nc_cpu_mxfp4.cpp ${_engine_root}/src/spec/suffix_drafter.cpp)
@@ -40,8 +40,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   set(_nc_is_x86 ON)
 endif()
 if(_nc_is_x86)
-  list(APPEND _nc_cpp ${_nc_dir}/nc_cpu_mxfp4_avx2.cpp ${_nc_dir}/nc_sk_dispatch.cpp
-       ${_engine_root}/src/quant/sk_codecs_base.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp)
+  list(APPEND _nc_cpp ${_nc_dir}/nc_cpu_mxfp4_avx2.cpp ${_nc_dir}/nc_cpu_mxfp4_avx512.cpp ${_nc_dir}/nc_sk_dispatch.cpp
+       ${_engine_root}/src/quant/sk_codecs_base.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
+       ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp)
+  set_source_files_properties(${_nc_dir}/nc_cpu_mxfp4_avx512.cpp ${_engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
   set_source_files_properties(${_nc_dir}/nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
   set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
   set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
@@ -62,7 +64,7 @@ target_include_directories(nemochonk_core BEFORE PUBLIC "${_hc}")
 target_include_directories(nemochonk_core PUBLIC ${_nc_dir} ${_engine_root}/include ${_engine_root} PRIVATE ${_engine_root}/src/quant)
 target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1 NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 if(_nc_is_x86)
-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
+  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 NC_HAVE_AVX512_TU=1 STRATA_SK_X86_TIERS=1)
 endif()
 file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
 target_compile_options(nemochonk_core PUBLIC
@@ -73,7 +75,7 @@ target_compile_options(nemochonk_core PUBLIC
   # nvcc --use_fast_math minus its finite-math assumption (PR #10138 flags): the fused Q8_1 epilogues are bit-exact with the standalone
   # quantizer only when x / 127.0f becomes x * (1 / 127.0f), as under nvcc
   "$<$<COMPILE_LANGUAGE:HIP>:-freciprocal-math>" "$<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=fast>" "$<$<COMPILE_LANGUAGE:HIP>:-fno-math-errno>" "$<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>")
-target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
+target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas ncx_zstd Threads::Threads)  # ncx_zstd (below): nc_strata.hpp reads .strata manifests
 
 add_executable(strata-nemochonk ${_nc_dir}/nc_main.cpp)
 target_compile_definitions(strata-nemochonk PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
@@ -118,10 +120,11 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cu PROPERTI
 add_executable(nc_vmm_probe ${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cu)
 target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)
 
-# ---- ncx CPU routed experts (nc-cuda lane): baseline TU + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime ----
+# ---- ncx CPU routed experts (nc-cuda lane): baseline TU + AVX1 / AVX2 / AVX-512 TUs with per-file flags, chosen at runtime ----
 set(_ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
-  list(APPEND _ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp)
+  list(APPEND _ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert_avx1.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp)
+  set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")

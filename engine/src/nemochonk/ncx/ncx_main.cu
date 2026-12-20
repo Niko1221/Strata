@@ -2141,7 +2141,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const int tc = std::min(IDX_TILE, T - t0);
             nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                 d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
-                                nc_device_sm_version(0) >= 80, det_topk);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
+                                nc_device_sm_version(0) >= 80, nullptr, det_topk);  // sm_80+ tensor-core indexer (the PR engine passes sm_version >= 80)
             if (det_topk) ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);  // nc-fastmtp: a fixed key order, so the bits do not depend on thread timing or the window

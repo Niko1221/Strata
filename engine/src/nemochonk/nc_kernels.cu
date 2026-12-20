@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
 #include "nc_kernels.cuh"
+#include "nc_pdl.cuh"
 #include "strata/kernels/dp4a.hpp"
 
 #if !defined(STRATA_USE_HIP)
@@ -3358,7 +3359,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc,
-                         const uint32_t* anc_mask) {
+                         const uint32_t* anc_mask, bool scores_only) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 #if !defined(STRATA_USE_HIP)
@@ -3380,6 +3381,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     if (anc_mask != nullptr) {
         k_dsa_tree_mask_scores<<<T, 32, 0, stream>>>(score_scratch, max_kv, pos_start, T, anc_mask);
     }
+
+    if (scores_only) return;  // ncx selects with its own tie-stable kernel
 
     // Decode (T == 1) and MTP / lookup verify steps (T <= 6): select one row at a time with the multi-block kernels. The
     // single-block path scans each row on one SM but runs the T rows side by side, so its cost follows the context length
@@ -5818,5 +5821,7 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
     const unsigned gx = (unsigned)std::max<size_t>(1, std::min<size_t>(64, (n16 + 255) / 256));
     k_rollback_copy<<<dim3(gx, (unsigned)n_desc), 256, 0, stream>>>(d_desc, accepted);
 }
+
+#include "nc_trunk_fused.inc"  // the fused decode kernels ncx calls
 
 }  // namespace strata::nemochonk

@@ -265,7 +265,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, const uint32_t* anc_mask = nullptr);
+                         bool use_tc = false, const uint32_t* anc_mask = nullptr,
+                         bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,

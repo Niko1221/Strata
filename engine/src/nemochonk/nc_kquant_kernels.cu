@@ -2,7 +2,9 @@
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
 #include "nc_iq_tables.hpp"
-#include "nc_tc16.cuh"
+#if !defined(STRATA_USE_HIP)
+#include "nc_tc16.cuh"  // CUDA tensor cores and cuBLASLt
+#endif
 #include "strata/kernels/dp4a.hpp"
 
 #include <algorithm>
@@ -2087,6 +2089,7 @@ void launch_kquant_gemv_any(NcQuantType qt, const uint8_t* W, const uint8_t* act
     }
 }
 
+#if !defined(STRATA_USE_HIP)
 // Quantize BF16 [M, K] -> packed Q81Block [M, K/32] (36 B/block: half2(d, sum) + int8 qs[32]) for nc_tc16.cuh.
 __global__ void k_kq_bf16_to_q8_1_blk(const __nv_bfloat16* __restrict__ x,
                                       tc16::Q81Block* __restrict__ out,
@@ -2109,6 +2112,7 @@ __global__ void k_kq_bf16_to_q8_1_blk(const __nv_bfloat16* __restrict__ x,
     out[b].qs[lane] = (int8_t)q;
     if (lane == 0) out[b].ds = __floats2half2_rn(d, sum);
 }
+#endif
 
 }  // namespace
 
@@ -2411,6 +2415,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     int dev = 0;
     cudaGetDevice(&dev);
     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+#if !defined(STRATA_USE_HIP)
     // 2-stage cp.async/SMEM Tensor Core path for M in 7..16 (sm_80+, Q4_K/Q5_K/IQ3_XXS/IQ3_S/IQ2_S).
     if (has_bf16_tc && M >= 7 && M <= 16 && (K & 255) == 0 && deq_scratch != nullptr) {
         const bool tc16_qt = (W.qtype == NcQuantType::Q4_K || W.qtype == NcQuantType::Q5_K ||
@@ -2429,6 +2434,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
             if (ok) return;
         }
     }
+#endif
     const bool fp32_pf = nc_use_fp32_prefill(dev);
     const size_t need = has_bf16_tc
         ? (size_t)N * (size_t)K
