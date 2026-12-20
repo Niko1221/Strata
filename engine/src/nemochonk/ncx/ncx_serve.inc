@@ -348,6 +348,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int gen_cnt = 0;
         const char* finish = "length";
         const double tg0 = now_s();
+        const uint64_t xh = e.tier.hits, xm = e.tier.misses, xw = e.tier.warm_reads, xf = e.tier.ssd_reads, xs = e.xch.n_saved;
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
@@ -414,6 +415,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.xch.on && gen_cnt > 0) {
+            const double n = gen_cnt;
+            std::fprintf(stderr, "[ncx] exchange, experts per token: card %.1f, missed %.1f (pageable RAM %.1f, file %.1f, the rest pinned RAM), saved to RAM %.1f\n", (e.tier.hits - xh) / n,
+                         (e.tier.misses - xm) / n, (e.tier.warm_reads - xw) / n, (e.tier.ssd_reads - xf) / n, (e.xch.n_saved - xs) / n);
+        }
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
@@ -423,6 +429,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
         std::fflush(stdout);
+        e.xch_check();
     }
     rd.detach();
     return 0;

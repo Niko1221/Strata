@@ -81,6 +81,7 @@ struct Pack {
     const uint8_t* map = nullptr;
     uint64_t size = 0;
     int fd = -1;
+    void* win_raw = nullptr;   // Windows, NCX_EXCHANGE=1: a second handle that reads past the system file cache
     void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
     void* win_map = nullptr;
     uint16_t profile = 0;
