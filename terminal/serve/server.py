@@ -2244,6 +2244,22 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        cold_only = os.environ.get("STRATA_COALESCE_COLD_ONLY", "0").strip().lower() in ("1", "on", "true", "yes")
+
+        def _best_prefix(prompt: list[int]) -> int:
+            agreed: dict = {}
+            return max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch)), default=0)
+
+        if cold_only:
+            if len(lead_prompt) < 2048:
+                return
+            with self.slot_cv:
+                # Never coalesce while any slot is actively decoding (a joint pass stalls active decode).
+                if any(isinstance(lv, dict) and lv.get("state") == "decoding" for lv in self.slot_live):
+                    return
+                lead_prefix = _best_prefix(lead_prompt)
+                if lead_prefix >= 512 or len(lead_prompt) - lead_prefix < 2048:
+                    return
         picked = []
         total = len(lead_prompt)
         def seen() -> int:
@@ -2259,6 +2275,8 @@ class StrataEngine:
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
+            if cold_only and any(isinstance(lv, dict) and lv.get("state") == "decoding" for lv in self.slot_live):
+                return
             for e in list(self.wait_lens):
                 if len(picked) >= COALESCE_PREFILL - 1:
                     break
@@ -2268,6 +2286,12 @@ class StrataEngine:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
+                if cold_only:
+                    if len(prompt) < 2048:
+                        continue
+                    f_prefix = _best_prefix(prompt)
+                    if f_prefix >= 512 or len(prompt) - f_prefix < 2048:
+                        continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
                     break
