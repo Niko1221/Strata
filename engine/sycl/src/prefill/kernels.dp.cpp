@@ -195,6 +195,46 @@ auto &sh = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
     }
 }
 __dpct_inline__ void
+gr_mix_r4_kernel(const float *__restrict__ R, const float *__restrict__ rs,
+                 const float *__restrict__ w, const float *__restrict__ g,
+                 float *__restrict__ mixed, uint16_t *__restrict__ mixed16,
+                 int64_t T, uint16_t *__restrict__ mixed_h) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int64_t i4 =
+        (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+        item_ct1.get_local_id(2);
+    const int64_t n4 = N / 4;
+    if (i4 >= T * n4) return;
+    const int64_t t = i4 / n4, d4 = i4 % n4;
+    sycl::float4 s(0.0f, 0.0f, 0.0f, 0.0f);
+    const auto* R4 = reinterpret_cast<const sycl::float4*>(R);
+    const auto* W4 = reinterpret_cast<const sycl::float4*>(w);
+    const auto* G4 = reinterpret_cast<const sycl::float4*>(g);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t j4 = t * (D / 4) + c * n4 + d4;
+        const float rsc = rs[t * HC + c];
+        const sycl::float4 rv = R4[j4];
+        const sycl::float4 wv = W4[c * n4 + d4];
+        const sycl::float4 gv = G4[j4];
+        s.x() = sycl::fma(rv.x() * rsc * wv.x(), sigm(gv.x()), s.x());
+        s.y() = sycl::fma(rv.y() * rsc * wv.y(), sigm(gv.y()), s.y());
+        s.z() = sycl::fma(rv.z() * rsc * wv.z(), sigm(gv.z()), s.z());
+        s.w() = sycl::fma(rv.w() * rsc * wv.w(), sigm(gv.w()), s.w());
+    }
+    const float inv_hc = 1.0f / (float) HC;
+    s.x() *= inv_hc; s.y() *= inv_hc; s.z() *= inv_hc; s.w() *= inv_hc;
+    reinterpret_cast<sycl::float4*>(mixed)[i4] = s;
+    if (mixed16) {
+        reinterpret_cast<sycl::ushort4*>(mixed16)[i4] =
+            sycl::ushort4(act16(s.x()), act16(s.y()), act16(s.z()), act16(s.w()));
+    }
+    if (mixed_h) {
+        reinterpret_cast<sycl::ushort4*>(mixed_h)[i4] =
+            sycl::ushort4(hf(s.x()), hf(s.y()), hf(s.z()), hf(s.w()));
+    }
+}
+__dpct_inline__ void
 gr_mix_r_kernel(const float *__restrict__ R, const float *__restrict__ rs,
                 const float *__restrict__ w, const float *__restrict__ g,
                 float *__restrict__ mixed, uint16_t *__restrict__ mixed16,
@@ -2547,6 +2587,23 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (!mixed16_lo && (N % 4) == 0 && (D % 4) == 0 &&
+        (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm) |
+           reinterpret_cast<uintptr_t>(gated) | reinterpret_cast<uintptr_t>(mixed)) & 15u) == 0) &&
+        (((reinterpret_cast<uintptr_t>(mixed16) | reinterpret_cast<uintptr_t>(mixed_h)) & 7u) == 0)) {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class gr_mix_r4_kernel_b71e20>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks_for(T * (N / 4))) *
+                                      sycl::range(1, 1, 256),
+                                  sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    gr_mix_r4_kernel(R, rs, w_norm, gated, mixed, mixed16, T, mixed_h);
+                });
+        check("gr_mix_r");
+        return;
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};

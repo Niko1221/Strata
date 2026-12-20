@@ -158,9 +158,18 @@ SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> ld16(const uint8_t* base, simd<uin
     simd<uint32_t, 16> lo = gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a);
     return (lo >> ((off & 2u) << 3)) & 0xffffu;
 }
-// 4-byte aligned 32-bit read (Q4_K / Q5_K superblocks are 144 / 176 B, 4-byte aligned throughout)
+// 4-byte aligned 32-bit read (Q4_K / Q5_K / IQ4_XS superblocks are 144 / 176 / 136 B, 4-byte aligned throughout)
 SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> ld32a(const uint8_t* base, simd<uint32_t, 16> off) {
     return gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), off);
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 32> ld64a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 32, 2>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 32>(0));
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 64> ld128a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 64>(0));
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 128> ld256a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 128>(0));
 }
 SYCL_ESIMD_FUNCTION inline simd<float, 16> half_of(simd<uint32_t, 16> h16) {
     simd<uint16_t, 16> lo = h16.template bit_cast_view<uint16_t>().template select<16, 2>(0);
@@ -203,16 +212,15 @@ SYCL_ESIMD_FUNCTION inline void load_kq_sb(const uint8_t* We, simd<uint32_t, 16>
     (void) lim;
     if constexpr (F == T_Q4K || F == T_Q5K) {
         const uint32_t P = (uint32_t) sb * blk_bytes<F>();
-        const simd<uint32_t, 16> dm32 = ld32a(We, ro + P);
+        simd<uint32_t, 64> hdr = ld128a(We, ro + P);
+        const simd<uint32_t, 16> dm32 = hdr.template select<16, 1>(0);
         d = half_of(dm32 & 0xffffu);
         dmin = half_of(dm32 >> 16);
-        w0 = ld32a(We, ro + (P + 4u));
-        w1 = ld32a(We, ro + (P + 8u));
-        w2 = ld32a(We, ro + (P + 12u));
+        w0 = hdr.template select<16, 1>(16);
+        w1 = hdr.template select<16, 1>(32);
+        w2 = hdr.template select<16, 1>(48);
         if constexpr (F == T_Q5K) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                qh_sb.template select<16, 1>(16 * r) = ld32a(We, ro + (P + 16u + 4u * (uint32_t) r));
+            qh_sb = ld256a(We, ro + (P + 16u));
         }
     } else if constexpr (F == T_Q6K) {
         const uint32_t P = (uint32_t) sb * 210u;
@@ -263,9 +271,7 @@ SYCL_ESIMD_FUNCTION inline void decode_kq_ib(const uint8_t* We, simd<uint32_t, 1
         mw0 = dmin * simd<float, 16>(simd<int, 16>(mn));
         if ((ib & 1) == 0) {
             const uint32_t qoff = (F == T_Q5K ? 48u : 16u) + 32u * (uint32_t) (ib >> 1);
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                qs_pair.template select<16, 1>(16 * r) = ld32a(We, ro + (P + qoff + 4u * (uint32_t) r));
+            qs_pair = ld256a(We, ro + (P + qoff));
         }
         const uint32_t qsh = (uint32_t) ((ib & 1) * 4);
 #pragma unroll
@@ -805,13 +811,19 @@ void launch_gu_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                         load_kq_sb<F>(We, ro, a.lim, sb, d, dmin, w0, w1, w2, qh_sb);
                     } else {
                         const uint32_t P = (uint32_t) sb * blk_bytes<F>();
-                        d = half_of(ld16(We, ro + P));
-                        if constexpr (F == T_IQ3S) {
-                            w0 = ld32(We, ro + (P + 106)); w1 = ld32(We, ro + (P + 66)); w2 = ld32(We, ro + (P + 70));
-                        } else if constexpr (F == T_IQ2S) {
-                            w0 = ld32(We, ro + (P + 74)); w1 = ld32(We, ro + (P + 78)); w2 = ld32(We, ro + (P + 66)); w3 = ld32(We, ro + (P + 70));
-                        } else if constexpr (F == T_IQ4XS) {
-                            w0 = ld16(We, ro + (P + 2)); w1 = ld32(We, ro + (P + 4));
+                        if constexpr (F == T_IQ4XS) {
+                            simd<uint32_t, 32> hdr = ld64a(We, ro + P);
+                            const simd<uint32_t, 16> h0 = hdr.template select<16, 1>(0);
+                            d = half_of(h0 & 0xffffu);
+                            w0 = h0 >> 16;
+                            w1 = hdr.template select<16, 1>(16);
+                        } else {
+                            d = half_of(ld16(We, ro + P));
+                            if constexpr (F == T_IQ3S) {
+                                w0 = ld32(We, ro + (P + 106)); w1 = ld32(We, ro + (P + 66)); w2 = ld32(We, ro + (P + 70));
+                            } else if constexpr (F == T_IQ2S) {
+                                w0 = ld32(We, ro + (P + 74)); w1 = ld32(We, ro + (P + 78)); w2 = ld32(We, ro + (P + 66)); w3 = ld32(We, ro + (P + 70));
+                            }
                         }
                     }
                 }
@@ -828,9 +840,10 @@ void launch_gu_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                         } else if constexpr (F == T_IQ4XS) {
                             simd<uint32_t, 16> ls = ((w1 >> (4 * ib)) & 0xfu) | (((w0 >> (2 * ib)) & 3u) << 4);
                             sw0 = d * simd<float, 16>(simd<int, 16>(ls) - 32);
+                            simd<uint32_t, 64> q4 = ld128a(We, ro + (P + 8u + 16u * (uint32_t) ib));
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                simd<uint32_t, 16> qd = ld32(We, ro + (P + 8 + 16 * ib + 4 * j));
+                                simd<uint32_t, 16> qd = q4.template select<16, 1>(16 * j);
                                 simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
                                 simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
                                 simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
@@ -1002,9 +1015,11 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                 } else if constexpr (F == T_IQ4XS) {
                     if ((c & 1) == 0) {
                         const uint32_t P = (uint32_t) (c >> 1) * 136u;
-                        d_sb = half_of(ld16(We, ro + P));
-                        w0_sb = ld16(We, ro + (P + 2u));
-                        w1_sb = ld32c(We, ro + (P + 4u), a.lim);
+                        simd<uint32_t, 32> hdr = ld64a(We, ro + P);
+                        const simd<uint32_t, 16> h0 = hdr.template select<16, 1>(0);
+                        d_sb = half_of(h0 & 0xffffu);
+                        w0_sb = h0 >> 16;
+                        w1_sb = hdr.template select<16, 1>(16);
                     }
                 }
 #pragma unroll 1
@@ -1020,9 +1035,10 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                             const uint32_t P = (uint32_t) sb * 136u;
                             simd<uint32_t, 16> ls = ((w1_sb >> (4 * ib)) & 0xfu) | (((w0_sb >> (2 * ib)) & 3u) << 4);
                             sw0 = d_sb * simd<float, 16>(simd<int, 16>(ls) - 32);
+                            simd<uint32_t, 64> q4 = ld128a(We, ro + (P + 8u + 16u * (uint32_t) ib));
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                simd<uint32_t, 16> qd = ld32c(We, ro + (P + 8u + 16u * (uint32_t) ib + 4u * (uint32_t) j), a.lim);
+                                simd<uint32_t, 16> qd = q4.template select<16, 1>(16 * j);
                                 simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
                                 simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
                                 simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
@@ -1132,7 +1148,7 @@ int mt_for(const Layout& lo) {
 
 // register mode per tile height: STRATA_I8_GRF=128 (more threads per EU, spills at MT 8) or 256; default 256
 int wg_for() {
-    static const int v = [] { const char* s = std::getenv("STRATA_I8_WG"); return s ? std::atoi(s) : 1; }();
+    static const int v = [] { const char* s = std::getenv("STRATA_I8_WG"); return s ? std::atoi(s) : 2; }();
     return v;
 }
 int grf_for(int mt) {
@@ -1277,10 +1293,10 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<half, 32> xh = block_load<half, 32>(Xh + ((size_t) (r0e + rl)) * a.ld + kb * 32);
                     simd<float, 32> x = xh;
@@ -1292,11 +1308,11 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Xd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Xd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dx + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
@@ -1322,10 +1338,10 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<float, 64> v = block_load<float, 64>(GU + ((size_t) (r0e + rl)) * a.ld + kb * 64);
                     simd<float, 32> g = v.template select<32, 2>(0);
@@ -1339,11 +1355,11 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Hd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Hd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dh + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
