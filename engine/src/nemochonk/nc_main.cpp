@@ -258,9 +258,14 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
+#if defined(STRATA_USE_HIP)
+    const char* backend_name = "hip";
+#else
+    const char* backend_name = "cuda";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=%s gpus=%d blocks=%d vocab=%d chunk=%d "
                 "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d conversation_cache_mib=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
+                backend_name, pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
                 (int)pl.mtp_loaded, (int)eng.has_mmproj(), eng.conversation_cache_mib());

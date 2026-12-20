@@ -437,15 +437,19 @@ public:
         }
         std::vector<uint8_t> s5;
         if (!read_section(5, s5, err)) return false;
+        if (s5.size() < 4u) {
+            err = "Section 5 truncated header";
+            return false;
+        }
         uint32_t jlen = 0;
         std::memcpy(&jlen, s5.data(), 4);
-        if (jlen == 0 || 4u + jlen > s5.size()) {
+        if (jlen == 0 || static_cast<size_t>(jlen) > s5.size() - 4u) {
             err = "Section 5 invalid JSON header length";
             return false;
         }
         const std::string meta_json(reinterpret_cast<const char*>(s5.data() + 4), jlen);
-        const uint8_t* payload = s5.data() + 4 + jlen;
-        const size_t payload_len = s5.size() - (4 + jlen);
+        const uint8_t* payload = s5.data() + 4 + static_cast<size_t>(jlen);
+        const size_t payload_len = s5.size() - 4u - static_cast<size_t>(jlen);
 
         detail::JsonCursor jc{meta_json, 0};
         if (!jc.match('{')) { err = "Section 5 JSON malformed"; return false; }
@@ -496,26 +500,39 @@ public:
 
         int checked = 0;
         for (const auto& r : recs) {
-            if (r.n_elems <= 0 || r.enc_offset + r.enc_bytes > payload_len ||
-                r.dec_f16_offset + (size_t)r.n_elems * 2 > payload_len ||
-                x_offset + (size_t)r.n_elems * 4 > payload_len) {
+            if (r.n_elems <= 0 || r.enc_offset > payload_len || r.enc_bytes > payload_len - r.enc_offset ||
+                r.dec_f16_offset > payload_len || (size_t)r.n_elems > (payload_len - r.dec_f16_offset) / 2 ||
+                x_offset > payload_len || (size_t)r.n_elems > (payload_len - x_offset) / 4) {
                 err = "Section 5 record OOB for " + r.code;
                 return false;
             }
-            std::vector<float> dec((size_t)r.n_elems);
+            const size_t ne = (size_t)r.n_elems;
+            auto need_codec = [&](size_t align, size_t exact) -> bool {
+                if ((ne % align) != 0 || r.enc_bytes != exact) {
+                    err = "Section 5 invalid byte size for " + r.code;
+                    return false;
+                }
+                return true;
+            };
+            std::vector<float> dec(ne);
             const uint8_t* enc = payload + r.enc_offset;
             if (r.code == "S8_K") {
-                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S8_K, dec.data(), (size_t)r.n_elems);
+                if (!need_codec(256, (ne / 256) * strata::quant::sk::superblock_bytes(strata::quant::sk::SkCode::S8_K))) return false;
+                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S8_K, dec.data(), ne);
             } else if (r.code == "S6_K") {
-                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S6_K, dec.data(), (size_t)r.n_elems);
+                if (!need_codec(256, (ne / 256) * strata::quant::sk::superblock_bytes(strata::quant::sk::SkCode::S6_K))) return false;
+                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S6_K, dec.data(), ne);
             } else if (r.code == "S3_K") {
-                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S3_K, dec.data(), (size_t)r.n_elems);
+                if (!need_codec(256, (ne / 256) * strata::quant::sk::superblock_bytes(strata::quant::sk::SkCode::S3_K))) return false;
+                strata::quant::sk::dequant_sk_row(enc, strata::quant::sk::SkCode::S3_K, dec.data(), ne);
             } else if (r.code == "S2_E8P") {
                 if (!has_e8p_table_) { err = "Section 5 S2_E8P requires sq.e8p_tables"; return false; }
-                nc_dequant_s2_e8p_row_cpu(enc, e8p_table_, dec.data(), (size_t)r.n_elems);
+                if (!need_codec(256, (ne / 256) * 70u)) return false;
+                nc_dequant_s2_e8p_row_cpu(enc, e8p_table_, dec.data(), ne);
             } else if (r.code == "MXFP4") {
-                const size_t nib_bytes = (size_t)r.n_elems / 2;
-                nc_dequant_mxfp4_planar_row_cpu(enc, enc + nib_bytes, dec.data(), (size_t)r.n_elems);
+                if (!need_codec(32, (ne / 2) + (ne / 32))) return false;
+                const size_t nib_bytes = ne / 2;
+                nc_dequant_mxfp4_planar_row_cpu(enc, enc + nib_bytes, dec.data(), ne);
             } else {
                 continue;
             }

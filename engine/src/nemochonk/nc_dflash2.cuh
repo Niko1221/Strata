@@ -635,7 +635,7 @@ __global__ void __launch_bounds__(256) k_df2_tree_walk(
                 out_tok[n_nodes] = f_tok[best];
                 out_parent[n_nodes] = f_par[best];
                 out_cum[n_nodes] = f_p[best];
-                cur_par = f_par[best];
+                cur_par = n_nodes;
                 cur_tok = f_tok[best];
                 cur_cum = f_p[best];
                 cur_slot = f_slot[best] + 1;
@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(256) k_df2_tree_walk(
 __global__ void k_df2_tree_masks(const int32_t* __restrict__ parent, int T, int pos_start,
                                  uint32_t* __restrict__ anc_mask, int32_t* __restrict__ inbatch) {
     const int t = threadIdx.x;
-    if (t >= T) return;
+    if (t >= T || T > 16) return;
     uint32_t m = 0u;
     int r = t;
     for (int guard = 0; r >= 0 && guard < 32; ++guard) {
@@ -673,8 +673,8 @@ __global__ void k_df2_tree_masks(const int32_t* __restrict__ parent, int T, int 
         r = parent[r];
     }
     anc_mask[t] = m;
-    for (int j = 0; j < 16; ++j) {
-        inbatch[t * 16 + j] = ((m >> j) & 1u) ? (pos_start + j) : -1;
+    for (int j = 0; j < T; ++j) {
+        inbatch[t * T + j] = ((m >> j) & 1u) ? (pos_start + j) : -1;
     }
 }
 

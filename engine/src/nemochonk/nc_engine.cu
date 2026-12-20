@@ -4238,9 +4238,9 @@ struct NcEngine::Impl {
                                                                                     cfg.expert_latent_dim, cfg.expert_hidden_dim);
             const bool tc_shape = mxfp4_tc_shape || kq_tc_shape;
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const bool tc64_gpu  = (T >= 32) && ((tc_shape && nc_tc_ok(g.sm_version)) ||
+            const bool tc64_gpu  = (T >= 32) && ((kq_tc_shape && nc_tc_ok(g.sm_version)) ||
                                                  (mxfp4_tc_shape && nc_fp16_tc_ok(g.sm_version)));
-            const bool tc64_peer = (T >= 32 && peer.active()) && ((tc_shape && nc_tc_ok(peer.sm_version)) ||
+            const bool tc64_peer = (T >= 32 && peer.active()) && ((kq_tc_shape && nc_tc_ok(peer.sm_version)) ||
                                                  (mxfp4_tc_shape && nc_fp16_tc_ok(peer.sm_version)));
             const size_t max_gpu_g  = tc64_gpu ? 64 : base_gpu_g;
             const size_t max_peer_g = tc64_peer ? 64 : base_gpu_g;
@@ -5987,13 +5987,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (sf.read_section2_blob("draft32k_ids_i32", raw_ids, d_err) &&
                     sf.read_section2_blob("draft32k_mxfp4_slab", raw_slab, d_err)) {
                     const int dN = (int)(raw_ids.size() / sizeof(int32_t));
+                    const size_t ids_b = (size_t)dN * sizeof(int32_t);
                     const size_t nib_b = (size_t)dN * (size_t)(H / 2);
                     const size_t sc_b  = (size_t)dN * (size_t)(H / 32);
-                    if (dN > 0 && raw_slab.size() == nib_b + sc_b) {
+                    if (dN > 0 && raw_ids.size() == ids_b && raw_slab.size() == nib_b + sc_b) {
                         if ((gl.d_draft32k_ids = gl.dev_alloc<int32_t>((size_t)dN, err)) &&
                             (gl.d_draft32k_w   = gl.dev_alloc<uint8_t>(nib_b, err)) &&
                             (gl.d_draft32k_s   = gl.dev_alloc<uint8_t>(sc_b, err))) {
-                            NC_CUDA_CHECK(cudaMemcpy(gl.d_draft32k_ids, raw_ids.data(), raw_ids.size(), cudaMemcpyHostToDevice));
+                            NC_CUDA_CHECK(cudaMemcpy(gl.d_draft32k_ids, raw_ids.data(), ids_b, cudaMemcpyHostToDevice));
                             NC_CUDA_CHECK(cudaMemcpy(gl.d_draft32k_w, raw_slab.data(), nib_b, cudaMemcpyHostToDevice));
                             NC_CUDA_CHECK(cudaMemcpy(gl.d_draft32k_s, raw_slab.data() + nib_b, sc_b, cudaMemcpyHostToDevice));
                             gl.draft32k_n = dN;
@@ -7467,11 +7468,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                     const char* e = std::getenv("STRATA_NC_DF2_DRAFT32K");
                     return e && std::atoi(e) != 0;
                 }();
+                const bool use_df2_d32k = use_draft32k_df2 && gl.draft32k_n > 0;
+                const bool df2_tree_active = df2_tree_mode && !use_df2_d32k;
+                const int tree_cap = std::min(hard_cap, std::max(0, opts_.max_chunk - 1));
                 draft_ids.resize((size_t)req_depth);
                 float df2_probs[16];
                 for (int i = 0; i < 16; ++i) df2_probs[i] = 0.5f;
                 bool use_prob = false;
-                if (use_draft32k_df2 && gl.draft32k_n > 0) {
+                if (use_df2_d32k) {
                     for (int i = 0; i < req_depth; ++i) {
                         nc_mxfp4_shortlist_argmax_gpu(impl_->dflash2.d_h_out + (size_t)(i + 1) * H,
                                                       gl.d_draft32k_w, gl.d_draft32k_s,
@@ -7483,24 +7487,24 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                     }
                     use_prob = df2_adapt;
                 } else {
-                    const int rows = df2_tree_mode ? std::min(5, T - 1) : req_depth;   // a tree path uses every slot
+                    const int rows = df2_tree_active ? std::min(5, T - 1) : req_depth;   // a tree path uses every slot
                     nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
                                   rows, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
                     if (df2_prof) cudaEventRecord(df2_ev[2], gl.stream);
-                    if (df2_tree_mode || impl_->dflash2.has_selector) {
+                    if (df2_tree_active || impl_->dflash2.has_selector) {
                         impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
                                                  impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, rows, H, gl.stream);
                         k_df2_top32_tail<<<rows, 1024, 0, gl.stream>>>(
                             gl.d_logits, cfg_.vocab_size, impl_->dflash2.d_cand_ids,
                             impl_->dflash2.d_cand_vals, impl_->dflash2.d_tail_ml);
-                        if (df2_tree_mode) {
+                        if (df2_tree_active) {
                             // Tree-DFlash2: the same candidates and selector scores as the chain, walked as a tree.
                             k_df2_tree_walk<<<1, 256, 0, gl.stream>>>(
                                 last_token, rows, cfg_.vocab_size, impl_->dflash2.selector_rank,
                                 impl_->dflash2.d_cand_ids, impl_->dflash2.d_cand_vals, impl_->dflash2.d_sel_g,
                                 impl_->dflash2.sel_pred, impl_->dflash2.sel_succ,
                                 impl_->dflash2.tree_root_branch, impl_->dflash2.tree_deep_branch,
-                                std::min(hard_cap, rows), impl_->dflash2.tree_min_prob,
+                                std::min(tree_cap, rows), impl_->dflash2.tree_min_prob,
                                 impl_->dflash2.d_tree_tok, impl_->dflash2.d_tree_parent, impl_->dflash2.d_tree_cum,
                                 impl_->dflash2.d_tree_n);
                         } else {
@@ -7525,7 +7529,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 if (df2_prof) cudaEventRecord(df2_ev[3], gl.stream);
                 int32_t h_tree_tok[16] = {}, h_tree_parent[16] = {}, h_tree_n = 0;
                 float h_tree_cum[16] = {};
-                if (df2_tree_mode) {
+                if (df2_tree_active) {
                     NC_CUDA_CHECK(cudaMemcpyAsync(h_tree_tok, impl_->dflash2.d_tree_tok, 16 * sizeof(int32_t),
                                                   cudaMemcpyDeviceToHost, gl.stream));
                     NC_CUDA_CHECK(cudaMemcpyAsync(h_tree_parent, impl_->dflash2.d_tree_parent, 16 * sizeof(int32_t),
@@ -7555,11 +7559,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                         pf_hidden = t0; pf_lm = t1; pf_sel = t2;
                     }
                 }
-                if (df2_tree_mode) {
+                if (df2_tree_active) {
                     // The first m nodes of the added order are a parent-closed tree. Pick the m whose expected tokens
                     // (1 + the sum of the path probabilities) per ms is the best against a plain step; m = 0 is a
                     // plain step and the next step drafts again.
-                    const int n = std::min<int32_t>(std::max<int32_t>(0, h_tree_n), hard_cap);
+                    const int n = std::min<int32_t>(std::max<int32_t>(0, h_tree_n), tree_cap);
                     int m = n;
                     if (df2_adapt && impl_->df2_measured()) {
                         double best = 1.0 / (impl_->df2_draft_ms + impl_->df2_vcost_at(1)), reach = 0.0;
@@ -7745,7 +7749,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         auto target_dist = [&](int i, NcSamplingDist& dist) -> bool {
             const float* row_d = gl.d_logits + (size_t)i * V;
             nc_filter_logits_f32(row_d, V, sp->temp, sp->min_p, gl.d_argmax_val,
-                                 gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+                                 gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream, sp->top_k);
             cudaError_t ce = cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)INLINE_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_id, gl.d_cand_id, (size_t)INLINE_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
@@ -7850,7 +7854,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             NC_CUDA_CHECK(cudaGetLastError());
         }
         cur_pos_ = saved_pos + accepted + 1;
-        active_tokens_.resize((size_t)cur_pos_);
+        if ((int)active_tokens_.size() >= cur_pos_) {
+            active_tokens_.resize((size_t)cur_pos_);
+            if (!tree_parent.empty()) {
+                for (int i = 0; i <= accepted; ++i) {
+                    active_tokens_[(size_t)saved_pos + (size_t)i] = verify_in[(size_t)path_rows[(size_t)i]];
+                }
+            }
+        }
         if (impl_->dflash2.loaded) impl_->dflash2.kv_len = cur_pos_;
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         if (impl_->mtp.loaded) {
@@ -7899,6 +7910,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // The verify rows of a tree are not one path: bring the DSA K/V, the indexer-K rows and the drafter taps
         // of the committed path to what they are after the commit (row path_rows[i] -> position saved_pos + i).
         const int n_rows = accepted + 1;
+        if ((int)active_tokens_.size() >= saved_pos + n_rows) {
+            for (int i = 0; i < n_rows; ++i) {
+                active_tokens_[(size_t)saved_pos + (size_t)i] = verify_in[(size_t)path_rows[(size_t)i]];
+            }
+        }
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_tree_path, path_rows.data(), (size_t)n_rows * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, gl.stream));

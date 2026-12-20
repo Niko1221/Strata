@@ -123,7 +123,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             close();
             return false;
         }
-        const bool is_nemochonk = (manifest_json_.find("nemochonk") != std::string::npos);
+        std::string arch;
+        const bool is_nemochonk =
+            strata_manifest_top_value(manifest_json_, "architecture", true, arch) &&
+            arch.find("nemochonk") != std::string::npos;
         const uint64_t manifest_n = (hdr_.layout == StrataLayout::Page16K) ? strata_manifest_expert_count(manifest_json_) : 0;
         const bool has_vram_order = ((hdr_.sections[3].flags & 1u) != 0) &&
             !(is_nemochonk && hdr_.layout == StrataLayout::Page16K && manifest_n > 0 &&
