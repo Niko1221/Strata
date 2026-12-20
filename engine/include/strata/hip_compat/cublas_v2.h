@@ -43,6 +43,9 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 }
 #else
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
+#define CUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F_FAST_TF32
+#define cublasComputeType_t hipblasComputeType_t
+#define cudaDataType_t hipDataType
 #define CUBLAS_DEFAULT_MATH HIPBLAS_DEFAULT_MATH
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT  // no separate tensor-op algo on AMD

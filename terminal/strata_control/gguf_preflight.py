@@ -18,8 +18,12 @@ from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
 MAX_HEADER_BYTES = 64 * 1024 * 1024
 MAX_METADATA_KEYS = 4096
 MAX_STRING_BYTES = 1024 * 1024
-MAX_ARRAY_ITEMS = 750_000  # Tekken v15 BPE merges (~532K entries)
+# The real bound is MAX_HEADER_BYTES: every byte the reader consumes counts against it, so a hostile file cannot make this read more than 64 MiB
+# or hold more than a few bytes in memory. MAX_ARRAY_ITEMS only caps the work (one loop step per string), and is set well above the biggest
+# real arrays: NemoChonk's `tokenizer.ggml.merges` has 532,391 entries and Gemma 4's has 514,906 (#10225, #10226); the old 500,000 refused both.
+MAX_ARRAY_ITEMS = 2_000_000
 MAX_TENSORS = 100_000
+STRING_HEADER_BYTES = 8                                   # the least a string array element takes: its u64 length
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
 CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
@@ -71,6 +75,9 @@ class _Reader:
             if count > MAX_ARRAY_ITEMS:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
+                # a string array needs at least 8 bytes per element: one that cannot fit in what is left is refused before any loop step
+                if count * STRING_HEADER_BYTES > min(self.size, MAX_HEADER_BYTES) - self.used:
+                    raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
                 for _ in range(count):
                     self.string()
             elif element_type in SCALAR_BYTES:

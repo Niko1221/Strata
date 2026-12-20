@@ -202,6 +202,14 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
                        void* prep_ws = nullptr, size_t prep_ws_bytes = 0, const int32_t* parent = nullptr);
 
+// sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
+void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                     const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                     const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
+                     float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream);
+
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads);
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
@@ -488,5 +496,10 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
                      const volatile uint32_t* d_abort_dev = nullptr,
                      uint64_t timeout_ns = 5000000000ULL,
                      uint32_t* d_timed_out = nullptr);
+
+// sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
+void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
+                         float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
 
 }  // namespace strata::nemochonk

@@ -25,3 +25,5 @@ typedef __hip_bfloat162 __nv_bfloat162;
 __device__ inline __hip_bfloat16  __ldg(const __hip_bfloat16* p)  { return *p; }
 __device__ inline __hip_bfloat162 __ldg(const __hip_bfloat162* p) { return *p; }
 #endif
+// CUDA names that hip_bf16.h lacks (__float2bfloat16 already rounds to nearest even)
+__host__ __device__ inline __hip_bfloat16 __float2bfloat16_rn(float f) { return __float2bfloat16(f); }

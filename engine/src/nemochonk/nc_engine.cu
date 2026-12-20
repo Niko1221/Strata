@@ -4332,8 +4332,8 @@ struct NcEngine::Impl {
                 size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie.size() + 0.5);
                 if (frac_sel > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
                 std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
-                                 [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
-                                    const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
+                                 [](const std::pair<int, std::vector<ExpertHit>>& a,
+                                    const std::pair<int, std::vector<ExpertHit>>& b) {
                                      return a.second.size() > b.second.size();
                                  });
                 for (size_t i = n_gpu; i < plan.cold_pcie.size(); ++i) {
@@ -4353,8 +4353,8 @@ struct NcEngine::Impl {
                         cg.w2_scale  = m.host_w2_s(e);
                         cg.count     = c;
                         for (int k2 = 0; k2 < c; ++k2) {
-                            cg.token_idx[k2] = cbl[j + k2].first;
-                            cg.weight[k2]    = cbl[j + k2].second;
+                            cg.token_idx[k2] = cbl[j + k2].tok;
+                            cg.weight[k2]    = cbl[j + k2].wt;
                         }
                         plan.cpu_groups.push_back(cg);
                     }

@@ -100,18 +100,7 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-# Tekken v15 (Mistral 5 NemoChonk, `tokenizer.ggml.pre = "tekken-num3"`): 3-digit right-aligned numbers, no English contraction arms, ignore_merges=True.
-TEKKEN_NUM3_PATTERN = (
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
-    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
-    r"|\p{N}{1,2}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4", "tekken-num3")
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -138,6 +127,22 @@ QWEN2_PATTERN = (
 LING32_PATTERN = (
     r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
 )
+
+
+# NemoChonk-Nano-95B-A7B's pre-tokenizer: the Tekken v15 `config.pattern` of the model's own tekken.json (and the one Split of the pack's tokenizer.json), copied as written.  It is the o200k
+# shape WITHOUT the contraction arms, with the digit rule `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}` (numbers are cut into groups of three from the right) and a `[\r\n/]*` tail on
+# the punctuation arm.  Checked id for id against mistral_common 1.13 (terminal/serve/test_nemochonk_tokenizer.py).  Byte-level BPE, ignore_merges False; ids 0..999 are control tokens.
+NEMOCHONK_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+NEMOCHONK_PRES = ("nemochonk",)       # only the name Strata's own tokenizer directory writes: a GGUF's `tekken-*` pre names are NOT claimed (their digit rule has not been checked against this one)
 
 
 def _sequence_findall(patterns, text: str) -> list[str]:
@@ -175,8 +180,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
-    if p == "tekken-num3":
-        return "tekken-num3"
+    if p in NEMOCHONK_PRES:
+        return "nemochonk"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -252,8 +257,8 @@ class Tokenizer:
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
             self._split = self._re.findall
-        elif pre_tokenizer_kind(pre) == "tekken-num3":
-            self._re = regex.compile(TEKKEN_NUM3_PATTERN)
+        elif pre_tokenizer_kind(pre) == "nemochonk":
+            self._re = regex.compile(NEMOCHONK_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
@@ -664,9 +669,7 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    kind = pre_tokenizer_kind(tk.pre)
-    is_o200k = kind == "o200k"
-    is_tekken_num3 = kind == "tekken-num3"
+    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -677,12 +680,8 @@ def extract(gguf_path, out_dir) -> dict:
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": TEKKEN_NUM3_PATTERN if is_tekken_num3 else O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": (
-            "Mistral 5 NemoChonk tekken.json v15 (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3)" if is_tekken_num3
-            else "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
-            else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
-        ),
+        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
+        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -704,9 +703,7 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
     out.mkdir(parents=True, exist_ok=True)
     src = pathlib.Path(model_dir)
     tk = Tokenizer.from_hf(src / "tokenizer.json", pre, special_ids or {})
-    kind = pre_tokenizer_kind(pre)
-    is_o200k = kind == "o200k"
-    is_tekken_num3 = kind == "tekken-num3"
+    is_o200k = pre_tokenizer_kind(pre) == "o200k"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -715,7 +712,7 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
         "special_ids": tk.special_ids,
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        "pre_pattern": TEKKEN_NUM3_PATTERN if is_tekken_num3 else O200K_PATTERN if is_o200k else QWEN35_PATTERN,
+        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
         "pre_pattern_source": "%s/tokenizer.json pre_tokenizer" % src.name,
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")

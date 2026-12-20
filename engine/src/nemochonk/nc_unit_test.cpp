@@ -734,16 +734,7 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 uint16_t d = ut_f32_to_f16(sd(rng));
                 std::memcpy(p + 0, &d, 2);
             }
-        } else if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ3_XXS ||
-                   qt == NcQuantType::IQ2_S || qt == NcQuantType::IQ3_S || qt == NcQuantType::IQ4_XS ||
-                   qt == NcQuantType::IQ1_S) {
-            const size_t bb = nc_qtype_block_bytes(qt);
-            for (int sb = 0; sb < K / 256; ++sb) {
-                uint8_t* p = row + (size_t)sb * bb;
-                uint16_t d = ut_f32_to_f16(sd(rng));
-                std::memcpy(p + 0, &d, 2);
-            }
-        } else if (qt == NcQuantType::IQ4_NL || qt == NcQuantType::Q4_0 || qt == NcQuantType::Q5_0) {
+        } else if (qt == NcQuantType::Q4_0 || qt == NcQuantType::Q5_0) {
             const size_t bb = nc_qtype_block_bytes(qt);
             for (int b = 0; b < K / 32; ++b) {
                 uint8_t* p = row + (size_t)b * bb;
@@ -761,12 +752,6 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 uint16_t m = ut_f32_to_f16(sd(rng) * 0.25f);
                 std::memcpy(p + 0, &d, 2);
                 std::memcpy(p + 2, &m, 2);
-            }
-        } else if (qt == NcQuantType::IQ1_M) {
-            for (int sb = 0; sb < K / 256; ++sb) {
-                uint8_t* p = row + (size_t)sb * 56u;
-                uint16_t sc3 = 0x3C00u; // fp16 1.0 in top 4 bits (0x3000 -> 0.5)
-                std::memcpy(p + 54, &sc3, 2);
             }
         } else if (qt == NcQuantType::Q2_K) {
             for (int sb = 0; sb < K / 256; ++sb) {
@@ -2063,6 +2048,26 @@ static bool test_eprof_peer_interleave_placement() {
     }
     std::printf("[PASS/CHECK] eprof + Peer 1:1 balanced placement (5 cases, bijection + monotonic + 50/50 top split): OK\n");
     return true;
+}
+
+// Regression (fork PR #67): the top 24 SplitMix bits 0xFFFFFF + 0.5 round to 1.0 in float, -logf(-logf(1)) = +inf, and a token with
+// logit -20 beat logit 0. With the draw clamped below 1 the logit-0 token must win for this seed.
+static bool test_gumbel_top_draw_clamp() {
+    float h[2] = {-20.0f, 0.0f};
+    float* d_logits = nullptr;
+    float* d_val = nullptr;
+    int32_t* d_id = nullptr;
+    cudaMalloc(&d_logits, sizeof(h));
+    cudaMalloc(&d_val, 64 * sizeof(float));
+    cudaMalloc(&d_id, 64 * sizeof(int32_t));
+    cudaMemcpy(d_logits, h, sizeof(h), cudaMemcpyHostToDevice);
+    nc_sample_gumbel_f32(d_logits, 2, 1.0f, 0.0f, 0x70c243c2e68f4879ULL, d_id, d_val, nullptr);
+    int32_t id = -1;
+    cudaMemcpy(&id, d_id, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_logits); cudaFree(d_val); cudaFree(d_id);
+    const bool ok = (id == 1);
+    std::printf("[%s] Gumbel sampler top-draw clamp (seed 0x70c243c2e68f4879, logits [-20, 0]): picked %d\n", ok ? "PASS/CHECK" : "FAIL", (int)id);
+    return ok;
 }
 
 static bool test_gpu_sampling() {
@@ -5156,6 +5161,7 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+    ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_moe_combine_determinism();
     ok &= test_mmproj_gguf();

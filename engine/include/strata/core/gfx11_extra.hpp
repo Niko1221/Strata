@@ -140,6 +140,25 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_parallel_
     return gfx11_discrete_parallel_env(gcn_arch, batch_slots, strata::qwen_defaults_026());
 }
 
+/// The cost-aware MTP window (STRATA_SPEC_COST) for discrete RDNA3 in the HIP Qwen4-35B-A3B (q4_lite) build (FX-AMD-PERF, #10214).  The Control starts a gfx11 card with
+/// `--spec 4`; a window of five rows costs about 27 ms against 11.6 ms for one row here, and on real text only 35-50 % of the drafts are accepted, so a fixed deep window
+/// is slower than strata-q4-lite's `--spec 2` at long context.  The rule picks the window length from what a draft costs against what it has been paying.  It changes
+/// only which drafts are tried; every draft is verified, so the verified tokens are the plain decode's.  RX 7900 XT, Compact, same prompts, decode tok/s at 64 / 4K / 16K:
+/// `--spec 4` 105.9 / 102.3 / 81.5, with the rule 115.2 / 115.2 / 97.2 (strata-q4-lite 0.1.83 `--spec 2`: 95.6 / 96.7 / 92.9).  STRATA_SPEC_COST=0 turns it off.
+inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_spec_env(const char* gcn_arch, bool defaults026) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) return t;
+    if (gfx11_defaults_disabled(defaults026)) return t;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
+    t.push_back({"STRATA_SPEC_COST", "1"});
+#endif
+    return t;
+}
+
+inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_spec_env(const char* gcn_arch) {
+    return gfx11_discrete_spec_env(gcn_arch, strata::qwen_defaults_026());
+}
+
 /// Single-GPU CPU prefill share default on discrete RDNA3 (up to share_rules::default_share_limit = 3,072 tokens).
 inline bool gfx11_prefill_share_default(const char* gcn_arch, bool defaults026) noexcept {
     if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) return false;
