@@ -4814,7 +4814,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             return true;
         }
         // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
-        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
+        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos(), m.pos) + req_depth + 1);
         if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
         draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;

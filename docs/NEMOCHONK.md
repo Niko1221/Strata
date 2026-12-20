@@ -106,6 +106,8 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
   --port 8081 --host 127.0.0.1 --served-model-name nemochonk-nano-95b-q4km
 ```
 
+Add `--slots-endpoint 1` to also serve `GET /slots` in llama.cpp's shape (prompt size, cached and processed prompt tokens, decoded tokens), answered from a second thread so it stays live while a request runs. Monitors written for llama-server can then show prefill and decode progress.
+
 In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://127.0.0.1:8081/v1` (or launch via Strata TUI / `strata serve`, which speaks the native `--serve` stdin/stdout protocol wired in `terminal/serve/nemochonk_kind.py`).
 
 ### 3. Choosing the primary GPU in Peer-Direct

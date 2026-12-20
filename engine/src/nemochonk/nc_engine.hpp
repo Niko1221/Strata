@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -335,6 +336,7 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    // Safe to call from another thread (the HTTP /slots status thread reads it during prefill).
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
@@ -354,7 +356,7 @@ private:
     NcEngineOpts opts_;
     NcPlacementSummary placement_;
     NcStats stats_;
-    int cur_pos_ = 0;
+    std::atomic<int> cur_pos_{0};
     std::vector<int> active_tokens_;
 };
 

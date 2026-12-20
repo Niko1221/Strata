@@ -26,7 +26,7 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
          "--peer-device": 1, "--peer-direct": 1, "--peer-auto": 1, "--split": 1, "--ctx": 1, "--chunk": 1, "--vram-experts-gb": 1, "--vram-reserve-gb": 1, "--elastic": 1, "--kv-init": 1,
          "--kv": 1, "--promote": 1, "--expert-profile": 1, "--overlap": 1, "--cpu-threads": 1, "--temp": 1, "--top-p": 1, "--min-p": 1, "--top-k": 1, "--seed": 1, "--mtp": 1, "--mtp-dir": 1,
          "--mtp-gguf": 1, "--mtp-depth": 1, "--mtp-adaptive": 1, "--cuda-graph": 1, "--mtp-sample": 1, "--mmproj": 1, "--image": 1, "--lookup": 1, "--lookup-max-t": 1, "--dump-taps": 1,
-         "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1,
+         "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--slots-endpoint": 1, "--script": 1, "--record": 1, "--delay": 1,
          # the flags of the ncx pack runtime (nc/cuda): memory (Computer use rule), pictures, drafting, prefix reuse
          "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--vision-mode": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1}
 EOS_ID = 2

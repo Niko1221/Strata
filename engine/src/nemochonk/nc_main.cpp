@@ -156,6 +156,7 @@ void print_usage() {
         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
+        "  --slots-endpoint 0|1   Serve llama.cpp-style GET /slots with live prefill/decode progress (default: 0)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -759,6 +760,7 @@ int main(int argc, char** argv) {
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
+        else if (a == "--slots-endpoint") http_cfg.slots_endpoint = std::atoi(nx().c_str()) != 0;
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();

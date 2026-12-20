@@ -2544,6 +2544,25 @@ static bool test_http_json_escape_utf8() {
     return pass;
 }
 
+static bool test_http_slots_json() {
+    http_detail::SlotStatus st;
+    const std::string idle = http_detail::slots_json(st, 500, 4096);
+    st.n_prompt = 100; st.n_cache = 40; st.id_task = 7; st.busy = true;
+    const std::string mid = http_detail::slots_json(st, 70, 4096);    // 30 of 60 new tokens done
+    const std::string over = http_detail::slots_json(st, 900, 4096);  // decoding or image tokens: capped
+    st.n_decoded = 5;
+    const std::string gen = http_detail::slots_json(st, 105, 4096);
+    auto has = [](const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; };
+    bool pass = has(idle, "\"is_processing\":false") && has(idle, "\"n_prompt_tokens_processed\":0") &&
+                has(mid, "\"is_processing\":true") && has(mid, "\"id_task\":7") &&
+                has(mid, "\"n_prompt_tokens_processed\":30") && has(mid, "\"n_prompt_tokens_cache\":40") &&
+                has(over, "\"n_prompt_tokens_processed\":60") &&
+                has(gen, "\"next_token\":[{\"n_decoded\":5}]");
+    std::printf("[%s] HTTP /slots JSON (idle, prefill progress, cap, decode count)\n",
+                pass ? "PASS/CHECK" : "FAIL");
+    return pass;
+}
+
 static bool test_gdp_wy_prefill_parity() {
     const int H = 24, dk = 128, dv = 64, hh = 3;
     const float decay_lb = -0.35f;
@@ -2957,6 +2976,7 @@ static bool test_decode_serve_path() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
+    ok &= test_http_slots_json();
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();

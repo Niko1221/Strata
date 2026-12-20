@@ -6,17 +6,22 @@
 #include "nc_tekken.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -58,6 +63,7 @@ struct NcHttpServerConfig {
     int default_top_k = 0;
     uint64_t default_seed = 42;
     int default_max_tokens = 2048;
+    bool slots_endpoint = false;  // --slots-endpoint 1: serve GET /slots from a second thread
 };
 
 using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;
@@ -634,6 +640,50 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
     return {};
 }
 
+// Live state of the one request the server works on, for GET /slots.
+// The worker thread writes it; the accept thread reads it while the worker is busy.
+struct SlotStatus {
+    std::atomic<bool> busy{false};
+    std::atomic<int64_t> id_task{0};
+    std::atomic<int> n_prompt{0};
+    std::atomic<int> n_cache{0};
+    std::atomic<int> n_decoded{0};
+};
+
+// llama.cpp-shaped /slots body, so tools written for llama-server can show live prefill and decode.
+// `cur_pos` is the engine position: during prefill it runs from n_cache up to n_prompt.
+static inline std::string slots_json(const SlotStatus& st, int cur_pos, int n_ctx) {
+    const bool busy = st.busy.load();
+    const int n_prompt = st.n_prompt.load();
+    const int n_cache = st.n_cache.load();
+    // Image embeddings advance the position past the token count, so clamp.
+    const int processed = busy ? std::clamp(cur_pos - n_cache, 0, std::max(0, n_prompt - n_cache)) : 0;
+    std::ostringstream oss;
+    oss << "[{\"id\":0,\"id_task\":" << st.id_task.load()
+        << ",\"n_ctx\":" << n_ctx
+        << ",\"is_processing\":" << (busy ? "true" : "false")
+        << ",\"n_prompt_tokens\":" << n_prompt
+        << ",\"n_prompt_tokens_processed\":" << processed
+        << ",\"n_prompt_tokens_cache\":" << n_cache
+        << ",\"next_token\":[{\"n_decoded\":" << (busy ? st.n_decoded.load() : 0) << "}]}]";
+    return oss.str();
+}
+
+// True if the request on `fd` starts with "GET /slots". Peeks, so the bytes stay for read_http_request.
+static inline bool peek_is_slots_request(nc_sock_t fd) {
+    static const char want[] = "GET /slots";
+    const int need = (int)sizeof(want) - 1;
+    char buf[sizeof(want)];
+    for (int tries = 0; tries < 50; ++tries) {
+        const int n = (int)::recv(fd, buf, need, MSG_PEEK);
+        if (n <= 0) return false;
+        if (std::memcmp(buf, want, (size_t)n) != 0) return false;
+        if (n >= need) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
 } // namespace http_detail
 
 inline int run_openai_http_server(NcEngine& eng,
@@ -708,16 +758,63 @@ inline int run_openai_http_server(NcEngine& eng,
     std::fflush(stderr);
 
     uint64_t req_counter = 0;
+    SlotStatus slot_status;
+
+    // The worker below handles one request at a time and blocks for the whole generation.
+    // With --slots-endpoint 1 a second thread accepts every connection, answers GET /slots itself so it
+    // stays live during a request, and queues everything else for the worker.
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<nc_sock_t> q;
+    if (scfg.slots_endpoint) std::thread([&] {
+        for (;;) {
+            sockaddr_in cli_addr{};
+#ifdef _WIN32
+            int cli_len = sizeof(cli_addr);
+            DWORD peek_to = 1000;
+#else
+            socklen_t cli_len = sizeof(cli_addr);
+            timeval peek_to{1, 0};
+#endif
+            nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+            if (cli == NC_INVALID_SOCK) continue;
+            ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&peek_to), sizeof(peek_to));
+            if (peek_is_slots_request(cli)) {
+                HttpRequest req;
+                if (read_http_request(cli, req)) {
+                    std::string origin;
+                    if (auto oit = req.headers.find("origin"); oit != req.headers.end()) origin = oit->second;
+                    send_json_response(cli, 200, "OK", slots_json(slot_status, eng.cur_pos(), opts.max_ctx),
+                                       build_cors_headers(bind_loopback, origin));
+                }
+                nc_close_sock(cli);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                q.push_back(cli);
+            }
+            q_cv.notify_one();
+        }
+    }).detach();
 
     for (;;) {
-        sockaddr_in cli_addr{};
+        nc_sock_t cli;
+        if (scfg.slots_endpoint) {
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&] { return !q.empty(); });
+            cli = q.front();
+            q.pop_front();
+        } else {
+            sockaddr_in cli_addr{};
 #ifdef _WIN32
-        int cli_len = sizeof(cli_addr);
+            int cli_len = sizeof(cli_addr);
 #else
-        socklen_t cli_len = sizeof(cli_addr);
+            socklen_t cli_len = sizeof(cli_addr);
 #endif
-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
-        if (cli == NC_INVALID_SOCK) continue;
+            cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+            if (cli == NC_INVALID_SOCK) continue;
+        }
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 #ifdef _WIN32
@@ -905,6 +1002,15 @@ inline int run_openai_http_server(NcEngine& eng,
             continue;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
+        slot_status.n_prompt = (int)prompt_ids.size();
+        slot_status.n_cache = cache_n;
+        slot_status.n_decoded = 0;
+        slot_status.id_task = (int64_t)req_counter;
+        slot_status.busy = true;
+        struct BusyGuard {
+            std::atomic<bool>& b;
+            ~BusyGuard() { b = false; }
+        } busy_guard{slot_status.busy};
         eng.reset_stats();
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
@@ -1112,6 +1218,7 @@ inline int run_openai_http_server(NcEngine& eng,
                 return false;
             }
             ++gen_cnt;
+            slot_status.n_decoded = gen_cnt;
             if (tid == TekkenTokenizer::ID_THINK) {
                 if (!utf8_pending.empty()) {
                     bool ok_p = in_think ? emit_piece(utf8_pending, true) : feed_visible_piece(utf8_pending);
