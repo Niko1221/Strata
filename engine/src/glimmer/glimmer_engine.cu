@@ -1170,18 +1170,20 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
 std::vector<int32_t> GlimmerEngine::generate(
     const std::vector<int32_t>& prompt_ids, int max_tokens,
     const SampleOptions& opts, bool reuse_prefix,
-    RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta) {
+    RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+    int pos0_override) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
     const int n_prompt = static_cast<int>(prompt_ids.size());
-    if (n_prompt <= 0 || n_prompt + max_tokens > impl_->max_ctx) {
+    const int start_pos = (pos0_override >= 0) ? pos0_override : 0;
+    if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
-    impl_->ensure_kv_mapped(n_prompt + max_tokens);
+    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens);
 
     int cached = 0;
-    if (reuse_prefix && !impl_->cached_prompt.empty()) {
+    if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {
         const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
         while (cached < lim && impl_->cached_prompt[cached] == prompt_ids[cached]) ++cached;
         // Rebuild prefix if sliding-window history was evicted (matches muse_engine.cu)
@@ -1190,7 +1192,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             cached = 0;
         }
     }
-    if (cached == 0) impl_->oldest_swa = 0;
+    if (cached == 0 && pos0_override < 0) impl_->oldest_swa = 0;
 
     stats = RunStats{};
     stats.prompt_tokens = n_prompt;
@@ -1202,9 +1204,9 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
-    int pos = cached;
+    int pos = (pos0_override >= 0) ? pos0_override : cached;
     int last_T = 0;
-    for (int off = cached; off < n_prompt; off += Impl::kMaxChunk) {
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, n_prompt - off);
         last_T = chunk;
         const bool is_last = (off + chunk == n_prompt);

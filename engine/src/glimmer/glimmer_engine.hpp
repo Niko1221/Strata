@@ -57,7 +57,8 @@ public:
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
-                                  const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr);
+                                  const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
+                                  int pos0_override = -1);
 
 private:
     struct Impl;

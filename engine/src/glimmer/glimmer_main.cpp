@@ -251,6 +251,7 @@ int export_tokenizer(const std::string& path, const std::string& dir) {
 
 struct ServeRequest {
     int max_new = 1;
+    int pos0_override = -1;
     SampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
@@ -278,6 +279,7 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
         else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
+        else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
         else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
     }
     r.ids.clear();
@@ -418,7 +420,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 }
                 std::fflush(stdout);
                 return !control();
-            });
+            }, r.pos0_override);
 
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
         const double prompt_ms = stats.pp_s * 1000.0;
