@@ -1116,10 +1116,8 @@ private:
         out.resident.raw = dst;
         for (const auto& name : {gate, up}) {
             const Mat m = w.mat(name);
-            const auto* src = (const uint8_t*)m.raw;
-            cuda_check(cudaMemcpy(dst, src, 15104 * stride, cudaMemcpyHostToDevice), "gate/up prefix");
-            cuda_check(cudaMemcpy(dst + 15104 * stride, src + 15360 * stride, 4864 * stride,
-                                  cudaMemcpyHostToDevice), "gate/up suffix");
+            copy_range(dst, m, 0, 15104 * stride, "gate/up prefix");
+            copy_range(dst + 15104 * stride, m, 15360 * stride, 4864 * stride, "gate/up suffix");
             dst += 19968 * stride;
         }
         xq_cols_ = std::max(xq_cols_, n);
@@ -1145,7 +1143,7 @@ private:
             return DevPtr(p);
         };
         auto src = temp(bytes), dst = temp(n * row), bad = temp(sizeof(unsigned));
-        cuda_check(cudaMemcpy(src.get(), m.raw, bytes, cudaMemcpyHostToDevice), "upload expert blocks");
+        copy_range(src.get(), m, 0, bytes, "upload expert blocks");
         cuda_check(cudaMemset(bad.get(), 0, sizeof(unsigned)), "clear compact status");
         k_pack_down<<<n, kThreads>>>((const unsigned*) src.get(), (unsigned*) dst.get(), (unsigned*) bad.get());
         cuda_check(cudaGetLastError(), "compact Q4_K launch");
@@ -1292,7 +1290,10 @@ private:
             if (cols % 32 != 0)
                 throw std::runtime_error("Muse-Glimmer CUDA: " + name + "'s row width " + std::to_string(cols) +
                                          " is not a multiple of 32 (the q8_1 activation)");
-            g.raw = upload_bytes(m.raw, (size_t) rows * m.raw_row_bytes, name);
+            const size_t bytes = (size_t) rows * m.raw_row_bytes;
+            void* dst = alloc_bytes(bytes);
+            copy_range(dst, m, 0, bytes, name.c_str());
+            g.raw = dst;
             g.type = (int) m.raw_type;
             xq_cols_ = std::max<int64_t>(xq_cols_, cols);
             return g;
@@ -1302,6 +1303,17 @@ private:
         for (int64_t r = 0; r < rows; ++r) std::memcpy(host.data() + (size_t) (r * cols), m.row(r), (size_t) cols * sizeof(float));
         cuda_check(cudaMemcpy(g.f32, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), ("the upload of " + name).c_str());
         return g;
+    }
+    static void copy_range(void* dst, const Mat& m, size_t offset, size_t bytes, const char* what) {
+        size_t written = 0;
+        auto copy = [&](const uint8_t* p, size_t n) {
+            if (n > bytes - written) throw std::runtime_error("Oversized Muse upload");
+            cuda_check(cudaMemcpy(static_cast<uint8_t*>(dst) + written, p, n, cudaMemcpyHostToDevice), what);
+            written += n;
+        };
+        if (m.read_range) m.read_range(offset, bytes, copy);
+        else copy(m.raw + offset, bytes);
+        if (written != bytes) throw std::runtime_error("Short Muse upload");
     }
     const void* upload_bytes(const void* src, size_t bytes, const std::string& what) {
         void* p = nullptr;

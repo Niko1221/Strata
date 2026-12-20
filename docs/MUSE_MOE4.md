@@ -189,3 +189,17 @@ python terminal/strata.py launch --family deepseek41 --model IQ2_XXS-1214 --plan
 ```
 
 Check that `--families` includes both `muse-glimmer` and `deepseek41`. Use this same executable for `STRATA_MUSE_ENGINE` and `STRATA_DSV41_EXE`. DeepSeek-V4.1-Flash-1214 uses local files. Check the metadata with `strata.exe --dsv41 --pack <directory> --pack-info`. Existing Control calls that supply a pack containing `ds4.txt` select the same built-in runner. The optional `strata-dsv41` target remains available for older packages.
+
+## Windows weight upload experiment
+
+Set STRATA_MUSE_DIRECT_LOAD=1 to load resident compressed CUDA matrices
+through one reusable 8 MiB unbuffered file window. This option changes how
+the loader supplies the GPU. Weight placement and the KV cache are separate.
+The header, small vectors, CPU path and matrix spill path still use their
+existing readers. Direct I/O needs local Windows filesystem support.
+A short or out-of-range read aborts the load.
+
+The synthetic Q4_K MoE test on RTX 3080 and RTX 5060 Ti produced the same
+three token IDs and identical logit bytes with either reader. The 30B run
+is unverified. The Windows test muse_direct_read_test covers misaligned
+starts, multiple windows, the final partial sector and out-of-bounds reads.

@@ -1385,6 +1385,11 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(muse_glimmer_test PRIVATE strata_muse_glimmer_cuda ${_strata_gpu_runtime_target})
   endif()
   add_test(NAME muse_glimmer_test COMMAND muse_glimmer_test)
+  if(WIN32)
+    add_executable(muse_direct_read_test tests/muse_glimmer/direct_read_test.cpp)
+    target_include_directories(muse_direct_read_test PRIVATE src/muse_glimmer)
+    add_test(NAME muse_direct_read_test COMMAND muse_direct_read_test)
+  endif()
 endif()
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
 # OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.

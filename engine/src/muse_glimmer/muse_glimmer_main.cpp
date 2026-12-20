@@ -18,6 +18,8 @@
 // forward.hpp.  Batching and session reuse are not implemented yet.
 
 #include "forward.hpp"
+#include "direct_read.hpp"
+#include <cstdlib>
 #include "muse_glimmer_cuda.hpp"
 #include <filesystem>
 
@@ -51,7 +53,16 @@ namespace {
 /// One GGUF shard's tensors for the forward: rows dequantized on demand into a per-Mat scratch.
 class GgufWeights final : public WeightSource {
 public:
-    explicit GgufWeights(const GgufModel& model) : model_(model) {}
+    explicit GgufWeights(const GgufModel& model, bool direct = false) : model_(model) {
+#ifdef _WIN32
+        if (direct) {
+            direct_ = std::make_shared<DirectRead>();
+            std::fprintf(stderr, "Muse direct GGUF load, 8 MiB unbuffered transfer window\n");
+        }
+#else
+        if (direct) throw std::runtime_error("Muse direct GGUF load requires Windows");
+#endif
+    }
 
     Mat mat(const std::string& name) const override {
         size_t shard = 0;
@@ -72,6 +83,20 @@ public:
         m.raw = base;
         m.raw_type = type;
         m.raw_row_bytes = row_bytes;
+#ifdef _WIN32
+        if (direct_ && type != 0 && type != 1) {
+            const auto& file = model_.shard(shard);
+            const auto offset = file.data_start() + t->offset;
+            if (rows <= 0 || !row_bytes || offset > file.file_size() ||
+                uint64_t(rows) > (file.file_size() - offset) / row_bytes)
+                throw std::runtime_error("Invalid Muse tensor size: " + name);
+            m.read_range = [reader = direct_, path = file.path(), offset, size = size_t(rows) * row_bytes]
+                           (size_t at, size_t count, const Mat::Consume& sink) {
+                if (at > size || count > size - at) throw std::runtime_error("Invalid Muse upload range");
+                reader->visit(path, offset + at, count, sink);
+            };
+        }
+#endif
         m.row = [base, row_bytes, cols, type, scratch](int64_t r) -> const float* {
             return decode_row(type, base + (size_t) r * row_bytes, cols, scratch->data());
         };
@@ -149,6 +174,9 @@ private:
         return dst;
     }
 
+#ifdef _WIN32
+    std::shared_ptr<DirectRead> direct_;
+#endif
     const GgufModel& model_;
     mutable std::map<std::string, std::vector<float>> vecs_;
 };
@@ -611,7 +639,8 @@ int run(int argc, char** argv) {
                      (long long) cfg.g.n_head, (long long) cfg.g.n_head_kv, (long long) cfg.g.head_dim,
                      (long long) cfg.g.n_ff, (long long) cfg.sliding_window, (long long) cfg.g.n_qsa_layers(),
                      (long long) cfg.g.n_vocab);
-        GgufWeights weights(model);
+        const char* direct = std::getenv("STRATA_MUSE_DIRECT_LOAD");
+        GgufWeights weights(model, device >= 0 && direct && std::strcmp(direct, "1") == 0);
         if (second >= 0 && placement.print_placement) {
             std::fprintf(stderr, "--print-placement requires a single device\n");
             return 2;

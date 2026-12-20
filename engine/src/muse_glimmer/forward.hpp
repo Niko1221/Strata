@@ -81,6 +81,9 @@ struct Mat {
     const uint8_t* raw = nullptr;
     uint32_t raw_type = 0;
     size_t raw_row_bytes = 0;
+    // Optional synchronous range reader for compressed GPU weight uploads.
+    using Consume = std::function<void(const uint8_t*, size_t)>;
+    std::function<void(size_t, size_t, const Consume&)> read_range;
 
     explicit operator bool() const { return rows > 0 && cols > 0 && static_cast<bool>(row); }
 };
