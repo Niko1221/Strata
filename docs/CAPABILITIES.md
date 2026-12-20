@@ -1,12 +1,12 @@
 # Which model runs on which hardware
 
-This page is built by `tools/capability_table.py` from [docs/data/capabilities.json](data/capabilities.json) and the package names of release v0.2.35 ([docs/data/release.json](data/release.json)). Do not edit it by hand.
+This page is built by `tools/capability_table.py` from [docs/data/capabilities.json](data/capabilities.json) and the package names of release v0.2.36 ([docs/data/release.json](data/release.json)). Do not edit it by hand.
 
 - **Packaged**: the engine packages in the release for that hardware. Read from the release's file names.
 - **Supported**: what these docs commit to. *untested* means a package exists and nothing is claimed.
 - **Measured**: where numbers for that combination are published. Empty means none are published; it does not mean the combination fails.
 
-App and Terminal 0.2.35, Control 0.1.86, engines 0.1.85; these packages stay at 0.1.59: DeepSeek engines linux-x86_64-cuda-cuda13, linux-x86_64-hip-rx9070, macos-arm64-metal, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna3; these packages stay at 0.1.84: engines linux-aarch64-cuda-cuda13, linux-x86_64-cuda-cuda12, linux-x86_64-cuda-cuda13, linux-x86_64-hip-halo, linux-x86_64-hip-rx6000, linux-x86_64-hip-rx7900, linux-x86_64-hip-rx9070, linux-x86_64-sycl, windows-x86_64-cuda-cuda12, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna2, windows-x86_64-hip-rdna3, windows-x86_64-hip-rx9070, windows-x86_64-hip-strixpoint, windows-x86_64-sycl; these packages stay at 0.1.85: Control linux-aarch64, linux-x86_64, macos-arm64, windows-x86_64. App, Control and engine versions differ on purpose.
+App and Terminal 0.2.36, Control and engines 0.1.87; these packages stay at 0.1.59: DeepSeek engines linux-x86_64-cuda-cuda13, linux-x86_64-hip-rx9070, macos-arm64-metal, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna3; these packages stay at 0.1.84: engines linux-aarch64-cuda-cuda13, linux-x86_64-cuda-cuda12, linux-x86_64-cuda-cuda13, linux-x86_64-hip-halo, linux-x86_64-hip-rx6000, linux-x86_64-hip-rx7900, linux-x86_64-hip-rx9070, linux-x86_64-sycl, windows-x86_64-cuda-cuda12, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna2, windows-x86_64-hip-rdna3, windows-x86_64-hip-rx9070, windows-x86_64-hip-strixpoint, windows-x86_64-sycl; these packages stay at 0.1.85: engines macos-arm64-metal. App, Control and engine versions differ on purpose.
 
 ## At a glance
 
