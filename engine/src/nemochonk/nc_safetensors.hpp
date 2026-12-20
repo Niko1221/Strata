@@ -29,6 +29,29 @@ struct TensorLoc {
     uint64_t nbytes = 0;
 };
 
+inline bool nc_f32_scales_to_e8m0(const float* scales, size_t count, uint8_t* dst,
+                                  const std::string& weight_name, std::string& err) {
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &scales[i], sizeof(bits));
+        const uint32_t exponent = (bits >> 23) & 0xFFu;
+        if (exponent == 0xFFu) {
+            err = weight_name + ": FP8 scale is not finite";
+            return false;
+        }
+        if (scales[i] <= 0.0f) {
+            dst[i] = 0;
+            continue;
+        }
+        if (exponent == 0 || (bits & 0x007FFFFFu) != 0) {
+            err = weight_name + ": FP8 scale is not a power of two";
+            return false;
+        }
+        dst[i] = (uint8_t)exponent;
+    }
+    return true;
+}
+
 struct SafetensorsDir {
     std::string dir;
     static constexpr size_t kMaxTensors = 1u << 20;
