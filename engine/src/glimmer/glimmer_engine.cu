@@ -77,6 +77,8 @@ struct DeviceWorkspace {
     // KV caches per layer on this device
     std::vector<__half*> cache_k;
     std::vector<__half*> cache_v;
+    std::vector<int8_t*> cache_k8;
+    std::vector<int8_t*> cache_v8;
     std::vector<__half*> df_cache_k;
     std::vector<__half*> df_cache_v;
 
@@ -185,6 +187,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
+    KvMode kv_mode = KvMode::Fp16;
     static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
@@ -203,8 +206,8 @@ struct GlimmerEngine::Impl {
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
-    Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context)
-        : max_ctx(std::max(64, max_context)) {
+    Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context, KvMode kv)
+        : max_ctx(std::max(64, max_context)), kv_mode(kv) {
         model.load(target_gguf, draft_gguf, gpus);
 
         const auto& cfg = model.cfg;
@@ -257,12 +260,20 @@ struct GlimmerEngine::Impl {
             // KV cache for layers owned by this device
             w.cache_k.resize(cfg.n_layers, nullptr);
             w.cache_v.resize(cfg.n_layers, nullptr);
+            w.cache_k8.resize(cfg.n_layers, nullptr);
+            w.cache_v8.resize(cfg.n_layers, nullptr);
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (model.layers[l].device != d) continue;
                 const int cap = cfg.sw_pattern[l] ? std::min(max_ctx, cfg.sliding_window) : max_ctx;
-                const size_t elems = static_cast<size_t>(cap) * cfg.n_kv * cfg.head_dim;
-                w.cache_k[l] = w.alloc<__half>(elems);
-                w.cache_v[l] = w.alloc<__half>(elems);
+                if (kv_mode == KvMode::Q8) {
+                    const size_t bytes = static_cast<size_t>(cap) * kernels::kv8_stride(cfg.n_kv, cfg.head_dim);
+                    w.cache_k8[l] = w.alloc<int8_t>(bytes);
+                    w.cache_v8[l] = w.alloc<int8_t>(bytes);
+                } else {
+                    const size_t elems = static_cast<size_t>(cap) * cfg.n_kv * cfg.head_dim;
+                    w.cache_k[l] = w.alloc<__half>(elems);
+                    w.cache_v[l] = w.alloc<__half>(elems);
+                }
             }
 
             if (d == model.num_gpus - 1) {
@@ -580,19 +591,36 @@ struct GlimmerEngine::Impl {
 
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
-            kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
-                w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
-                w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
-                cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+            if (kv_mode == KvMode::Q8) {
+                kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                    w.cache_k8[l], w.cache_v8[l], w.d_pos,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-            if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
-                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else {
+                    kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+                }
             } else {
-                kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
-                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                    w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+                kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
+                    w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                    w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+
+                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
+                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else {
+                    kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
+                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+                }
             }
 
             kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
@@ -869,8 +897,8 @@ struct GlimmerEngine::Impl {
 };
 
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                             int gpus, int max_context)
-    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context)) {}
+                             int gpus, int max_context, KvMode kv_mode)
+    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode)) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 

@@ -29,10 +29,12 @@ struct RunStats {
     double tok_s = 0.0;
 };
 
+enum class KvMode { Fp16, Q8 };
+
 class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
-                  int gpus, int max_context);
+                  int gpus, int max_context, KvMode kv_mode = KvMode::Fp16);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
