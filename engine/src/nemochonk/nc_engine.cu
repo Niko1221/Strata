@@ -3531,10 +3531,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
-            if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
-            if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+            if (!(g.d_act_q8 = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+            bool has_kquant_moe = false;
+            for (int li = 0; li < (int)cfg_.blocks.size() && !has_kquant_moe; ++li) {
+                const auto* tu = impl_->gguf.find("blk." + std::to_string(li) + ".ffn_up_exps.weight");
+                if (tu && tu->qtype != NcQuantType::MXFP4_BLK) has_kquant_moe = true;
+            }
+            if (!has_kquant_moe && opts.load_mtp) {
+                const NcGgufDir& msrc = impl_->has_mtp_gguf ? impl_->mtp_gguf : impl_->gguf;
+                const auto* tu = msrc.find("mtp.ffn_up_exps.weight");
+                if (tu && tu->qtype != NcQuantType::MXFP4_BLK) has_kquant_moe = true;
+            }
+            if (has_kquant_moe) {
+                if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
+                if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
+                if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+            }
         }
 
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
@@ -3836,34 +3848,44 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEvent_t pe0 = nullptr, pe1 = nullptr;
                     cudaEventCreate(&pe0);
                     cudaEventCreate(&pe1);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe0, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe1, g.copy_stream);
-                    cudaEventSynchronize(pe1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    // Warm up the PCIe link (ASPM / Gen1 idle sleep can take ~15-30ms to train up to Gen4)
+                    // and take the best of up to 4 probes so laptop/ASPM hosts don't falsely measure Gen1 BW.
+                    double gbps = 0.0;
+                    for (int rep = 0; rep < 4; ++rep) {
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, pe0, pe1);
 #if defined(STRATA_USE_HIP)
-                    {
-                        // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
-                        (void)cudaStreamSynchronize(g.copy_stream);
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                        (void)cudaStreamSynchronize(g.copy_stream);
-                        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
+                        {
+                            // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
+                            // (warm copy first, then three timed 16 MiB copies, all synchronized).
+                            (void)cudaStreamSynchronize(g.copy_stream);
+                            const auto t0 = std::chrono::steady_clock::now();
+                            for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                            (void)cudaStreamSynchronize(g.copy_stream);
+                            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
+                        }
 #endif
-                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        const double cur = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        if (cur > gbps) gbps = cur;
+                        if (rep >= 1 && gbps >= 10.0) break;
+                        if (cur < 10.0 && rep < 3) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                        }
+                    }
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
                     if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
-                    } else if (gbps >= 22.0 && Tmax >= 512 && eff_cpu_thr <= 12) {
+                    } else if (gbps >= 10.0 && Tmax >= 512 && eff_cpu_thr <= 18) {
                         enable_cold_stage = true;
                         cold_min_t = 512;
                     }
@@ -4825,8 +4847,18 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            static const int mtp_short_v = []() {
+                const char* e = std::getenv("STRATA_NC_MTP_SHORT_VOCAB");
+                return e ? std::atoi(e) : 0;
+            }();
+            NcLinearWeight mtp_out_w = gl.output_w;
+            int mtp_V = cfg_.vocab_size;
+            if (mtp_short_v >= 1024 && mtp_short_v < cfg_.vocab_size) {
+                mtp_V = std::min(cfg_.vocab_size, (mtp_short_v + 31) & ~31);
+                mtp_out_w.N = mtp_V;
+            }
+            nc_linear_f32(gl.cublas, gl.d_final_h, mtp_out_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, mtp_V, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
