@@ -36,7 +36,7 @@ decided per architecture when the engine is built.
 
 | Part of the prompt path | On sm_70 |
 | --- | --- |
-| MoE experts | MMQ by default. Opt-in `STRATA_PF_WMMA=1` (only when every visible card is compute capability 7 or newer): `gemm_iq_f16_grouped`, a group of experts per launch on the FP16 tensor cores. FP16 activations instead of MMQ's q8_1, so answers differ. |
+| MoE experts | MMQ by default. Opt-in `STRATA_PF_WMMA=1` (only when every visible card is compute capability 7 or newer): `gemm_iq_f16_grouped`, a group of experts per launch on the FP16 tensor cores. FP16 activations instead of MMQ's q8_1, so answers differ. It takes the layers whose down projection is Q2_0, IQ4_NL, IQ3_S, IQ4_XS or Q4_K. With `STRATA_PF_HMMA=1` as well, the IQ3_XXS, IQ3_S and IQ4_XS products run on producer/consumer HMMA tiles instead (see Opt-in switches). |
 | Dense projections (dequantized weights) | FP16 tensor-core GEMMs (cuBLAS / CUTLASS `s884`) |
 | BF16 projections (hyper-connection, router, indexer) | converted to FP16 and run on the FP16 tensor cores (`STRATA_BF16_TC=0`: cuBLAS BF16, an FP32 SIMT kernel on Volta) |
 | QSA attention for decode and verify windows | the #540 kernel, fewer shuffles, bit-exact (`STRATA_ATTN_PRE75=0`: the one other cards run) |
@@ -70,7 +70,8 @@ These switches are opt-in (either multi-GPU topology-specific or non-bitwise FP 
 | `STRATA_PEER_HEAD_SPLIT=1` | Splits the `Q6_K` output LM head 50/50 across GPU 0 and peer GPU 1 over NVLink P2P (`cudaMemcpyDefault`), cutting LM head time and freeing ~248.7 MiB on GPU 0 for additional resident experts. |
 | `STRATA_NUMA_ARENA=1` | On dual-socket Linux hosts using the resident expert arena (`4 KiB` pages), first-touches Slice 0 and Slice 1 of each expert's `[gate \| up \| down]` roles on NUMA nodes 0 and 1 before `cudaHostRegister`, overriding any process-wide `MPOL_INTERLEAVE` (`numactl --interleave=all`). |
 | `STRATA_FUSE_DECODE=1` | The decode GEMV / MoE fusions of #1097. Bitwise the unfused kernels. |
-| `STRATA_PF_WMMA=1` | The FP16 tensor-core prompt experts; also takes IQ4_NL down projections. |
+| `STRATA_PF_WMMA=1` | The FP16 tensor-core prompt experts; also takes IQ4_NL, IQ3_S, IQ4_XS and Q4_K down projections (Qwen4). |
+| `STRATA_PF_HMMA=1` | With `STRATA_PF_WMMA=1`, on a compute capability 7.0 card: IQ3_XXS, IQ3_S and IQ4_XS products (gate/up and down) run on producer/consumer HMMA tiles (`iq_hmma_grouped.cuh`) instead of `gemm_iq_f16_grouped`'s. Four producer warps decode the next 64 values of a weight row while eight consumer warps run the FP16 tensor-core math, and a weight row is decoded once per 192 token rows. The scale is multiplied in FP32 and rounded to FP16 once, so the weights are the WMMA tiles' and the error against a double-precision reference on Qwen4's shapes (gate/up 1,024 rows by K 2,048, down 2,048 rows by K 512) is the same. Formats it does not take (a Q4_K down) keep the WMMA tiles. Qwen4-35B-A3B Unsloth UD-IQ3_S (`q4_lite`) on a Tesla V100-PCIE-32GB, one 16K-token prompt, `--prefill 8192`, one run each: 2,981 tok/s by default, 3,364 with `STRATA_PF_WMMA=1`, 3,669 with both. |
 | `STRATA_PF_WMMA2=1` | A second prompt-expert kernel for IQ2_S gate/up and IQ4_NL down (#2356). |
 | `STRATA_ARGMAX_ROWS_SM70=1` | The multi-block greedy pick on sm_7x (#2357), bitwise the one-block pick. |
 | `STRATA_GR_NORM_FAST=1` | The register-split hyper-connection norm (#2358). |
