@@ -215,7 +215,20 @@ public:
     uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
     sycl::queue qc;                      // copy queue (host -> VRAM expert streaming)
     Tile* tiles_d = nullptr;
-    Tile* tiles_h = nullptr;
+    static constexpr int kPfring = 2;
+    Tile* tiles_ring_h[kPfring] = {};
+    int32_t* rows_ring_h[kPfring] = {};
+    int32_t* pos_ring_h[kPfring] = {};
+    uint8_t* rf1_ring_pf_h[kPfring] = {};
+    uint8_t* rf2_ring_pf_h[kPfring] = {};
+    sycl::event pf_ring_ev[kPfring];
+    bool pf_ring_used[kPfring] = {};
+    int pf_ring_idx = 0;
+    sycl::event pf_bank_q_ev[2];
+    sycl::event pf_bank_qc_ev[2];
+    bool pf_bank_used[2] = {};
+    sycl::event ev_pf_route;
+    bool pf_early_active = false;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (int8/fp16 DPAS) for prefill chunks, vectorized kernels for decode and verify
@@ -322,12 +335,31 @@ public:
     sycl::event vbank_ev[2];
     bool vbank_used[2] = {};
     int vbank_idx = 0;
-    int32_t* rows_h = nullptr;      // pinned host [CH * 10]
-    int32_t* pos_h = nullptr;       // pinned host [CH * 10]
-    uint8_t* rf1_h = nullptr;       // pinned host [CH * 10]
-    uint8_t* rf2_h = nullptr;       // pinned host [CH * 10]
     int32_t* am_h = nullptr;        // pinned host [16]
     ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+
+    // Borrowed pp-pool (CH_PP = 4096/2048 from tail VRAM expert slab during >=2048-token prefills, restored before decode!)
+    int pp_chunk = 0;
+    uint8_t* pp_arena = nullptr;
+    size_t pp_arena_bytes = 0;
+    bool pp_borrowed = false;
+    std::vector<std::pair<int, uint8_t*>> pp_saved_exps;
+    struct PpSavedPtrs {
+        int CH = 0;
+        size_t tiles_cap = 0;
+        float *st_a, *st_b, *st_m, *st_m_base, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu;
+        float *qd, *ikr, *ato, *kd_tmp, *vd_tmp, *ik_tmp, *glog, *wts, *zin, *eo, *zr, *zn;
+        float *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *hfin_raw, *qin, *qi, *wi;
+        float *y1, *xall, *sx_all, *y1s, *sx8;
+        sycl::half* xh;
+        int8_t *xq_all, *y1q, *xq8;
+        int32_t *ids_d, *idx_d, *rows_d, *pos_d, *sel_d;
+        uint8_t *rf1_d, *rf2_d, *emb_raw_d;
+        Tile* tiles_d;
+    } pp_saved;
+    size_t pp_bind_arena(uint8_t* base, int C, bool bind);
+    bool pp_borrow_begin(int prompt_len);
+    void pp_borrow_end();
 
     // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
     struct EarlyMoeState {

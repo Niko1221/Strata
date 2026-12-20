@@ -98,6 +98,11 @@ void Engine::moe_early_finish(int lid, int Tn) {
     bool need_rot1[8] = {};
     // For Tn==1: AVX2 CPU miss compute hides latency behind GPU mixer+shared+Tier0/1.
     // For Tn>=2: deduplicated qc PCIe DMA into ping-pong scratch[] + GPU gemv_multi_batch is ~3x faster than CPU!
+#ifdef _WIN32
+    static const int stage_pinned = std::getenv("NCSY_STAGE_PINNED") ? std::atoi(std::getenv("NCSY_STAGE_PINNED")) : 0;
+#else
+    static const int stage_pinned = std::getenv("NCSY_STAGE_PINNED") ? std::atoi(std::getenv("NCSY_STAGE_PINNED")) : 1;
+#endif
     const int cpu_cap = (Tn == 1) ? 10 : 0;
     for (int p = 0; p < ntot; ++p) {
         const int ei = slot * 512 + idx_h[p];
@@ -105,12 +110,26 @@ void Engine::moe_early_finish(int lid, int Tn) {
             ord_gpu[ngpu++] = p;
             touch_vram_expert(ei);
             ++n_hit;
-        } else if (exp_host[ei]) {
+        } else if (exp_host[ei] && !stage_pinned) {
             // Tier 1 (Pinned RAM): read directly by GPU over PCIe (zero staging copy!)
             ord_gpu[ngpu++] = p;
             record_miss_expert(ei);
             ++n_miss;
             ++n_ram_hit;
+        } else if (exp_host[ei] && stage_pinned) {
+            // Tier 1 staged via qc.memcpy() DMA into 2-bank ping-pong scratch[] (or CPU AVX2 on Tn==1)
+            record_miss_expert(ei);
+            ++n_miss;
+            if (Tn == 1 && stage_pinned == 1 && nm_cpu < cpu_cap) {
+                cpu_p[nm_cpu++] = p;
+                const ExpertEntry& e = ents[ei];
+                if ((e.flags & 1) && e.w1_code != C_MXFP4) need_rot1[p / 10] = true;
+            } else if (Tn >= 2 && novf < kScratch) {
+                ord_ovf[novf++] = p;
+            } else {
+                ord_gpu[ngpu++] = p;
+                ++n_ram_hit;
+            }
         } else {
             // Tier 2 (Pageable RAM) / Tier 3 (Pack file)
             record_miss_expert(ei);
@@ -326,14 +345,10 @@ void Engine::moe_layer(int lid, int Tn) {
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     double t0 = now_s();
-    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
-    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     const bool dasync = Tn == 1 && uniform_flags && async_ok;
     const bool vasync = (Tn >= 2 && Tn <= 8) && uniform_flags && async_ok;
-    if (!dasync && !vasync) q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t)).wait();
-    tick("moe_route", t0);
-    t0 = now_s();
+    const bool early_pf = pf_early_active;
+    pf_early_active = false;
 
     auto shared_expert = [&]() {
         GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
@@ -341,6 +356,20 @@ void Engine::moe_layer(int lid, int Tn) {
         GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
     };
     bool shared_done = false;
+
+    if (early_pf) {
+        // Early-routed prefill: enqueue shared_expert FIRST so GPU stays 100% busy executing mixer+shared while we wait ONLY on pre-mixer ev_pf_route!
+        shared_expert();
+        shared_done = true;
+        ev_pf_route.wait();
+    } else {
+        { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
+        moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+        { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
+        if (!dasync && !vasync) q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t)).wait();
+        tick("moe_route", t0);
+    }
+    t0 = now_s();
 
     if (dasync) {
         moe_prep_items(q, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d);
@@ -536,7 +565,16 @@ void Engine::moe_layer(int lid, int Tn) {
         fwht128(q, h10, 10 * 32, m2, 32);
         gemv_multi(q, items_d + 10, 10, 768, 4096, e8p);
     } else {
-        // ---- prefill / small-batch verify: experts sorted by (resident first, then streamed rounds), grouped GEMMs ----
+        // ---- prefill / small-batch verify: 2-slot pinned descriptor ring + bucketed XMX (<=16, 17..32, >32) + persistent 2-bank events (ZERO q.wait()!) ----
+        const int pfslot = pf_ring_idx;
+        pf_ring_idx = (pf_ring_idx + 1) % kPfring;
+        if (pf_ring_used[pfslot]) pf_ring_ev[pfslot].wait();
+        Tile* th = tiles_ring_h[pfslot];
+        int32_t* rh = rows_ring_h[pfslot];
+        int32_t* ph = pos_ring_h[pfslot];
+        uint8_t* f1h = rf1_ring_pf_h[pfslot];
+        uint8_t* f2h = rf2_ring_pf_h[pfslot];
+
         std::vector<std::vector<int32_t>> byexp(512);
         for (int t = 0; t < Tn; ++t) for (int j = 0; j < 10; ++j) byexp[idx_h[static_cast<size_t>(t) * 10 + j]].push_back(t * 10 + j);
         std::vector<int> res, mis;
@@ -570,12 +608,15 @@ void Engine::moe_layer(int lid, int Tn) {
         const int tile_rows = i8all ? 64 : (use_x ? 32 : 8);
         std::vector<Tile> t1, t2;
         std::vector<int> r_rs(rounds.size()), r_re(rounds.size()), r_t1b(rounds.size()), r_t1e(rounds.size());
+        // Per-round bucket slices [A: nrows<=16 | B: 17..32 | C: >32] for zero-idle-SG grouped INT8 XMX!
+        std::vector<int> r_ab(rounds.size()), r_an(rounds.size()), r_bb(rounds.size()), r_bn(rounds.size()), r_cb(rounds.size()), r_cn(rounds.size());
         std::vector<std::vector<std::pair<int, const ExpertEntry*>>> r_stage(rounds.size());
         int Rall = 0;
         for (size_t r = 0; r < rounds.size(); ++r) {
             r_rs[r] = Rall;
             r_t1b[r] = static_cast<int>(t1.size());
             int si = 0;
+            std::vector<Tile> t1a, t2a, t1b, t2b, t1c, t2c;
             for (int e : rounds[r]) {
                 const ExpertEntry* en = &ents[slot * 512 + e];
                 const uint8_t* slab;
@@ -590,38 +631,56 @@ void Engine::moe_layer(int lid, int Tn) {
                 const uint8_t f1 = ((en->flags & 1) && en->w1_code != C_MXFP4) ? 1 : 0;
                 const uint8_t f2 = ((en->flags & 2) && en->w2_code != C_MXFP4) ? 1 : 0;
                 for (int p : byexp[e]) {
-                    rows_h[Rall] = p / 10;
-                    pos_h[Rall] = p;
-                    rf1_h[Rall] = f1;
-                    rf2_h[Rall] = f2;
+                    rh[Rall] = p / 10;
+                    ph[Rall] = p;
+                    f1h[Rall] = f1;
+                    f2h[Rall] = f2;
                     ++Rall;
                 }
                 for (int m0 = 0; m0 < R; m0 += tile_rows) {
                     const int nr = std::min(tile_rows, R - m0);
-                    t1.push_back(Tile{slab, en->w1_code, row0 + m0, nr, 0});
-                    t2.push_back(Tile{slab + en->w2_off, en->w2_code, row0 + m0, nr, 0});
+                    Tile u1{slab, en->w1_code, row0 + m0, nr, 0};
+                    Tile u2{slab + en->w2_off, en->w2_code, row0 + m0, nr, 0};
+                    if (i8all) {
+                        if (nr <= 16) { t1a.push_back(u1); t2a.push_back(u2); }
+                        else if (nr <= 32) { t1b.push_back(u1); t2b.push_back(u2); }
+                        else { t1c.push_back(u1); t2c.push_back(u2); }
+                    } else {
+                        t1.push_back(u1);
+                        t2.push_back(u2);
+                    }
                 }
+            }
+            if (i8all) {
+                r_ab[r] = static_cast<int>(t1.size()); r_an[r] = static_cast<int>(t1a.size());
+                t1.insert(t1.end(), t1a.begin(), t1a.end()); t2.insert(t2.end(), t2a.begin(), t2a.end());
+                r_bb[r] = static_cast<int>(t1.size()); r_bn[r] = static_cast<int>(t1b.size());
+                t1.insert(t1.end(), t1b.begin(), t1b.end()); t2.insert(t2.end(), t2b.begin(), t2b.end());
+                r_cb[r] = static_cast<int>(t1.size()); r_cn[r] = static_cast<int>(t1c.size());
+                t1.insert(t1.end(), t1c.begin(), t1c.end()); t2.insert(t2.end(), t2c.begin(), t2c.end());
             }
             r_re[r] = Rall;
             r_t1e[r] = static_cast<int>(t1.size());
         }
         const size_t ntl = t1.size();
         if (2 * ntl > tiles_cap) throw std::runtime_error("tile buffer too small");
-        std::memcpy(tiles_h, t1.data(), ntl * sizeof(Tile));
-        std::memcpy(tiles_h + ntl, t2.data(), ntl * sizeof(Tile));
-        // Persistent pinned host buffers -> async H2D without q.wait() stall!
-        q.memcpy(tiles_d, tiles_h, 2 * ntl * sizeof(Tile));
-        q.memcpy(rows_d, rows_h, static_cast<size_t>(Rall) * sizeof(int32_t));
-        q.memcpy(pos_d, pos_h, static_cast<size_t>(Rall) * sizeof(int32_t));
-        q.memcpy(rf1_d, rf1_h, static_cast<size_t>(Rall));
-        q.memcpy(rf2_d, rf2_h, static_cast<size_t>(Rall));
+        std::memcpy(th, t1.data(), ntl * sizeof(Tile));
+        std::memcpy(th + ntl, t2.data(), ntl * sizeof(Tile));
+        // 2-slot pinned host ring -> async H2D without draining q!
+        q.memcpy(tiles_d, th, 2 * ntl * sizeof(Tile));
+        q.memcpy(rows_d, rh, static_cast<size_t>(Rall) * sizeof(int32_t));
+        q.memcpy(pos_d, ph, static_cast<size_t>(Rall) * sizeof(int32_t));
+        q.memcpy(rf1_d, f1h, static_cast<size_t>(Rall));
+        q.memcpy(rf2_d, f2h, static_cast<size_t>(Rall));
+        pf_ring_ev[pfslot] = q.ext_oneapi_submit_barrier();
+        pf_ring_used[pfslot] = true;
 
         gather_rows(q, zin, rows_d, xall, Rall, 768);
         fwht128_flagged(q, xall, Rall, 6, rf1_d);
         const bool i8e = i8all;
         if (use_x && !i8e) to_half(q, xall, xall_h, static_cast<size_t>(Rall) * 768);  // skip redundant fp16 cast when i8 XMX active!
         if (i8e) quant_rows64(q, xall, xq_all, sx_all, Rall, 768);
-        std::vector<sycl::event> ev_round(rounds.size()), ev_copy_round(rounds.size());
+        std::vector<sycl::event> ev_copy_round(rounds.size());
         auto launch_round = [&](size_t r) {
             const int rs = r_rs[r], nr = r_re[r] - r_rs[r];
             if (nr == 0) return;
@@ -629,7 +688,11 @@ void Engine::moe_layer(int lid, int Tn) {
             const bool ri8 = i8e;
             static const int i8abl = std::getenv("NCSY_I8ABL") ? std::atoi(std::getenv("NCSY_I8ABL")) : 0;
             if (ri8 && i8abl == 2) {}
-            else if (ri8) gemm_grouped_i8(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d, tile_rows);
+            else if (ri8) {
+                if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + r_ab[r], r_an[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+                if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + r_bb[r], r_bn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+                if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + r_cb[r], r_cn[r], 4096, 768, xq_all, sx_all, y1, nullptr, i8tab_d);
+            }
             else if (use_x) gemm_grouped_xmx(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall_h, y1, nullptr, e8p);
             else gemm_grouped(q, tiles_d + r_t1b[r], r_t1e[r] - r_t1b[r], 4096, 768, xall, y1, nullptr, e8p);
             if (!ri8) {
@@ -638,20 +701,30 @@ void Engine::moe_layer(int lid, int Tn) {
             }
             if (ri8) {
                 if (i8abl != 1) relu2_fwht_quant(q, y1 + static_cast<size_t>(rs) * 4096, y1q + static_cast<size_t>(rs) * 4096, y1s + static_cast<size_t>(rs) * 64, nr, 4096, rf2_d + rs);
-                if (i8abl != 2) gemm_grouped_i8(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d, tile_rows);
+                if (i8abl != 2) {
+                    if (r_an[r]) gemm_grouped_i8_bucket<1, 2>(q, tiles_d + ntl + r_ab[r], r_an[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                    if (r_bn[r]) gemm_grouped_i8_bucket<1, 4>(q, tiles_d + ntl + r_bb[r], r_bn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                    if (r_cn[r]) gemm_grouped_i8_bucket<2, 4>(q, tiles_d + ntl + r_cb[r], r_cn[r], 768, 4096, y1q, y1s, eo, pos_d, i8tab_d);
+                }
             } else if (use_x) {
                 to_half(q, y1 + static_cast<size_t>(rs) * 4096, y1_h + static_cast<size_t>(rs) * 4096, static_cast<size_t>(nr) * 4096);
                 gemm_grouped_xmx(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1_h, eo, pos_d, e8p);
             } else gemm_grouped(q, tiles_d + ntl + r_t1b[r], r_t1e[r] - r_t1b[r], 768, 4096, y1, eo, pos_d, e8p);
-            ev_round[r] = q.ext_oneapi_submit_barrier();
+            if (r > 0) {
+                const int bank = static_cast<int>((r - 1) & 1);
+                pf_bank_q_ev[bank] = q.ext_oneapi_submit_barrier();
+                pf_bank_used[bank] = true;
+            }
         };
         auto issue_copy = [&](size_t r) {
             if (r == 0 || r >= rounds.size() || r_stage[r].empty()) return;
-            if (r >= 3) {
-                ev_copy_round[r - 2].wait();
-                qc.ext_oneapi_submit_barrier({ev_round[r - 2]});
+            const int bank = static_cast<int>((r - 1) & 1);
+            if (pf_bank_used[bank]) {
+                pf_bank_qc_ev[bank].wait();
+                qc.ext_oneapi_submit_barrier({pf_bank_q_ev[bank]});
             }
             stage_slots(r_stage[r], 0, &ev_copy_round[r]);
+            pf_bank_qc_ev[bank] = ev_copy_round[r];
         };
         // Enqueue GPU resident experts + shared expert FIRST so GPU is 100% busy before host staging runs!
         launch_round(0);
@@ -661,9 +734,12 @@ void Engine::moe_layer(int lid, int Tn) {
             launch_round(r);
             issue_copy(r + 1);
         }
-        const double tw = now_s();
-        q.wait();
-        if (o.prof) { prof.t["moe_gpu_wait"] += now_s() - tw; prof.n["moe_gpu_wait"] += 1; }
+        if (o.prof) {
+            const double tw = now_s();
+            q.wait();
+            prof.t["moe_gpu_wait"] += now_s() - tw;
+            prof.n["moe_gpu_wait"] += 1;
+        }
     }
     tick("moe_experts", t0);
     t0 = now_s();

@@ -281,14 +281,15 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (use_spec_req) {
                 for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
             }
+            const bool pp_borrowed = e.pp_borrow_begin(n - reused);
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
             while (o < n) {
-                int T = std::min(tmax, n - o);
+                int T = std::min(e.CH, n - o);
                 const int to4k = 4096 - (o % 4096);
                 if (to4k < T) T = to4k;
-                if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
+                if (o + T == n) { e.prefill_chunk(ids.data() + o, T, true, 1); e.sync(); }  // last chunk computes logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
                 if (use_spec_req && (o + T > first_cell || o + T == n)) {
                     wide_read_rms(e.q, e.cur, ro_a[0], ro_a[1], ro_a[2], reinterpret_cast<const float*>(e.T("norm.weight").dev), e.hfin_raw, T, e.D, 1e-5f);
@@ -305,6 +306,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (stop_req()) { stopped = true; break; }
             }
             if (use_spec_req && !stopped) { mtp_begin_request(e, ids.data(), n); e.sync(); }
+            if (pp_borrowed) e.pp_borrow_end();
             const double pp_ms = (now_s() - t0) * 1000.0;
             if (stopped) {
                 live.resize(static_cast<size_t>(o));
