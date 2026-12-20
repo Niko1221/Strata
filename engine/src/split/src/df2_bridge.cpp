@@ -71,6 +71,12 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     if (!parent.load(pack, device, err)) return false;
 #ifdef STRATA_SPLIT_LANE_HEAD
     const bool dual = lane_head::flag("FNX_DF2_DUAL");
+    const bool shared = dual || lane_head::flag("FNX_DF2_SHARED_HEAD");
+    const char* skip = std::getenv("STRATA_DF2_SKIP");
+    if (shared && skip && std::strstr(skip, "head")) {
+        err = "dflash2: remove 'head' from STRATA_DF2_SKIP before using shared or dual heads";
+        return false;
+    }
 #else
     const bool dual = false;
 #endif
@@ -93,7 +99,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
     if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
     I.extra += bytes;
 #ifdef STRATA_SPLIT_LANE_HEAD
-    if ((dual || lane_head::flag("FNX_DF2_SHARED_HEAD")) && lanes <= 2 && head_type == 8 && parent.n_embd() == kNEmbd && row_bytes == kNEmbd/32 * 34)
+    if (shared && lanes <= 2 && head_type == 8 && parent.n_embd() == kNEmbd && row_bytes == kNEmbd/32 * 34)
         I.head_vocab = vocab;
 #endif
     const int N = parent.n_embd();
@@ -122,6 +128,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         if (dual) {
             if(cudaSetDevice(dr.device())!=cudaSuccess || cudaMalloc((void**)&I.peer_ref,bytes)!=cudaSuccess ||
                cudaMemcpy(I.peer_ref,head_rows,bytes,cudaMemcpyHostToDevice)!=cudaSuccess) {err="split peer reference";return false;}
+            I.extra += bytes;
             if(!dr.bind_raw(fn,I.peer_ref,head_type,(int64_t)vocab.size(),vocab,err))return false;
         } else if(!dr.clone_bind(parent,err))return false;
     }
@@ -150,13 +157,16 @@ bool Bridge::try_shared_head(const std::vector<HeadShard>& shards) {
         }
     }catch(const std::bad_alloc&){return false;}
     for(size_t i=0;i<I.d.size();++i)I.d[i]->use_peer_head(std::move(ops[i]));
+    I.extra += resident;
+    const size_t ref_bytes = I.head_vocab.size() * (kNEmbd/32*34);
     if(I.peer_ref){
         if(cudaSetDevice(I.d[1]->device())!=cudaSuccess || cudaFree(I.peer_ref)!=cudaSuccess) throw std::runtime_error("split peer reference release");
         I.peer_ref=nullptr;
+        I.extra -= ref_bytes;
     }
     if(cudaSetDevice(I.device)!=cudaSuccess||cudaFree(I.head)!=cudaSuccess)throw std::runtime_error("split home reference release");
     I.head=nullptr;
-    I.extra-=I.head_vocab.size()*(kNEmbd/32*34); I.extra+=resident;
+    I.extra -= ref_bytes;
     std::fprintf(stderr,"split installed %zu private projections, homes %d %d, packs=%d, packed heads released\n",I.d.size(),I.device,I.d.back()->device(),1+int(I.dual));
     return true;
 }
@@ -168,6 +178,7 @@ float* Bridge::second_taps() const {return p_->tap_scratch;}
 void Bridge::alloc_taps(size_t elements) {
     if(!p_->dual)return;
     if(cudaSetDevice(owner(1))!=cudaSuccess||cudaMalloc(&p_->tap_scratch,elements*sizeof(float))!=cudaSuccess) throw std::runtime_error("split tap allocation");
+    p_->extra += elements * sizeof(float);
     if(cudaSetDevice(owner(0))!=cudaSuccess)throw std::runtime_error("split restore");
 }
 int Bridge::lanes() const { return (int) p_->d.size(); }

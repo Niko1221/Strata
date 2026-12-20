@@ -95,12 +95,13 @@ struct Memory {
     Memory() = default;
     Memory(const Memory&) = delete;
     Memory& operator=(const Memory&) = delete;
-    void alloc(size_t bytes, const void* data = nullptr) {
+    size_t alloc(size_t bytes, const void* data = nullptr) {
         check(cudaGetDevice(&dev));
         const auto rc = cudaMalloc(&p, bytes);
         if (rc == cudaErrorMemoryAllocation) { cudaGetLastError(); throw std::bad_alloc(); }
         check(rc);
         if (data) check(cudaMemcpy(p, data, bytes, cudaMemcpyHostToDevice));
+        return bytes;
     }
 };
 struct Part {
@@ -208,21 +209,23 @@ HeadFn make_head(const std::vector<HeadShard>& shards, const std::vector<int32_t
         if (p.count < 32) return {};
         size_t indices = p.count * sizeof(Entry), logits = p.count * kDrafts * sizeof(float);
         check(cudaSetDevice(p.shard.device));
-        p.ids.alloc(indices, groups[i].data());
-        local_bytes += indices;
-        if(!i){p.packet.alloc(kDrafts*32*4);p.scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);local_bytes+=kDrafts*32*4*(1+strata::kernels::kDf2TopBlocks);continue;}
+        local_bytes += p.ids.alloc(indices, groups[i].data());
+        if (!i) {
+            local_bytes += p.packet.alloc(kDrafts*32*4);
+            local_bytes += p.scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);
+            continue;
+        }
         check(cudaHostAlloc(&p.host_input, input_bytes, cudaHostAllocPortable));
         check(cudaHostAlloc(&p.host_result, logits, cudaHostAllocPortable));
-        p.input.alloc(input_bytes);
-        p.partial.alloc(logits);
-        p.packet.alloc(kDrafts*32*4);
-        p.scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);
+        local_bytes += p.input.alloc(input_bytes);
+        local_bytes += p.partial.alloc(logits);
+        local_bytes += p.packet.alloc(kDrafts*32*4);
+        local_bytes += p.scratch.alloc(kDrafts*strata::kernels::kDf2TopBlocks*32*4);
         check(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming));
         check(cudaSetDevice(home));
-        p.slots.alloc(indices, groups[i].data());
-        p.landing.alloc(logits);
-        local_bytes += logits;
+        local_bytes += p.slots.alloc(indices, groups[i].data());
+        local_bytes += p.landing.alloc(logits);
         traffic += input_bytes + (kDrafts*32*4);
     }
     // Gate the handover on every logit, not just the selected token. The packed
