@@ -1,10 +1,35 @@
 """Chat history normalization before rendering the model's prompt."""
 import copy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
+
+from jinja2.defaults import DEFAULT_FILTERS
 
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
+
+
+class LegacyTemplateFilters(unittest.TestCase):
+    def test_items_renders_tool_arguments_when_jinja_lacks_the_filter(self):
+        source = ("{% macro arguments(value) %}"
+                  "{% for key, arg in value | items %}{{ key }}={{ arg }};{% endfor %}"
+                  "{% endmacro %}"
+                  "{{ arguments(messages[0].tool_calls[0].function.arguments) }}")
+        with TemporaryDirectory() as tmp, mock.patch.dict(DEFAULT_FILTERS):
+            DEFAULT_FILTERS.pop("items", None)
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text(source, encoding="utf-8")
+            template = ChatTemplate(path)
+
+        def render(function):
+            return template.render([{"role": "assistant", "tool_calls": [{"function": function}]}])
+
+        self.assertEqual(render({"arguments": {"city": "Rome", "limit": 2}}), "city=Rome;limit=2;")
+        self.assertEqual(render({}), "")
+        with self.assertRaisesRegex(TypeError, "mapping"):
+            render({"arguments": ["Rome"]})
 
 
 class EmptyAssistantHistory(unittest.TestCase):
