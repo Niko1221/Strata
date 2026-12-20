@@ -33,6 +33,7 @@ struct PeerPlan {
     double share0 = 0;           // achieved heat share of the primary, mean over layers
     double worst_layer_share0_err = 0;
     int n_moe = 0, n_exp = 0;
+    bool out_of_room = false;    // set when the plan failed because the two cards lack room (not a malformed pack or share)
 };
 
 // cap_bytes: expert bytes each card can hold. target_share0: heat share the primary should serve (0 < s < 1).

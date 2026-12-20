@@ -25,20 +25,6 @@ static float bf(uint16_t h) {
     return f;
 }
 
-static int threads_test() {
-    using ncxv::cpu_vision_threads;
-    if (cpu_vision_threads(0, nullptr, 16) != 16 || cpu_vision_threads(0, nullptr, 0) != 1) return 1;
-    if (cpu_vision_threads(0, "8", 16) != 8 || cpu_vision_threads(0, "8", 4) != 4) return 1;
-    if (cpu_vision_threads(3, "1", 16) != 3 || cpu_vision_threads(3, "bad", 16) != 3) return 1;
-    for (const char* value : {"", "-1", "0", "4x", "1.5", "999999999999999"})
-        if (cpu_vision_threads(0, value, 16) != 0) return 1;
-    ncxv::Pool pool(cpu_vision_threads(0, "1", 16));
-    if (pool.size() != 1) return 1;
-    int calls = 0;
-    pool.run(5, [&](int, int) { ++calls; });
-    return calls == 5 ? 0 : 1;
-}
-
 // --cap-test: the image loader refuses a picture above the pixel cap from its header alone (no decode, no allocation) and still loads a small one
 static int cap_test() {
     const std::string big = "ncx_cap_test_big.png", small = "ncx_cap_test_small.ppm";
@@ -66,8 +52,20 @@ static int cap_test() {
     return (!big_ok && small_ok) ? 0 : 1;
 }
 
-// Only the last key and value are nonzero. Its softmax weight has a closed form for each query.
-// The grid crosses several query tiles and ends in a partial tile with both key strides padded.
+static int threads_test() {
+    using ncxv::cpu_vision_threads;
+    if (cpu_vision_threads(0, nullptr, 16) != 16 || cpu_vision_threads(0, nullptr, 0) != 1) return 1;
+    if (cpu_vision_threads(0, "8", 16) != 8 || cpu_vision_threads(0, "8", 4) != 4) return 1;
+    if (cpu_vision_threads(3, "1", 16) != 3 || cpu_vision_threads(3, "bad", 16) != 3) return 1;
+    for (const char* value : {"", "-1", "0", "4x", "1.5", "999999999999999"})
+        if (cpu_vision_threads(0, value, 16) != 0) return 1;
+    ncxv::Pool pool(cpu_vision_threads(0, "1", 16));
+    if (pool.size() != 1) return 1;
+    int calls = 0;
+    pool.run(5, [&](int, int) { ++calls; });
+    return calls == 5 ? 0 : 1;
+}
+
 static int attention_test() {
     constexpr int n = 1028;
     ncxv::Pool pool(2);

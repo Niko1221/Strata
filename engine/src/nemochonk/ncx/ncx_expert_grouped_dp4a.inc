@@ -1,5 +1,6 @@
 // CUDA grouped routed experts for devices with DP4A (sm_61+). Opt in with
-// NCX_GROUPED_DP4A=1 (X8) or 2 (X16). Included after the grouped scratch.
+// NCX_GROUPED_DP4A=1 (X8) or 2 (X16), enabled by default on ArchClass::PASCAL.
+// Included inside ncx_expert_grouped.inc after the grouped scratch.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #if !defined(STRATA_USE_HIP)
 struct Dp4aWork {
@@ -19,7 +20,7 @@ struct Dp4aTile {
 
 template <int C, bool X16, int ROWS, int COLS>
 __device__ __forceinline__ void dp4a_sb(const uint8_t* base, const uint8_t* e8p, int row, int sb, int cnt,
-                                         const Dp4aTile<X16>& tile, float (&acc)[NCX_GPC]) {
+                                        const Dp4aTile<X16>& tile, float (&acc)[NCX_GPC]) {
     constexpr int chunks = C == DC_MX ? 4 : 8;  // 32 or 64 weights per scale
     #pragma unroll 1
     for (int b = 0; b < 2; ++b) {
@@ -75,7 +76,7 @@ __device__ __forceinline__ void dp4a_rows(Dp4aWork work, const int8_t* x, const 
     const uint8_t* base = W1 ? d.base : d.base + d.w2off;
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     __shared__ Dp4aTile<X16> tile;
-    static_assert(sizeof(tile) <= 48 * 1024);
+    static_assert(sizeof(tile) <= 48 * 1024, "Dp4aTile exceeds 48 KiB smem");
     if (code == DC_S3) sm86q::init_s3_lut(tile.lut);
     float acc[NCX_GPC] = {};
     #pragma unroll 1
@@ -112,10 +113,10 @@ __global__ void __launch_bounds__(256) k_dp4a_w2(Dp4aWork work, const int8_t* aq
 template <bool X16>
 static void launch_dp4a_chain(Dp4aWork work, int groups, const int* ids, const int* pairs, int np, int K10,
                               float clamp_scale, ExpertScratch& sc, cudaStream_t st) {
-    // The float activation buffer is idle throughout this chain. Even one
-    // pair per token provides 16384 bytes for 3072 latent bytes + 16 scales.
-    int8_t* zq = reinterpret_cast<int8_t*>(sc.a);
-    float* zs = sc.a + (size_t)g_cur_T * 768;
+    // Stage quantized latent inputs in sc.aq (idle until k_expert_act_q runs after k_dp4a_w1 completes).
+    // This avoids colliding with sc.h even when sc.a aliases sc.h to save VRAM.
+    int8_t* zq = sc.aq;
+    float* zs = reinterpret_cast<float*>(sc.aq + (size_t)g_cur_T * 3072);
     k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, zq, zs);
     // CUDA limits grid.y to 65535. Large chunks can exceed it in the
     // activation kernel, and at the pair limit also in the work list.
@@ -133,28 +134,24 @@ static void launch_dp4a_chain(Dp4aWork work, int groups, const int* ids, const i
 }
 
 static bool launch_grouped_dp4a(const ExpDesc* tab, const int* ids, const int* pairs, int np, int K10, float clamp_scale,
-                                const uint8_t* e8p, ExpertScratch& sc, int groups, cudaStream_t st) {
+                                const uint8_t* e8p, ExpertScratch& sc, const GroupedScratch& gs, int groups, cudaStream_t st) {
     static bool said = false;
     if (!said) {
         std::fprintf(stderr, "[ncx] grouped prefill experts active (DP4A X%d)\n", 8 * g_grouped_dp4a);
         said = true;
     }
     if (g_probe) g_probe("x_prep");
-    int gdev = 0;
-    (void)cudaGetDevice(&gdev);
-    if (gdev < 0 || gdev >= 16) gdev = 0;
-    const GroupedScratch& g_gs = g_gs_dev[gdev];
-    int* e = g_gs.wl;
-    int* s = e + g_gs.cap2;
-    int* c = s + g_gs.cap2;
-    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(ids, pairs, np, g_gs.order, e, s, c, g_gs.ng);
-    Dp4aWork work{tab, g_gs.order, e, s, c, g_gs.ng, e8p};
+    int* e = gs.wl;
+    int* s = e + gs.cap2;
+    int* c = s + gs.cap2;
+    k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(tab, ids, pairs, np, gs.order, e, s, c, gs.ng);
+    Dp4aWork work{tab, gs.order, e, s, c, gs.ng, e8p};
     if (g_grouped_dp4a == 2) launch_dp4a_chain<true>(work, groups, ids, pairs, np, K10, clamp_scale, sc, st);
     else launch_dp4a_chain<false>(work, groups, ids, pairs, np, K10, clamp_scale, sc, st);
     return true;
 }
 #else
-static bool launch_grouped_dp4a(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, int, cudaStream_t) {
+static bool launch_grouped_dp4a(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, const GroupedScratch&, int, cudaStream_t) {
     return false;
 }
 #endif

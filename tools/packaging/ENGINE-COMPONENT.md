@@ -40,7 +40,7 @@ A package folder is immutable: a new build is a new folder.
 Example (shortened):
 
 ```json
-{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.85",
+{"schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": "0.1.87",
  "platform": "linux-x86_64", "backend": "cuda", "archs": ["sm_86"], "min_driver": {"nvidia": "580.65"},
  "build_id": "be885026f96a-cuda13.0", "entrypoint": "strata",
  "files": [{"path": "strata", "sha256": "<64 hex>", "bytes": 191000000}], "signature": null}
@@ -83,7 +83,7 @@ UTF-8). It contains every file hash, so one signature covers the whole package. 
 
 ## Building a package
 
-    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.85 \
+    python packaging/package_engine.py --src <build folder> --backend cuda --version 0.1.87 \
         --out <components>/engine --arch sm_86 --arch compute_89 --min-driver nvidia=580.65 \
         [--build-id <id>] [--variant cuda13] [--platform linux-x86_64] [--include 'rocm/**' --include strata-vision.exe | --tree]
     python packaging/package_engine.py --verify <package folder>       # full hash check
@@ -173,5 +173,5 @@ holds the choice; `tools/test_vision_reader.py` the tests.
 
 The engine of Mistral 5 NemoChonk-Nano-95B-A7B is a shape component like Hy4-Flash, Inkling-2-Mini and Ling-3.2-Air: id `strata-nemochonk`, `"shape": "nemochonk"`, entrypoint `strata-nemochonk[.exe]`, folder `<components>/shapes/nemochonk/engine/<version>-<platform>-<backend>[-<variant>]/`. Its package holds the program, the GPU runtime libraries it imports, BUILD.json and licenses/ (and on a Mac the `*.metal` kernel sources); never a model or tokenizer file. Build, package and check it with `tools/packaging/nemochonk/build.py` (`--dry-run` shows the exact cmake line and the manifest words per backend and platform: CUDA 13 / CUDA 12 on Windows and Linux x86_64, the DGX Spark on linux-aarch64, HIP, SYCL, Metal) and `tools/packaging/nemochonk/verify_pkg.py`. What the engine must print and how it must be linked is in phaseA-tests/notes-nc-control.md, section packaging.
 
-Linux HIP packages are one per card family: `python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>` (also `rx7900`, `rx6000`) builds `engine/src/nemochonk/hip`.
-It needs `patchelf` and the ROCm wheels of that card family; it stops when the ROCm has no rocBLAS kernels for the cards.
+Linux HIP packages are one per card family: `python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>` (also `rx7900`, `rx6000`, `halo` / `gfx1151`) builds `engine/src/nemochonk/hip`.
+It needs `patchelf` and the ROCm wheels of that card family; it stops when the ROCm has no rocBLAS kernels for the cards. Windows HIP defaults to all 10 archs (`gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201`, including `gfx1102` RX 7600 XT).

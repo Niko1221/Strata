@@ -5,7 +5,9 @@ labels: ["enhancement"]
 body:
   - type: markdown
     value: |
-      Explain what you want in plain language. For a large feature, a change to a default or a refactor, please agree the scope here first. Read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md).
+      Explain what you want in plain language. For a large feature, a new backend, a change to a default, or a refactor (>15 files or >600 lines), agree the scope here before opening a PR. Read [CONTRIBUTING.md](https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md).
+
+      Search open and closed issues first, and do not file speculative batch proposals generated from automated repository scans.
 
       **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
@@ -22,11 +24,28 @@ body:
         - "[Other]  (anything else, including setup and installation)"
     validations:
       required: true
+  - type: dropdown
+    id: model-family
+    attributes:
+      label: Model / Engine Family
+      description: Optional. Select the model family or component this request applies to.
+      options:
+        - NemoChonk-Nano-95B-A7B
+        - Qwen4-35B-A3B
+        - Qwen3.8-Flash-Next
+        - Tencent Hy4-Flash
+        - Inkling 2 Mini
+        - Ling-3.2-Air
+        - Qwen3.6 / Ornith-1.5
+        - Desktop App / TUI
+        - Other
+    validations:
+      required: false
   - type: textarea
     id: idea
     attributes:
       label: What do you want to do?
-      description: Describe the goal rather than the implementation. Say who needs it and why.
+      description: Describe the concrete user goal and tradeoffs rather than an unrequested rewrite. Say who needs it and why.
     validations:
       required: true
   - type: textarea

@@ -283,5 +283,24 @@ class TemplateTest(unittest.TestCase):
         self.assertNotIn("enable_thinking", kw)
 
 
+    def test_literal_closing_tool_call_tag_in_args_is_preserved(self):
+        # PR #10394: literal </tool_call>, </arguments>, </function> inside JSON argument strings must survive NemochonkDialect + OutputParser intact across chunk sizes
+        raw_text = 'before </tool_call> mid </arguments> and </function> after'
+        payload = json.dumps({"path": "a.py", "content": raw_text})
+        stream = f'[TOOL_CALLS]write_file[ARGS]{payload}'
+        for size in (1, 2, 7, len(stream)):
+            p = NemochonkOutputParser(thinking=True, stream_tools=True)
+            events = []
+            for i in range(0, len(stream), size):
+                events.extend(p.feed(stream[i:i + size]))
+            events.extend(p.finish())
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1, (size, events))
+            self.assertEqual(calls[0].name, "write_file")
+            self.assertEqual(calls[0].arguments, {"path": "a.py", "content": raw_text})
+            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"path": "a.py", "content": raw_text})
+            self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

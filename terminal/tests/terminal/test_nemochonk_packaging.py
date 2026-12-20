@@ -122,12 +122,16 @@ class Plan(unittest.TestCase):
     def test_hip_and_sycl_lines(self):
         h = self.plan("hip", "linux-x86_64")
         self.assertIn("-DNEMOCHONK_HIP=ON", h["configure"])
-        self.assertIn("-DNEMOCHONK_HIP_ARCH=gfx1030;gfx1100;gfx1151;gfx1201", h["configure"])
-        self.assertEqual(h["manifest_archs"], ["gfx1030", "gfx1100", "gfx1151", "gfx1201"])
+        self.assertIn("-DNEMOCHONK_HIP_ARCH=" + build.HIP_ARCHS, h["configure"])
+        self.assertEqual(h["manifest_archs"], ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"])
+        self.assertIn("gfx1102", h["manifest_archs"])                                            # RX 7600 XT (#10333)
         self.assertEqual(h["min_driver"], {})
-        hw = self.plan("hip", "windows-x86_64", hip_archs="gfx1151;gfx1201")
+        hw = self.plan("hip", "windows-x86_64")
         self.assertIn("--tree", hw["package"])
-        self.assertEqual(hw["manifest_archs"], ["gfx1151", "gfx1201"])
+        self.assertEqual(len(hw["manifest_archs"]), 10)                                          # Win 10-arch HIP including gfx1102
+        self.assertIn("gfx1102", hw["manifest_archs"])
+        hw_sub = self.plan("hip", "windows-x86_64", hip_archs="gfx1151;gfx1201")
+        self.assertEqual(hw_sub["manifest_archs"], ["gfx1151", "gfx1201"])
         s = self.plan("sycl", "linux-x86_64")
         for word in ("-DNEMOCHONK_SYCL=ON", "-DNEMOCHONK_SYCL_TARGETS=spir64,intel_gpu_bmg_g31", "-DCMAKE_CXX_COMPILER=icpx"):
             self.assertIn(word, s["configure"])
@@ -325,7 +329,8 @@ class EngineTreePerBackend(unittest.TestCase):
 
     def test_linux_hip_builds_the_hip_project_one_package_per_card_family(self):
         self.hip_project()
-        for variant, archs in (("rx9070", ["gfx1200", "gfx1201"]), ("rx7900", ["gfx1100", "gfx1101", "gfx1102"]), ("rx6000", ["gfx1030", "gfx1031", "gfx1032"])):
+        for variant, archs in (("rx9070", ["gfx1200", "gfx1201"]), ("rx7900", ["gfx1100", "gfx1101", "gfx1102"]),
+                               ("rx6000", ["gfx1030", "gfx1031", "gfx1032"]), ("halo", ["gfx1151"]), ("gfx1151", ["gfx1151"])):
             p = self.plan("hip", "linux-x86_64", variant=variant)
             self.assertTrue(self.src_of(p).endswith("engine/src/nemochonk/hip"), self.src_of(p))
             self.assertEqual((p["dialect"], p["build"][4], p["built"]), ("hip", "ncx", ["strata-nemochonk", "ncx"]))
@@ -346,7 +351,7 @@ class EngineTreePerBackend(unittest.TestCase):
         for platform, variant in (("windows-x86_64", "rx9070"), ("linux-x86_64", "cuda13")):
             with self.assertRaises(SystemExit):
                 self.plan("hip", platform, variant=variant)
-        self.assertTrue(self.src_of(self.plan("hip", "windows-x86_64", dialect="pack")).endswith("engine/src/nemochonk"))      # Windows: as before
+        self.assertTrue(self.src_of(self.plan("hip", "windows-x86_64", dialect="pack")).endswith("engine/src/nemochonk"))      # Windows: 10-arch HIP
         self.assertTrue(self.src_of(self.plan("cuda", "linux-x86_64")).endswith("engine/src/nemochonk"))
 
     def test_a_rocm_without_the_cards_kernels_is_named(self):

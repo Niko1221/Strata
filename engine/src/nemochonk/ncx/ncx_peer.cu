@@ -168,17 +168,17 @@ bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string&
     out = PeerPlan{};
     out.n_moe = (int)pack.moe_ids.size();
     out.n_exp = pack.n_experts;
-    out.owner.resize(pack.experts.size());
+    out.owner.resize(pack.experts.size(), 0);
     std::vector<int> order(pack.experts.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[a].p_hit > pack.experts[b].p_hit; });
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
     for (int g : order) {
-        const uint64_t bytes = (pack.experts[g].bytes + 255ull) & ~255ull;
+        const uint64_t bytes = (pack.experts[(size_t)g].bytes + 255ull) & ~255ull;
         if (bytes > cap1 - out.bytes[1]) continue;
-        out.owner[g] = 1;
+        out.owner[(size_t)g] = 1;
         out.bytes[1] += bytes;
     }
-    if (!out.bytes[1]) { err = "no expert fits in the peer VRAM budget"; return false; }
+    if (!out.bytes[1]) { err = "no expert fits in the peer VRAM budget"; out.out_of_room = true; return false; }
     return true;
 }
 
@@ -190,7 +190,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
     if (!(s0 > 0.0 && s0 < 1.0)) { err = "peer plan: share must be in (0,1)"; return false; }
     double total = 0;
     for (const auto& x : pack.experts) total += (double)x.bytes;
-    if ((double)cap[0] + (double)cap[1] < total) { err = "peer plan: the two cards cannot hold all experts"; return false; }
+    if ((double)cap[0] + (double)cap[1] < total) { err = "peer plan: the two cards cannot hold all experts"; out.out_of_room = true; return false; }
     out.owner.assign((size_t)n_moe * n_exp, 0);
     const double w[2] = {s0, 1.0 - s0};
     double used[2] = {0, 0}, heat_sum[2] = {0, 0}, share_acc = 0, worst = 0;
@@ -241,7 +241,7 @@ bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPla
             used[r] -= b;
             used[1 - r] += b;
         }
-        if (used[r] > (double)cap[r]) { err = "peer plan: capacity repair failed"; return false; }
+        if (used[r] > (double)cap[r]) { err = "peer plan: capacity repair failed"; out.out_of_room = true; return false; }
     }
     out.bytes[0] = (uint64_t)used[0];
     out.bytes[1] = (uint64_t)used[1];
@@ -288,7 +288,8 @@ PeerExperts::~PeerExperts() {
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
-    cudaFree(xs1_.h); cudaFree(xs1_.y); cudaFree(xs1_.a); cudaFree(xs1_.aq); cudaFree(xs1_.as);
+    cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
+    cudaFree(xs1_.aq); cudaFree(xs1_.as);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
@@ -334,9 +335,12 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMemcpy(d_e8p1_, pack.e8p, 2048, cudaMemcpyHostToDevice));
     PCK(cudaMalloc(&d_ids1_, sz_ids_));
     PCK(cudaMalloc(&d_lat1_, sz_lat_));
+    PCK(cudaMalloc(&xs1_.zp, (size_t)tmax * 768 * 4));
+    PCK(cudaMalloc(&xs1_.zh, (size_t)tmax * 768 * 4));
     PCK(cudaMalloc(&xs1_.h, (size_t)tmax * 10 * 4096 * 4));
+    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));
     PCK(cudaMalloc(&xs1_.y, sz_y_));
-    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));   // grouped-prefill scratch on the peer card
+    (void)pool;
     PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
     PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
     // ---- primary ----
@@ -380,7 +384,7 @@ void PeerExperts::begin_token(int T, float clamp) {
         PCK_FATAL(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal));
         for (int slot = 0; slot < n_moe_; ++slot) {
             k_pm_recv<<<1, 256, 0, s1_>>>(mb1, d_c1_, d_ids1_, (uint16_t*)d_lat1_, T);
-            xs1_.z = d_lat1_;
+            launch_expert_prep(d_lat1_, T, xs1_, s1_);
             { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
               set_expert_rows(T);
               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
@@ -555,7 +559,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         PCK_FATAL(cudaMemcpyAsync(d_ids1_, h_disp_, nid, cudaMemcpyHostToDevice, s1_));
         PCK_FATAL(cudaMemcpyAsync(d_lat1_, h_disp_ + sz_ids_, nlat, cudaMemcpyHostToDevice, s1_));
     }
-    xs1_.z = d_lat1_;
+    launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
       set_expert_rows(T);
