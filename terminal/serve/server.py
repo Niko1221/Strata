@@ -7365,14 +7365,18 @@ class Service:
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
-                                for t in extra:
-                                    n += 1
-                                    raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
-                                    evs = cut(parser.feed(detok.push(t)))
-                                    self._note(n, evs, st, rate)
-                                    for ev in evs:
-                                        yield "event", ev
+                                parser._force_think_end = True
+                                try:
+                                    for t in extra:
+                                        n += 1
+                                        raw_ids.append(t)
+                                        thinking_n += parser.state in ("reasoning", "rcall")
+                                        evs = cut(parser.feed(detok.push(t)))
+                                        self._note(n, evs, st, rate)
+                                        for ev in evs:
+                                            yield "event", ev
+                                finally:
+                                    parser._force_think_end = False
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
@@ -7478,14 +7482,18 @@ class Service:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
                                   flush=True)
-                        for t in extra:
-                            n += 1
-                            raw_ids.append(t)
-                            thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                            evs = cut(parser.feed(detok.push(t)))
-                            self._note(n, evs, st, rate)
-                            for ev in evs:
-                                yield "event", ev
+                        parser._force_think_end = bool(wrap)
+                        try:
+                            for t in extra:
+                                n += 1
+                                raw_ids.append(t)
+                                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                evs = cut(parser.feed(detok.push(t)))
+                                self._note(n, evs, st, rate)
+                                for ev in evs:
+                                    yield "event", ev
+                        finally:
+                            parser._force_think_end = False
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break

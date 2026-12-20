@@ -4980,12 +4980,15 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
-    def chat(self):
+    def chat_response(self):
         body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 300}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read().decode())["choices"][0]
+            return json.loads(r.read().decode())
+
+    def chat(self):
+        return self.chat_response()["choices"][0]
 
     def test_off_by_default_the_reply_stays_empty(self):
         c = self.chat()
@@ -5016,6 +5019,36 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)
         self.assertFalse(c["message"].get("content"))
         self.assertEqual(c["message"]["reasoning_content"], 'two plus two is "4"')
+
+    def test_open_backtick_at_stop_does_not_swallow_retry_answer(self):
+        # Regression: an unpaired backtick at the end of leg 1 left OutputParser.ticks odd across
+        # REASONING_CLOSE's single leading newline, so _quoted_think_end() treated the server's own
+        # </think> as quoted whenever the retry answer opened with a backtick (inline code or fence).
+        self.svc.reasoning_close_retry = True
+        self.engine.THOUGHT = "Potential issue: if model emits `"
+        self.engine.ANSWER = "`foo()` returns 4."
+        resp = self.chat_response()
+        c = resp["choices"][0]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(c["message"]["content"], "`foo()` returns 4.")
+        self.assertNotIn("</think>", c["message"]["reasoning_content"])
+        self.assertEqual(c["finish_reason"], "stop")
+        # reasoning_tokens must not count the post-</think> newlines or the answer
+        expected_reasoning = len(self.tok.encode(self.engine.THOUGHT)) + len(self.tok.encode("\n</think>"))
+        self.assertEqual(resp["usage"]["completion_tokens_details"]["reasoning_tokens"], expected_reasoning)
+
+    def test_open_backtick_at_stop_with_prose_answer_counts_reasoning_tokens_cleanly(self):
+        # Even when leg 2 starts with prose rather than a backtick, the server's injected </think>
+        # must close reasoning immediately rather than holding </think>\n\n in reasoning state.
+        self.svc.reasoning_close_retry = True
+        self.engine.THOUGHT = "Actually in Qwen, `"
+        self.engine.ANSWER = "The answer is 4."
+        resp = self.chat_response()
+        c = resp["choices"][0]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(c["message"]["content"], "The answer is 4.")
+        expected_reasoning = len(self.tok.encode(self.engine.THOUGHT)) + len(self.tok.encode("\n</think>"))
+        self.assertEqual(resp["usage"]["completion_tokens_details"]["reasoning_tokens"], expected_reasoning)
 
 
 class ThinkingBudget(unittest.TestCase):
@@ -5069,6 +5102,18 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(second, first + self.tok.encode(ThinkingEngine.THOUGHT[:20]) + extra)   # a prefix + more
         self.assertEqual(b["usage"]["completion_tokens"], 20 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
         self.assertEqual(b["usage"]["prompt_tokens"], len(first))
+
+    def test_wrap_up_inside_open_backtick_and_fence_does_not_swallow_answer(self):
+        # Inside an open code fence, REASONING_WRAP_UP's leading blank line does not clear ticks,
+        # so _quoted_think_end() would swallow the server's own </think> when the answer starts with `.
+        self.engine.THOUGHT = "use `\n```python\nx = 1\ny = 2\nz = 3\n"
+        self.engine.ANSWER = "`x + y` is 3."
+        code, b = self.openai(reasoning_budget_tokens=25)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(msg["content"], "`x + y` is 3.")
+        self.assertNotIn("</think>", msg["reasoning_content"])
 
     def test_llama_cpp_thinking_budget_tokens_is_the_same_budget(self):
         """llama.cpp's name (pi-llama-cpp sends it): the same wrap-up; reasoning_budget_tokens wins when both are set."""
