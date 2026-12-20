@@ -2,6 +2,7 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
+#include "nc_kernels.cuh"
 
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -48,6 +49,11 @@ struct DeviceWorkspace {
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
     __half* x_f16 = nullptr;    // [max_t, I]
     void* pf_scratch = nullptr; // dense_i8_tc_prefill scratch
+    uint8_t* nc_act_img = nullptr;
+    __nv_bfloat16* nc_deq_scratch = nullptr;
+    size_t nc_deq_elems = 0;
+    bool q8_1_valid = false;
+    bool nc_img_valid = false;
 
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
     float* taps = nullptr;      // [max_t, 5 * H]
@@ -232,6 +238,9 @@ struct GlimmerEngine::Impl {
             w.x_f16     = w.alloc<__half>(static_cast<size_t>(kMaxChunk) * max_k);
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
+            w.nc_act_img = w.alloc<uint8_t>(static_cast<size_t>(kMaxChunk) * strata::nemochonk::nc_act_img_col_bytes(max_k));
+            w.nc_deq_elems = static_cast<size_t>(I) * H;
+            w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
 
             // KV cache for layers owned by this device
             w.cache_k.resize(cfg.n_layers, nullptr);
@@ -288,6 +297,10 @@ struct GlimmerEngine::Impl {
 
     void project(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                  int T, bool reuse_q8_1 = false) {
+        if (!reuse_q8_1) {
+            w.q8_1_valid = false;
+            w.nc_img_valid = false;
+        }
         const int K = mat.n_in;
         const int N = mat.n_out;
         if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
@@ -333,28 +346,17 @@ struct GlimmerEngine::Impl {
         };
 
         if (T <= 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
-            if (!reuse_q8_1) {
+            if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
-                reuse_q8_1 = true;
+                w.q8_1_valid = true;
             }
             if (strata::kernels::dense_i8_tc_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
         }
-        if (T <= 8) {
-            if (!reuse_q8_1) {
-                strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
-            }
-            if (is_iq_type(mat.ggml_type)) {
-                strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
-                return;
-            }
-            strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
-            return;
-        }
 
-        // Prefill T > 16 (or T in 9..16 fallback)
-        if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        // Prefill T > 16: try dense_i8_tc_prefill_ex first, then Nemochonk BF16-TC dequant prefill
+        if (T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
             const auto st = strata::kernels::dense_i8_tc_prefill_ex(
                 reinterpret_cast<const uint16_t*>(w.x_f16), mat.ggml_type, mat.d_ptr, y_f32,
@@ -364,9 +366,101 @@ struct GlimmerEngine::Impl {
             if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
         }
 
-        // Slice by 8 tokens (STRATA_VERIFY_MAX_T) for IQ2_S / unsupported prefill types
-        if (!reuse_q8_1) {
+        if (T > 16) {
+            strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
+            if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
+                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN &&
+                static_cast<size_t>(N) * K <= w.nc_deq_elems) {
+                auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+                strata::nemochonk::NcLinearWeight nc_w;
+                nc_w.qtype = nc_qt;
+                nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
+                nc_w.N     = N;
+                nc_w.K     = K;
+                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
+                strata::nemochonk::nc_kquant_linear_f32(
+                    w.cublas, nc_bf16, nullptr, nc_w, y_f32, T,
+                    w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
+                return;
+            }
+        }
+
+        // Decode / verify T <= 16: strata_kernels (8-col MMVQ) for supported IQ/native types
+        const bool native_ok = (mat.ggml_type == 2 || mat.ggml_type == 6 || mat.ggml_type == 8 ||
+                                mat.ggml_type == 11 || mat.ggml_type == 12 || mat.ggml_type == 13 ||
+                                mat.ggml_type == 14 || mat.ggml_type == 19 || mat.ggml_type == 23 ||
+                                is_iq_type(mat.ggml_type));
+        if (native_ok && T <= 8) {
+            if (!w.q8_1_valid) {
+                strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
+                w.q8_1_valid = true;
+            }
+            if (is_iq_type(mat.ggml_type)) {
+                strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+                return;
+            }
+            strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+            return;
+        }
+        if (native_ok && T <= 16) {
+            if (!w.q8_1_valid) {
+                quantize_q8_chunks(T);
+                w.q8_1_valid = true;
+            }
+            const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
+            for (int t0 = 0; t0 < T; t0 += 8) {
+                const int nt = std::min(8, T - t0);
+                const void* qt = static_cast<const uint8_t*>(w.q8_1) + static_cast<size_t>(t0) * col_bytes;
+                float* yt = y_f32 + static_cast<size_t>(t0) * N;
+                if (is_iq_type(mat.ggml_type)) {
+                    strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
+                } else {
+                    strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, qt, yt, K, N, nt, w.stream);
+                }
+            }
+            return;
+        }
+
+        // Nemochonk roofline DP4A fallback for all remaining GGUF types (IQ1_S/M, IQ2_XXS/XS, Q2_K, Q4_1, Q5_1, MXFP4)
+        strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
+        if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
+            nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
+            auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+            strata::nemochonk::NcLinearWeight nc_w;
+            nc_w.qtype = nc_qt;
+            nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
+            nc_w.N     = N;
+            nc_w.K     = K;
+            if (!w.nc_img_valid) {
+                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
+                const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
+                for (int t0 = 0; t0 < T; t0 += 6) {
+                    const int nt = std::min(6, T - t0);
+                    strata::nemochonk::nc_quant_bf16_to_act_img(
+                        nc_bf16 + static_cast<size_t>(t0) * K,
+                        w.nc_act_img + static_cast<size_t>(t0) * col_bytes,
+                        nt, K, w.stream);
+                }
+                w.nc_img_valid = true;
+            }
+            const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
+            for (int t0 = 0; t0 < T; t0 += 6) {
+                const int nt = std::min(6, T - t0);
+                strata::nemochonk::nc_kquant_linear_f32(
+                    w.cublas,
+                    nc_bf16 + static_cast<size_t>(t0) * K,
+                    w.nc_act_img + static_cast<size_t>(t0) * col_bytes,
+                    nc_w,
+                    y_f32 + static_cast<size_t>(t0) * N,
+                    nt, w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
+            }
+            return;
+        }
+
+        // Slice by 8 tokens (STRATA_VERIFY_MAX_T) fallback
+        if (!w.q8_1_valid) {
             quantize_q8_chunks(T);
+            w.q8_1_valid = true;
         }
         const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
         for (int t0 = 0; t0 < T; t0 += 8) {
