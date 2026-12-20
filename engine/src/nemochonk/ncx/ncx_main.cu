@@ -668,6 +668,27 @@ struct Engine {
         return w;
     }
 
+    // Prefill can reuse the Q8 dequant buffer for FP32 cuBLAS on pre-Volta CUDA.
+    // Keep the original stream handle: overlap code swaps st with st2 or st3.
+#if !defined(STRATA_USE_HIP)
+    cudaStream_t bf16_f32_stream = nullptr;
+#endif
+    bf16* bf16_f32_scratch(const bf16* w, int M, int N, int K, bool need_c) const {
+#if !defined(STRATA_USE_HIP)
+        if (M > 8 && bf16_f32_stream && st == bf16_f32_stream && st != st2 && st != st3 && d_wscratch && w != d_wscratch) {
+            const size_t floats = (size_t)N * K + (size_t)M * K + (need_c ? (size_t)M * N : 0);
+            if (floats <= wscratch_elems / (sizeof(float) / sizeof(bf16))) return d_wscratch;
+        }
+#endif
+        return nullptr;
+    }
+    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+        nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
+    }
+    void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+        nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
+    }
+
     // sp-pp-old: sm_70 / sm_75 have no BF16 / TF32 tensor cores and nc_bf16_linear without its sm_75 scratch loops 4-row GEMVs over the whole weight
     // matrix. Prefill rows (M > 8) of the trunk run on FP16 tensor cores instead: weights dequantised to FP16, activations bf16 -> fp16, FP32 accumulate.
     bool f16tc = false;             // NVIDIA sm_70 / sm_75, NCX_F16_TRUNK=0 turns it off
@@ -699,7 +720,7 @@ struct Engine {
     }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
-        if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
+        if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (dp4a_ready(M, w.K)) {
             ncx::launch_pp_dp4a_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, pp_dp4a_x16, d_wscratch, st);
             return;
@@ -764,7 +785,7 @@ struct Engine {
     }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
-        if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
+        if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (dp4a_ready(M, w.K)) {
             ncx::launch_pp_dp4a_gemm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, pp_dp4a_x16, d_wscratch, st);
             return;
@@ -795,7 +816,7 @@ struct Engine {
             if (!d_lm_scratch) CK(cudaMalloc(&d_lm_scratch, (size_t)w.N * w.K * 2));
             if (trunk_f16(w, x, M, nullptr, y, d_lm_scratch)) return;
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_lm_scratch, st);
-            nc_bf16_linear_f32(cb, x, d_lm_scratch, y, M, w.N, w.K, st);
+            bf16_linear(x, d_lm_scratch, y, M, w.N, w.K);
 #endif
         }
     }
@@ -1150,6 +1171,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
     if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
 #if !defined(STRATA_USE_HIP)
+    const char* bf16_f32 = std::getenv("NCX_BF16_F32");
+    bf16_f32_stream = arch.sm < 70 && bf16_f32 && std::strcmp(bf16_f32, "1") == 0 ? st : nullptr;
     f16tc = Tmax > 8 && arch.sm >= 70 && arch.sm < 80 && !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
     if (f16tc) {
         // no VRAM of its own (a pool slot is worth more on a 11-16 GB card; decode must not change): the expert activation buffers are idle while a trunk GEMM
@@ -2079,17 +2102,17 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     qlin(d.wq, d_normed, T, d_dsa_q);
-    nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, T, ATT_HD, H, st);
-    nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, T, ATT_HD, H, st);
-    nc_bf16_linear(cb, d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H, st);
+    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, NcKvType::BF16);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
-        nc_bf16_linear(cb, d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H, st);
+        bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
-        nc_bf16_linear(cb, d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H, st);
+        bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
         const bool det_topk = (p0 + T <= 8192);  // nc-fastmtp: tie-stable ordered selection (see k_topk_det); longer contexts keep the library selection + a sort
         for (int t0 = 0; t0 < T; t0 += IDX_TILE) {
             const int tc = std::min(IDX_TILE, T - t0);
@@ -2174,7 +2197,7 @@ void Engine::forward(const int* ids, int T) {
         if (fr_) nc_rmsnorm_up_fused(d_zroute, ones768, l.up, d_routed_out, H, EPS, st);
         else if (!(dbgp & 16)) {
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+            bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
     };
     auto run_layer = [&](Layer& l) {
@@ -2241,7 +2264,7 @@ void Engine::forward(const int* ids, int T) {
                 CK(cudaEventRecord(ev_da, st));
                 std::swap(st, st3);
                 CK(cudaStreamWaitEvent(st, ev_da, 0));
-                nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
+                bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
                 CK(cudaEventRecord(ev_db, st));
                 std::swap(st, st3);
             }
@@ -2258,14 +2281,14 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (!(dbgp & 16)) {
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, T, NEXP, H, st);
+            bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
             nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
             }
             }
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !(dbgp & 16)) nc_bf16_linear(cb, d_shortcut, l.down, d_latent, T, LAT, H, st);
+            else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
@@ -2332,13 +2355,13 @@ void Engine::forward(const int* ids, int T) {
                 hts(5);
                 pmark("moe_experts");
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 pmark("moe_norm_up");
             }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
-                nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, T, H, LAT, st);
+                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
             }
             if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }

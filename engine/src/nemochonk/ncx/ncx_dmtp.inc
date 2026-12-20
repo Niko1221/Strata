@@ -178,12 +178,12 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
     nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
     // shortcut MoE: routed experts read x_sc, the shared expert reads x_ffn
-    nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
+    bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, N, NEXP, mtp_topk, ROUTED_SCALE, true, st);
-    nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
+    bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, mtp_topk, CLAMP, d_e8p, xs, d_zroute, st);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
-    nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
+    bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
     nc_add_bf16(d_routed_out, d_shared_out, d_ffn_out, NH, st);
@@ -283,10 +283,10 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
             ids33[0] = d0;
             for (int s = 0; s < 4; ++s) for (int k = 0; k < 8; ++k) ids33[1 + 8 * s + k] = (s < max_extra) ? cand[s][k] : d0;
             embed_rows(ids33, 33);
-            nc_bf16_linear(cb, d_emb, m.w_tree, m.cproj, 33, 64, H, st);  // W_tree[0]: [33, 64]
+            bf16_linear(d_emb, m.w_tree, m.cproj, 33, 64, H);  // W_tree[0]: [33, 64]
             for (int s = 0; s < 4; ++s) {
                 nc_bf16_linear(cb, m.out + (size_t)s * H, m.w_tree + (size_t)s * 64 * H, m.qbuf + s * 64, 1, 64, H, st);                   // q = W_tree[s] h_slot
-                nc_bf16_linear(cb, d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H, st);       // p rows
+                bf16_linear(d_emb, m.w_tree + (size_t)((s + 1) % 4) * 64 * H, m.pall + (size_t)s * 33 * 64, 33, 64, H);       // p rows
             }
             std::vector<uint16_t> cp(33 * 64), qb(4 * 64), pa((size_t)4 * 33 * 64);
             CK(cudaMemcpyAsync(cp.data(), m.cproj, cp.size() * 2, cudaMemcpyDeviceToHost, st));
