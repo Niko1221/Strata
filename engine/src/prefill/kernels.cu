@@ -6334,6 +6334,47 @@ void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst
     check("df2_tap_rows_strided_bf16");
 }
 
+namespace {
+__global__ void clamp_f16_rows_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+                                      int64_t T, int64_t cols, int64_t ldx, float limit) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = T * cols;
+    if (idx >= total) return;
+    const int64_t r = idx / cols, c = idx % cols;
+    const half h = __ushort_as_half(x[r * ldx + c]);
+    float v = __half2float(h);
+    v = fminf(fmaxf(v, -limit), limit);
+    y[idx] = __half_as_ushort(__float2half_rn(v));
+}
+__global__ void clamp_bf16_rows_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+                                       int64_t T, int64_t cols, int64_t ldx, float limit) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = T * cols;
+    if (idx >= total) return;
+    const int64_t r = idx / cols, c = idx % cols;
+    const uint32_t u = (uint32_t) x[r * ldx + c] << 16;
+    float v = __uint_as_float(u);
+    v = fminf(fmaxf(v, -limit), limit);
+    const uint32_t b = __float_as_uint(v);
+    const uint32_t rnd = b + 0x7fffu + ((b >> 16) & 1u);
+    y[idx] = (uint16_t) (rnd >> 16);
+}
+}  // namespace
+
+void clamp_f16_rows(const uint16_t* x, uint16_t* y, int64_t T, int64_t cols, int64_t ldx, float limit, void* stream) {
+    const int64_t total = T * cols;
+    if (total <= 0) return;
+    clamp_f16_rows_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(x, y, T, cols, ldx > 0 ? ldx : cols, limit);
+    check("clamp_f16_rows");
+}
+
+void clamp_bf16_rows(const uint16_t* x, uint16_t* y, int64_t T, int64_t cols, int64_t ldx, float limit, void* stream) {
+    const int64_t total = T * cols;
+    if (total <= 0) return;
+    clamp_bf16_rows_kernel<<<blocks_for(total), 256, 0, (cudaStream_t) stream>>>(x, y, T, cols, ldx > 0 ? ldx : cols, limit);
+    check("clamp_bf16_rows");
+}
+
 
 #include "qsa_attn_r9700.inc"
 

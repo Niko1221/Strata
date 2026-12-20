@@ -151,7 +151,32 @@ def main() -> int:
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
-    written = transcoded = kept_iq1s = 0
+    written = transcoded = kept_iq1s = folded_scales = 0
+    # Companion `<stem>.scale` tensors (NVFP4-QAT GGUFs): fold into FP16 block `d` for Q8_0
+    # and routed gate/up IQ3_S, while keeping `ffn_down_exps.scale` in the output GGUF for FP32
+    # post-down scaling in the engine (avoids FP16 underflow on small down scales).
+    # Native NVFP4 (type 40) / FP8 (type 39) GGUFs manage their own scales and are left untouched.
+    has_native_nvfp4_or_fp8 = any(int(t.tensor_type) in (39, 40) for t in r.tensors)
+    scales_by_weight = {}
+    folded_scale_names = set()
+    unfolded_scales = []
+    if not has_native_nvfp4_or_fp8:
+        for t in r.tensors:
+            if t.name.endswith(".scale") and not t.name.startswith(drop_prefix) and "ffn_down_exps" not in t.name:
+                scales_by_weight[t.name[:-6] + ".weight"] = np.asarray(t.data, dtype=np.float32).reshape(-1)
+        for t in r.tensors:
+            if t.name in scales_by_weight:
+                sc = scales_by_weight[t.name]
+                if (t.tensor_type == gguf.GGMLQuantizationType.Q8_0 or
+                        (t.tensor_type == gguf.GGMLQuantizationType.IQ3_S and len(sc) > 1)):
+                    folded_scale_names.add(t.name[:-7] + ".scale")
+                else:
+                    unfolded_scales.append("%s (%s)" % (t.name, t.tensor_type.name))
+    # Merged tensors in `splits` that carry `.input_scale`: duplicate `.input_scale` for each split output.
+    split_input_scales = {
+        w_name[:-7] + ".input_scale": [out_name[:-7] + ".input_scale" for out_name, _, _ in parts]
+        for w_name, parts in splits.items() if w_name.endswith(".weight")
+    }
     for key, f in r.fields.items():
         # The output is one shard: split.count / split.no / split.tensors.count of the source would make the
         # engine and the packer look for shards beside it.
@@ -169,9 +194,33 @@ def main() -> int:
         w.add_key_value(key, val, vtype, subtype)
 
     for t in r.tensors:
-        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight" or t.name in folded_scale_names:
             continue
         data = t.data
+        if t.name in split_input_scales:
+            for out_sc in split_input_scales[t.name]:
+                w.add_tensor(out_sc, np.ascontiguousarray(data), raw_dtype=t.tensor_type)
+                written += 1
+            continue
+        if t.name in scales_by_weight:
+            sc = scales_by_weight[t.name]
+            if t.tensor_type == gguf.GGMLQuantizationType.Q8_0:
+                if len(sc) > 1:
+                    buf = np.array(data, dtype=np.uint8, copy=True).reshape(len(sc), -1, 34)
+                    d16 = buf[:, :, :2].copy().view(np.float16).astype(np.float32) * sc[:, None, None]
+                    buf[:, :, :2] = d16.astype(np.float16).view(np.uint8)
+                else:
+                    buf = np.array(data, dtype=np.uint8, copy=True).reshape(-1, 34)
+                    d16 = buf[:, :2].copy().view(np.float16).astype(np.float32) * float(sc[0])
+                    buf[:, :2] = d16.astype(np.float16).view(np.uint8)
+                data = buf.reshape(data.shape)
+                folded_scales += 1
+            elif t.tensor_type == gguf.GGMLQuantizationType.IQ3_S and len(sc) > 1:
+                buf = np.array(data, dtype=np.uint8, copy=True).reshape(len(sc), -1, 110)
+                d16 = buf[:, :, :2].copy().view(np.float16).astype(np.float32) * sc[:, None, None]
+                buf[:, :, :2] = d16.astype(np.float16).view(np.uint8)
+                data = buf.reshape(data.shape)
+                folded_scales += 1
         if t.name in splits:
             rows = int(t.shape[1]) if len(t.shape) > 1 else 1
             if rows <= 0:
@@ -204,9 +253,13 @@ def main() -> int:
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
+    print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s%s"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
-             ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))
+             ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else "",
+             ", %d .scale folded" % folded_scales if folded_scales else ""))
+    if unfolded_scales:
+        print("warning: %d .scale tensor(s) could not be folded into unsupported quant types and were kept unchanged: %s"
+              % (len(unfolded_scales), ", ".join(unfolded_scales[:8])), file=sys.stderr)
     if kept_iq1s:
         print("note: %d routed-expert tensors are IQ1_S; an engine build without IQ1_S expert kernels refuses them at start. "
               "--iq1s-as-iq1m writes them as IQ1_M with the same values." % kept_iq1s)

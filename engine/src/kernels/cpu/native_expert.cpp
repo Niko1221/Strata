@@ -2,6 +2,7 @@
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/core/act_sat.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -588,6 +589,15 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    thread_local std::vector<float> tmp_sat;
+    if (const float lim = strata::core::act_sat_layer_gu_limit(f.layer); lim > 0.0f) {
+        tmp_sat.resize((size_t) f.n_embd);
+        for (int64_t i = 0; i < f.n_embd; ++i) {
+            const float v = x[i];
+            tmp_sat[(size_t) i] = v > lim ? lim : (v < -lim ? -lim : v);
+        }
+        x = tmp_sat.data();
+    }
 #if defined(STRATA_HAVE_Q4S)
     if (f.gu_type == strata::core::kNativeTypeQ4s) {
         if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
@@ -612,7 +622,21 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     traits(f.gu_act).from_float(x, dst, f.n_embd);
 }
 
-void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+void native_quant_h(const NativeFmt& f, const float* h, void* dst, int expert_id) {
+    thread_local std::vector<float> tmp_sat;
+    if (expert_id >= 0) {
+        if (const float* dl = strata::core::act_sat_layer_down_limits_host(f.layer); dl != nullptr) {
+            const float lim = dl[expert_id];
+            if (lim > 0.0f) {
+                tmp_sat.resize((size_t) f.n_ff);
+                for (int64_t i = 0; i < f.n_ff; ++i) {
+                    const float v = h[i];
+                    tmp_sat[(size_t) i] = v > lim ? lim : (v < -lim ? -lim : v);
+                }
+                h = tmp_sat.data();
+            }
+        }
+    }
 #if defined(STRATA_HAVE_Q4S)
     if (f.d_type == strata::core::kNativeTypeQ4s) {
         if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);

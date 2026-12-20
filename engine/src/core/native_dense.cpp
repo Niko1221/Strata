@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/act_sat.hpp"
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -27,6 +28,176 @@
 #include <vector>
 
 namespace strata::core {
+namespace {
+float read_gguf_scale_max(const strata::GgufFile& gguf, const strata::TensorInfo& sc) {
+    if (sc.type != 0) return 0.0f;
+    uint64_t n = 1;
+    for (uint64_t d : sc.shape) n *= d;
+    if (n == 0) return 0.0f;
+    const float* p = (const float*) gguf.tensor_data(sc);
+    float hi = 0.0f;
+    for (uint64_t k = 0; k < n; ++k) hi = (std::max)(hi, p[k]);
+    return (hi > 0.0f && std::isfinite(hi)) ? hi : 0.0f;
+}
+bool gguf_has_native_fp8_or_nvfp4(const strata::GgufFile& gguf) {
+    for (const auto& t : gguf.tensors()) {
+        if (t.type == 39 /* F8_E4M3 */ || t.type == 40 /* NVFP4 */) return true;
+    }
+    return false;
+}
+void free_dev_slots(std::atomic<float*> (&slots)[kActSatMaxDevices]) noexcept {
+    int prev = 0;
+    const bool have_dev = (cudaGetDevice(&prev) == cudaSuccess);
+    for (int d = 0; d < kActSatMaxDevices; ++d) {
+        if (float* p = slots[d].exchange(nullptr, std::memory_order_acq_rel)) {
+            if (have_dev) {
+                (void) cudaSetDevice(d);
+                (void) cudaFree(p);
+                (void) cudaSetDevice(prev);
+            }
+        }
+    }
+}
+const float* get_or_upload_dev(const std::vector<float>& host, std::atomic<float*> (&slots)[kActSatMaxDevices],
+                               std::mutex& mu) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kActSatMaxDevices) dev = 0;
+    if (const float* cur = slots[dev].load(std::memory_order_acquire)) return cur;
+    if (host.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (const float* cur = slots[dev].load(std::memory_order_acquire)) return cur;
+    float* dptr = nullptr;
+    const size_t bytes = host.size() * sizeof(float);
+    if (cudaMalloc(&dptr, bytes) == cudaSuccess &&
+        cudaMemcpy(dptr, host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+        slots[dev].store(dptr, std::memory_order_release);
+    } else if (dptr != nullptr) {
+        (void) cudaFree(dptr);
+    }
+    return slots[dev].load(std::memory_order_acquire);
+}
+}  // namespace
+
+void act_sat_reset() noexcept {
+    auto& st = act_sat_store();
+    std::lock_guard<std::mutex> lk(st.mu);
+    for (auto& lay : st.layers) {
+        lay.gu_limit = 0.0f;
+        lay.down_host.clear();
+        lay.down_wscale_host.clear();
+        free_dev_slots(lay.down_dev);
+        free_dev_slots(lay.down_wscale_dev);
+    }
+    st.any.store(false, std::memory_order_release);
+    st.native_skip.store(false, std::memory_order_release);
+}
+
+size_t act_sat_load_moe_from_gguf(const strata::GgufFile& gguf) {
+    // Skip native FP8 (type 39) and native NVFP4 (type 40) GGUFs: FP8 uses `.input_scale` for FP8
+    // scaling, and native NVFP4 packs `{s_gate, s_up, s_down}` at tail_off and applies them in-kernel.
+    auto& st = act_sat_store();
+    if (gguf_has_native_fp8_or_nvfp4(gguf)) {
+        act_sat_reset();
+        st.native_skip.store(true, std::memory_order_release);
+        return 0;
+    }
+    if (st.native_skip.load(std::memory_order_acquire)) return 0;
+    const bool sat_on = act_sat_enabled();
+    std::lock_guard<std::mutex> lk(st.mu);
+    constexpr uint64_t kMinExpertSlots = 512;   // safe broadcast floor for scalar (n == 1) tensors
+    size_t loaded = 0;
+    for (const auto& t : gguf.tensors()) {
+        if (t.type != 0 || t.name.rfind("blk.", 0) != 0) continue;
+        const size_t dot = t.name.find('.', 4);
+        if (dot == std::string::npos) continue;
+        const int l = std::atoi(t.name.c_str() + 4);
+        if (l < 0 || l >= kActSatMaxLayers) continue;
+        const std::string suffix = t.name.substr(dot + 1);
+        if (sat_on && (suffix == "ffn_gate_exps.input_scale" || suffix == "ffn_up_exps.input_scale")) {
+            const float hi = read_gguf_scale_max(gguf, t);
+            if (hi > 0.0f) {
+                st.layers[l].gu_limit = (std::max)(st.layers[l].gu_limit, 6.0f * 448.0f * hi);
+                st.any.store(true, std::memory_order_release);
+                ++loaded;
+            }
+        } else if (sat_on && suffix == "ffn_down_exps.input_scale") {
+            uint64_t n = 1;
+            for (uint64_t d : t.shape) n *= d;
+            if (n == 0 || n > 4096) continue;
+            const float* p = (const float*) gguf.tensor_data(t);
+            const size_t alloc_n = (n == 1) ? (size_t) kMinExpertSlots : (size_t) n;
+            std::vector<float> lims(alloc_n, 0.0f);
+            bool any_pos = false;
+            if (n == 1) {
+                if (p[0] > 0.0f && std::isfinite(p[0])) {
+                    std::fill(lims.begin(), lims.end(), 6.0f * 448.0f * p[0]);
+                    any_pos = true;
+                }
+            } else {
+                for (uint64_t k = 0; k < n; ++k) {
+                    if (p[k] > 0.0f && std::isfinite(p[k])) {
+                        lims[(size_t) k] = 6.0f * 448.0f * p[k];
+                        any_pos = true;
+                    }
+                }
+            }
+            if (any_pos) {
+                st.layers[l].down_host = std::move(lims);
+                free_dev_slots(st.layers[l].down_dev);
+                st.any.store(true, std::memory_order_release);
+                ++loaded;
+            }
+        } else if (suffix == "ffn_down_exps.scale") {
+            // Decoupled from STRATA_NVFP4_ACT_SAT: weight scaling is required even when act clamping is disabled.
+            uint64_t n = 1;
+            for (uint64_t d : t.shape) n *= d;
+            if (n == 0 || n > 4096) continue;
+            const float* p = (const float*) gguf.tensor_data(t);
+            const size_t alloc_n = (n == 1) ? (size_t) kMinExpertSlots : (size_t) n;
+            std::vector<float> ws(alloc_n, 1.0f);
+            bool any_non1 = false;
+            if (n == 1) {
+                if (std::isfinite(p[0]) && p[0] != 0.0f && p[0] != 1.0f) {
+                    std::fill(ws.begin(), ws.end(), p[0]);
+                    any_non1 = true;
+                }
+            } else {
+                for (uint64_t k = 0; k < n; ++k) {
+                    if (std::isfinite(p[k]) && p[k] != 0.0f) {
+                        ws[(size_t) k] = p[k];
+                        if (p[k] != 1.0f) any_non1 = true;
+                    }
+                }
+            }
+            if (any_non1) {
+                st.layers[l].down_wscale_host = std::move(ws);
+                free_dev_slots(st.layers[l].down_wscale_dev);
+                ++loaded;
+            }
+        }
+    }
+    return loaded;
+}
+
+const float* act_sat_layer_down_limits_dev(int layer) noexcept {
+    auto& st = act_sat_store();
+    if (!st.any.load(std::memory_order_acquire) || layer < 0 || layer >= kActSatMaxLayers) return nullptr;
+    return get_or_upload_dev(st.layers[layer].down_host, st.layers[layer].down_dev, st.mu);
+}
+
+const float* act_sat_layer_down_wscales_dev(int layer) noexcept {
+    auto& st = act_sat_store();
+    if (layer < 0 || layer >= kActSatMaxLayers) return nullptr;
+    return get_or_upload_dev(st.layers[layer].down_wscale_host, st.layers[layer].down_wscale_dev, st.mu);
+}
+
+void act_sat_warm_device() noexcept {
+    for (int l = 0; l < kActSatMaxLayers; ++l) {
+        (void) act_sat_layer_down_limits_dev(l);
+        (void) act_sat_layer_down_wscales_dev(l);
+    }
+}
+
 namespace {
 // `load` makes one cudaMalloc per projection matrix, and the driver backs each call with 2 MiB granules
 // (measured on the RTX 5060: 300 buffers of 6.73 MiB asked 2019 MiB and cost 2400).  So a stage's real
@@ -384,6 +555,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
+    if (layer_lo <= 0 && g_layer_lb <= 0) act_sat_reset();
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
@@ -546,6 +718,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
+            // Load NVFP4 W4A4 routed-MoE activation saturation limits and ffn_down_exps.scale
+            const bool native_fp8_or_nvfp4 = gguf_has_native_fp8_or_nvfp4(gguf);
+            (void) act_sat_load_moe_from_gguf(gguf);
+            size_t dense_sat_loaded = 0;
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
@@ -558,6 +734,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                if (!native_fp8_or_nvfp4 && act_sat_enabled()) {
+                    if (const auto* sc = gguf.find_input_scale_for(tensor.name); sc != nullptr) {
+                        const float hi = read_gguf_scale_max(gguf, *sc);
+                        if (hi > 0.0f) {
+                            ref.act_limit = 6.0f * 448.0f * hi;
+                            act_sat_store().any = true;
+                            ++dense_sat_loaded;
+                        }
+                    }
+                }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
                     const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
@@ -618,6 +804,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 void* packed_ptr = nullptr;
+                // (act_limit already populated above if `.input_scale` is present)
                 DevicePtr packed;
                 if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
@@ -812,6 +999,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);
+        if (act_sat_store().any)
+            std::fprintf(stderr, "strata: NVFP4 activation saturation enabled (W4A4 range, STRATA_NVFP4_ACT_SAT=0 to disable)\n");
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();

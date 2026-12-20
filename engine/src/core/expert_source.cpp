@@ -6089,6 +6089,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
+                nj.expert = e;
                 nj.fmt = nullptr;
 #if defined(STRATA_HAVE_Q4S)
                 nj.q4s = q4s_b != nullptr ? q4s_h : nullptr;
@@ -6111,6 +6112,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 jo = (int16_t) njobs++;
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
+                nj.expert = d.jobs_multi[(size_t) prev].expert;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
 #if defined(STRATA_HAVE_Q4S)
                 nj.q4s = d.jobs_multi[(size_t) prev].q4s;

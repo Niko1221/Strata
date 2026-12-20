@@ -25,6 +25,8 @@ struct NativeGeom {
     int gu_type = -1, d_type = -1;    ///< ggml types
     size_t gu_row = 0, d_row = 0;     ///< bytes per gate/up row and per down row
     size_t up_off = 0, down_off = 0;  ///< inside the blob
+    const float* d_down_act_limits = nullptr;  ///< optional per-expert NVFP4 down clamp limits (indexed by local e)
+    const float* d_down_wscales = nullptr;     ///< optional per-expert down weight scales (`ffn_down_exps.scale`)
 };
 
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
@@ -35,7 +37,7 @@ bool native_supported(int gu_type, int d_type);
 bool gfx12_iq2s_default();
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.
-void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream);
+void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream, float act_limit = 0.0f);
 
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 2-byte aligned).  `xa` from quantize_act_native; H in `ha` (act_bytes(n, n_ff)); down into `dm` at the

@@ -247,5 +247,118 @@ class TrunkViewIq1s(unittest.TestCase):
             gc.collect()
 
 
+class ScaleFolding(unittest.TestCase):
+    def test_folds_dense_and_gu_scales_keeps_down_and_input_scale(self):
+        q = gguf.GGMLQuantizationType
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "nvfp4_qat.gguf", Path(td) / "trunk.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            meta = dict(META, **{"qwen4exp.block_count": 1, "qwen4exp.nextn_predict_layers": 0})
+            for key, val in meta.items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+
+            # Q8_0 dense tensor: 2 rows x 32 vals (1 block of 34 bytes per row)
+            q8 = np.zeros((2, 34), dtype=np.uint8)
+            q8[:, 0:2] = np.array([2.0, 4.0], dtype=np.float16).view(np.uint8).reshape(2, 2)
+            q8[:, 2:] = 7
+            # IQ3_S routed gate_exps: 2 experts x 1 row x 256 vals (1 block of 110 bytes)
+            iq3 = np.zeros((2, 1, 110), dtype=np.uint8)
+            iq3[:, 0, 0:2] = np.array([8.0, 16.0], dtype=np.float16).view(np.uint8).reshape(2, 2)
+            # IQ4_XS routed down_exps: 2 experts x 1 row x 256 vals (1 block of 136 bytes)
+            iq4 = np.zeros((2, 1, 136), dtype=np.uint8)
+            iq4[:, 0, 0:2] = np.array([1.0, 2.0], dtype=np.float16).view(np.uint8).reshape(2, 2)
+
+            w.add_tensor("blk.0.attn_output.weight", q8, raw_dtype=q.Q8_0)
+            w.add_tensor("blk.0.attn_output.scale", np.array([0.25], dtype=np.float32))
+            w.add_tensor("blk.0.attn_output.input_scale", np.array([0.01], dtype=np.float32))
+            w.add_tensor("blk.0.ffn_gate_exps.weight", iq3, raw_dtype=q.IQ3_S)
+            w.add_tensor("blk.0.ffn_gate_exps.scale", np.array([0.5, 0.125], dtype=np.float32))
+            w.add_tensor("blk.0.ffn_down_exps.weight", iq4, raw_dtype=q.IQ4_XS)
+            w.add_tensor("blk.0.ffn_down_exps.scale", np.array([2e-4, 4e-4], dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertIn("2 .scale folded", buf.getvalue())
+
+            r = gguf.GGUFReader(str(out))
+            t = {x.name: x for x in r.tensors}
+            self.assertNotIn("blk.0.attn_output.scale", t)
+            self.assertNotIn("blk.0.ffn_gate_exps.scale", t)
+            self.assertIn("blk.0.attn_output.input_scale", t)
+            self.assertIn("blk.0.ffn_down_exps.scale", t)
+
+            q8_out = np.asarray(t["blk.0.attn_output.weight"].data).reshape(2, 34)
+            d_q8 = np.frombuffer(q8_out[:, 0:2].tobytes(), dtype=np.float16)
+            np.testing.assert_allclose(d_q8, [0.5, 1.0])
+            np.testing.assert_array_equal(q8_out[:, 2:], q8[:, 2:])
+
+            iq3_out = np.asarray(t["blk.0.ffn_gate_exps.weight"].data).reshape(2, 110)
+            d_iq3 = np.frombuffer(iq3_out[:, 0:2].tobytes(), dtype=np.float16)
+            np.testing.assert_allclose(d_iq3, [4.0, 2.0])
+
+            # ffn_down_exps stays unchanged so FP32 post-down scaling avoids FP16 underflow
+            np.testing.assert_array_equal(np.asarray(t["blk.0.ffn_down_exps.weight"].data).reshape(2, 1, 136), iq4)
+            np.testing.assert_allclose(np.asarray(t["blk.0.ffn_down_exps.scale"].data), [2e-4, 4e-4])
+            del t, r
+            gc.collect()
+
+    def test_merged_q8_scale_and_input_scale_and_3d_q8_experts(self):
+        q = gguf.GGMLQuantizationType
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "merged.gguf", Path(td) / "trunk.gguf"
+            w = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            meta = dict(META, **{"qwen4exp.block_count": 1, "qwen4exp.nextn_predict_layers": 0,
+                                 "qwen4exp.embedding_length": 32})
+            for key, val in meta.items():
+                w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+            # Merged Q8_0 attn_qkv_gate (QKV + GATE rows x 32 vals = 1 block of 34B per row)
+            mg = np.zeros((QKV + GATE, 34), dtype=np.uint8)
+            mg[:, 0:2] = np.full(QKV + GATE, 4.0, dtype=np.float16).view(np.uint8).reshape(-1, 2)
+            # 3D Q8_0 routed experts (2 experts x 1 row x 32 vals)
+            ex = np.zeros((2, 1, 34), dtype=np.uint8)
+            ex[:, 0, 0:2] = np.array([8.0, 8.0], dtype=np.float16).view(np.uint8).reshape(2, 2)
+            w.add_tensor("blk.0.attn_qkv_gate.weight", mg, raw_dtype=q.Q8_0)
+            w.add_tensor("blk.0.attn_qkv_gate.scale", np.array([0.5], dtype=np.float32))
+            w.add_tensor("blk.0.attn_qkv_gate.input_scale", np.array([0.02], dtype=np.float32))
+            w.add_tensor("blk.0.ffn_up_exps.weight", ex, raw_dtype=q.Q8_0)
+            w.add_tensor("blk.0.ffn_up_exps.scale", np.array([0.5, 0.25], dtype=np.float32))
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+
+            r = gguf.GGUFReader(str(out))
+            t = {x.name: x for x in r.tensors}
+            self.assertNotIn("blk.0.attn_qkv_gate.scale", t)
+            self.assertIn("blk.0.attn_qkv.input_scale", t)
+            self.assertIn("blk.0.attn_gate.input_scale", t)
+            d_qkv = np.frombuffer(np.asarray(t["blk.0.attn_qkv.weight"].data).reshape(QKV, 34)[:, 0:2].tobytes(), dtype=np.float16)
+            d_gate = np.frombuffer(np.asarray(t["blk.0.attn_gate.weight"].data).reshape(GATE, 34)[:, 0:2].tobytes(), dtype=np.float16)
+            np.testing.assert_allclose(d_qkv, 2.0)
+            np.testing.assert_allclose(d_gate, 2.0)
+            d_ex = np.frombuffer(np.asarray(t["blk.0.ffn_up_exps.weight"].data).reshape(2, 34)[:, 0:2].tobytes(), dtype=np.float16)
+            np.testing.assert_allclose(d_ex, [4.0, 2.0])
+            del t, r
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()

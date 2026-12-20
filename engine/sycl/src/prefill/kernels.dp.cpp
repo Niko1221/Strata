@@ -3465,5 +3465,11 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     }
     check("gate_attn");
 }
+void clamp_f16_rows(const uint16_t* x, uint16_t* y, int64_t T, int64_t K, int64_t ldx, float limit, void* stream) {
+    (void) x; (void) y; (void) T; (void) K; (void) ldx; (void) limit; (void) stream;
+}
+void clamp_bf16_rows(const uint16_t* x, uint16_t* y, int64_t T, int64_t K, int64_t ldx, float limit, void* stream) {
+    (void) x; (void) y; (void) T; (void) K; (void) ldx; (void) limit; (void) stream;
+}
 
 }  // namespace strata::prefill

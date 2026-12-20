@@ -3547,14 +3547,16 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* STRATA_PD
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-__global__ void quantize_q8_1_kernel(const float* x_, block_q8_1* y_, long long n) {
+__global__ void quantize_q8_1_kernel(const float* x_, block_q8_1* y_, long long n, float act_limit = 0.0f) {
     pdl_trigger();
     pdl_wait();
     const float* STRATA_PDL_RESTRICT x = x_;
     block_q8_1* STRATA_PDL_RESTRICT y = y_;
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    q8_1_store(x[i], y, i);
+    float v = x[i];
+    if (act_limit > 0.0f) v = fminf(fmaxf(v, -act_limit), act_limit);
+    q8_1_store(v, y, i);
 }
 
 // swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
@@ -3564,11 +3566,33 @@ __global__ void quantize_q8_1_kernel(const float* x_, block_q8_1* y_, long long 
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
+__global__ void __launch_bounds__(256) scale_entries_out_kernel(float* __restrict__ out,
+                                                                const int32_t* __restrict__ grp_start,
+                                                                const int32_t* __restrict__ n_groups,
+                                                                const int32_t* __restrict__ ent_dst,
+                                                                const int32_t* __restrict__ ent_expert_ids,
+                                                                const float* __restrict__ down_wscales,
+                                                                int n_embd) {
+    const int e0 = grp_start[0], e1 = grp_start[*n_groups];
+    const long long total = (long long) (e1 - e0) * n_embd;
+    for (long long idx = (long long) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (long long) gridDim.x * blockDim.x) {
+        const int ent = e0 + (int) (idx / n_embd);
+        const int col = (int) (idx % n_embd);
+        const int dst = ent_dst[ent];
+        const float s = down_wscales[ent_expert_ids[dst]];
+        if (s != 1.0f) out[(long long) dst * n_embd + col] *= s;
+    }
+}
+
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                   const float* __restrict__ up,
                                                                   const int32_t* __restrict__ grp_start,
                                                                   const int32_t* __restrict__ n_groups, int n_ff,
-                                                                  block_q8_1* __restrict__ hq) {
+                                                                  block_q8_1* __restrict__ hq,
+                                                                  const int32_t* __restrict__ ent_dst = nullptr,
+                                                                  const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                                                  const float* __restrict__ down_act_limits = nullptr) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
@@ -3577,10 +3601,16 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
 #if defined(__HIPCC__)
-        const float h = (g / (1.0f + __expf(-g))) * up[i];
+        float h = (g / (1.0f + __expf(-g))) * up[i];
 #else
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
 #endif
+        if (down_act_limits != nullptr && ent_expert_ids != nullptr && ent_dst != nullptr) {
+            const int ent = (int) (i / n_ff);
+            const int eid = ent_expert_ids[ent_dst[ent]];
+            const float lim = down_act_limits[eid];
+            if (lim > 0.0f) h = fminf(fmaxf(h, -lim), lim);
+        }
         q8_1_store(h, hq, i);
     }
 }
@@ -6181,11 +6211,11 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, float act_limit) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
     launch_pdl(quantize_q8_1_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
-               x, (block_q8_1*) y, n);
+               x, (block_q8_1*) y, n, act_limit);
     check("quantize_q8_1_rows");
 }
 
@@ -9112,7 +9142,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     bool w64_kqp_bucketed = false;
     const int32_t* w64_cold_cnt = nullptr;
     const int32_t* w64_cold_idx = nullptr;
-    if (!g_grouped_v1 && !nib_layout(L) && g_exp_mode < 0 && g_exp_phase == 0 &&
+    if (!g_grouped_v1 && !nib_layout(L) && L.d_down_act_limits == nullptr && L.d_down_wscales == nullptr &&
+        g_exp_mode < 0 && g_exp_phase == 0 &&
         (grid_groups == 0 || grid_groups >= cap_groups)) {
         const bool hot_cold_ok = (exp_mode() == 8 && L.n_embd == 2048 && (gu_nt512() || strata::core::kqp_parallel_active() || std::getenv("STRATA_MOE_W64_TC") != nullptr));
         const int w64_rc = launch_moe_w64_tc_kq(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
@@ -9153,7 +9184,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
     static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
-    if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
+    if (v2 && !nib_layout(L) && L.d_down_act_limits == nullptr && L.d_down_wscales == nullptr && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         // (+ down rows' items spread evenly over the lanes, one load group: bitwise, harness 1.09-1.12x vs 1.03-1.06x;
@@ -9194,7 +9225,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
     const bool halo_skip_v2k = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) && std::getenv("STRATA_EXPERT_V2K") == nullptr;
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
-    if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
+    if (v2k && L.d_down_act_limits == nullptr && L.d_down_wscales == nullptr && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
@@ -9238,7 +9269,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512 Down for routed-only (non-sh9) layers (STRATA_IQ3_SH9=1).
-    if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&
+    if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 &&
+        L.d_down_act_limits == nullptr && L.d_down_wscales == nullptr && em0 == 8 && g_exp_phase == 0 &&
         L.n_embd == 2048 && L.n_ff == 512 && iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
         moe_sh9_iq_type_ok(L.gu_type) && (moe_sh9_iq_type_ok(L.d_type) || moe_sh9_type_ok(L.d_type))) {
         const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
@@ -9289,7 +9321,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.d_down_act_limits == nullptr && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -9512,7 +9544,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (gs_layout && !nib_layout(L) && L.d_down_act_limits == nullptr && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -9599,7 +9631,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else {
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
-                                                                                (int) L.n_ff, hq);
+                                                                                (int) L.n_ff, hq,
+                                                                                ent_dst, L.d_ent_expert_ids,
+                                                                                L.d_down_act_limits);
     }
     check("native_expert_grouped/swiglu");
     }
@@ -9608,15 +9642,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+    auto maybe_scale_down = [&]() {
+        if (L.d_down_wscales != nullptr && L.d_ent_expert_ids != nullptr && ent_dst != nullptr) {
+            const long long nout = (long long) cap_entries * L.n_embd;
+            scale_entries_out_kernel<<<(unsigned) ((nout + 255) / 256), 256, 0, s>>>(
+                out, grp_start, n_groups, ent_dst, L.d_ent_expert_ids, L.d_down_wscales, (int) L.n_embd);
+            check("native_expert_grouped/down_wscale");
+        }
+    };
 #if STRATA_DOWN_WS_BUILT
     if (down_ws_on(L)) {   // STRATA_DOWN_WS=1 (cc 6.0): the staged down rows, bitwise native_down_multi_kernel's
         launch_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
         check("native_expert_grouped/down ws");
+        maybe_scale_down();
         return;
     }
 #endif
     if (sm86_down_ws(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {
         check("native_expert_grouped/down sm86_ws");
+        maybe_scale_down();
         return;
     }
 #if STRATA_EXP_LAYOUTS
@@ -9679,7 +9723,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 default: break;
             }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        } else if (iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() && L.n_embd == 2048 && L.n_ff == 512 &&
+        } else if (L.d_down_wscales == nullptr && iq3_sh9_env() && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() && L.n_embd == 2048 && L.n_ff == 512 &&
                    cap_groups > 8 && moe_sh9_iq_type_ok(L.d_type)) {
             switch (L.d_type) {
                 case 18: launch_pdl(native_down_lds_iq_sh9_kernel<18, false>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const uint8_t*) nullptr, (const block_q8_1*) nullptr, (float*) nullptr, 0); break;
@@ -9790,6 +9834,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_DOWN_LDS_PDL_H
 #undef STRATA_DOWN_LDS_PDL
         check("native_expert_grouped/down");
+        maybe_scale_down();
         return;
     }
     const int em = em0d >= 5 ? kExpFallback : em0d;
@@ -9815,6 +9860,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+    maybe_scale_down();
 }
 
 bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigned long long* grp_ptr,

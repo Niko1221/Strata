@@ -76,6 +76,8 @@ struct NativeSharedWeights {
     void* q8_1 = nullptr;
     const void* x_q8_1 = nullptr;   // optional pre-quantized Q8_1 input for gate/up in shared_expert_multi
     void* q8_1_il = nullptr;        // optional interleaved Q8_1 scratch for native_mmvq_il (bit-exact!)
+    float gate_act_limit = 0.0f;    // NVFP4 W4A4 clamp limit for gate/up input (0 = off)
+    float down_act_limit = 0.0f;    // NVFP4 W4A4 clamp limit for down input after SwiGLU (0 = off)
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

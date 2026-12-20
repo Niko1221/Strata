@@ -46,7 +46,7 @@ namespace strata::prefill::fused_q36 {
 static_assert(kMoeEmbd == kQ36Embd && kMoeFF == kQ36FF && kMaxBatch == kQ36MaxBatch, "the Qwen3.6 shape");
 static_assert(sizeof(Batch) == 2 * sizeof(int) + kQ36MaxBatch * sizeof(const uint8_t*) && offsetof(Batch, blob) == 2 * sizeof(int),
               "fused_q36::Batch as moe_fused_q36.hpp declares it");
-static_assert(sizeof(NativeGeom) == 2 * sizeof(int) + 4 * sizeof(size_t) && offsetof(NativeGeom, up_off) == 2 * sizeof(int) + 2 * sizeof(size_t),
+static_assert(sizeof(NativeGeom) == 2 * sizeof(int) + 4 * sizeof(size_t) + 2 * sizeof(const float*) && offsetof(NativeGeom, up_off) == 2 * sizeof(int) + 2 * sizeof(size_t),
               "fused_q36::NativeGeom as moe_fused_q36.hpp declares it");
 }  // namespace strata::prefill::fused_q36
 

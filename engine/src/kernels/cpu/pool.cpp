@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/core/act_sat.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1407,6 +1408,12 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
             native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
         else
             native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        if (mjobs_[e].expert >= 0) {
+            if (const float* ws = strata::core::act_sat_layer_down_wscales_host(nfmt->layer); ws != nullptr) {
+                const float s = ws[mjobs_[e].expert];
+                if (s != 1.0f) for (int t = 0; t < mjobs_[e].nt; ++t) for (int r = r0; r < r1; ++r) mjobs_[e].out[t][r] *= s;
+            }
+        }
     }
 }
 
@@ -1550,7 +1557,7 @@ void ExpertPool::dep_task(int i) {
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t], mjobs_[e].expert);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
@@ -1577,6 +1584,12 @@ void ExpertPool::dep_task(int i) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    if (mjobs_[e].expert >= 0) {
+        if (const float* ws = strata::core::act_sat_layer_down_wscales_host(nfmt->layer); ws != nullptr) {
+            const float s = ws[mjobs_[e].expert];
+            if (s != 1.0f) for (int t = 0; t < mjobs_[e].nt; ++t) for (int r = r0; r < r1; ++r) mjobs_[e].out[t][r] *= s;
+        }
+    }
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1716,7 +1729,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t], mjobs_[e].expert);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

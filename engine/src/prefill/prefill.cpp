@@ -2,6 +2,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/act_sat.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -218,7 +219,7 @@ void group(const int32_t*, int64_t, int, int, void*, int32_t*, int32_t*, void*) 
 void group_bounds(const int32_t*, int, void*, void*) {}
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
 bool native_supported(int, int) { return false; }
-void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
+void quantize_act_native(const float*, int64_t, int64_t, void*, void*, float = 0.0f) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 bool native_wide() { return false; }
@@ -1724,6 +1725,26 @@ struct PrefillWarmer {
     }
 };
 
+struct ActSatScratch {
+    uint16_t* f16 = nullptr;
+    int64_t f16_cap = 0;
+    uint16_t* bf16 = nullptr;
+    int64_t bf16_cap = 0;
+    float* fz_dl = nullptr;
+    size_t fz_dl_cap = 0;
+    float* fz_ws = nullptr;
+    size_t fz_ws_cap = 0;
+    std::vector<float> fz_dl_h, fz_ws_h;
+    void release() noexcept {
+        if (f16) { (void) cudaFree(f16); f16 = nullptr; f16_cap = 0; }
+        if (bf16) { (void) cudaFree(bf16); bf16 = nullptr; bf16_cap = 0; }
+        if (fz_dl) { (void) cudaFree(fz_dl); fz_dl = nullptr; fz_dl_cap = 0; }
+        if (fz_ws) { (void) cudaFree(fz_ws); fz_ws = nullptr; fz_ws_cap = 0; }
+        fz_dl_h.clear();
+        fz_ws_h.clear();
+    }
+};
+
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
@@ -1957,6 +1978,7 @@ struct Prefill::Impl {
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
+    ActSatScratch act_sat;
 };
 
 namespace {
@@ -2130,6 +2152,7 @@ void Prefill::release() {
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
+    impl_->act_sat.release();
     if (impl_->cpu_x_stream) { (void) cudaStreamSynchronize(impl_->cpu_x_stream); (void) cudaStreamDestroy(impl_->cpu_x_stream); }
     if (impl_->cpu_x_ready) (void) cudaEventDestroy(impl_->cpu_x_ready);
     if (impl_->cpu_x_done) (void) cudaEventDestroy(impl_->cpu_x_done);
@@ -4463,11 +4486,53 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
+bool native_proj(Gemm& gm, ActSatScratch& scr, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                 const std::string& name, std::string& err, int64_t ldy = 0, int64_t ldx = 0,
+                 const uint16_t* X_bf16 = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    const uint16_t* X_use = X;
+    const uint16_t* X_bf16_use = X_bf16;
+    int64_t ldx_use = ldx;
+    if (w->act_limit > 0.0f && T > 0 && w->ne0 > 0) {
+#if defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION) || defined(STRATA_GPU_METAL)
+        (void) scr;
+        err = "prefill: NVFP4-QAT activation clamping is not yet implemented on this backend";
+        return false;
+#else
+        const int64_t need = T * w->ne0;
+        if (X_bf16 != nullptr) {
+            if (need > scr.bf16_cap) {
+                if (scr.bf16) (void) cudaFree(scr.bf16);
+                if (cudaMalloc((void**) &scr.bf16, (size_t) need * 2) != cudaSuccess) {
+                    scr.bf16 = nullptr; scr.bf16_cap = 0; err = "prefill: act_sat bf16 scratch"; return false;
+                }
+                scr.bf16_cap = need;
+            }
+            clamp_bf16_rows(X_bf16, scr.bf16, T, w->ne0, ldx, w->act_limit, gm.stream());
+            X_bf16_use = scr.bf16;
+            ldx_use = 0;
+        }
+        if (X != nullptr && X == X_bf16) {
+            X_use = scr.bf16;
+        } else if (X != nullptr) {
+            if (need > scr.f16_cap) {
+                if (scr.f16) (void) cudaFree(scr.f16);
+                if (cudaMalloc((void**) &scr.f16, (size_t) need * 2) != cudaSuccess) {
+                    scr.f16 = nullptr; scr.f16_cap = 0; err = "prefill: act_sat f16 scratch"; return false;
+                }
+                scr.f16_cap = need;
+            }
+            clamp_f16_rows(X, scr.f16, T, w->ne0, ldx, w->act_limit, gm.stream());
+            X_use = scr.f16;
+            ldx_use = 0;
+        }
+#ifdef STRATA_RTX30_CUDA
+        gm.invalidate_x_cache();
+#endif
+#endif
+    }
     const bool ct = g_cold.begin();
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
+    gm.native(X_use, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx_use, X_bf16_use);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
@@ -6244,12 +6309,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!qkvz_cat_done) {
-                        if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!qkv_is_bf16 && !native_proj(m.gemm, m.act_sat, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
                         if (!z_is_bf16 && (!kva_state_only || kva_gdn_norm) &&
-                            !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
+                            !native_proj(m.gemm, m.act_sat, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
                     }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
@@ -6310,7 +6375,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
 #endif
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
                     }
@@ -6357,17 +6422,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!kv_cat_done) {
-                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
 #endif
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                    if (!kva_state_only && !native_proj(m.gemm, m.act_sat, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
@@ -6751,7 +6816,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
+                    if (!native_proj(m.gemm, m.act_sat, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
@@ -6896,11 +6961,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         if (sh_cat_done) {
                         } else {
-                            if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+                            if (!native_proj(m.gemm, m.act_sat, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                             if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, kFF, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
 #endif
-                            if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+                            if (!native_proj(m.gemm, m.act_sat, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                             if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, kFF, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
 #endif
@@ -6910,7 +6975,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, &sh_bf16);
 #endif
                         }
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, sh_bf16 ? m.sh_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, sh_bf16 ? m.sh_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, kFF, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
 #endif
@@ -7049,7 +7114,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else if (fused_nat) {
                             // When native_h12p/h11p (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
                             if (!((strata::core::r9700_pf_active() || (strata::core::kqp_amd_pf() && m.mixed_h != nullptr)) && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
-                                fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                                fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs, strata::core::act_sat_layer_gu_limit((int) l));
                         }
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
@@ -7109,18 +7174,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             pt.mark(kPfGemmGU, cs);
                             if (fp4_nat) {
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off,
+                                                           strata::core::act_sat_layer_down_limits_dev((int) l),
+                                                           strata::core::act_sat_layer_down_wscales_dev((int) l)};
                                 fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             } else if (fp8_nat) {
                                 fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off,
+                                                           strata::core::act_sat_layer_down_limits_dev((int) l),
+                                                           strata::core::act_sat_layer_down_wscales_dev((int) l)};
                                 fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 dm16_used = fp8_mxf_tc::dm_f16_used();
                             } else if (fused_nat) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                                if (strata::core::act_sat_layer_down_wscales_host((int) l) != nullptr) {
+                                    err = "prefill: ffn_down_exps.scale is not yet supported on HIP prefill kernels";
+                                    return false;
+                                }
+#endif
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off,
+                                                           strata::core::act_sat_layer_down_limits_dev((int) l),
+                                                           strata::core::act_sat_layer_down_wscales_dev((int) l)};
                                 if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
@@ -7599,6 +7676,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 use_i8_cpu = strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
 #endif
                                              cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
+                                             !strata::core::act_sat_active() &&
+                                             strata::core::act_sat_layer_down_wscales_host((int) l) == nullptr &&
                                              strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type);
 #endif
                                 const size_t act_stride = use_i8_cpu ? std::max(AB, (size_t) (N / 32) * 36) : AB;
@@ -7719,6 +7798,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         for (int r0j = 0; r0j < m.cnt[(size_t) e]; r0j += strata::kernels::cpu::MAXT) {
                                             strata::kernels::cpu::ExpertJobMulti j;
                                             j.blob = cpu_blob[(size_t) e];
+                                            j.expert = e;
 #if defined(STRATA_HAVE_Q4S)
                                             j.q4s = q4s_l ? cpu_q4s[(size_t) e] : nullptr;
 #endif
@@ -7880,7 +7960,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             else if (fz_fp8) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                            else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs, strata::core::act_sat_layer_gu_limit((int) l));
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
                             if (static bool said = false; !said) {
@@ -8615,8 +8695,48 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         size_t fz_j0 = 0;
                         fused::NativeGeom fz_geom{};
                         if (fz_staged) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                            if (!order.empty() && strata::core::act_sat_layer_down_wscales_host((int) l) != nullptr) {
+                                err = "prefill: ffn_down_exps.scale is not yet supported on HIP prefill";
+                                return false;
+                            }
+#endif
                             const auto& f = lay.fmt[(size_t) l];
-                            fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                            const size_t alloc_cap = (std::max)(order.size(), (size_t) m.g->n_expert);
+                            auto upload_reord = [&](const float* src_h, float*& dev_buf, size_t& cap,
+                                                    std::vector<float>& host_buf, bool& ok) -> const float* {
+                                ok = true;
+                                if (src_h == nullptr || order.empty()) return nullptr;
+                                if (alloc_cap > cap) {
+                                    if (dev_buf) (void) cudaFree(dev_buf);
+                                    if (cudaMalloc((void**) &dev_buf, alloc_cap * sizeof(float)) == cudaSuccess) cap = alloc_cap;
+                                    else { dev_buf = nullptr; cap = 0; ok = false; return nullptr; }
+                                }
+                                host_buf.resize(order.size());
+                                for (size_t oi = 0; oi < order.size(); ++oi) host_buf[oi] = src_h[order[oi]];
+                                if (m.up_ring.h2d(dev_buf, host_buf.data(), host_buf.size() * sizeof(float), m.cs) != cudaSuccess) {
+                                    ok = false;
+                                    return nullptr;
+                                }
+                                return dev_buf;
+                            };
+                            bool dl_ok = true, ws_ok = true;
+                            const float* dl_dev = upload_reord(strata::core::act_sat_layer_down_limits_host((int) l),
+                                                               m.act_sat.fz_dl, m.act_sat.fz_dl_cap, m.act_sat.fz_dl_h, dl_ok);
+                            const float* ws_dev = upload_reord(strata::core::act_sat_layer_down_wscales_host((int) l),
+                                                               m.act_sat.fz_ws, m.act_sat.fz_ws_cap, m.act_sat.fz_ws_h, ws_ok);
+                            if (!dl_ok || !ws_ok) {
+                                err = "prefill: failed to upload ffn_down_exps scales/limits for fz_staged";
+                                return false;
+                            }
+                            fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, dl_dev, ws_dev};
+                        } else if (!order.empty() && strata::core::act_sat_layer_down_wscales_host((int) l) != nullptr) {
+                            err = "prefill: ffn_down_exps.scale requires CUDA fused prefill (unsupported on MMQ / STRATA_EXPERT_I8 / non-fused prefill routes)";
+                            return false;
+                        }
+                        if (!order_peer.empty() && strata::core::act_sat_layer_down_wscales_host((int) l) != nullptr) {
+                            err = "prefill: ffn_down_exps.scale is not supported with --peer-device";
+                            return false;
                         }
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
@@ -11477,8 +11597,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
@@ -11494,7 +11614,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
@@ -11508,9 +11628,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
-                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (qsa_fuse_nr()) {
@@ -11628,7 +11748,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
@@ -11641,11 +11761,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
                         bool sh_bf16 = false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs, &sh_bf16);
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, sh_bf16 ? m.sh_h : nullptr)) return false;
+                        if (!native_proj(m.gemm, m.act_sat, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, sh_bf16 ? m.sh_h : nullptr)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);

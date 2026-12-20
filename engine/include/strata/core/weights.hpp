@@ -106,6 +106,8 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// NVFP4 W4A4 activation saturation limit (6.0 * 448.0 * input_scale); 0.0f = disabled.
+    float act_limit = 0.0f;
 };
 
 struct LoadReport {

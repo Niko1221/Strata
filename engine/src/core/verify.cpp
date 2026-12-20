@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/act_sat.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -288,6 +289,7 @@ inline int64_t select_long_at() {
 }
 // 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
+    if (strata::core::act_sat_active()) return false;
 #if defined(STRATA_USE_HIP)
     static const int forced = [] {
         const char* v = std::getenv("STRATA_QFUSE_HC");
@@ -401,7 +403,7 @@ inline bool route_window_on() {
            strata::core::kqp_amd_dec();
 #endif
 }
-inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+inline bool g_qfuse() { if (strata::core::act_sat_active()) return false; static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #ifdef STRATA_Q4_OPT
 // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
 #define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
@@ -2457,17 +2459,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
-        auto quant_in = [&](const float* x, int n_in) {
+        auto quant_in = [&](const float* x, int n_in, float act_limit = 0.0f) {
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
-                strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
+                strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs, act_limit);
                 il_ready = true;
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in, n, cs);
+            native_quantize_q8_1(x, xq_, n_in, n, cs, act_limit);
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
@@ -2518,7 +2520,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    wout->native_type == 8 && !strata::core::act_sat_active();
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -2546,7 +2548,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
-                if (!q8_attn) quant_in(xm, (int) N);
+                if (!q8_attn || wqkv->act_limit > 0.0f) quant_in(xm, (int) N, wqkv->act_limit);
                 bool gdn_qkvz_fused = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
 #ifdef STRATA_HAVE_DENSE_I8_TC_MULTI
@@ -2895,7 +2897,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 6, grp);
                 // STRATA_QFUSE / R9700_Q4_GDN_FUSE_Q8: done above by gdn_step_norm_multi / gdn_tree_wy_norm / gdn_step_norm_groups_q8;
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
-                if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (!(batch_rec_ ? gdn_q_done : gdn_qfuse) || wout->act_limit > 0.0f) quant_in(y_ + (size_t) tb * ZV, (int) ZV, wout->act_limit);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
@@ -2967,7 +2969,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
-                if (!q8_attn) quant_in(xm, (int) N);
+                if (!q8_attn || wq->act_limit > 0.0f) quant_in(xm, (int) N, wq->act_limit);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
 #ifdef STRATA_WITH_LOOP
@@ -3839,7 +3841,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 stamp(l, 14, grp);
-                if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if ((!qsa_gated_q8_done && !qsa_fused_gq) || wo->act_limit > 0.0f) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD), wo->act_limit);
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
@@ -3871,6 +3873,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
             const int sh9_max_n = (strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) ? 16 : 8;
             if (ar_on() && n >= 1 && n <= sh9_max_n && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+                !strata::core::act_sat_active() && strata::core::act_sat_layer_down_wscales_dev((int) l) == nullptr &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
                 lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
@@ -4190,6 +4193,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             nsw.q8_1_il = (sh_fork || !g_mmvq_il()) ? nullptr : xil_;
+            nsw.gate_act_limit = wsg->act_limit;
+            nsw.down_act_limit = wsd->act_limit;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
 #if defined(STRATA_HAVE_Q4S)
@@ -4204,18 +4209,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
-            if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            const float gu_lim = strata::core::act_sat_layer_gu_limit((int) l);
+            const bool sh_lim_match = (wsg->act_limit == gu_lim);
+            if (!sh_lim_match) qdedup = false;
+            if (qdedup && (!q8_ffn || gu_lim > 0.0f)) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs, gu_lim);
             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
             // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
             const bool sh_reuse_q8 =
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
+                sh_lim_match && q8_ffn && n >= 9 && strata::kernels::cpu::expert_layout().native &&
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
                 strata::kernels::shared_expert_w64_tc_enabled();
 #elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                (strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) && q8_ffn && n >= 1 &&
+                sh_lim_match && (strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) && q8_ffn && n >= 1 &&
                 strata::kernels::cpu::expert_layout().native &&
                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                 !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu;
@@ -4227,7 +4235,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            if (sh9_want && sg_ready) {
+            if (sh9_want && sg_ready && !strata::core::act_sat_active()) {
                 sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
                 sg_gated_[grp] = true;
             } else
@@ -4272,9 +4280,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
 #endif
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
-                quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            } else if (!qdedup && !q8_ffn) {
-                quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs, strata::core::act_sat_layer_gu_limit((int) l));
+            } else if (!qdedup && (!q8_ffn || strata::core::act_sat_layer_gu_limit((int) l) > 0.0f)) {
+                quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs, strata::core::act_sat_layer_gu_limit((int) l));
             }
         } else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
@@ -4344,6 +4352,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                     if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                    L.d_down_act_limits = strata::core::act_sat_layer_down_limits_dev((int) l);
+                    L.d_down_wscales = strata::core::act_sat_layer_down_wscales_dev((int) l);
+                    L.d_ent_expert_ids = ids_ + tb * K;
                     native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                           nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
@@ -4359,6 +4370,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+                L.d_down_act_limits = strata::core::act_sat_layer_down_limits_dev((int) l);
+                L.d_down_wscales = strata::core::act_sat_layer_down_wscales_dev((int) l);
+                L.d_ent_expert_ids = ids_ + tb * K;
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
 #endif
@@ -4391,7 +4405,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             {   // braces: on CUDA q4_lite this block is the body of the sh9 `else` above (the base had one statement there)
                 bool ac_ran = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (moe_ac_done_[grp] && lay.native) {
+                if (moe_ac_done_[grp] && lay.native && !strata::core::act_sat_active() &&
+                    strata::core::act_sat_layer_down_wscales_dev((int) l) == nullptr) {
                     const auto& f = lay.fmt[(size_t) l];
                     NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                     ac_ran = native_expert_grouped_atomic_r97(L, p_ptr, p_start, p_counts, p_dst, p_tok, w_ + tb * K,
@@ -5007,6 +5022,7 @@ bool Verifier::capture(int T, std::string& err) {
     strata::kernels::shared_expert_coop_init_r97();
     strata::kernels::gdn_mixer_coop_init_r97();
 #endif
+    strata::core::act_sat_warm_device();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -7011,6 +7027,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    strata::core::act_sat_warm_device();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;

@@ -1849,7 +1849,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
     if (!x_q8_1) {
-        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream, nw.gate_act_limit);
         x_q8_1 = nw.q8_1;
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -1914,10 +1914,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #else
     if (fused_swiglu_q81_enabled()) {
 #endif
-        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream, nw.down_act_limit);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream, nw.down_act_limit);
     }
     if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
         native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
@@ -2044,7 +2044,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else {
         const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
         if ((native_gate || native_up) && !x_q8_1) {
-            native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
+            native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream, native->gate_act_limit);
             x_q8_1 = native->q8_1;
         }
         if (native_gate)
@@ -2067,7 +2067,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // quantizers produced.  The legacy silu is the double-precision `ref/moe.py` form (`swilu_kind` 0).
     if (paired) {
         if (native_down) {
-            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream, native->down_act_limit);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
                 std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
@@ -2081,7 +2081,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else if (native_projection) {
         native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
         if (native_down) {
-            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream, native->down_act_limit);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
                 std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
@@ -2095,7 +2095,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     } else if (native_down) {
         // no fused entry for the Q8_1 contract; the swilu pass and the q8_1 quantizer stay separate
         swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
-        native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+        native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream, native->down_act_limit);
     } else if (down_form.act_kind == 1) {
         if (n_ff % 256 != 0) {
             std::fprintf(stderr, "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
@@ -2117,7 +2117,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // gate and up projections, then silu(gate) * up in place in `gate`
     const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
     if ((native_gate || native_up) && !x_q8_1) {
-        native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
+        native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream, native->gate_act_limit);
         x_q8_1 = native->q8_1;
     }
     if (native_gate)
@@ -2129,7 +2129,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
     if (native_projection && native_down && fused_swiglu_q81_enabled()) {
-        native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
+        native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream, native->down_act_limit);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     } else {
         if (native_projection)
@@ -2141,7 +2141,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         // what `ggml_mul_mat` does for every matmul in the model.  It used to be rounded to fp16 with no
         // justification beyond "the kernel takes fp16".
         if (native_down) {
-            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream);
+            native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, stream, native->down_act_limit);
             native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {

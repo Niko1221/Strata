@@ -697,12 +697,15 @@
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     float h[4], am = 0.0f;
+                    const float dlim = geo.d_down_act_limits != nullptr ? geo.d_down_act_limits[e] : 0.0f;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         float gt = acc[i][n][c], up = acc[i][n][2 + c];
                         if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }   // (the expert's s_gate / s_up)
                         const float hv = gt / (1.0f + __expf(-gt)) * up;
-                        h[i] = isfinite(hv) ? hv : 0.0f;
+                        float hval = isfinite(hv) ? hv : 0.0f;
+                        if (dlim > 0.0f) hval = fminf(fmaxf(hval, -dlim), dlim);
+                        h[i] = hval;
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
@@ -771,8 +774,12 @@
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
                           "down epilogue warp staging must fit inside wt double-buffer");
-            const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
-            down_epilogue_coalesced<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale);
+            const float base_scale = (WT == T_NVFP4) ? t_down : 1.0f;
+            const float ext_scale = geo.d_down_wscales != nullptr ? geo.d_down_wscales[e] : 1.0f;
+            if (geo.d_down_wscales != nullptr)
+                down_epilogue_coalesced<WW, 2, true, DM16>(smem, dm, acc, row0, nrows, rbase, base_scale * ext_scale);
+            else
+                down_epilogue_coalesced<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, base_scale);
 #endif
         } else {
 #pragma unroll
@@ -786,6 +793,7 @@
                         if (r < nrows) {
                             float v = acc[i][n][q];
                             if constexpr (WT == T_NVFP4) v *= t_down;   // (the expert's s_down)
+                            if (geo.d_down_wscales != nullptr) v *= geo.d_down_wscales[e];
                             if constexpr (DM16) {
                                 const __half hv = __float2half_rn(v);
                                 reinterpret_cast<uint16_t*>(dm)[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] =

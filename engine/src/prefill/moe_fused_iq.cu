@@ -279,13 +279,17 @@ Tables tables(void* scratch, int n_expert) {
 }
 
 // ---- activations in natural order: one warp per 64 values
-__global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
+__global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa, float act_limit = 0.0f) {
     const int lane = threadIdx.x & 31;
     const int64_t warps_per_blk = (int64_t) (blockDim.x / 32);
     const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
     for (int64_t w = (int64_t) blockIdx.x * warps_per_blk + threadIdx.x / 32; w < nblk; w += stride) {
         const float r0 = x[w * 64 + lane], r1 = x[w * 64 + 32 + lane];
-        const float v0 = isfinite(r0) ? r0 : 0.0f, v1 = isfinite(r1) ? r1 : 0.0f;
+        float v0 = isfinite(r0) ? r0 : 0.0f, v1 = isfinite(r1) ? r1 : 0.0f;
+        if (act_limit > 0.0f) {
+            v0 = fminf(fmaxf(v0, -act_limit), act_limit);
+            v1 = fminf(fmaxf(v1, -act_limit), act_limit);
+        }
         float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -4233,10 +4237,10 @@ bool native_supported(int gu_type, int d_type) {
     return requested() || d.w12;
 }
 
-void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
+void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream, float act_limit) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
-    quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
+    quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa, act_limit);
     ck(cudaGetLastError(), "quantize_act_native");
 }
 

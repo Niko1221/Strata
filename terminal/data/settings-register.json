@@ -52352,6 +52352,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NVFP4_ACT_SAT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/act_sat.hpp",
+     "line": 48,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "Auto-enabled when a non-FP8/non-NVFP4 GGUF carries .input_scale tensors (W4A4 activation clamping at +/- 2688 * input_scale); set 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NVFP4_DEC_SM120",
    "backends": [
     "cuda"

@@ -41,10 +41,10 @@ bool native_mmvq_multi_exact();
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
-                          void* stream);
+                          void* stream, float act_limit = 0.0f);
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
-                                 int n_in, int ncols, void* stream);
+                                 int n_in, int ncols, void* stream, float act_limit = 0.0f);
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);

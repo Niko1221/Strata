@@ -3885,7 +3885,8 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream, float act_limit) {
+    (void) act_limit;
     validate_shape_quant(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
@@ -3911,7 +3912,8 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
-                                 int n_in, int ncols, void* stream) {
+                                 int n_in, int ncols, void* stream, float act_limit) {
+    (void) act_limit;
     validate_shape_quant(n_in, ncols);
     validate_pointer(gate);
     validate_pointer(up);

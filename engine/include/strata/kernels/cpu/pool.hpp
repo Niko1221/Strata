@@ -63,6 +63,7 @@ struct ExpertJob {
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
     int nt = 0;
+    int expert = -1;                 ///< expert id (0..n_expert-1) for per-expert NVFP4 activation saturation
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};
     /// Plan v0.3 P6: a native pack's activations (the layer's `vec_dot_type`), one per token.

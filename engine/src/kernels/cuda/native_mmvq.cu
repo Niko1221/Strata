@@ -175,14 +175,15 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
-__global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
+__global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in, float act_limit) {
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     Q81Block* STRATA_PDL_RESTRICT y = y_;
     pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
     pdl_wait();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
+    float xi = x[i];
+    if (act_limit > 0.0f) xi = fminf(fmaxf(xi, -act_limit), act_limit);
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
@@ -194,11 +195,12 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
-                                                   Q81Block* __restrict__ y, int n_in) {
+                                                   Q81Block* __restrict__ y, int n_in, float act_limit) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    if (act_limit > 0.0f) xi = fminf(fmaxf(xi, -act_limit), act_limit);
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
@@ -3315,10 +3317,11 @@ __global__ void native_q8_1_interleave_kernel(const Q81Block* __restrict__ y, in
 // interleaved copy's ints and scales (an int is four codes, gathered from lanes 4p..4p+3 with two shuffles).
 __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81Block* __restrict__ y,
                                                int* __restrict__ bm, int* __restrict__ pm, float* __restrict__ dl,
-                                               int n_in, int n_total, int cp) {
+                                               int n_in, int n_total, int cp, float act_limit) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;   // n_total is a multiple of 32: only whole warps return
-    const float xi = x[i];
+    float xi = x[i];
+    if (act_limit > 0.0f) xi = fminf(fmaxf(xi, -act_limit), act_limit);
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
@@ -4471,7 +4474,7 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
+void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream, float act_limit) {
     validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T);
     validate_pointer(x);
     validate_pointer(x_q8_1);
@@ -4481,12 +4484,12 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
-               static_cast<Q81Block*>(x_q8_1), n_total);
+               static_cast<Q81Block*>(x_q8_1), n_total, act_limit);
     launch_check();
 }
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
-                                 int n_in, int ncols, void* stream) {
+                                 int n_in, int ncols, void* stream, float act_limit) {
     validate_shape(n_in, ncols, Q8K, STRATA_VERIFY_MAX_T);
     validate_pointer(gate);
     validate_pointer(up);
@@ -4496,7 +4499,7 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     native_swiglu_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0,
                                          static_cast<cudaStream_t>(stream)>>>(
-        gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
+        gate, up, static_cast<Q81Block*>(x_q8_1), n_total, act_limit);
     launch_check();
 }
 
@@ -5187,7 +5190,8 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
 }
 
-void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
+void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream,
+                             float act_limit) {
     validate_shape(n_in, ncols);
     if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
     validate_pointer(x);
@@ -5200,7 +5204,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     native_quantize_q8_1_il_kernel<<<unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
                                      static_cast<cudaStream_t>(stream)>>>(
         x, static_cast<Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
-        const_cast<float*>(parts.d), n_in, n_total, cp);
+        const_cast<float*>(parts.d), n_in, n_total, cp, act_limit);
     launch_check();
 }
 
@@ -5731,7 +5735,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 
 #else  // STRATA_HIP_GFX906: no interleaved path
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
-void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
+void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*, float) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");
 }
 void native_q8_1_interleave(const void*, void*, int, int, void*) {
