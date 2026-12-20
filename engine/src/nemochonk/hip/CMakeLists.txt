@@ -16,6 +16,8 @@ enable_language(HIP)
 find_package(hip CONFIG REQUIRED)
 find_package(hipblas CONFIG REQUIRED)
 find_package(Threads REQUIRED)
+# The HIP device linker needs PIC relocations from every static lib it links, as in the standalone HIP build.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 get_filename_component(_nc_dir "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 get_filename_component(_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
@@ -135,6 +137,18 @@ if(_nc_is_x86)
 endif()
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
+
+add_executable(ncx_cpu_expert_test ${_nc_dir}/ncx/ncx_cpu_expert_test.cpp ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_pack.cpp)
+target_include_directories(ncx_cpu_expert_test PRIVATE ${_nc_dir}/ncx ${_nc_dir})
+target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd nemochonk_core)
+
+add_library(ncx_vision STATIC ${_nc_dir}/ncx/ncx_vision.cu ${_nc_dir}/ncx/ncx_vision_cpu.cpp ${_nc_dir}/ncx/ncx_vision_img.cpp ${_nc_dir}/ncx/ncx_kernels.cu ${_nc_dir}/ncx/ncx_pack.cpp)
+target_include_directories(ncx_vision PUBLIC ${_nc_dir}/ncx ${_nc_dir} PRIVATE ${_engine_root}/third_party/stb)
+target_link_libraries(ncx_vision PUBLIC nemochonk_core ncx_zstd Threads::Threads)
+add_executable(ncx_vision_test ${_nc_dir}/ncx/ncx_vision_test.cpp)
+# ncx_vision_test.cpp has no device code. Compiling it as HIP links through the HIP driver, which puts the ROCm runtime directory on the rpath.
+set_source_files_properties(${_nc_dir}/ncx/ncx_vision_test.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(ncx_vision_test PRIVATE ncx_vision)
 
 # naming: the ncx runtime ships as strata-nemochonk (--serve / --version / --info entry points); the PR #10138 engine exe is built as strata-nemochonk-pr
 set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)
