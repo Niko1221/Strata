@@ -2086,7 +2086,8 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      *, already_admitting: bool = False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
@@ -2098,10 +2099,17 @@ class StrataEngine:
             if REQUEST_PRIORITY:
                 self.slot_cv.notify_all()
 
+        slot_wait = None
+
         def has_turn():
+            nonlocal slot_wait
             if REQUEST_PRIORITY:
                 if new and all(self.slot_busy):
-                    self._reap_orphan_slots()
+                    freed = self._reap_orphan_slots()
+                    # A priority request can wait for a slot before ever taking the control lines (#1603).
+                    if not freed and not already_admitting and slot_wait is None:
+                        self.admitting += 1
+                        slot_wait = time.monotonic()
                 return self._priority_next() is entry
             turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
             return turn and (not new or ADMIT_SHORT_FIRST <= 0 or self._admit_next() is entry)
@@ -2152,6 +2160,8 @@ class StrataEngine:
                     yield None
         finally:
             with self.slot_cv:
+                if slot_wait is not None:
+                    self.admitting = max(0, self.admitting - 1)
                 previous_waiting = self.waiting
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
@@ -2160,6 +2170,9 @@ class StrataEngine:
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
+            if slot_wait is not None and PAR_COUNTERS:
+                self.par_counters["queued"] += 1
+                self.par_counters["queue_wait_s"] += time.monotonic() - slot_wait
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
         return True
@@ -2577,7 +2590,8 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt), new=REQUEST_PRIORITY)
+                                ok = yield from self._take_control(cancel, len(prompt), new=REQUEST_PRIORITY,
+                                                                  already_admitting=admit_wait)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen

@@ -480,6 +480,13 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self._check_leaked_busy_slot()
 
     def test_metrics_count_a_slot_wait_on_the_engine(self):
+        self._check_slot_wait_counters()
+
+    def test_priority_reports_waiting_for_a_slot_until_the_leak_is_reaped(self):
+        with mock.patch.object(tp.server, "REQUEST_PRIORITY", True):
+            self._check_slot_wait_counters()
+
+    def _check_slot_wait_counters(self):
         with mock.patch.object(tp.server, "PAR_COUNTERS", True):
             self._check_leaked_busy_slot()
             counts = self.get("/metrics")["live"]["par_counters"]

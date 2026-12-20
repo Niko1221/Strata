@@ -12,6 +12,7 @@ from serve import test_responses
 class RequestPriorityTest(unittest.TestCase):
     def setUp(self):
         self.e = engine_without_process()
+        self.e.par_counters = {"queued": 0, "queue_wait_s": 0.0}
 
     def until(self, condition):
         deadline = time.monotonic() + 5
@@ -45,9 +46,10 @@ class RequestPriorityTest(unittest.TestCase):
             thread.start()
             self.until(lambda: e.waiting == len(threads))
 
-        with mock.patch.object(server, "REQUEST_PRIORITY", True, create=True):
+        with mock.patch.object(server, "REQUEST_PRIORITY", True, create=True), mock.patch.object(server, "PAR_COUNTERS", True):
             enqueue(0)
             enqueue(-1)
+            self.until(lambda: e.admitting == 2)
             e.ctl.release()
             with e.slot_cv:
                 e.slot_busy[-1] = False
@@ -55,6 +57,31 @@ class RequestPriorityTest(unittest.TestCase):
             for thread in threads:
                 thread.join(5)
         self.assertEqual(order, [(-1, True), (0, True)])
+        self.assertEqual(e.admitting, 0)
+        self.assertEqual(e.par_counters["queued"], 2)
+
+    def test_cancel_drops_the_priority_slot_wait(self):
+        e = self.e
+        e.slot_busy[:] = [True] * e.batch
+        e.slot_claims.update(range(e.batch))
+        cancel = threading.Event()
+        result = []
+
+        def wait():
+            result.append(yield_from_control(e, cancel, new=True))
+
+        with mock.patch.object(server, "REQUEST_PRIORITY", True):
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            try:
+                self.until(lambda: e.admitting == 1)
+            finally:
+                cancel.set()
+                with e.slot_cv:
+                    e.slot_cv.notify_all()
+                thread.join(5)
+        self.assertEqual(result, [False])
+        self.assertEqual((e.admitting, e.waiting), (0, 0))
 
     def test_suspended_request_can_resume_while_urgent_request_needs_a_slot(self):
         e = self.e
