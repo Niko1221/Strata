@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
-def compare(dense, candidate, vocab=202048):
+def compare(dense, candidate, vocab=202048, *, row_names=None):
     if vocab < 2 or dense.stat().st_size != candidate.stat().st_size:
         raise ValueError("unequal logit sizes or invalid vocabulary")
     size = dense.stat().st_size
@@ -37,9 +37,15 @@ def compare(dense, candidate, vocab=202048):
         term = np.exp(y) - np.exp(x) * (1 + d)
         term[near] = np.exp(x[near]) * (np.expm1(d[near]) - d[near])
         divergence.append(float(term.sum()))
-    return dict(rows=len(a), vocab=vocab, exact_rows=equal, top1_equal=top,
+    result = dict(rows=len(a), vocab=vocab, exact_rows=equal, top1_equal=top,
                 max_abs=delta, mean_kl=float(np.mean(divergence)), max_kl=max(divergence),
                 passed=equal == len(a))
+    if row_names is not None:
+        names = list(row_names)
+        if len(names) != len(a) or len(set(names)) != len(a):
+            raise ValueError("expected a unique label for each logit row")
+        result["kl_by_prompt"] = dict(zip(names, divergence))
+    return result
 
 
 if __name__ == "__main__":

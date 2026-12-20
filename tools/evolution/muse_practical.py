@@ -9,7 +9,11 @@ import re
 import sys
 from xml.etree import ElementTree
 
-from muse_compare import execute
+from muse_compare import DENSE_SHA, digest, execute
+from muse_kl import compare
+
+COMPACT_SHA = "3fb2915a8cefb313d3e67237a4522e4a6cd8fc06959c53c93e3b6b772b7a0ff3"
+QSA_SHA = "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba"
 
 SOURCE = "https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907"
 PAGODA_SHA = "0221b0589379ba83a6c0b9d5ed9f1de2e129c78ba26b6d289414d6bcb4324dc1"
@@ -158,6 +162,42 @@ def assess(name, text):
         return {"check_error": str(exc)[:200]}
 
 
+def shared_index(dense, moe, option):
+    if option == "off":
+        return "off"
+    if option:
+        paths = [Path(option)]
+    else:
+        paths = list(dict.fromkeys(p.parent / "muse.qsa" for p in (dense, moe)))
+        paths = [p for p in paths if p.is_file()]
+        if not paths:
+            return "off"
+    if any(digest(p) != QSA_SHA for p in paths):
+        raise ValueError("QSA digest differs from the pinned index")
+    return str(paths[0].resolve(strict=True))
+
+
+def identities(args):
+    hashes = {}
+    for name, path, expected in (("dense", args.dense, DENSE_SHA), ("moe", args.moe, COMPACT_SHA)):
+        hashes[name] = digest(path)
+        if hashes[name] != expected:
+            raise ValueError(f"{name} digest mismatch, refusing inference")
+    hashes["engine"] = digest(args.engine)
+    if args.julietta:
+        hashes["julietta"] = digest(args.julietta)
+    return hashes
+
+
+def prompt_parity(output, arm, cases, vocab):
+    # Each row precedes the first generated token for a shared prompt.
+    dense = output / "dense.f32"
+    other = output / (arm + ".f32")
+    if dense.stat().st_size != 4 * vocab * len(cases):
+        raise ValueError("unexpected prompt count")
+    return compare(dense, other, vocab, row_names=cases)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("engine", "dense", "moe", "pagoda", "output"):
@@ -168,12 +208,17 @@ def main():
     ap.add_argument("--prepare", action="store_true")
     args = ap.parse_args()
     cases = tasks(args.pagoda)
+    if not args.prepare:
+        hashes = identities(args)
     tk, requests = prompts(args.dense, cases)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output/"requests.json").write_text(json.dumps(requests))
     print({k: len(v[0]) for k, v in requests.items()}, flush=True)
     if args.prepare:
         return
+    index = shared_index(args.dense, args.moe, args.qsa_index)
+    hashes["qsa"] = QSA_SHA if index != "off" else None
+    (args.output/"sha256.json").write_text(json.dumps(hashes, indent=2))
     if prompts(args.moe, cases)[1] != requests:
         raise ValueError("model prompt mismatch")
     arms = {"dense": args.dense, "moe": args.moe}
@@ -183,16 +228,17 @@ def main():
     baseline = {}
     for arm, model in arms.items():
         flags = ["--gpus", args.gpus, "--ram-budget-mib", "12288"]
-        if args.qsa_index:
-            flags.extend(["--qsa-index", args.qsa_index])
+        flags.extend(["--qsa-index", index])
         if arm == "julietta":
             flags.extend(["--julietta-layer0", str(args.julietta)])
         rows = execute(args.engine, model, flags, list(requests.values()), args.output/arm,
-                       len(tk.tokens), ctx=12288)
+                       len(tk.tokens), dump=True, ctx=12288)
         log = (args.output/f"{arm}.log").read_text(encoding="utf-8", errors="replace")
         if arm == "julietta" and "Julietta top-3 active on layer 0" not in log:
             raise ValueError("Julietta dispatch was not confirmed")
-        scores[arm] = {}
+        if index != "off" and sum(map(int, re.findall(r"Muse QSA loaded (\d+) layers", log))) != 13:
+            raise ValueError("QSA activation was not confirmed for 13 layers")
+        scores[arm] = {"prompt_logits": prompt_parity(args.output, arm, requests, len(tk.tokens))}
         for (name, (ids, limit)), row in zip(requests.items(), rows):
             tokens = row["tokens"]
             stop = tokens[-1] in (tk.special_ids["tokenizer.ggml.eos_token_id"],

@@ -151,7 +151,7 @@ python tools/evolution/muse_practical.py $env:STRATA_MUSE_ENGINE $env:STRATA_MUS
 
 Use --prepare to save and inspect the prompt IDs without running inference. Use --julietta layer0.mgjt to add a third arm. The runner applies the Muse template with low reasoning effort and opens the user-facing response directly. Each arm runs one greedy generation per task. The limits are 512 tokens for a Python parking tariff, 3,072 for an SVG of a pelican riding a bicycle and 8,192 for Pagoda. The runner stops at EOS or EOT. The benchmark saves generated text, token IDs, timing and comparisons with Dense.
 
-Python scoring uses a restricted arithmetic interpreter and 22 boundary cases. Unsupported syntax is reported separately. SVG parsing and HTML structure are preliminary checks. Review the rendered bicycle, bird and pagoda separately before drawing visual conclusions. The script does not run generated JavaScript or report an official Pagoda score. Use the separate teacher-forced comparison for KL.
+Python scoring uses a restricted arithmetic interpreter and 22 boundary cases. Unsupported syntax is reported separately. SVG parsing and HTML structure are preliminary checks. Review the rendered bicycle, bird and pagoda separately before drawing visual conclusions. The script does not run generated JavaScript or report an official Pagoda score. Before inference, the runner checks the Dense, compact MoE and optional QSA digests. Both models use the same QSA file. The report includes the first-token KL for each task across the full vocabulary and a separate token sequence match. A zero first-token KL does not cover later steps. Use the teacher-forced comparison for additional matched prefixes.
 
 ## Host memory policy
 
