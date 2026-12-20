@@ -244,6 +244,14 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
             elif m.kind == "mmproj" and wants_pictures:
                 st.parts.append(Part("mmproj", "the picture reader", v_gb))
+        if family == "qwen4-35b-a3b" and mtp == "on" and _q4.is_main_converted_config(cfg):
+            runtime = cfg.get(_q4.MTP_CONFIG_KEY)
+            if not runtime or _q4.mtp_files_missing(runtime, main=True):
+                model_file = _q4.model_arg(cfg["args"])
+                folder = Path(model_file).parent
+                sources = [folder.parent.parent] if folder.parent.name == _q4.MAIN_SUBDIR else []
+                if not _q4.find_mtp(model_file, sources) and not any(p.kind == "mtp" for p in st.parts):
+                    st.parts.append(Part("mtp", "the draft layer", _q4.size_of(_q4.MTP_FILE) / 1e9))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
             if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):

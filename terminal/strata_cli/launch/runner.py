@@ -1074,7 +1074,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
-        elif mtp_word in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY):
+        elif mtp_word in ("on", "auto") and not cfg.get(qwen4_family.MTP_CONFIG_KEY) and not qwen4_family.is_main_converted_config(cfg):
             found = qwen4_family.find_mtp(qwen4_family.model_arg(cfg.get("args")))
             if found is not None:
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
@@ -1877,10 +1877,10 @@ class Runner:
                 # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
                 # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
                 # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
-                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                # gone is qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
                 mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
-            if self.is_qwen4() and self.mac_qwen4_layer_needed():
-                mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
+            if self.is_qwen4() and self.qwen4_layer_needed():
+                mtp_word = "on"                              # setup fetches or converts the runtime this installed profile is missing
         if self.is_qwen4() and s.ple:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
@@ -1995,12 +1995,11 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
             return False
 
-    def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
-        """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is
-        gone; on a Mac its mtp-q2_0.gguf or the recorded MTP.strata is gone): the launch said "already installed with these choices" and fetched nothing (Q4-METAL2, round 4; the owner's edge case on every platform).
-        True = run setup again with --mtp on.  Auto and Off never get here (an installed model with Auto fetches nothing); a whole layer and the .strata tiers are untouched."""
+    def qwen4_layer_needed(self, path: Path | None = None) -> bool:
+        """Run Setup when an explicitly selected Qwen4 drafter still needs the converted runtime for this profile."""
         s = self.s
-        if s.family != "qwen4-35b-a3b" or not (str(s.mtp or "").lower() == "on" or str(s.drafting or "").strip().lower() in ("mtp", "on")):
+        mtp = s.mtp or {"mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
+        if s.family != "qwen4-35b-a3b" or mtp != "on":
             return False
         try:
             from strata_control import qwen4_family as q4
@@ -2009,11 +2008,13 @@ class Runner:
             if path is None:
                 return False
             cfg = read_config(path)
-            if not q4.is_gguf_build(q4.build_of_config(cfg)):
-                return False                                 # the .strata tiers: their install already holds the layer, untouched
+            gguf = q4.is_gguf_build(q4.build_of_config(cfg))
+            main = q4.is_main_converted_config(cfg)
+            if not (gguf or main):
+                return False
             key = cfg.get(q4.MTP_CONFIG_KEY)
-            metal = str(cfg.get("backend") or "").lower() == "metal"      # a Mac: the Metal layout (rt + mtp-q2_0.gguf + the MTP.strata); CUDA / HIP: the mtp-rt runtime (dense.bin)
-            return not key or q4.mtp_files_missing(key, gguf=True, metal=metal) is not None
+            metal = str(cfg.get("backend") or "").lower() == "metal"
+            return not key or q4.mtp_files_missing(key, gguf=gguf, metal=metal, main=main) is not None
         except Exception:                                    # noqa: BLE001 - an unreadable config is setup's to report; nothing changes here
             return False
 
@@ -2022,7 +2023,7 @@ class Runner:
         setup "--mtp off", and setup keeps that at every later run, so Auto read it as "the draft layer is off" and started without a drafter (0.2.13.1, REAL-USE-1).
         Then setup runs again with "--mtp on", and the start is the one a first launch with that choice gets.  A model the feed says has no draft layer stays off."""
         s = self.s
-        if self.mac_qwen4_layer_needed(path):
+        if self.qwen4_layer_needed(path):
             return True
         if s.mtp is not None or s.drafting is None or s.family not in modelstate.HELPER_FAMILIES:
             return False                                     # (a Mac's setup takes the --mtp word too: setup_args)
@@ -2127,8 +2128,11 @@ class Runner:
                 # the copy that is installed is not what this launch uses (another --data-dir): the start runs setup with the given folder, so
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
+        mtp = s.mtp
+        if self.is_qwen4() and mtp is None and s.drafting in ("on", "mtp"):
+            mtp = "on"
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
-                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
+                                 config=path, desc=desc, mtp=mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
 
     def loop_backend(self) -> str | None:

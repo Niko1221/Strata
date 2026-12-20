@@ -117,6 +117,51 @@ class Which(unittest.TestCase):
         self.assertIsNone(value(args_for(drafting="auto"), "--mtp"))            # Auto stays setup's own rule
         self.assertEqual(value(args_for(drafting="mtp", mtp="off"), "--mtp"), "off")      # an explicit --mtp wins
 
+    def test_explicit_mtp_prepares_an_installed_main_tier_without_a_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "models" / FAM
+            paths = F.main_paths(folder, "Compact")
+            paths["pack"].mkdir(parents=True)
+            paths["gguf"].touch()
+            config = Path(tmp) / "compact.json"
+            base = {**BASE, "args": ["--native", str(paths["gguf"]), "--pack", str(paths["pack"]), "--kv-grow"],
+                    "backend": "cuda"}
+            config.write_text(json.dumps(base), encoding="utf-8")
+            with mock.patch.object(R.Runner, "catalog", create=True) as cat:
+                cat.installed_config.return_value = config
+                cat.resolve.side_effect = lambda model, family: (family, model)
+                for choices in ({"mtp": "on"}, {"drafting": "mtp"}):
+                    with self.subTest(**choices):
+                        r = runner_for(FAM, model="Compact", vision="off", **choices)
+                        r.feed = None
+                        r.move_data = False
+                        r.existing_data_dir = lambda: None
+                        r.installed_card_args = lambda: []
+                        self.assertTrue(r.layer_back(config))
+                        with mock.patch.object(R.Runner, "intel_chosen", return_value=False):
+                            self.assertEqual(value(r.setup_args(), "--mtp"), "on")
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="auto").layer_back(config))
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="off", drafting="mtp").layer_back(config))
+                cat.rows.return_value = []
+                plan = modelstate.assess(cat, FAM, "Compact", config=config, mtp="on")
+                self.assertEqual([(part.kind, part.gb) for part in plan.parts],
+                                 [("mtp", F.size_of(F.MTP_FILE) / 1e9)])
+                raw = paths["dir"] / F.MTP_FILE
+                raw.touch()
+                with raw.open("r+b") as f:
+                    f.truncate(F.size_of(F.MTP_FILE))
+                self.assertEqual(modelstate.assess(cat, FAM, "Compact", config=config, mtp="on").parts, [])
+                config.write_text(json.dumps({**base, F.MTP_CONFIG_KEY: str(raw)}), encoding="utf-8")
+                self.assertTrue(runner_for(FAM, model="Compact", mtp="on").layer_back(config))
+                with mock.patch.object(F, "find_mtp", return_value=raw):
+                    self.assertNotIn(F.MTP_CONFIG_KEY, derive(base, mtp="on"))
+                runtime = paths["mtp_rt"]
+                runtime.mkdir(parents=True)
+                for name in ("dense.bin", "dense.txt", "experts.txt"):
+                    (runtime / name).touch()
+                config.write_text(json.dumps({**base, F.MTP_CONFIG_KEY: str(runtime)}), encoding="utf-8")
+                self.assertFalse(runner_for(FAM, model="Compact", mtp="on").layer_back(config))
+
     def test_the_safety_net_fetch_of_a_missing_draft_layer_asks_setup_for_mtp_on_for_an_installed_qwen4(self):
         """W1-8, the `layer_fetch` clause of #9407: the start's safety net (Runner.fetch_missing_drafter sets `_layer_fetch`) runs setup to fetch a draft layer that is gone from an INSTALLED Qwen4 model;
         setup must hear --mtp on, or it reads auto and defers the very layer the net is there to fetch.  Without the net a start of an installed model sends no --mtp (every start would run setup again)."""
