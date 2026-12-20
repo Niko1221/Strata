@@ -391,7 +391,12 @@ std::vector<int64_t> Gguf::ia(const std::string& key) const {
 
 // ---------------------------------------------------------------- Stager
 namespace {
+#if defined(__APPLE__)
+// mincore requires page-aligned addresses. Apple silicon uses 16 KiB pages.
+const size_t PAGE = (size_t) getpagesize();
+#else
 constexpr uint64_t PAGE = 4096;
+#endif
 constexpr uint64_t PIECE = 16ull << 20;   // 4 threads x 16 MiB: 3.4 GB/s from the NVMe; more of either did not read faster
 constexpr int READERS = 4;
 constexpr uint64_t MERGE_GAP = 1ull << 20;   // tensors closer than this in a file are read as one range
@@ -415,13 +420,26 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         const int pf = ::open(g.shard_path(s).c_str(), O_RDONLY);
         if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         plain_fd_.push_back(pf);
+#if defined(__APPLE__)
+        // Darwin controls caching per descriptor. Keep the plain descriptor for cached pieces.
+        int df = ::open(g.shard_path(s).c_str(), O_RDONLY);
+        if (df >= 0 && ::fcntl(df, F_NOCACHE, 1) < 0) {
+            ::close(df);
+            df = -1;
+        }
+#else
         // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
         const int df = ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
         if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
+#endif
         no_direct |= df < 0;
         direct_fd_.push_back(df);
     }
+#if defined(__APPLE__)
+    if (no_direct) std::fprintf(stderr, "gguf: F_NOCACHE unavailable, reading through the page cache\n");
+#else
     if (no_direct) std::fprintf(stderr, "gguf: the model's file system refuses O_DIRECT: read through the page cache\n");
+#endif
 #endif
     groups_.resize(groups.size());
     for (size_t i = 0; i < groups.size(); ++i) {
@@ -538,7 +556,9 @@ void Stager::read_group(G& gr) {
     std::vector<std::thread> th;
     for (int r = 0; r < READERS; ++r)
         th.emplace_back([&, r] {
-#ifndef _WIN32
+#if defined(__APPLE__)
+            std::vector<char> inc(PIECE / PAGE);
+#elif !defined(_WIN32)
             std::vector<unsigned char> inc(PIECE / PAGE);
 #endif
             try {
