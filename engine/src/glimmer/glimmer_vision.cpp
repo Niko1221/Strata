@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -538,7 +539,8 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             err = "NCXV_THREADS must be a positive integer";
             return false;
         }
-        n_threads = std::min(n_threads, static_cast<int>(v));
+        const long max_i = static_cast<long>(std::numeric_limits<int>::max());
+        n_threads = std::min(n_threads, static_cast<int>(std::min(v, max_i)));
     }
 
     // Bilinear resize to S x S and normalize with (x/255 - mean) / std

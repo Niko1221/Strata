@@ -60,7 +60,7 @@ struct VmmBuffer {
     bool ensure_mapped(size_t needed_bytes) {
         if (!base) return false;
         size_t target = ((needed_bytes + gran - 1) / gran) * gran;
-        if (target > reserved_bytes) target = reserved_bytes;
+        if (target > reserved_bytes) return false;
         if (target <= mapped_bytes) return true;
         const size_t add = target - mapped_bytes;
         CUmemAllocationProp prop{};
@@ -89,10 +89,17 @@ struct VmmBuffer {
 
     void release() {
         if (!base) return;
-        if (mapped_bytes > 0) cuMemUnmap(base, mapped_bytes);
-        for (auto h : handles) cuMemRelease(h);
+        if (mapped_bytes > 0) {
+            const CUresult r = cuMemUnmap(base, mapped_bytes);
+            if (r != CUDA_SUCCESS) std::fprintf(stderr, "[glimmer] cuMemUnmap failed: %d\n", static_cast<int>(r));
+        }
+        for (auto h : handles) {
+            const CUresult r = cuMemRelease(h);
+            if (r != CUDA_SUCCESS) std::fprintf(stderr, "[glimmer] cuMemRelease failed: %d\n", static_cast<int>(r));
+        }
         handles.clear();
-        cuMemAddressFree(base, reserved_bytes);
+        const CUresult rf = cuMemAddressFree(base, reserved_bytes);
+        if (rf != CUDA_SUCCESS) std::fprintf(stderr, "[glimmer] cuMemAddressFree failed: %d\n", static_cast<int>(rf));
         base = 0;
         reserved_bytes = 0;
         mapped_bytes = 0;
@@ -134,6 +141,8 @@ struct DeviceWorkspace {
     bool nc_fp8_valid = false;
 
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
+    float* tap_stage = nullptr; // [max_t, H] staging on GPU0 for stall-free cross-device tap copies
+    bool tap_stage_busy = false;
     float* taps = nullptr;      // [max_t, 5 * H]
     float* df_ctx = nullptr;    // [max_t, H]
     float* df_delta = nullptr;  // [16, 1664]
@@ -384,6 +393,9 @@ struct GlimmerEngine::Impl {
             w.attn_gate = w.alloc<float>(static_cast<size_t>(kMaxChunk) * cfg.n_head * cfg.head_dim);
             w.attn_out  = w.alloc<float>(static_cast<size_t>(kMaxChunk) * cfg.n_head * cfg.head_dim);
             w.branch    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
+            if (model.num_gpus == 2 && d == 0 && model.df_cfg.enabled) {
+                w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
+            }
             w.ffn_g     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * I);
             w.ffn_u     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * I);
             w.ffn_act   = w.alloc<float>(static_cast<size_t>(kMaxChunk) * I);
@@ -475,6 +487,10 @@ struct GlimmerEngine::Impl {
     }
 
     ~Impl() {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            cudaSetDevice(d);
+            if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
+        }
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
@@ -857,17 +873,23 @@ struct GlimmerEngine::Impl {
                         static_cast<size_t>(H) * sizeof(float), T,
                         cudaMemcpyDeviceToDevice, w.stream));
                 } else {
+                    if (w.tap_stage_busy) {
+                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done, 0));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        w.tap_stage, w.res, static_cast<size_t>(T) * H * sizeof(float),
+                        cudaMemcpyDeviceToDevice, w.stream));
                     GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap, w.stream));
                     GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
                     GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap, 0));
                     GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
                         tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
-                        w.res, static_cast<size_t>(H) * sizeof(float),
+                        w.tap_stage, static_cast<size_t>(H) * sizeof(float),
                         static_cast<size_t>(H) * sizeof(float), T,
                         cudaMemcpyDefault, tw.stream));
                     GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap_done, tw.stream));
+                    w.tap_stage_busy = true;
                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_tap_done, 0));
                 }
                 ++tap_idx;
             }
@@ -1140,7 +1162,13 @@ struct GlimmerEngine::Impl {
             graph_draft_tried = true;
             cudaGraph_t g = nullptr;
             if (cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                draft_propose_body();
+                try {
+                    draft_propose_body();
+                } catch (...) {
+                    cudaStreamEndCapture(w.stream, &g);
+                    if (g) cudaGraphDestroy(g);
+                    throw;
+                }
                 if (cudaStreamEndCapture(w.stream, &g) == cudaSuccess && g) {
                     cudaGraphInstantiate(&graph_draft, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
