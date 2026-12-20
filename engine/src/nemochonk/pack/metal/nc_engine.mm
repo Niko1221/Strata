@@ -104,6 +104,7 @@ struct Engine {
     // scratch
     uint32_t TMAX = getenv("NC_TMAX") ? uint32_t(atoi(getenv("NC_TMAX"))) : 4096u;
     uint32_t maxctx = 32768;
+    uint32_t scores_bq = 256u;
     id<MTLBuffer> Sa, Sb, X, XH, XS, PROJ, CO, QN, KN, BETA, DECAY, OG, U, UH, UPD;
     id<MTLBuffer> QB, KB, VB, IKR, QIN, QI, WI, SEL, SCORES, ATT, ATTH;
     id<MTLBuffer> RL, IDX, WGT, ZIN, ZINH, HQ, AQ, AHQ, YQ, ZN, HD, HDH, SH, SHH, XSH, ZNH;
@@ -161,7 +162,7 @@ struct Engine {
         // residency (create early so build_chunked_sec4 and nb() register all allocations)
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-            rd.initialCapacity = 128;
+            rd.initialCapacity = 256;
             NSError* e2 = nil;
             resset = [dev newResidencySetWithDescriptor:rd error:&e2];
             if (resset) {
@@ -296,14 +297,20 @@ struct Engine {
     }
 
     id<MTLBuffer> nb(size_t bytes) {
+        if (bytes == 0 || uint64_t(bytes) > uint64_t([dev maxBufferLength])) return nil;
         id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (b) memset([b contents], 0, bytes);
+        // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
+        // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
+        if (b && bytes <= (4u << 20)) memset([b contents], 0, bytes);
         if (@available(macOS 15.0, *)) { if (resset && b) [resset addAllocation:b]; }
         return b;
     }
 
     bool alloc_scratch(std::string& err) {
         const size_t T = TMAX;
+        // Cap SCORES scratch to <= 256 MiB across 128K..1M+ context windows
+        const uint64_t max_q_for_256m = (256ull << 20) / std::max<uint64_t>(1ull, uint64_t(maxctx) * 4ull);
+        scores_bq = uint32_t(std::max<uint64_t>(1ull, std::min<uint64_t>({uint64_t(TMAX), 256ull, max_q_for_256m})));
         Sa = nb(T * 3 * 3072 * 4); Sb = nb(T * 3 * 3072 * 4);
         X = nb(T * 3072 * 4); XH = nb(T * 3072 * 4); XS = nb(T * 3072 * 4);
         PROJ = nb(T * 18528 * 4); CO = nb(T * 16896 * 4);
@@ -311,7 +318,7 @@ struct Engine {
         OG = nb(T * 1536 * 4); U = nb(T * 1536 * 4); UH = nb(T * 1536 * 4); UPD = nb(T * 3072 * 4);
         QB = nb(T * 4096 * 4); KB = nb(T * 256 * 4); VB = nb(T * 256 * 4); IKR = nb(T * 128 * 4);
         QIN = nb(T * 3072 * 4); QI = nb(T * 512 * 4); WI = nb(T * 4 * 4);
-        SEL = nb(T * 2048 * 4); SCORES = nb(size_t(std::min<uint32_t>(TMAX, 256u)) * maxctx * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
+        SEL = nb(T * 2048 * 4); SCORES = nb(size_t(scores_bq) * size_t(maxctx) * 4u); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
         HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
@@ -329,11 +336,15 @@ struct Engine {
                 kc[lid] = nb(size_t(maxctx) * 256 * 2);
                 vc[lid] = nb(size_t(maxctx) * 256 * 2);
                 ikc[lid] = nb(size_t(maxctx) * 128 * 2);
+                if (!kc[lid] || !vc[lid] || !ikc[lid]) {
+                    err = "KV/indexer cache allocation failed for maxctx=" + std::to_string(maxctx);
+                    return false;
+                }
             }
         }
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
-        if (!Sa || !LOGITS || !SCORES) { err = "scratch allocation failed"; return false; }
+        if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
         return true;
     }
 
@@ -806,7 +817,7 @@ struct Engine {
             const uint32_t qfirst = (2048u > pos0 + 1u) ? (2048u - pos0 - 1u) : 0u;  // first chunk-local query with n > 2048
             const uint32_t nstride = maxctx;
             for (uint32_t q0 = qfirst; q0 < T;) {
-                const uint32_t bq = std::min<uint32_t>(T - q0, 256);
+                const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
                 PSO_SET("nc_dsa_scores");
                 [E setBuffer:QI offset:0 atIndex:0];
                 [E setBuffer:WI offset:0 atIndex:1];
@@ -1210,7 +1221,7 @@ struct Engine {
         const uint32_t qfirst = (2048u > pos0 + 1u) ? (2048u - pos0 - 1u) : 0u;
         const uint32_t nstride = maxctx;
         for (uint32_t q0 = qfirst; q0 < T;) {
-            const uint32_t bq = std::min<uint32_t>(T - q0, 256);
+            const uint32_t bq = std::min<uint32_t>(T - q0, scores_bq);
             PSO_SET("nc_dsa_scores");
             [E setBuffer:qi offset:qioff atIndex:0];
             [E setBuffer:wi offset:wioff atIndex:1];
@@ -3010,7 +3021,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompts") prompts = nx();
         else if (a == "--out") outf = nx();
         else if (a == "--gen") gen = atoi(nx().c_str());
-        else if (a == "--ctx") ctx = uint32_t(atoi(nx().c_str()));
+        else if (a == "--ctx") ctx = uint32_t(strtoull(nx().c_str(), nullptr, 10));
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--trace") trace_path = nx();
         else if (a == "--max-blocks") max_blocks = atoi(nx().c_str());
