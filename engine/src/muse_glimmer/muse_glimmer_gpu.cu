@@ -323,6 +323,7 @@ public:
         cuda_check(cudaSetDevice(dev_), "cudaSetDevice");
         cudaDeviceProp prop{};
         cuda_check(cudaGetDeviceProperties(&prop, dev_), "cudaGetDeviceProperties");
+        sm_ = prop.major * 10 + prop.minor;
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
@@ -669,7 +670,8 @@ public:
             k_head_finalize<<<blocks_of(V), kThreads>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
             if (best) {
                 int id = -1;
-                ::strata::greedy::k_top1<<<1, 256>>>(logits_, (int) V, reinterpret_cast<int*>(x_));
+                ::strata::greedy::launch_top1(logits_, (int) V, reinterpret_cast<int*>(x_),
+                                              strata_greedy_blocks(sm_, (int) V, (int) N));
                 cuda_check(cudaGetLastError(), "greedy selection");
                 cuda_check(cudaMemcpy(&id, x_, sizeof(id), cudaMemcpyDeviceToHost), "greedy token");
                 if (id < 0 || id >= V) throw std::runtime_error("invalid GPU token");
@@ -1359,6 +1361,7 @@ private:
     bool dma_used_[2] = {false, false};
     std::vector<void*> host_pinned_;
     std::vector<void*> host_pageable_;
+    int sm_ = 0;
     float* x_ = nullptr;
     float* h_ = nullptr;
     float* q_ = nullptr;

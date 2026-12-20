@@ -1,4 +1,5 @@
 """Run both CPU regression cases from the directory containing the probes."""
+
 import argparse
 import subprocess
 import sys
@@ -35,9 +36,17 @@ def main():
                 *tokens,
             )
         run(
-            sys.executable, here / "compare.py", folder,
-            "--layers", str(layers), "--hidden", str(width),
-            "--vocab", str(width), "--tokens", str(len(tokens)),
+            sys.executable,
+            here / "compare.py",
+            folder,
+            "--layers",
+            str(layers),
+            "--hidden",
+            str(width),
+            "--vocab",
+            str(width),
+            "--tokens",
+            str(len(tokens)),
         )
 
 
