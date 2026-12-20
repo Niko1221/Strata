@@ -772,34 +772,59 @@ void bmg_gdn_projection(sycl::queue& q, const uint16_t* x, int64_t ldx, const ui
 }
 void gemm(sycl::queue& q, const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
                  int64_t ldy, float beta) {
+    constexpr int Rows = 4;
     const int64_t nblk = (N + kOut - 1) / kOut;
-    const int64_t total_sg = T * nblk;
+    const int64_t tblk = (T + Rows - 1) / Rows;
+    const int64_t total_sg = tblk * nblk;
     const int64_t wgs = (total_sg + kSgPerWg - 1) / kSgPerWg;
     q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t)(wgs * kSgPerWg * kLanes)), sycl::range<1>(kSgPerWg * kLanes)),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int64_t id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
         if (id >= total_sg) return;   // (whole sub-group: uniform)
-        const int64_t t = id / nblk, n0 = (id % nblk) * kOut;
-        const uint32_t* xr = reinterpret_cast<const uint32_t*>(X + t * ldx);
+        const int64_t t0 = (id / nblk) * Rows, n0 = (id % nblk) * kOut;
+        const int64_t nr = std::min<int64_t>(Rows, T - t0);
+        const uint32_t* xr[Rows];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) xr[r] = reinterpret_cast<const uint32_t*>(X + (t0 + (r < nr ? r : 0)) * ldx);
         const uint32_t* wr[kOut];
-        float acc[kOut];
-        for (int o = 0; o < kOut; ++o) { wr[o] = reinterpret_cast<const uint32_t*>(W + (n0 + (o < N - n0 ? o : 0)) * K); acc[o] = 0.0f; }
+        float acc[Rows][kOut];
+#pragma unroll
+        for (int o = 0; o < kOut; ++o) wr[o] = reinterpret_cast<const uint32_t*>(W + (n0 + (o < N - n0 ? o : 0)) * K);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+            for (int o = 0; o < kOut; ++o) acc[r][o] = 0.0f;
         const int lane = (int) sg.get_local_linear_id();
         for (int64_t k2 = lane; k2 < K / 2; k2 += kLanes) {
-            const uint32_t xv = xr[k2];
-            const float x0 = bf16lo(xv), x1 = bf16hi(xv);
+            float wlo[kOut], whi[kOut];
+#pragma unroll
             for (int o = 0; o < kOut; ++o) {
                 const uint32_t wv = wr[o][k2];
-                acc[o] = sycl::fma(bf16lo(wv), x0, acc[o]);
-                acc[o] = sycl::fma(bf16hi(wv), x1, acc[o]);
+                wlo[o] = bf16lo(wv);
+                whi[o] = bf16hi(wv);
+            }
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const uint32_t xv = xr[r][k2];
+                const float x0 = bf16lo(xv), x1 = bf16hi(xv);
+#pragma unroll
+                for (int o = 0; o < kOut; ++o) {
+                    acc[r][o] = sycl::fma(wlo[o], x0, acc[r][o]);
+                    acc[r][o] = sycl::fma(whi[o], x1, acc[r][o]);
+                }
             }
         }
-        for (int o = 0; o < kOut; ++o) {
-            const float s = sycl::reduce_over_group(sg, acc[o], sycl::plus<float>());
-            if (lane == 0 && n0 + o < N) {
-                float* y = Y + t * ldy + n0 + o;
-                *y = beta == 0.0f ? s : sycl::fma(beta, *y, s);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (r >= nr) break;
+#pragma unroll
+            for (int o = 0; o < kOut; ++o) {
+                const float s = sycl::reduce_over_group(sg, acc[r][o], sycl::plus<float>());
+                if (lane == 0 && n0 + o < N) {
+                    float* y = Y + (t0 + r) * ldy + n0 + o;
+                    *y = beta == 0.0f ? s : sycl::fma(beta, *y, s);
+                }
             }
         }
     });
@@ -917,12 +942,23 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
     workload_trace::Scope trace("gemm.bf16_to_f32", stream_, T, N, K, ldx ? ldx : K, ldy);
     const float alpha = 1.0f;
-    {   // CLEAN-6.0: the repeatable path for skinny outputs (see strata_bf16_det)
+    {   // CLEAN-6.0: the repeatable path for skinny outputs (see strata_bf16_det).
+        // When built without oneMKL on Battlemage, our ESIMD XMX GEMM is already deterministic (fixed K order)
+        // and faster than strata_bf16_det for N >= 16 (e.g. GDN alpha/beta N=48); keep strata_bf16_det for N < 16 (e.g. hc inject N=4).
         static const int det_mode = [] { const char* v = std::getenv("STRATA_SYCL_BF16_DET"); return v == nullptr || v[0] == 0 ? 1 : std::atoi(v); }();
         const int64_t xs = ldx ? ldx : K;
-        if (det_mode != 0 && (K & 1) == 0 && (xs & 1) == 0 && N <= (det_mode == 2 ? (int64_t) 1 << 30 : (int64_t) 64) &&
+        auto& queue = *strata::q_of(stream_);
+#ifdef STRATA_SYCL_NO_ONEMKL
+        const bool esimd_det_ok = det_mode == 1 &&
+            strata::intel_gpu_gen(queue.get_device()) == strata::IntelGpuGen::Battlemage &&
+            N >= 16 && T >= 32 && (K % 16) == 0 && (ldy % 4) == 0 &&
+            (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
+            (reinterpret_cast<uintptr_t>(Y) & 63u) == 0;
+#else
+        const bool esimd_det_ok = false;
+#endif
+        if (!esimd_det_ok && det_mode != 0 && (K & 1) == 0 && (xs & 1) == 0 && N <= (det_mode == 2 ? (int64_t) 1 << 30 : (int64_t) 64) &&
             (reinterpret_cast<uintptr_t>(X) & 3u) == 0 && (reinterpret_cast<uintptr_t>(W) & 3u) == 0) {
-            auto& queue = *strata::q_of(stream_);
             constexpr int64_t kGdnOut = strata::core::kCompiledGeometry.ssm_v_heads;
             constexpr int64_t kGdnIn  = strata::core::kCompiledGeometry.n_embd;
             if (kGdnOut > 0 && kGdnOut % 4 == 0 && kGdnIn % 32 == 0 &&
