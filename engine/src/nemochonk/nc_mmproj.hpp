@@ -18,7 +18,7 @@
 #include <functional>
 #include <string>
 #include <thread>
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
 #include <unordered_map>
@@ -1184,7 +1184,7 @@ private:
             }
         }
     }
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx2,fma")))
     static void vision_cpu_tile_avx2(const float* wt, const float* in, float* acc, int nr, int in_d, int out_d) {
         for (int k = 0; k < in_d; ++k) {
@@ -1222,7 +1222,7 @@ private:
         });
         const int TR = 32;
         const int n_tiles = (rows + TR - 1) / TR;
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
         const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #endif
         vision_cpu_for(n_tiles, [&](int t0, int t1) {
@@ -1231,7 +1231,7 @@ private:
                 const int r0 = t * TR;
                 const int nr = std::min(TR, rows - r0);
                 std::fill(acc.begin(), acc.begin() + (size_t)nr * out_d, 0.0f);
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
                 if (avx2) vision_cpu_tile_avx2(wt.data(), in.data() + (size_t)r0 * in_d, acc.data(), nr, in_d, out_d);
                 else vision_cpu_tile_scalar(wt.data(), in.data() + (size_t)r0 * in_d, acc.data(), nr, in_d, out_d);
 #else
