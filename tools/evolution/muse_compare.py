@@ -52,9 +52,9 @@ def parse(text, requests, vocab):
     return rows
 
 
-def execute(engine, model, flags, requests, base, vocab, dump=False):
+def execute(engine, model, flags, requests, base, vocab, dump=False, ctx=4096):
     cmd = [str(engine.resolve(strict=True)), "--model", str(model.resolve(strict=True)),
-           "--serve", "--ctx", "4096", *flags]
+           "--serve", "--ctx", str(ctx), *flags]
     if dump:
         cmd += ["--dump-logits", str(base.with_suffix(".f32"))]
     inputs = "".join(f"GEN {n} temperature=0 {','.join(map(str, ids))}\n" for ids, n in requests)

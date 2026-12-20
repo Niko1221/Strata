@@ -265,6 +265,7 @@ struct Serve {
     int64_t ctx;
     int64_t eos;   // -1: none
     std::ofstream* prompt_logits = nullptr;
+    int64_t eot = -1;
     std::atomic<bool> stop{false};
     std::mutex mu;
     std::condition_variable cv;
@@ -364,7 +365,7 @@ struct Serve {
             emit((int32_t) nx);
             ++produced;
             hist.push_back((int32_t) nx);
-            if (eos >= 0 && nx == eos) {
+            if ((eos >= 0 && nx == eos) || (eot >= 0 && nx == eot)) {
                 finish = "stop";
                 break;
             }
@@ -648,6 +649,7 @@ int run(int argc, char** argv) {
                 }
             }
             Serve s{m, ctx, eos, dump.empty() ? nullptr : &prompt_logits};
+            if (const MetaValue* v = model.meta().get("tokenizer.ggml.eot_token_id")) s.eot = (int64_t) v->u;
             return s.run();
         }
         std::vector<float> logits;

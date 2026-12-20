@@ -141,6 +141,18 @@ node app/host/scripts/check-muse-host.mjs (Get-Command python.exe).Source .\stra
 
 The four benchmark IDs and 32 completion IDs must match between interfaces and across Dense and MoE-4. Random weights produce arbitrary bytes. Use this check for routing and token parity only.
 
+## Practical generation tasks
+
+Use the UTF-8 user prompt from [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907). Save the exact plain text as pagoda.txt without a trailing newline. The script checks its SHA-256 against the repository protocol. Install Jinja2 and the Terminal dependencies. Use verified local files and a fresh output directory.
+
+```powershell
+python tools/evolution/muse_practical.py $env:STRATA_MUSE_ENGINE $env:STRATA_MUSE_DENSE $env:STRATA_MUSE_MOE4 pagoda.txt results --gpus 0,1 --qsa-index muse.qsa
+```
+
+Use --prepare to save and inspect the prompt IDs without running inference. Use --julietta layer0.mgjt to add a third arm. The runner applies the Muse template with low reasoning effort and opens the user-facing response directly. Each arm runs one greedy generation per task. The limits are 512 tokens for a Python parking tariff, 3,072 for an SVG of a pelican riding a bicycle and 8,192 for Pagoda. The runner stops at EOS or EOT. The benchmark saves generated text, token IDs, timing and comparisons with Dense.
+
+Python scoring uses a restricted arithmetic interpreter and 22 boundary cases. Unsupported syntax is reported separately. SVG parsing and HTML structure are preliminary checks. Review the rendered bicycle, bird and pagoda separately before drawing visual conclusions. The script does not run generated JavaScript or report an official Pagoda score. Use the separate teacher-forced comparison for KL.
+
 ## Host memory policy
 
 On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budget when CUDA is selected without an explicit RAM budget. Two GPUs can relay hidden states through host memory. The desktop preset uses the same Terminal code.
