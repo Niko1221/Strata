@@ -228,6 +228,120 @@ __global__ void k_gqa_attention(const float* __restrict__ q,
     orow[lane + 96] = o3 * inv_l;
 }
 
+// GQA-tiled causal FlashAttention prefill for head_dim=128, n_head=32, n_kv=2 (group=16).
+// Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
+// Stages 32 KV tokens into shared memory once and reuses across 4 rows x 8 heads = 32 Q vectors.
+__global__ void __launch_bounds__(256) k_gqa_flash_prefill(
+    const float* __restrict__ q,
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, float scale) {
+    const int pos0 = *d_pos;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int row_base = static_cast<int>(blockIdx.x) * 4;
+    const int kv_half = static_cast<int>(blockIdx.y);
+    const int kv_h = kv_half >> 1;
+    const int h_half = (kv_half & 1) * 8;
+    const int group = n_head / n_kv; // 16
+    const int h_base = kv_h * group + h_half;
+
+    const int row = row_base + (warp >> 1);
+    const int h_sub = (warp & 1) * 4;
+    const bool row_ok = (row < T);
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float o0[4] = {0.f, 0.f, 0.f, 0.f};
+    float o1[4] = {0.f, 0.f, 0.f, 0.f};
+    float o2[4] = {0.f, 0.f, 0.f, 0.f};
+    float o3[4] = {0.f, 0.f, 0.f, 0.f};
+    float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_sum[4] = {0.f, 0.f, 0.f, 0.f};
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float* qr = q + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            q0[j] = qr[lane];
+            q1[j] = qr[lane + 32];
+            q2[j] = qr[lane + 64];
+            q3[j] = qr[lane + 96];
+        }
+    }
+
+    const int q_pos = pos0 + row;
+    const int my_k_end = q_pos + 1;
+    const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
+
+    const int tile_k_end = pos0 + min(T - 1, row_base + 3) + 1;
+    const int min_q_pos = pos0 + row_base + 1;
+    const int tile_k_beg = (sw_win > 0 && min_q_pos > sw_win) ? (min_q_pos - sw_win) : 0;
+
+    __shared__ __half s_k[32][128];
+    __shared__ __half s_v[32][128];
+
+    for (int kt0 = tile_k_beg; kt0 < tile_k_end; kt0 += 32) {
+        const int kt_len = min(32, tile_k_end - kt0);
+        for (int idx = tid; idx < kt_len * 32; idx += 256) {
+            const int lt = idx >> 5;
+            const int lc = idx & 31;
+            const int t_abs = kt0 + lt;
+            const int slot = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + lc * 4;
+            *reinterpret_cast<uint2*>(&s_k[lt][lc * 4]) = *reinterpret_cast<const uint2*>(cache_k + kv_off);
+            *reinterpret_cast<uint2*>(&s_v[lt][lc * 4]) = *reinterpret_cast<const uint2*>(cache_v + kv_off);
+        }
+        __syncthreads();
+
+        if (row_ok) {
+            for (int lt = 0; lt < kt_len; ++lt) {
+                const int t_abs = kt0 + lt;
+                if (t_abs < my_k_beg || t_abs >= my_k_end) continue;
+                const float k0 = __half2float(s_k[lt][lane]);
+                const float k1 = __half2float(s_k[lt][lane + 32]);
+                const float k2 = __half2float(s_k[lt][lane + 64]);
+                const float k3 = __half2float(s_k[lt][lane + 96]);
+                const float v0 = __half2float(s_v[lt][lane]);
+                const float v1 = __half2float(s_v[lt][lane + 32]);
+                const float v2 = __half2float(s_v[lt][lane + 64]);
+                const float v3 = __half2float(s_v[lt][lane + 96]);
+
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float dot = q0[j] * k0 + q1[j] * k1 + q2[j] * k2 + q3[j] * k3;
+                    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+                    const float s = dot * scale;
+                    const float m_new = fmaxf(m_max[j], s);
+                    const float alpha = expf(m_max[j] - m_new);
+                    const float p = expf(s - m_new);
+                    l_sum[j] = l_sum[j] * alpha + p;
+                    m_max[j] = m_new;
+                    o0[j] = o0[j] * alpha + p * v0;
+                    o1[j] = o1[j] * alpha + p * v1;
+                    o2[j] = o2[j] * alpha + p * v2;
+                    o3[j] = o3[j] * alpha + p * v3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float inv_l = (l_sum[j] > 0.0f) ? (1.0f / l_sum[j]) : 0.0f;
+            float* out_r = out + (static_cast<size_t>(row) * n_head + (h_base + h_sub + j)) * head_dim;
+            out_r[lane]      = o0[j] * inv_l;
+            out_r[lane + 32] = o1[j] * inv_l;
+            out_r[lane + 64] = o2[j] * inv_l;
+            out_r[lane + 96] = o3[j] * inv_l;
+        }
+    }
+}
+
 __global__ void k_attn_gate(float* __restrict__ attn_out, const float* __restrict__ gate, int total) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) {

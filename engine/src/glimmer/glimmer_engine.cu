@@ -359,7 +359,7 @@ struct GlimmerEngine::Impl {
             }
         };
 
-        if (T >= 4 && T <= 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        if (T >= 4 && T <= 16 && (mat.ggml_type == 22 || strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
@@ -368,11 +368,20 @@ struct GlimmerEngine::Impl {
                 tc16::launch_tc16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
+            if (mat.ggml_type == 13 &&
+                tc16::launch_tc16_q5k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
+            if (mat.ggml_type == 22 &&
+                tc16::launch_tc16_iq2s(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
             if ((mat.ggml_type == 18 || mat.ggml_type == 21) &&
                 tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
-            if (strata::kernels::dense_i8_tc_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+            if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type) &&
+                strata::kernels::dense_i8_tc_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
         }
@@ -575,9 +584,15 @@ struct GlimmerEngine::Impl {
                 w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
                 cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-            kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
-                w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
-                w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+            if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                kernels::k_gqa_flash_prefill<<<dim3((T + 3) / 4, 2 * cfg.n_kv), 256, 0, w.stream>>>(
+                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+            } else {
+                kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
+                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                    w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
+            }
 
             kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
 
