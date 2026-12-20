@@ -29020,7 +29020,7 @@ int main(int argc, char** argv) {
                         const char* term_prune_env = ::strata::program::RuntimeConfig::value("STRATA_PF_TERMINAL_PRUNE");
                         const bool term_prune_on = term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0;
                         strata::prefill::TerminalRead consumer(&sp, first, term_prune_on);
-                        run_ok = sp.run(ids.data() + q, r - q, q, e);
+                        run_ok = sp.run(ids.data() + q, r - q, q, e, admit_slot < 0);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());

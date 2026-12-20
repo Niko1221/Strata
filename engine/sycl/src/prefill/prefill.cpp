@@ -6843,7 +6843,7 @@ bool Prefill::run_expert_window(const int64_t* tokens, int64_t n, int64_t pos0, 
     return run(tokens, n, pos0, err);
 }
 
-bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool /*allow_cached_images*/) {
     static strata::kernels::two_pass::RequestStatus tp_status(std::getenv("STRATA_SELECT_TWO_PASS"));
     static strata::kernels::two_pass::RequestStatus tp_f16_status(std::getenv("STRATA_SELECT_F16_EXACT"),
                                                                   "STRATA_SELECT_F16_EXACT", true);
