@@ -163,7 +163,7 @@ struct DeviceWorkspace {
     std::vector<int8_t*> cache_k8;
     std::vector<int8_t*> cache_v8;
     // Split-KV + GQA-16 Q8_0 scratch (allocated only when kv_mode == Q8_0 && use_kv_split)
-    static constexpr int kMaxKvSplits = 64;
+    static constexpr int kMaxKvSplits = 128;
     float* kv_part_o = nullptr; // [kMaxDraft, n_head, kMaxKvSplits, head_dim] (16.0 MiB)
     float* kv_part_m = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
     float* kv_part_l = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
@@ -290,7 +290,20 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     NcImageCache image_cache;
-    static constexpr int kMaxChunk = 1024;
+    static int init_max_chunk() {
+        const char* e = std::getenv("GLIMMER_PREFILL_CHUNK");
+        if (!e || !*e) return 1024;
+        return std::max(256, std::min(8192, std::atoi(e)));
+    }
+    const int kMaxChunk = init_max_chunk();
+    const int kv_splits_t1 = []() {
+        const char* e = std::getenv("GLIMMER_KV_SPLITS_T1");
+        return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 64;
+    }();
+    const int kv_splits_t16 = []() {
+        const char* e = std::getenv("GLIMMER_KV_SPLITS_T16");
+        return (e && *e) ? std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e))) : 32;
+    }();
     static constexpr int kMaxDraft = 16;
 
     DeviceWorkspace ws[2];
@@ -573,12 +586,15 @@ struct GlimmerEngine::Impl {
             }
         };
 
-        if (T >= 4 && T <= 16 && (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
-                                  mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 16 ||
-                                  mat.ggml_type == 17 || mat.ggml_type == 18 || mat.ggml_type == 19 ||
-                                  mat.ggml_type == 21 || mat.ggml_type == 22 || mat.ggml_type == 23 ||
-                                  mat.ggml_type == 29 || mat.ggml_type == 42 ||
-                                  strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
+        static const bool disable_tc16 = (std::getenv("GLIMMER_NO_TC16") != nullptr &&
+                                          std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0);
+        if (!disable_tc16 && T >= 4 && T <= 16 &&
+                                  (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
+                                   mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 16 ||
+                                   mat.ggml_type == 17 || mat.ggml_type == 18 || mat.ggml_type == 19 ||
+                                   mat.ggml_type == 21 || mat.ggml_type == 22 || mat.ggml_type == 23 ||
+                                   mat.ggml_type == 29 || mat.ggml_type == 42 ||
+                                   strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
@@ -826,7 +842,7 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? 64 : 32; // fixed per CUDA Graph (T=1, T=16)
+                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16; // fixed per CUDA Graph (T=1, T=16)
                     const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
                     kernels::k_gqa_attention_q8_split_s1<<<g1, 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l],
@@ -852,7 +868,7 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? 64 : 32;
+                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
                     const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
                     kernels::k_gqa_attention_kvq_split_s1<true><<<g1, 256, 0, w.stream>>>(
                         w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -876,7 +892,7 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? 64 : 32;
+                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
                     const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
                     kernels::k_gqa_attention_kvq_split_s1<false><<<g1, 256, 0, w.stream>>>(
                         w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
@@ -918,7 +934,7 @@ struct GlimmerEngine::Impl {
                 } else if (use_kv_split && w.kv_part_o != nullptr &&
                            T >= 1 && T <= kMaxDraft &&
                            cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
-                    const int splits = (T == 1) ? 64 : 32;
+                    const int splits = (T == 1) ? kv_splits_t1 : kv_splits_t16;
                     const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
                     kernels::k_gqa_attention_fp16_split_s1<<<g1, 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l],
@@ -1395,8 +1411,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
     impl_->cached_prompt.clear();
     impl_->oldest_swa = 0;
     impl_->ensure_kv_mapped(pos0 + T);
-    for (int off = 0; off < T; off += Impl::kMaxChunk) {
-        const int chunk = std::min(Impl::kMaxChunk, T - off);
+    for (int off = 0; off < T; off += impl_->kMaxChunk) {
+        const int chunk = std::min(impl_->kMaxChunk, T - off);
         impl_->forward_target(token_ids + off, chunk, pos0 + off, false, impl_->model.df_cfg.enabled);
         if (impl_->model.df_cfg.enabled) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
@@ -1412,8 +1428,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     impl_->cached_prompt.clear();
     impl_->oldest_swa = 0;
     impl_->ensure_kv_mapped(pos0 + T);
-    for (int off = 0; off < T; off += Impl::kMaxChunk) {
-        const int chunk = std::min(Impl::kMaxChunk, T - off);
+    for (int off = 0; off < T; off += impl_->kMaxChunk) {
+        const int chunk = std::min(impl_->kMaxChunk, T - off);
         impl_->forward_target_embeddings(
             emb_f32 + static_cast<size_t>(off) * impl_->model.cfg.n_embd,
             chunk, pos0 + off, false, impl_->model.df_cfg.enabled);
@@ -1462,8 +1478,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
     int last_T = 0;
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += Impl::kMaxChunk) {
-        const int chunk = std::min(Impl::kMaxChunk, n_prompt - off);
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += impl_->kMaxChunk) {
+        const int chunk = std::min(impl_->kMaxChunk, n_prompt - off);
         last_T = chunk;
         const bool is_last = (off + chunk == n_prompt);
         const double tp0 = prof ? now_sec() : 0.0;

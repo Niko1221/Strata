@@ -843,13 +843,17 @@ __global__ void k_gqa_attention_q8_split_s2(
 }
 
 // Split-KV + GQA-16 FP16 attention (Stage 1). Reuses k_gqa_attention_q8_split_s2.
+// Uses FP16 SMEM staging (kTileP=32), base-2 exp2f with pre-scaled Q, and lazy max-update rescaling.
 __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
     const float* __restrict__ q,
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, bool causal, float scale, int num_splits) {
-    constexpr int kWarps = 8, kWidth = 128, kRowTile = 4, kHeadsPerWarp = 2, kTileP = 16;
+    constexpr int kWarps = 8, kWidth = 128, kRowTile = 4, kHeadsPerWarp = 2, kTileP = 32;
+    constexpr float kLog2e = 1.4426950408889634074f;
+    constexpr float kLn2   = 0.6931471805599453094f;
+    const float scale2 = scale * kLog2e;
     const int pos0 = *d_pos;
     const int kvh  = blockIdx.x;
     const int row0 = blockIdx.y * kRowTile;
@@ -899,39 +903,39 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 qv[hq][r][j] = (r < tile_r)
-                    ? q[(static_cast<size_t>(row0 + r) * n_head + h) * kWidth + 4 * lane + j]
+                    ? (q[(static_cast<size_t>(row0 + r) * n_head + h) * kWidth + 4 * lane + j] * scale2)
                     : 0.0f;
                 acc[hq][r][j] = 0.0f;
             }
         }
     }
 
-    __shared__ __align__(16) float s_k[kTileP][kWidth];
-    __shared__ __align__(16) float s_v[kTileP][kWidth];
+    __shared__ __align__(16) __half s_k[kTileP][kWidth];
+    __shared__ __align__(16) __half s_v[kTileP][kWidth];
 
     for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
         const int tile_n = min(kTileP, sp_end - p_base);
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
+        for (int sub = 0; sub < 4; ++sub) {
             const int tp = sub * kWarps + warp;
             if (tp < tile_n) {
                 const int abs_k = min_p0 + p_base + tp;
                 const int c = (sw_win > 0) ? (abs_k % sw_win) : abs_k;
                 const size_t off = (static_cast<size_t>(c) * n_kv + kvh) * kWidth + 4 * lane;
-                const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(cache_k + off));
-                const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(cache_k + off + 2));
-                const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(cache_v + off));
-                const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(cache_v + off + 2));
-                *reinterpret_cast<float4*>(&s_k[tp][4 * lane]) = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
-                *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+                *reinterpret_cast<uint2*>(&s_k[tp][4 * lane]) = __ldg(reinterpret_cast<const uint2*>(cache_k + off));
+                *reinterpret_cast<uint2*>(&s_v[tp][4 * lane]) = __ldg(reinterpret_cast<const uint2*>(cache_v + off));
             }
         }
         __syncthreads();
 
         for (int tp = 0; tp < tile_n; ++tp) {
             const int abs_k = min_p0 + p_base + tp;
-            const float4 kf = *reinterpret_cast<const float4*>(&s_k[tp][4 * lane]);
-            const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
+            const uint2 ku = *reinterpret_cast<const uint2*>(&s_k[tp][4 * lane]);
+            const uint2 vu = *reinterpret_cast<const uint2*>(&s_v[tp][4 * lane]);
+            const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&ku.x));
+            const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&ku.y));
+            const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vu.x));
+            const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
@@ -939,18 +943,28 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
                 if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
-                    const float d = qv[hq][r][0] * kf.x + qv[hq][r][1] * kf.y +
-                                    qv[hq][r][2] * kf.z + qv[hq][r][3] * kf.w;
-                    const float s = lane_sum(d) * scale;
-                    const float nm = fmaxf(m[hq][r], s);
-                    const float corr = (m[hq][r] > -INFINITY) ? expf(m[hq][r] - nm) : 0.0f;
-                    const float e = expf(s - nm);
-                    ls[hq][r] = ls[hq][r] * corr + e;
-                    m[hq][r]  = nm;
-                    acc[hq][r][0] = acc[hq][r][0] * corr + e * vf.x;
-                    acc[hq][r][1] = acc[hq][r][1] * corr + e * vf.y;
-                    acc[hq][r][2] = acc[hq][r][2] * corr + e * vf.z;
-                    acc[hq][r][3] = acc[hq][r][3] * corr + e * vf.w;
+                    const float d = fmaf(qv[hq][r][0], kf0.x,
+                                    fmaf(qv[hq][r][1], kf0.y,
+                                    fmaf(qv[hq][r][2], kf1.x, qv[hq][r][3] * kf1.y)));
+                    const float s = lane_sum(d);
+                    float cur_m = m[hq][r];
+                    float e;
+                    if (s > cur_m) {
+                        const float corr = (cur_m > -INFINITY) ? exp2f(cur_m - s) : 0.0f;
+                        ls[hq][r] = ls[hq][r] * corr + 1.0f;
+                        m[hq][r]  = s;
+                        acc[hq][r][0] = fmaf(acc[hq][r][0], corr, vf0.x);
+                        acc[hq][r][1] = fmaf(acc[hq][r][1], corr, vf0.y);
+                        acc[hq][r][2] = fmaf(acc[hq][r][2], corr, vf1.x);
+                        acc[hq][r][3] = fmaf(acc[hq][r][3], corr, vf1.y);
+                    } else {
+                        e = exp2f(s - cur_m);
+                        ls[hq][r] += e;
+                        acc[hq][r][0] = fmaf(e, vf0.x, acc[hq][r][0]);
+                        acc[hq][r][1] = fmaf(e, vf0.y, acc[hq][r][1]);
+                        acc[hq][r][2] = fmaf(e, vf1.x, acc[hq][r][2]);
+                        acc[hq][r][3] = fmaf(e, vf1.y, acc[hq][r][3]);
+                    }
                 }
             }
         }
@@ -965,7 +979,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
             if (r >= tile_r) continue;
             const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * num_splits + sp;
             if (lane == 0) {
-                part_m[ml_off] = m[hq][r];
+                part_m[ml_off] = (m[hq][r] > -INFINITY) ? (m[hq][r] * kLn2) : -INFINITY;
                 part_l[ml_off] = ls[hq][r];
             }
             float4 ov = {acc[hq][r][0], acc[hq][r][1], acc[hq][r][2], acc[hq][r][3]};
