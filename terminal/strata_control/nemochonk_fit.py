@@ -584,6 +584,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     hold = float(p.get("vram_hold_gib") or 0.0)                            # DMTP-5's room and the GPU picture reader's are kept out of the engine's budget (plan: vram_hold_gib)
     if p["dmtp5"] and not use_dmtp5:
         hold = max(0.0, hold - F.DRAFT_HOLD_DMTP5_GIB)                     # planned but the shard is not there: no drafter, only the picture room
+    if vision and p.get("vision_device") == "gpu" and not show_vision:
+        hold = max(0.0, hold - F.DRAFT_HOLD_VISION_GIB)                    # planned but the picture shard is not there: no picture reader on the card
     cap = vram_budget_gib or (F.vram_cap_gib(cards[0], vram_reserve_mib, hold) if cards else None)
     cap1 = F.vram_cap_gib(cards[1], vram_reserve_mib) if len(cards) > 1 and peer is not None else None
     ram_arg = ram_budget_gib or (p["ram_budget_gib"] if cards and not unified else None)

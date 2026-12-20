@@ -24,6 +24,10 @@ def card(i, gb):
     return {"index": i, "name": f"card{i}", "compute_cap": "8.6", "vram_gb": gb}
 
 
+def draft_card(i, gb):
+    return {"index": i, "name": "NVIDIA GeForce RTX 5090", "compute_cap": "12.0", "vram_gb": gb}
+
+
 def flags_of(args):
     return {a for a in args if str(a).startswith("--")}
 
@@ -50,7 +54,7 @@ class PackStarts(unittest.TestCase):
             for gb, ram, device in ((8.0, 32.0, "cpu"), (24.0, 64.0, "gpu"), (96.0, 128.0, "gpu")):
                 for vision in (False, True):
                     for drafting in (False, True):
-                        out = N.launch_plan(build, [card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)
+                        out = N.launch_plan(build, [draft_card(0, gb)], ram, dmtp5="on" if drafting else None, dmtp5_path="/m/D" if drafting else None, vision=vision, vision_path="/m/V" if vision else None)
                         a = out["args"]
                         tag = (build, gb, vision, drafting)
                         self.assertEqual(a[:2], ["--ctx", str(F.DEFAULT_CONTEXT)], tag)
@@ -73,7 +77,7 @@ class PackStarts(unittest.TestCase):
         self.assertEqual(out["args"][out["args"].index("--vision-mode") + 1], "cpu")
 
     def test_a_missing_shard_is_no_flag(self):
-        out = N.launch_plan("Ultra", [card(0, 24)], 64.0, dmtp5="on", vision=True)           # drafting asked for, pictures on, but neither file is on the disk
+        out = N.launch_plan("Ultra", [draft_card(0, 24)], 64.0, dmtp5="on", vision=True)     # drafting asked for, pictures on, but neither file is on the disk
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT)])
         self.assertFalse(out["dmtp5"])
         self.assertTrue(out["dmtp5_planned"])
