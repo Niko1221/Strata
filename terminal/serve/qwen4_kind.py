@@ -428,8 +428,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 for group in user_args.groups(user_args.capture(cfg)):
                     if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
                         spec_k = int(group[1])
+            min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
+                                                 min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None,
                                                  main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)
             # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
             if gguf and "--batch-mtp" not in args:
@@ -440,6 +443,16 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            if "--mtp-draft-vocab" not in args:
+                from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
+                choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
+                vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
+                if vocab is not None and vocab.is_file():                           # the shipped subset the config names
+                    args += ["--mtp-draft-vocab", str(vocab)]
+                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
+                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                    if vocab is not None:
+                        args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default
             if had_batch_mtp and "--batch-mtp" not in args and kqp_default.batch_mtp_keep(cfg, args):   # 0.2.34 X4: parallel 2 or more with STRATA_KQP_PARALLEL (the person's, any place they set it); a single chat never goes through the batch code (serve/kqp_default.py)
                 args.append("--batch-mtp")
