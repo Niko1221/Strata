@@ -2569,6 +2569,7 @@ int main(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -2614,6 +2615,9 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -2711,7 +2715,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, now_s() - tl);
             vp = &vision_enc;
         }
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp);
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vp, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
