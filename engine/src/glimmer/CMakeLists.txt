@@ -1,0 +1,31 @@
+# engine/src/glimmer/CMakeLists.txt - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
+if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+  return()
+endif()
+
+add_executable(strata-glimmer
+  glimmer_main.cpp
+  glimmer_engine.cu
+)
+strata_utf8_manifest(strata-glimmer)
+target_include_directories(strata-glimmer PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/include
+)
+target_compile_options(strata-glimmer PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+)
+target_link_libraries(strata-glimmer PRIVATE
+  strata_kernels
+  strata_quant
+  strata_artifact
+  CUDA::cudart
+  CUDA::cublas
+  Threads::Threads
+)
+if(MSVC)
+  target_link_options(strata-glimmer PRIVATE /STACK:33554432)
+endif()
+set_target_properties(strata-glimmer PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
