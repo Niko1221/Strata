@@ -3,7 +3,7 @@ import threading
 import unittest
 from pathlib import Path
 from serve.frontend import ChatTemplate
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, REASONING_WRAP_UP,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -171,15 +171,23 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
 
-    def test_missing_native_high_hint_skips_recovery(self):
-        engine = RecordingEngine(self.tok, [self.loop])
+    def test_missing_native_high_hint_wraps_up_the_thinking(self):
+        """#8669: no xhigh sentence to swap: the loop is closed the way the thinking budget closes it (wrap-up and
+        </think>, the prompt itself untouched) and the model answers, instead of thinking on in the loop to the cap."""
+        engine = RecordingEngine(self.tok, [self.loop, 'Short answer.'])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
         events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)
-        self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
+        self.assertEqual(len(engine.calls), 2)
+        second = engine.calls[1][0]
+        self.assertEqual(second[:len(ids)], ids)
+        self.assertTrue(self.tok.decode(second).endswith(REASONING_WRAP_UP))
+        self.assertLess(events[-1][1]['completion_tokens'], 40000)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertIn('Short answer.', ''.join(e.text for kind, e in events
+                                               if kind == 'event' and e.kind == 'content'))
 
     def test_cancel_during_reasoning_does_not_start_recovery(self):
         engine = RecordingEngine(self.tok, [self.loop, 'Unused'])
