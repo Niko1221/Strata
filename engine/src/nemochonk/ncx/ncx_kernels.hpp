@@ -100,8 +100,20 @@ struct MtpRingMeta {
     int32_t n_tiles;  // active 32-row tiles in proxy head
     int32_t pad;
 };
+struct MtpActBlk32 {
+    int32_t qw[8];    // 32 symmetric int8 quantized activations
+    float d;          // amax / 127
+    float s;          // d * sum(q)
+};
+struct MtpProxyResult {
+    int32_t tok;      // exact argmax token id in [0..VOCAB-1]
+    float prob;       // calibrated top-1 softmax probability
+    float logit;      // exact S8_K logit of best token
+    int32_t row;      // proxy row index
+};
 void launch_mtp_router_topk(const float* router_logits, const float* router_biases, const uint8_t* res_mask,
-                            int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale, cudaStream_t st);
+                            int32_t* topk_ids, float* topk_wts, int T, int E, int K, float routed_scale,
+                            int router_mode, cudaStream_t st);
 void launch_mtp_kv_ring_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                                int8_t* kc_i8, int8_t* vc_i8, float* ks_f32, float* vs_f32,
                                const MtpRingMeta* d_meta, int pos_imm, int N, int W_mtp, cudaStream_t st);
@@ -117,5 +129,14 @@ void launch_split_q8_cols(const int8_t* q_in, const float* sc_in,
                           int8_t* q_left, float* sc_left,
                           int8_t* q_right, float* sc_right,
                           int N, int H, cudaStream_t st);
+void launch_mtp_proxy_pack_rows(const int8_t* lm_q, const float* lm_sc,
+                                const int32_t* d_rows, const int32_t* d_toks, int n_rows,
+                                int32_t* d_dvocab, uint4* proxy_codes, __half2* proxy_scales, cudaStream_t st);
+void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
+                           const int8_t* lm_q, const float* lm_sc,
+                           const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
+                           int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
+                           float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
+                           MtpProxyResult* d_out, cudaStream_t st);
 
 }  // namespace ncx

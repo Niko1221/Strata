@@ -294,6 +294,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             cks.clear();
         }
         live.insert(live.end(), ids.begin() + reused, ids.end());
+        if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
         int o = reused;
@@ -368,6 +369,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             S.set_prediction(pred);
             S.begin(ids, next);
+            if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
             e.cpu_experts_on = false;
             std::vector<int> emitted;

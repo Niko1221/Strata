@@ -881,6 +881,7 @@ struct Engine {
         uint8_t* d_res_mask = nullptr;  // [NEXP] 1 = resident hot expert, 0 = omitted cold expert (null = all 512 resident)
         int hot_experts = 64;           // NCX_MTP_HOT_EXPERTS (default 64 MXFP4-only; 512 = all experts)
         int topk = 6;                   // NCX_MTP_TOPK (default 6 for fast MTP)
+        int router_mode = 0;            // NCX_MTP_ROUTER_MODE: 0 = resident-masked top-k, 1 = true top-k drop-cold
         int W_mtp = 8192;               // NCX_MTP_WINDOW (power-of-2 bounded INT8 NoPE KV ring)
         int scratch_rows = 256;         // MTP chunk cap for scratch buffers
         int8_t *kc_i8 = nullptr, *vc_i8 = nullptr;
@@ -890,16 +891,31 @@ struct Engine {
         bf16 *slot_pos = nullptr, *lora_A = nullptr, *lora_B = nullptr, *w_tree = nullptr;
         std::vector<float> conf_w;
         float conf_b = 0.f;
-        bf16* head = nullptr;  // [32768, 3072] bf16 (replaced by 2-bit proxy head in Milestone 2)
+        // 2-Bit Unshrunk Proxy Draft Head (16,384 base + 512 dynamic context = 16,896 rows, ~15.5 MiB L2-resident)
+        static constexpr int PROXY_BASE = 16384;
+        static constexpr int PROXY_CTX = 512;
+        static constexpr int PROXY_PROMPT = 384;
+        static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 16896
+        static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 528
+        int32_t* d_dvocab = nullptr;          // [PROXY_ROWS] global Tekken token IDs (-1 = masked)
+        uint4* d_proxy_codes = nullptr;       // [PROXY_TILES * 48 * 32] packed 2-bit codes (12.375 MiB)
+        __half2* d_proxy_scales = nullptr;    // [PROXY_TILES * 48 * 32] unshrunk FP16 scales (3.094 MiB)
+        float* d_proxy_xrot = nullptr;        // [H] FWHT-rotated float activation for exact S8_K rescore
+        ncx::MtpActBlk32* d_proxy_act = nullptr;  // [96] quantized activation blocks
+        float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
+        int32_t *d_proxy_crow = nullptr, *d_ctx_rows = nullptr, *d_ctx_toks = nullptr;
+        int32_t *h_ctx_rows = nullptr, *h_ctx_toks = nullptr;
+        ncx::MtpProxyResult *d_proxy_out = nullptr, *h_proxy_out = nullptr;
+        std::vector<uint8_t> in_sub;          // [VOCAB]: 0 = absent, 1 = base 16K, 2 = dynamic context arena
+        std::vector<int32_t> ctx_ids;         // [PROXY_CTX] active token IDs in dynamic context slots
+        int ctx_prompt_used = 0, ctx_reply_cursor = 0;
+        std::vector<int32_t> pend_rows, pend_toks;
         std::vector<int32_t> ids32k;
         int mpos = 0;
         int mpos_lo = 0;
         int ring_max_written = 0;
         bf16 *pe = nullptr, *ph = nullptr, *pair = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr, *h_prev = nullptr, *hid4 = nullptr,
              *slot_off = nullptr, *pair1 = nullptr, *hlow = nullptr, *delta = nullptr, *qbuf = nullptr, *cproj = nullptr, *pall = nullptr;
-        float* d_lg = nullptr;  // [4, 32768]
-        int* d_tp = nullptr; float* d_tv = nullptr; float* d_pm = nullptr;
-        int h_tp[32] = {}; float h_tv[32] = {}; float h_pm[4] = {};
         float dcut = 0.22f;
         uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
         double t_draft = 0, t_verify = 0, t_post = 0;
@@ -909,6 +925,10 @@ struct Engine {
         void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; }
     } mtp;
     bool load_dmtp(const std::string& path);
+    void mtp_begin_request(const int* prompt, int n);
+    void mtp_note_tokens(const int* toks, int n);
+    void mtp_flush_ctx();
+    ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
@@ -2852,8 +2872,9 @@ int main(int argc, char** argv) {
     }
     if (!dmtp_path.empty()) {
         const int hot_req = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
-        // Include ~0.23 GiB GDP verify-window history allocated inside load_dmtp (not yet allocated during setup_experts)
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.78 : 1.50;
+        // Fast Partial-MTP (~0.29 GiB: 80 MiB trunk + 204 MiB Hot-64 + 15.5 MiB 2-bit proxy + 4-8 MiB INT8 KV ring)
+        // plus ~0.23 GiB GDP verify-window history allocated inside load_dmtp.
+        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.56 : 1.30;
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
