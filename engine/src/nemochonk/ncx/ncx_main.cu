@@ -321,6 +321,8 @@ struct Tier {
     std::vector<uint64_t> last;   // slot -> last use clock
     uint64_t clock = 1;
     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
+    uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
+    bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
     std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
@@ -560,7 +562,7 @@ struct Engine {
     bool pp_cls_ok(const char* env) const {
         if (std::getenv(env)) return true;
         return arch.cls == ncx::ArchClass::AMPERE || arch.cls == ncx::ArchClass::ADA || arch.cls == ncx::ArchClass::BW_SMALL || arch.cls == ncx::ArchClass::BW_BIG
-               || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA3;
+               || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
         if (max_ctx >= 524288) return 8;
@@ -1122,6 +1124,7 @@ struct Engine {
             if (M <= 8) { ncx::launch_gemv_qsub_f32(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, y, st); return; }
             if (use_pp && M >= 9 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_qsub_f32(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, y, st); return; }
 #if defined(STRATA_USE_HIP)
+            if (w.code == ncx::C_S4_K && ncx::launch_gemm_q4_wmma_f32(w.raw, w.sd, w.su, x, M, w.N, w.K, w.fwht, y, st)) return;
             const bool sliced = true;
 #else
             const bool sliced = !tier.full;
@@ -1177,6 +1180,7 @@ struct Engine {
             ncx::launch_gemv_q8_f32(w.q, w.sc, d_xh, M, w.N, w.K, y, st);
         } else {
 #if defined(STRATA_USE_HIP)
+            if (ncx::launch_gemm_q8_wmma_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st)) return;
             const bool sliced = true;
 #else
             const bool sliced = !tier.full;  // pool cards (8-24 GB): avoid 1.5 GiB full LM head dequant scratch (golden OOM)
@@ -1284,7 +1288,7 @@ struct Engine {
                               T * (H + IDX_HEADS * IDX_HD + IDX_HD + IDX_HD + IDX_HEADS) * 2 + T * DSA_TOPK * 4 +
                               split * ATT_HEADS * ATT_HD * 4 + split * ATT_HEADS * 2 * 4;
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
-        sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
+        if (acfg.gdp_wy) sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
@@ -1298,7 +1302,7 @@ struct Engine {
         if (will_pp) sc += 2.0 * T * 12288 + (double)T * 12288 / 128 * 4;
         else sc += wsc_elems * (Tmax > 8 ? 2 : 0);
 #else
-        sc += wsc_elems * (Tmax > 8 ? 2 : 0);
+        if (!acfg.wmma_gemm) sc += wsc_elems * (Tmax > 8 ? 2 : 0);
 #endif
         sc += (double)Tmax * emb_rb;                  // device copy of the raw embedding rows
         sc += 48.0 * 1048576.0;                       // allocator slack / per-context buffers
@@ -1473,8 +1477,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
             ncx::set_hip_lds_tb(acfg.hip_lds_tb ? 1 : 0);
-            if (!std::getenv("NCX_PP_CHUNK") && arch.cls == ncx::ArchClass::RDNA3 && (double)arch.vram_bytes >= 15.0 * 1073741824.0) pp_max = 4096;
-            if (!std::getenv("NCX_PP_DEFER") && arch.cls == ncx::ArchClass::RDNA3 && (double)arch.vram_bytes >= 15.0 * 1073741824.0) pp_defer = true;
+            const bool hip_pp_ok = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2)
+                                   && (double)arch.vram_bytes >= 7.5 * 1073741824.0;
+            if (!std::getenv("NCX_PP_CHUNK") && hip_pp_ok) pp_max = 4096;
+            if (!std::getenv("NCX_PP_DEFER") && hip_pp_ok) pp_defer = true;
 #endif
             ncx::set_grouped_dp4a(arch.sm >= 61 ? acfg.grouped_dp4a : 0);
             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts); ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
@@ -1696,8 +1702,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         d_arena = nullptr;
     }
     Tcap = Tmax;
-    gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
-    CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
+    if (acfg.gdp_wy) {
+        gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
+        CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
+    } else {
+        gdp_wy_bytes = 0;
+        d_gdp_wy = nullptr;
+    }
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
@@ -1725,7 +1736,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     // On sm_75+ with use_pp && pp_tile active, every S8_K prefill GEMM (M >= 9) runs directly from int8 weights without dequant scratch (saves ~109 MiB VRAM).
     if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc)) d_wscratch = dalloc<bf16>(wscratch_elems);
 #else
-    if (Tmax > 8) d_wscratch = dalloc<bf16>(wscratch_elems);
+    // On HIP with native WMMA/fdot2 trunk GEMM active, prefill GEMMs never use d_wscratch (saves ~108 MiB VRAM; lazy fallback in qlin() remains).
+    if (Tmax > 8 && !acfg.wmma_gemm) d_wscratch = dalloc<bf16>(wscratch_elems);
 #endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
@@ -2260,14 +2272,19 @@ void Engine::setup_experts() {
             // Windows APU (Strix Halo, 890M): the GPU memory IS system RAM, a pinned tier next to the GPU's own share would starve the machine (it hung once).
             // Auto = no pinned tier there (the old behaviour); an explicit --ram-gib still wins.
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
-            // Discrete Windows hosts hit a ~15 GiB pinned-RAM ceiling; cap auto pinned at 14 GiB and let auto pageable overflow hold the rest.
-            else if (ram_budget_gib > 14.0) ram_budget_gib = 14.0;
+            // Discrete Windows hosts: try up to 22 GiB on 64 GB+ hosts (the 4-step backoff below handles any WDDM pin ceiling safely),
+            // else cap at 14 GiB and let auto pageable overflow hold the rest.
+            else {
+                const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
+                if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
+            }
 #endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
-            // Back off cleanly if cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
+            // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
             uint8_t* pin = nullptr;
+            bool pin_mapped = false;
             std::vector<int> pinned;
             std::vector<int64_t> offsets;
             uint64_t off = 0;
@@ -2282,8 +2299,12 @@ void Engine::setup_experts() {
                     pinned.push_back(g);
                 }
                 if (off == 0) break;
-                const cudaError_t alloc_rc = cudaMallocHost(&pin, (size_t)off);
-                if (alloc_rc == cudaSuccess) break;
+                cudaError_t alloc_rc = cudaHostAlloc((void**)&pin, (size_t)off, cudaHostAllocMapped);
+                if (alloc_rc == cudaSuccess) { pin_mapped = true; break; }
+                (void)cudaGetLastError();
+                pin = nullptr;
+                alloc_rc = cudaMallocHost(&pin, (size_t)off);
+                if (alloc_rc == cudaSuccess) { pin_mapped = false; break; }
                 if (pin) { (void)cudaFreeHost(pin); pin = nullptr; }
                 (void)cudaGetLastError();
                 std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB allocation failed (%s); backing off\n",
@@ -2317,6 +2338,15 @@ void Engine::setup_experts() {
                     tier.h_pin = pin;
                     tier.pin_off.swap(offsets);
                     tier.pin_bytes = off;
+                    tier.d_pin_dev = nullptr;
+                    if (pin_mapped) {
+                        void* dptr = nullptr;
+                        if (cudaHostGetDevicePointer(&dptr, pin, 0) == cudaSuccess && dptr != nullptr) {
+                            tier.d_pin_dev = reinterpret_cast<uint8_t*>(dptr);
+                        } else {
+                            (void)cudaGetLastError();
+                        }
+                    }
                 }
             }
         }
@@ -2495,6 +2525,35 @@ void Engine::setup_experts() {
         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
         CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+    }
+    // Zero-sync Tier-1 direct-mapped pinned RAM: when 100% of experts fit in VRAM hot slots + device-mapped pinned RAM,
+    // populate a static d_exp table so decode/verify (T<=8) runs with ZERO host ev_ids syncs and unlocks hipGraph capture!
+    tier.direct_pin = false;
+    if (acfg.direct_pin && !peer && cpu_threads <= 0 && tier.d_pin_dev != nullptr && !tier.pin_off.empty()) {
+        size_t n_vram = 0, n_pin = 0, n_miss = 0;
+        std::vector<ncx::ExpDesc> dp_tab = tab;
+        for (size_t g = 0; g < total_experts; ++g) {
+            const int r = tier.res[g];
+            if (r >= 0 && r < tier.nhot) {
+                dp_tab[g].base = tier.d_pool + tier.slot_off[(size_t)r];
+                ++n_vram;
+            } else if (tier.pin_off[g] >= 0) {
+                dp_tab[g].base = tier.d_pin_dev + tier.pin_off[g];
+                ++n_pin;
+            } else {
+                ++n_miss;
+            }
+        }
+        if (n_miss == 0) {
+            d_exp = dalloc<ncx::ExpDesc>(total_experts, &bytes_experts);
+            CK(cudaMemcpy(d_exp, dp_tab.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            tier.direct_pin = true;
+            cpool.reset();
+            std::fprintf(stderr, "[ncx] direct-mapped pinned RAM ON: %zu VRAM hot + %zu direct-PCIe pinned experts (0 host syncs, graphs unlocked for T<=%d)\n",
+                         n_vram, n_pin, acfg.graph_max_t);
+        } else {
+            std::fprintf(stderr, "[ncx] direct-mapped pinned RAM skipped: %zu experts not in VRAM+pinned (vram=%zu, pin=%zu)\n", n_miss, n_vram, n_pin);
+        }
     }
     if (peer) {
         std::fprintf(stderr, "[ncx] experts: PEER-POOL (%s), GPU%d %.2f GiB (%d experts) + GPU0 POOL %.2f GiB (%d hot + %d scratch%s) + pinned RAM %.2f GiB + pageable RAM %.2f GiB\n",
@@ -3762,6 +3821,20 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     qlin(g.w_in, d_normed, T, d_gdp_fused);
     pmark("g_in");
     const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
+    // sp-mega: conv + recurrence + o-norm of a decode token/window in one launch (bit-identical; NCX_GDP_FUSE=0 = unfused launches)
+    static const bool gdp_fuse = !std::getenv("NCX_GDP_FUSE") || std::atoi(std::getenv("NCX_GDP_FUSE")) != 0;
+#if defined(STRATA_USE_HIP)
+    if (gdp_fuse && T >= 1 && T <= 8 && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
+        (((uintptr_t)d_gdp_fused | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
+        ncx::launch_gdp_fused(d_gdp_fused, T, g.q_conv, g.conv_w, g.k_conv, g.conv_w + (size_t)DQ * 4, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4,
+                              g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS,
+                              rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st);
+        pmark("g_fused");
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
+#endif
     static const bool no_wy = std::getenv("NCX_NO_WY") != nullptr;  // nc-fastmtp: deterministic prefill for the identity tests
     static const bool gdp_fast = !std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0;
     if (gdp_fast && T > 1 && !rec && !sub_cb && !no_wy && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
@@ -3784,27 +3857,22 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     } else {
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
     }
-    // sp-mega: conv + recurrence + o-norm of a decode token in one launch (bit-identical; NCX_GDP_FUSE=0 = the three launches)
-    static const bool gdp_fuse = !std::getenv("NCX_GDP_FUSE") || std::atoi(std::getenv("NCX_GDP_FUSE")) != 0;
+#if !defined(STRATA_USE_HIP)
     if (gdp_fuse && T == 1 && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
         (((uintptr_t)pq | (uintptr_t)pk | (uintptr_t)pv | (uintptr_t)pg | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
-#if defined(STRATA_USE_HIP)
-        ncx::launch_gdp_t1_fused(pq, g.q_conv, g.conv_w, pk, g.k_conv, g.conv_w + (size_t)DQ * 4, pv, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log,
-                                 g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
-#else
         nc_gdp_t1_fused(pq, g.q_conv, g.conv_w, pk, g.k_conv, g.conv_w + (size_t)DQ * 4, pv, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log,
                         g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
-#endif
         pmark("g_fused");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
+#endif
     nc_gdp_conv1d_silu_qkv(pq, d_gdp_qc, g.q_conv, g.conv_w, DQ, pk, d_gdp_kc, g.k_conv, g.conv_w + (size_t)DQ * 4, DK, pv, d_gdp_vc,
                            g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, DV, T, st, rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr,
                            rec ? g.v_hist : nullptr);
     pmark("g_conv");
-    const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy;
+    const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy && d_gdp_wy != nullptr;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
         nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
@@ -3967,6 +4035,7 @@ void Engine::forward(const int* ids, int T) {
             bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
     };
+    const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
     auto run_layer = [&](Layer& l) {
         hts(0);
         sh_early_done = false;
@@ -3974,9 +4043,9 @@ void Engine::forward(const int* ids, int T) {
         ffn_in_ready = false;
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && (!tier.full || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
-        const bool spec_tail = spec_on && ov && !tier.full && early_on && d_tab_all && taps_dir.empty();
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+        const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
@@ -4092,7 +4161,7 @@ void Engine::forward(const int* ids, int T) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
-            } else if (tier.full) {
+            } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1))
                 ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
@@ -4198,9 +4267,9 @@ void Engine::forward(const int* ids, int T) {
         if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
     };
-    // T == 1 decode in FULL mode: the position-independent runs of layers (everything but the DSA layers, whose kernels take
-    // the KV position as an argument) are captured once as CUDA graphs and replayed with one launch per run
-    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && tier.full && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
+    // T <= graph_max_t decode in FULL or direct-mapped pinned RAM mode: position-independent runs of layers (everything
+    // except DSA layers, whose kernels take KV position) are captured once as graphs and replayed with one launch per run.
+    const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
         if (graphs && L[(size_t)i].mixer != 2) {

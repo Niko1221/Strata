@@ -60,12 +60,17 @@ void set_hip_lds_tb(int mode);  // AMD: LDS-staged TB=8 multi-token decode trunk
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st);
 bool launch_gemm_q8_wmma_act_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, __nv_bfloat16* y, cudaStream_t st);
 bool launch_gemm_q4_wmma_bf16(const uint8_t* raw, const uint16_t* sd, const uint32_t* su, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
-void launch_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
-                         const __nv_bfloat16* k_in, __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
-                         const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
-                         const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
-                         float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
-                         int n_heads, float decay_lower_bound, float eps, cudaStream_t st);
+bool launch_gemm_q8_wmma_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
+bool launch_gemm_q4_wmma_f32(const uint8_t* raw, const uint16_t* sd, const uint32_t* su, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
+void launch_gdp_fused(const __nv_bfloat16* fused_in, int T,
+                      __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+                      __nv_bfloat16* k_st, const __nv_bfloat16* k_w,
+                      __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
+                      const float* A_log, const float* dt_bias, float* ssm_state,
+                      const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
+                      int n_heads, float decay_lower_bound, float eps,
+                      __nv_bfloat16* q_hist, __nv_bfloat16* k_hist,
+                      __nv_bfloat16* v_hist, float* ssm_hist, cudaStream_t st);
 bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);

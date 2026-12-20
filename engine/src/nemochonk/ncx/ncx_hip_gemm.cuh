@@ -799,3 +799,9 @@ bool launch_gemm_q8_wmma_act_bf16(const int8_t* q, const float* sc, const __nv_b
 bool launch_gemm_q4_wmma_bf16(const uint8_t* raw, const uint16_t* sd, const uint32_t* su, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
     return hipgemm::launch_hip_gemm_impl<DC_S4, __nv_bfloat16>(raw, nullptr, sd, su, x, M, N, K, fwht, act, cs, y, st);
 }
+bool launch_gemm_q8_wmma_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+    return hipgemm::launch_hip_gemm_impl<DC_S8, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, false, 0.f, y, st);
+}
+bool launch_gemm_q4_wmma_f32(const uint8_t* raw, const uint16_t* sd, const uint32_t* su, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
+    return hipgemm::launch_hip_gemm_impl<DC_S4, float>(raw, nullptr, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
+}
