@@ -96,13 +96,13 @@ not the `nvidia-smi` index order. `CUDA_VISIBLE_DEVICES=1,2` — nvidia-smi's tw
 serving) while the intended second 3090 stayed empty, silently dropping expert residency to 37.5%.
 `CUDA_VISIBLE_DEVICES=0,1` selects both 3090s. The engine's plan lines print device name + SM version but not
 PCI bus ID or UUID; printing bus IDs would let users map engine indices to physical slots without trial and
-error on multi-GPU rigs.
+error on multi-GPU rigs. Filed as #10396.
 
 **`tools/strata_bench.py` cannot benchmark the nemochonk engine as shipped.** `is_strata()` requires
 `service == "strata"` in `/health`; the engine returns `{"status":"ok","arch":"nemochonk",…}` (no `service`
 key), so the tool prints "No Strata server answers" against a healthy, serving server. Workaround used: a
 one-line local patch accepting `arch == "nemochonk"`. Suggestion: accept the nemochonk health shape, or add
-`"service":"strata"` to the engine's health payload.
+`"service":"strata"` to the engine's health payload. Filed as #10395.
 
 **Comparison with the dev report** (`docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md`,
 2×3090 @ PL 280 W, `--expert-profile off`, ctx 262272): our agent decode **148.5** and chat decode **116.1**
