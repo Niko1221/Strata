@@ -81,7 +81,24 @@ foreach(_f IN LISTS _src_files)
   # hybrid strata link fail on them. The image tools build their towers from
   # terminal/tools/ and the vision tower is its own project (tools/vision/own); keep the
   # family out of HIP reach exactly like dsv41 and split.
-  if(_rel MATCHES "^src/image/")
+  # 2026-12-19 (the moko flavor gate at 0.2.35, the first pin carrying nemochonk):
+  # the exclusion narrows to the COMPILATION units. Nemochonk is an engine path, not
+  # an orphan family - its .cu files compile in every flavor that builds them - and
+  # src/nemochonk/nc_safetensors.hpp reuses this family's safetensors reader: the
+  # HIP mirror of nc_engine.cu resolved "../image/vae/safetensors_lite.hpp" against
+  # hip-src/, where the directory-wide exclusion had left nothing, and the build
+  # stopped at [216/280] on exactly that include (the CUDA side compiles from the
+  # source tree and never saw it - the pin-1218b asymmetry). The narrowing keeps the
+  # exclusion's reason intact: image's .cu files stay out of the mirror and of
+  # strata_hip_objs, the whole-archive class above stays dead, and the headers mirror
+  # now as the inert symlinks every other header is - the pin-1218b rule shape.
+  # safetensors_lite.hpp includes only <cstdint>/<cstdio>/<map>/<memory>/<thread>/
+  # <string>/<vector>, so the mirrored copy compiles clean under HIP clang; the
+  # include sweep over the whole engine tree found nc_safetensors.hpp the only
+  # compiled unit reaching into any excluded family at this pin, and the rule diff
+  # over the pin's 1421-file list adds exactly the 25 non-.cu src/image files, zero
+  # .cu and zero removals elsewhere.
+  if(_rel MATCHES "^src/image/" AND _rel MATCHES "\\.cu$")
     continue()
   endif()
   # src/inkling2 is likewise its own project - its CMakeLists opens
