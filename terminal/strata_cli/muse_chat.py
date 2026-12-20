@@ -2,6 +2,7 @@
 import argparse
 import codecs
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -97,27 +98,54 @@ def generate(proc, tokenizer, ids, limit, stops, send):
         if not parts or parts[0] == "PP":
             continue
         if parts[0] == "T":
-            count += 1
+            if len(parts) != 2 or not parts[1].isdecimal() or count >= limit:
+                raise RuntimeError("Invalid Muse token frame")
             token = int(parts[1])
+            if token >= len(tokenizer.tokens):
+                raise RuntimeError("Muse token outside vocabulary")
+            count += 1
             ended = ended or token in stops or token in controls
             if not ended:
                 text = decoder.decode(tokenizer.token_bytes(token))
                 if text:
                     send(dict(type="delta", text=text))
         elif parts[0] == "DONE":
-            if len(parts) < 6 or int(parts[1]) != count or int(parts[2]) != len(ids):
+            if (len(parts) < 6 or int(parts[1]) != count or int(parts[2]) != len(ids)
+                    or parts[5] not in ("length", "stop", "cancel")
+                    or (parts[5] == "length" and count != limit)
+                    or (parts[5] == "stop" and count == 0)):
                 raise RuntimeError("Incomplete Muse response")
+            pp, tg = map(float, parts[3:5])
+            if not all(math.isfinite(t) and t >= 0 for t in (pp, tg)):
+                raise RuntimeError("Invalid Muse timing")
             tail = decoder.decode(b"", final=True)
             if tail:
                 send(dict(type="delta", text=tail))
-            pp, tg = map(float, parts[3:5])
             return dict(type="done", tokensIn=len(ids), tokensOut=count, reason=parts[5],
                         durationMs=round((time.monotonic() - started)*1000),
                         prefillTps=round(1000*len(ids)/pp, 3) if pp else 0,
                         tps=round(1000*(count-1)/tg, 3) if tg and count > 1 else 0)
         elif parts[0] == "ERR":
             raise RuntimeError("Muse generation failed")
+        else:
+            raise RuntimeError("Unexpected Muse response")
     raise RuntimeError("Muse engine exited")
+
+
+def engine_command(args, engine, model, selected):
+    cmd = [str(engine), "--model", str(model), "--serve", "--ctx", "8224", "--gpus",
+           ",".join(c["bus"] for c in selected)]
+    if args.vram_only:
+        cmd.append("--vram-only")
+    else:
+        cmd.extend(["--ram-budget-mib", str(args.ram_budget_mib)])
+        if args.nvme_dir:
+            cmd.extend(["--nvme-dir", args.nvme_dir])
+    for flag in ("qsa_index", "vram_budget_mib", "julietta_layer0"):
+        value = getattr(args, flag)
+        if value is not None:
+            cmd.extend(["--" + flag.replace("_", "-"), str(value)])
+    return cmd
 
 
 def run(args):
@@ -139,18 +167,7 @@ def run(args):
         re.sub(r"{%-?\s*(?:end)?generation\s*-?%}", "", meta["tokenizer.chat_template"]))
     tokenizer = Tokenizer.from_gguf(model)
     stops = {meta.get("tokenizer.ggml." + name + "_token_id") for name in ("eos", "eot")}
-    cmd = [str(engine), "--model", str(model), "--serve", "--ctx", "8224", "--gpus",
-           ",".join(c["bus"] for c in selected)]
-    if args.vram_only:
-        cmd.append("--vram-only")
-    else:
-        cmd.extend(["--ram-budget-mib", str(args.ram_budget_mib)])
-        if args.nvme_dir:
-            cmd.extend(["--nvme-dir", args.nvme_dir])
-    for flag in ("qsa_index", "vram_budget_mib", "julietta_layer0"):
-        value = getattr(args, flag)
-        if value is not None and not (flag == "qsa_index" and value == "off"):
-            cmd.extend(["--" + flag.replace("_", "-"), str(value)])
+    cmd = engine_command(args, engine, model, selected)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                             encoding="utf-8", bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:

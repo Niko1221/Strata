@@ -2,7 +2,17 @@
 
 > Local GGUF verification failed on a repeat read. Do not use or publish the affected files. [Diagnostic results](MUSE_RESEARCH.ja.md)
 
-This source build runs a short benchmark or completes a piece of text. It loads the model once per request. It does not add a persistent chat service to the installed app.
+This source build supports a resident text chat in the desktop app and Terminal. Each turn reuses the loaded weights and reprocesses the supplied history. The short benchmark loads the model separately. The installed build produced an incorrect answer to a simple Japanese arithmetic prompt. The revised CUDA candidate still needs a real-model check.
+
+## Resident text chat
+
+Set the engine and model paths shown below. In the app, select Muse and the GPU roles before starting a chat. For an interactive Terminal session use the following command.
+
+```powershell
+python terminal/strata.py muse chat --engine $env:STRATA_MUSE_ENGINE --model-path $env:STRATA_MUSE_MOE4 --gpus 0,1
+```
+
+Use `/status` to see the process and cards, `/new` to clear the history and `/quit` to release the model. The 8,224-token limit includes history and the requested output. Use `--qsa-index off` to disable automatic discovery of an adjacent index. GPU numbers in this command are CUDA ordinals. PCI bus IDs also work. The desktop app uses the JSON Lines mode `muse serve` over standard input and output.
 
 ## Choose a file
 

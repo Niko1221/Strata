@@ -4,7 +4,7 @@
 
 [Build one engine](docs/MUSE_MOE4.md#build-one-windows-cuda-engine) for Muse-Glimmer and DeepSeek-V4.1-Flash-1214. Check `strata.exe --families` for `muse-glimmer` and `deepseek41`. For a local DeepSeek pack, use `strata.exe --dsv41 --pack <directory> --pack-info`. This reads the pack description without loading weights.
 
-[Run Muse-Glimmer](docs/MUSE_MOE4.md) for completion and benchmarking. The compact 15.99 GB Q4_K model keeps all four experts active. The optional Julietta top-3 checkpoint changes the first layer and has not matched Dense logits. The [earlier comparison](docs/MUSE_RESEARCH.ja.md) predates the embedding, RoPE and normalization fixes. Recheck speed and quality before distributing a new build.
+[Run Muse-Glimmer](docs/MUSE_MOE4.md#resident-text-chat) for resident text chat, completion and benchmarking. The installed build failed a Japanese arithmetic check. Quality on the revised engine remains unverified. The compact 15.99 GB Q4_K model keeps all four experts active. The optional Julietta top-3 checkpoint changes the first layer and has not matched Dense logits. The [earlier comparison](docs/MUSE_RESEARCH.ja.md) predates the embedding, RoPE and normalization fixes. Recheck speed and quality before distributing a new build.
 
 ### Split a verified compact MoE-4 model
 
