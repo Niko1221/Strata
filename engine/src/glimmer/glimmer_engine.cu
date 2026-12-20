@@ -573,7 +573,12 @@ struct GlimmerEngine::Impl {
             }
         };
 
-        if (T >= 4 && T <= 16 && (mat.ggml_type == 22 || strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
+        if (T >= 4 && T <= 16 && (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
+                                  mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 16 ||
+                                  mat.ggml_type == 17 || mat.ggml_type == 18 || mat.ggml_type == 19 ||
+                                  mat.ggml_type == 21 || mat.ggml_type == 22 || mat.ggml_type == 23 ||
+                                  mat.ggml_type == 29 || mat.ggml_type == 42 ||
+                                  strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
@@ -592,6 +597,9 @@ struct GlimmerEngine::Impl {
             }
             if ((mat.ggml_type == 18 || mat.ggml_type == 21) &&
                 tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                return;
+            }
+            if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
             if (strata::kernels::dense_i8_tc_type_ok(mat.ggml_type) &&

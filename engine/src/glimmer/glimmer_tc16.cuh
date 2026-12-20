@@ -1241,3 +1241,7 @@ inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
 }
 
 } // namespace strata::glimmer::tc16
+
+namespace strata::glimmer::tc16 {
+#include "glimmer_tc16_ext.cuh"
+} // namespace strata::glimmer::tc16
