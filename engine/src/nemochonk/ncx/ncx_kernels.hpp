@@ -81,6 +81,19 @@ void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
                          __nv_bfloat16* y, cudaStream_t st);
 void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks, cudaStream_t st);
 void launch_dequant_q8(const int8_t* q, const float* sc, int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
+// Native sub-byte trunk QLin kernels (S4_K, S3_K, MXFP4; ncx_qsub_trunk.cuh)
+void launch_relayout_s4(const uint8_t* raw, size_t nsb, uint8_t* q4, uint16_t* sd, uint32_t* su, cudaStream_t st);
+void launch_relayout_s3(const uint8_t* raw, size_t nsb, uint8_t* q3_lo, uint8_t* q3_hi, uint16_t* sd, uint32_t* su, cudaStream_t st);
+void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                         int N, int K, bool fwht, __nv_bfloat16* out, cudaStream_t st);
+void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                           const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                          const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
+void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                              const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_pp_gemm_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
+                             const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
 // sp-pp-old (sm_70 / sm_75, NVIDIA): FP16 tensor-core prefill of the trunk (ncx_oldtc.cuh)
 #if !defined(STRATA_USE_HIP)
 void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fwht, __half* out, cudaStream_t st);

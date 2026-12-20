@@ -782,6 +782,7 @@ bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 ||
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
 #endif
 #include "ncx_pp_trunk.cuh"
+#include "ncx_qsub_trunk.cuh"
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
@@ -826,9 +827,9 @@ void dm_init_slots(cudaStream_t second_st) {
     if (sm86q::dm_slots_ready()) return;
     for (int i = 0; i < 2; ++i) {
         sm86q::DmSlot& s = sm86q::g_dm_slot[i];
-        cudaMalloc(&s.xh, (size_t)8 * 6144);
-        cudaMalloc(&s.xl, (size_t)8 * 6144);
-        cudaMalloc(&s.xsc, (size_t)8 * 48 * sizeof(float));
+        cudaMalloc(&s.xh, (size_t)8 * 12288);
+        cudaMalloc(&s.xl, (size_t)8 * 12288);
+        cudaMalloc(&s.xsc, (size_t)8 * 96 * sizeof(float));
     }
     sm86q::g_dm_stream1 = second_st;
     (void)0;
