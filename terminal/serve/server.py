@@ -1810,7 +1810,8 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None,
+                 on_progress=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1872,9 +1873,12 @@ class StrataEngine:
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
+                    done, total = int(f[1]), int(f[2])
+                    self.progress = (done, total)
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    if on_progress is not None:
+                        on_progress(done, total)
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
@@ -1883,7 +1887,10 @@ class StrataEngine:
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
-                    self.reused = int(line.split()[1])
+                    reused = int(line.split()[1])
+                    self.reused = reused
+                    if on_progress is not None and reused >= 0:
+                        on_progress(reused, None)
                 except (IndexError, ValueError):
                     pass
             elif line.startswith("DONE"):
@@ -1899,6 +1906,8 @@ class StrataEngine:
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
+                    if on_progress is not None:
+                        on_progress(int(f[2]), None)
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -2366,7 +2375,6 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
@@ -2418,7 +2426,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
-        yields, solo_again, refused = 0, 0, 0
+        yields, solo_again, refused, slot_read_so_far = 0, 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -2453,6 +2461,8 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2477,9 +2487,17 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
+                    def solo_progress(done: int, total: int | None):
+                        if total is not None:
+                            return
+                        ptotal = len(prompt)
+                        clamped = min(max(0, done), ptotal)
+                        if clamped > 0 and (self.progress is None or clamped > self.progress[0]):
+                            self.progress = (clamped, ptotal)
+
                     for x in self._control(cancel, arrived, stop_when=others,
                                            on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q):
+                                           want_lp=want_lp, lines_q=lines_q, on_progress=solo_progress):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2542,6 +2560,7 @@ class StrataEngine:
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
                             if holding:
+                                self.progress, self.progress_ms = None, 0
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
@@ -2568,9 +2587,22 @@ class StrataEngine:
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
+                        yielded_read = min(len(prompt), self._yielded[1])
+                        slot_read_so_far = max(slot_read_so_far, yielded_read)
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        if self.slot_live[slot] is None:
+                            self.slot_live[slot] = {
+                                "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                                "state": "reading", "prompt_tokens": len(prompt), "prompt_read": slot_read_so_far,
+                                "generated": 0, "started": began, "first_token": None,
+                            }
+                        elif self.slot_live[slot]["state"] == "reading":
+                            self.slot_live[slot]["prompt_read"] = max(
+                                self.slot_live[slot].get("prompt_read") or 0, slot_read_so_far
+                            )
                         self._yielded = None
                         yields += 1
+                        self.progress, self.progress_ms = None, 0
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
@@ -2589,7 +2621,8 @@ class StrataEngine:
                     head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
                             else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
+                            "state": "reading", "prompt_tokens": len(prompt),
+                            "prompt_read": min(len(prompt), slot_read_so_far), "generated": 0,
                             "started": began, "first_token": None}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -2598,6 +2631,8 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -2621,20 +2656,24 @@ class StrataEngine:
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
-                    def note_progress():
+                    def note_progress(done: int, total: int | None):
                         # the terminal layer's live prompt counter (the batch admission path)
-                        if self.progress and live["state"] == "reading":
-                            live["prompt_read"] = self.progress[0]
+                        if live["state"] != "reading":
+                            return
+                        ptotal = len(prompt) if total is None else total
+                        clamped = min(max(0, done), ptotal)
+                        live["prompt_read"] = clamped
+                        if total is None and clamped > 0 and (self.progress is None or clamped > self.progress[0]):
+                            self.progress = (clamped, ptotal)
                     try:
-                        for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
-                                               want_lp=want_lp, lines_q=lines_q):
+                        for x in self._control(cancel, arrived, on_quiet=ask,
+                                               want_lp=want_lp, lines_q=lines_q, on_progress=note_progress):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
                                 yield t
                             if x is None:
                                 ask()
-                                note_progress()
                                 yield None
                     except ValueError as e:
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
@@ -2653,7 +2692,7 @@ class StrataEngine:
                         phase = "none"
                         self._ctl_erred = False
                         self._park_slot(slot)
-                        slot = None
+                        slot, slot_read_so_far = None, 0
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
@@ -2670,6 +2709,7 @@ class StrataEngine:
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
                     break
+                self.progress, self.progress_ms = None, 0
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -2733,7 +2773,7 @@ class StrataEngine:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
                                 self.slot_cv.notify_all()
-                            slot, gen0 = None, None
+                            slot, gen0, slot_read_so_far = None, None, 0
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
@@ -2793,6 +2833,7 @@ class StrataEngine:
             if earlier_reads and isinstance(self.last, dict):
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
             if holding:
+                self.progress, self.progress_ms = None, 0
                 self.ctl.release()
             if admit_wait:
                 with self.slot_cv:
