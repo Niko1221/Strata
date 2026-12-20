@@ -1,6 +1,6 @@
 # Muse Glimmer 30B: host-RAM FFN tiering and the sliding-window KV ring
 
-`strata-muse` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA) runs the dense 52-layer Muse
+`strata-muse` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA or HIP) runs the dense 52-layer Muse
 Glimmer pack (`muse-glimmer`). The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
 leaves barely a gibibyte for K / V. Two things buy that headroom back without changing a single
 number in the forward:
@@ -195,3 +195,129 @@ matrices are complete. The repeated combined candidate measured 164.02 / 154.83 
 130.81 / 111.85 prompt t/s at 1k / 4k / 8k / 16k / 32k / 65k and 26.41 / 22.89 / 21.14 / 18.35 /
 14.48 / 10.20 decode t/s, within 0.2% of the first pass. The 65k repeat processed its prompt in
 585.9 s, compared with 2,187.4 s for the repeated baseline.
+
+## Experimental Linux HIP build for gfx1030
+
+These flags apply to `strata-muse` on Linux. The separate CUDA
+`strata-glimmer` target uses its own draft and image protocols.
+The HIP port builds on TheArchitectit's Muse engine in
+[#10415](https://github.com/Niko1221/Strata/pull/10415).
+
+Set up [ROCm](AMD_HIP.md) and use an empty build directory.
+
+```sh
+cmake -S engine -B build-muse -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_MUSE_CPU_FFN=ON -DSTRATA_BUILD_TESTS=OFF
+cmake --build build-muse --target strata-muse strata-muse-ref -j 8
+```
+
+The CPU experiment requires an AVX2/FMA/F16C host and OpenMP. Omit
+`-DSTRATA_MUSE_CPU_FFN=ON` to remove that dependency. The strata-muse target is opt-in.
+
+* `MUSE_HOST_EMBED=1` maps the input embedding on the host. On the official 1.5 Q4_K
+  pack this saves 756,467,712 device bytes and transfers only the selected rows.
+* `MUSE_HIP_Q4=1` uses wave32 signed integer dot products with Q8 activations.
+  This changes rounding compared with the generic floating-point projection.
+  Groups of four rows share weights during speculative decoding. Larger prompts
+  use a separate tiled kernel. Neither path requires WMMA.
+* `MUSE_CPU_FFN=1` runs cold Q4_K FFNs on the CPU during ordinary single-token
+  decode. Set `OMP_NUM_THREADS` to tune it. Batched prompt and speculative
+  verification still stream the cold weights to the GPU.
+* `MUSE_INTERLEAVE=1` spreads the cold layers across the model. The copy
+  stream can move each FFN while resident layers run. Both prompt and
+  decode use the same order. The number of hot layers stays unchanged.
+* `MUSE_CPU_FFN_Q8=1` with CPU FFNs quantizes temporary activations once
+  per projection group for an AVX2 integer dot product. This can change
+  outputs. Leave it unset for the original floating-point CPU path.
+* `MUSE_PREFIX_CACHE=1` reports reuse and compares projected image bytes
+  before sharing a prefix. Resend images each turn. With Q8,
+  the server can keep two host snapshots of the sliding layers for long
+  prompts, before wrap and at prompt end. It skips snapshots above 128
+  MiB each. A miss beyond safe rewind falls back to a fresh prefill.
+* `MUSE_HIP_GRAPH=1` captures the six kernels of each resident HIP Q4
+  FFN after one ordinary token. Copies, position-dependent attention,
+  CPU work and batched prefill stay outside capture. Unsupported weights,
+  debug timing and failed capture use ordinary launches. A replay error
+  stops the engine to avoid repeating partially executed work.
+* `--dflash FILE --draft-tokens 4` loads the official Meta assistant on HIP.
+  Use 1 to 15 proposals and a chunk of at least 16. Reserve space for the
+  assistant by reducing `--tier-hot`. Keep the same flags for a paired plain run.
+  The assistant processes a whole block even when only a few proposals are used.
+  The target checks them in one causal batch and commits the matching prefix.
+  It rolls back rejected positions without copying KV. By default, serve mode
+  rebuilds each prompt with DFlash and speculates only at zero temperature.
+* Set `MUSE_DFLASH_SAMPLE=1` with `--serve --dflash FILE` to verify greedy
+  proposals at any temperature. The target draws each token with the usual
+  seed, filters and reply penalties. The first mismatch becomes the next
+  token. Later proposals consume no draws. This preserves sampling for the
+  same logits, though batched arithmetic can change logits. Prefix reuse
+  requires valid target and assistant windows. With MUSE_PREFIX_CACHE=1,
+  a Q8 snapshot includes both rings and the assistant write positions.
+  When neither live nor saved windows suffice, prefill starts over.
+  Serve mode reports proposal, acceptance and reuse counts in timings with this
+  flag. Compare IDs and wall time at matched settings. Low acceptance can
+  make speculation slower. The CLI remains greedy.
+
+DFlash algorithm references include LeoStehlik/skeptikal-strata tag
+`skeptikal-techie-v0.2.34-glimmer-1.5-gfx1151` and Francesco Moca's
+[Gufo extension](https://github.com/franzmoca/muse-glimmer-gufo-extension/tree/ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf).
+See [Gufo's MIT notice](../engine/src/museglimmer/LICENSE.gufo).
+The HIP code uses Strata's own projections and GGUF reader. No model files
+or external worker binaries are included.
+
+For greedy regression checks run
+`python3 engine/tests/muse_hip_greedy.py BIN MODEL DRAFT PROMPT_IDS --boundary`.
+`MUSE_PREFILL_DUTY=70` paces long prompts between chunks. The default is
+100. Monitor temperature and available VRAM throughout a run.
+
+For a 16 GiB gfx1030 card, the [fork tests](https://github.com/aiordanescu/Strata/blob/5bf50acc8b5b287b209564daaa0383bc770ccc10/docs/bench-results/muse-rdna2-128k/README.md)
+used 131072 positions, Q8 KV and 128-row chunks on Muse 1.5 Q4_K.
+They used 38 hot layers with four proposals, or 46 without the assistant.
+Those short tests used a different revision. Allow room for the desktop
+and adjust the hot layer count for your workload.
+
+## Optional still images on HIP
+
+The Muse 1.5 Q4_K target can read a picture with the matching
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`. Keep the normal HIP engine build.
+Build the separate CPU reader with llama.cpp at
+`cd2112da81ab533ee19315bb1dc94c128f368a44`. Its mtmd API changes between
+revisions. Set LLAMA to the absolute checkout path.
+
+```sh
+cmake -S "$LLAMA" -B "$LLAMA/build" -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=ON \
+  -DGGML_CUDA=OFF -DGGML_HIP=OFF -DGGML_VULKAN=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$LLAMA/build" --target mtmd
+g++ -O2 -std=c++17 engine/src/museglimmer/muse_vision.cpp \
+  -I"$LLAMA/tools/mtmd" -I"$LLAMA/include" -I"$LLAMA/ggml/include" \
+  -L"$LLAMA/build/bin" -Wl,-rpath,"$LLAMA/build/bin" -lmtmd -lllama -o muse-vision
+```
+
+Install Pillow in the server environment. Add this section to the Muse
+server config, substituting the actual paths. Remove it to turn images off.
+
+```json
+{
+  "vision": {
+    "exe": "/path/to/muse-vision",
+    "model": "/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "mmproj": "/path/to/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    "threads": 8, "max_tokens": 512, "gpu": false
+  }
+}
+```
+
+Check for `image` in the model's `architecture.input_modalities`. Use an
+OpenAI chat `image_url` part with a base64 data URL. Send up to four still
+PNG, JPEG or WebP images per request, each at most 8 MiB, 16 million pixels
+and 8192 pixels on either side. URLs, paths, animations and video are
+unsupported. Resend pictures in conversation history.
+
+The reader loads model metadata without allocating or mapping LLM weights.
+It writes mtmd projection rows in SVE1 format. The server expands each
+template patch to image start, one patch per row, then image end. Each
+position counts toward context. GENI validates the Muse 1.5 marker IDs and
+row counts, then copies projected rows before the same input RMS as text.
+By default, image requests bypass KV prefix reuse and clear the prefix on exit. The
+reader can still reuse an image's projection by its pixel hash.
