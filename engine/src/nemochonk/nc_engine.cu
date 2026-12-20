@@ -5867,7 +5867,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!impl_->strata_upload_f32(sf, gl, "wide_residual_readout.read_logit", (size_t)R, gl.d_readout_logit, err)) return false;
             if (!impl_->strata_upload_bf16(sf, gl, "norm.weight", (size_t)H, gl.d_final_norm_w, err)) return false;
             if (!impl_->strata_upload_linear(sf, gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
-            if (opts.load_mtp && sf.find_section2("draft32k_ids_i32") && sf.find_section2("draft32k_mxfp4_slab")) {
+            if ((opts.load_mtp || !opts.dflash2_dir.empty()) && sf.find_section2("draft32k_ids_i32") && sf.find_section2("draft32k_mxfp4_slab")) {
                 std::vector<uint8_t> raw_ids, raw_slab;
                 std::string d_err;
                 if (sf.read_section2_blob("draft32k_ids_i32", raw_ids, d_err) &&
@@ -7375,7 +7375,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                                       gl.d_draft32k_w, gl.d_draft32k_s,
                                                       gl.d_draft32k_ids, gl.d_logits, gl.draft32k_n, H,
                                                       gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
+                        if (df2_adapt) {
+                            k_df2_row_top_prob<<<1, 1024, 0, gl.stream>>>(gl.d_logits, gl.draft32k_n, impl_->dflash2.d_prob + i);
+                        }
                     }
+                    use_prob = df2_adapt;
                 } else {
                     const int rows = df2_tree_mode ? std::min(5, T - 1) : req_depth;   // a tree path uses every slot
                     nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
