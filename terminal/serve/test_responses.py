@@ -412,6 +412,88 @@ class Server(unittest.TestCase):
 
 
 
+class CancelledResponses(Server):
+    def test_disconnect_after_delta_does_not_attempt_a_response(self):
+        def run(ids, thinking, tools, max_new, req, cancel, force=None):
+            yield "event", responses.Event("content", "partial")
+            if cancel.wait(5):
+                observed.set()
+            yield "done", {"finish": "cancel"}
+
+        observed = threading.Event()
+        original = self.svc.run
+        self.svc.run = run
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            # Signal EOF to the watcher but keep reading to detect a spurious 400.
+            with contextlib.redirect_stdout(io.StringIO()):
+                c.request("POST", "/v1/responses", json.dumps({"input": "hi"}),
+                          {"Content-Type": "application/json"})
+                c.sock.shutdown(socket.SHUT_WR)
+                reply = c.sock.recv(1024)
+            self.assertTrue(observed.is_set())
+            self.assertEqual(reply, b"")
+            self.assertEqual(self.svc.admission_reserved, 0)
+            self.assertFalse(self.svc.active_cancels)
+        finally:
+            c.close()
+            self.svc.run = original
+        status, response = self.post({"input": "next"})
+        self.assertEqual((status, response["status"]), (200, "completed"))
+
+    def test_service_cancel_never_returns_partial_success_or_malformed_request(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                def run(ids, thinking, tools, max_new, req, cancel, force=None):
+                    if partial:
+                        yield "event", responses.Event("content", "partial")
+                    self.svc.cancel_owned_requests()
+                    yield "done", {"finish": "cancel"}
+
+                self.svc.run = run
+                status, response = self.post({"input": "hi"})
+                self.assertEqual(status, 503)
+                self.assertEqual(response["error"]["type"], "server_error")
+                self.assertNotIn("output", response)
+
+    def _cancel_on_drain(self, *args):
+        yield "event", responses.Event("content", "partial")
+        self.svc.begin_drain()
+        self.svc.cancel_owned_requests()
+        yield "done", {"finish": "cancel"}
+
+    def test_drain_reports_unavailable_with_retry_hint(self):
+        self.svc.run = self._cancel_on_drain
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            c.request("POST", "/v1/responses", json.dumps({"input": "hi"}),
+                      {"Content-Type": "application/json"})
+            result = c.getresponse()
+            body = json.loads(result.read())
+            self.assertEqual(result.status, 503)
+            self.assertEqual(body["error"]["code"], "server_draining")
+            self.assertEqual(result.getheader("Retry-After"), "1")
+        finally:
+            c.close()
+
+    def test_drain_after_stream_start_has_a_failure_event(self):
+        self.svc.run = self._cancel_on_drain
+        status, events = self.post({"input": "hi", "stream": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["error"]["code"], "server_error")
+        self.assertNotIn("response.completed", [e["type"] for e in events])
+
+    def test_missing_finish_is_an_internal_error(self):
+        def run(*args):
+            yield "event", responses.Event("content", "partial")
+
+        self.svc.run = run
+        status, response = self.post({"input": "hi"})
+        self.assertEqual(status, 500)
+        self.assertEqual(response["error"]["type"], "server_error")
+
+
 class OverHttp(Server):
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
@@ -538,6 +620,58 @@ class OverHttp(Server):
         for src in ("data:image/png;base64,iVBORw0KGgo=", "https://example.com/x.png"):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
             self.assertNotIn("another origin", json.dumps(r))
+
+    def test_a_repetition_stop_does_not_claim_the_token_budget(self):
+        # #530's hint is for a reply that used up max tokens while thinking, not for one the repetition guard ended
+        answer = '</think>\n\n{"n":1}<|im_end|>'
+        loop = ("ab" * 386) + "c" + "X" * 256 + answer
+        self.engine.scripts = [self.tok.encode(x, parse_special=True) for x in (loop, answer)]
+        out = io.StringIO()
+        status, response = self.post({"input": "hi", "text": {"format": {"type": "json_object"}},
+                                      "max_output_tokens": 4096}, log=out)
+        self.assertEqual((status, response["incomplete_details"]), (200, {"reason": "max_output_tokens"}))
+        self.assertIn("256 times in a row", out.getvalue())
+        self.assertNotIn("reached max tokens", out.getvalue())
+
+    def test_a_rejected_structured_answer_is_one_output_diagnostic(self):
+        from serve.socket_lifecycle import SocketLifecycle
+
+        reports = []
+        self.httpd.socket_diagnostics = SocketLifecycle(reports.append)
+        self.engine.script = self.tok.encode("</think>\n\ninvalid<|im_end|>", parse_special=True)
+        req = {"input": "private-input-marker", "text": {"format": {"type": "json_object"}}}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                conn.connect()
+                port = conn.sock.getsockname()[1]
+                conn.request("POST", "/v1/responses", json.dumps(req), {"Content-Type": "application/json"})
+                result = conn.getresponse()
+                data = json.loads(result.read())
+        finally:
+            conn.close()
+        self.assertEqual((result.status, data["error"]["code"]), (502, "structured_output_failed"))
+        self.assertEqual(len(reports), 1)
+        record = reports[0]
+        self.assertGreater(record.pop("at_ns"), 0)
+        self.assertEqual(record, {"event": "strata_structured_output_failed", "http_status": 502,
+                                  "peer_port": port, "finish": "stop"})
+        self.assertNotIn("private-input-marker", json.dumps(reports))   # no request content in the diagnostics
+
+    def test_output_diagnostic_failure_preserves_backend_error(self):
+        from serve.socket_lifecycle import SocketLifecycle
+
+        attempts = []
+
+        def fail(record):
+            attempts.append(record["finish"])
+            raise OSError("no log sink")
+
+        self.httpd.socket_diagnostics = SocketLifecycle(fail)
+        self.engine.script = self.tok.encode("</think>\n\ninvalid<|im_end|>", parse_special=True)
+        status, response = self.post({"input": "hi", "text": {"format": {"type": "json_object"}}})
+        self.assertEqual((status, response["error"]["code"]), (502, "structured_output_failed"))
+        self.assertEqual(attempts, ["stop"])
 
     def test_json_schema_text_format(self):
         self.engine.scripts = [self.tok.encode("</think>\n\n{\"n\": 3}<|im_end|>", parse_special=True)]
@@ -1321,7 +1455,7 @@ class ServerCancel(Server):
         log, state = self.hang_up(draining=True)
         self.assertNotIn("malformed", log)
         self.assertNotIn("Traceback", log)
-        self.assertEqual(state, "error")                 # the 503 nobody reads: known, and named in the pull request
+        self.assertEqual(state, "disconnected")          # LLE-1: no 503 is written to a client that already left
 
 
 if __name__ == "__main__":

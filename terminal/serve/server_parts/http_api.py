@@ -17,6 +17,8 @@ from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
 from serve.server_parts.base import LOOPBACK_NAMES
+from serve import socket_lifecycle
+from serve.guarded_connection import GuardedConnection
 
 
 class BadBody(Exception):
@@ -45,6 +47,7 @@ class Server(ThreadingHTTPServer):
     request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self.socket_diagnostics = socket_lifecycle.diagnostics()     # STRATA_SOCKET_DIAGNOSTICS=1, else None
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
@@ -55,7 +58,27 @@ class Server(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
+    def get_request(self):
+        request, peer = super().get_request()
+        audit = self.socket_diagnostics
+        if audit is not None:
+            audit.accepted(request, peer)
+        if os.environ.get("STRATA_GUARD_HTTP_READS") == "1":
+            # an accepted socket keeps a reserve descriptor: a read whose descriptor was lost (EBADF, #6259) goes on
+            # on the same connection; nothing reconnects and no request is replayed (serve/guarded_connection.py)
+            try:
+                request = GuardedConnection(request, audit)
+            except OSError:
+                pass                                     # the spare descriptor is optional under resource pressure
+        return request, peer
+
     def handle_error(self, request, client_address):
+        audit = getattr(self, "socket_diagnostics", None)
+        if audit is not None:
+            try:
+                audit.failure(request.current if isinstance(request, GuardedConnection) else request, sys.exc_info()[1])
+            except Exception:
+                pass                                     # the diagnostic cannot replace normal error handling
         if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
             super().handle_error(request, client_address)
 

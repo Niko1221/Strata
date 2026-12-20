@@ -26,6 +26,11 @@ next step), waits 20 s, terminates, waits 5 s, kills. The engine and the image e
 (a new process group on Windows) so that a terminal's Ctrl+C / hangup reaches the server only, and the server stops the engine
 in that order instead of the engine dying under a request.
 
+A request the drain deadline cancels is answered, on every API route: HTTP 503 with `Retry-After: 1` before its
+answer started (`code` `server_draining`), the route's error event once a stream has started (`response.failed`, the
+chat stream's error object, Anthropic's `error` event). It never ends as a successful reply whose text was cut off. A
+client that already hung up gets nothing written; the monitor shows the request as disconnected.
+
 | Event | Windows | Linux | macOS |
 |---|---|---|---|
 | Ctrl+C in the terminal | server handles it, clean stop | same (SIGINT) | same |

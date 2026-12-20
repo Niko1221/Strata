@@ -63,6 +63,11 @@ on:
 permissions:
   contents: read
 
+# The older suites' fake engines have no token mask; with declared tools the strict tool-name guard (terminal/serve/constrain.py)
+# refuses them. They run with the documented opt-out; terminal-minimal-server.yml runs the constraint suites with the default.
+env:
+  STRATA_TOOL_MASK_STRICT: "0"
+
 concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true

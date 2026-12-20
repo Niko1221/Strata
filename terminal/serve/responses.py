@@ -36,6 +36,12 @@ from serve.frontend import Event, _late_system_to_user, _name_tool_results, _par
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
+# T2c (spec item 2): the request key the custom tool grammar entries ride on (see request_tools).  The
+# route hands it to constrain.grammar() as {"type": "custom_calls", "entries": <this list>} and builds
+# Constraint(..., custom_calls=True) - it does NOT go through format_of (there the type is unknown and
+# the request would fall to the bare-call branch).  An underscore key: never echoed in a response, and
+# the engine's sampling merge ignores it the way it ignores the constraint's own key.
+CUSTOM_CALLS_KEY = "_strata_custom_calls"
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
 
@@ -353,7 +359,7 @@ def _order_tool_results(messages):
             c.pop("_call_id", None)
 
 
-def _declare(tool, param, tools, names, namespace=None, ns_description=""):
+def _declare(tool, param, tools, names, namespace=None, ns_description="", entries=None):
     """One function, custom or client-side tool_search tool -> its template declaration in `tools` and its template
     name in `names` ({template name: (namespace, name, kind)})."""
     kind = tool.get("type")
@@ -370,13 +376,19 @@ def _declare(tool, param, tools, names, namespace=None, ns_description=""):
         fmt = tool.get("format") or {}
         if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
             description += f"\n\nThe input must follow this {fmt.get('syntax', '')} grammar:\n{fmt['definition']}"
+            # T2c (spec item 2): the same definition also binds the call body - the entry goes to the
+            # request's custom_calls list (the names this server cannot parse are dropped later by
+            # grammar()'s _NAME_SAFE filter; the prefix-pair exclusion lives there too).  A definition
+            # that is not a string stays the prompt directive only.
+            if entries is not None and isinstance(fmt["definition"], str):
+                entries.append({"name": flat, "definition": fmt["definition"]})
         params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
                   "required": ["input"]}
     tools.append({"name": flat, "description": description, "parameters": params})
     names[flat] = (namespace, name, kind)
 
 
-def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
+def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None, entries=None):
     """A `tools` array (the request's, or what a tool search found) -> declarations; hosted tools go to `skipped`.
     A namespace's description starts each of its tools' descriptions, unless `ns_descriptions` collects it
     ({namespace: description}) to be said once."""
@@ -386,7 +398,7 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
         if kind in ("function", "custom"):
-            _declare(tool, param, tools, names)
+            _declare(tool, param, tools, names, entries=entries)
         elif kind == "namespace":
             ns_description = tool.get("description") or ""
             if ns_descriptions is not None:
@@ -397,11 +409,11 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 _declare({"type": "function", **member}, f"{param}.tools[{j}]", tools, names, tool.get("name"),
-                         ns_description)
+                         ns_description, entries=entries)
         elif kind == "tool_search" and tool.get("execution") == "client":
             # #1917: the client runs this search itself, so the model gets an ordinary function to call; one is enough
             if CLIENT_TOOL_SEARCH not in names:
-                _declare(tool, param, tools, names)
+                _declare(tool, param, tools, names, entries=entries)
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
@@ -409,8 +421,13 @@ def _declare_tools(given, prefix, tools, names, skipped, ns_descriptions=None):
 
 
 def request_tools(req: dict):
-    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
+    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out).
+
+    A custom tool with a grammar also records its entry ({name, definition}) under CUSTOM_CALLS_KEY on
+    `req` (T2c): the same request dict the route later passes as the sampling dict, so the constraint
+    route finds the entries there and binds them through constrain.grammar()'s custom_calls branch."""
     tools, names, skipped = [], {}, []
+    entries = []                                     # custom_calls entries: {name, definition} (T2c)
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
@@ -419,7 +436,10 @@ def request_tools(req: dict):
     extra = [t for item in (req.get("input") if isinstance(req.get("input"), list) else [])
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
-    _declare_tools(list(given) + extra, "tools", tools, names, skipped)
+    _declare_tools(list(given) + extra, "tools", tools, names, skipped, entries=entries)
+    if entries:                                      # T2c: the grammar entries ride on the request itself
+        req[CUSTOM_CALLS_KEY] = entries              # (the same dict the route passes as the sampling dict);
+        # no custom grammar: no key at all - the request shape stays exactly as it was
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped

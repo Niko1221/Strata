@@ -260,6 +260,15 @@ context. Do not look for `SETUP.bat` in an app install.
 The monitor plugged into the graphics card and other GPU programs take VRAM from the expert cache; RAM running below its
 rated speed (enable EXPO/XMP in the BIOS) slows the CPU half.
 
+**The server log shows `OSError: [Errno 9] Bad file descriptor` while it reads a request, and pages or requests fail (#6259).**
+The cause is not known yet. Two opt-in settings in the server's environment help. `STRATA_GUARD_HTTP_READS=1` keeps a
+spare handle for every accepted connection: when a read loses its handle, the same connection is read on. Nothing
+reconnects and no request is sent twice. `STRATA_SOCKET_DIAGNOSTICS=1` writes one JSON line per failed connection to the
+server's log (where the handle was opened, duplicated and closed), without the request's content. Add that line to a
+report. In a fault-injection test on macOS (Apple Silicon, Python 3.12.15) the guard kept the bytes of 1,000 requests per
+position (before the header, before the body, inside the body) intact. It covers a lost handle, not every possible cause. Both settings are for macOS and Linux:
+on Windows a connection is not a file descriptor, and its tests are skipped there.
+
 **An earlier reply that came back empty is gone from the chat history (0.1.40, #843).**
 The server leaves out finished assistant turns that have no text, so the next reply does not copy the empty ones.
 `STRATA_KEEP_EMPTY_TURNS=1` in the server's environment renders them as before.

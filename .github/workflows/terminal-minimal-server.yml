@@ -32,7 +32,8 @@ jobs:
   fake-engine:
     name: Linux / runtime requirements only
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # the constraint and cancel-answer suites add to a server suite that already took about 18 of the 20 minutes
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,6 +42,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install only pinned runtime requirements
+        id: runtime
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/strata-runtime-venv"
@@ -59,7 +61,24 @@ jobs:
                           '--report', str(report)], check=True)
           print(report.read_text())
           PY
-      - name: Run full server suite without terminal packages
+      # The older suites' fake engines have no token mask; with declared tools the strict name guard would refuse them.
+      # They run with the documented opt-out, and the next step runs the constraint suites with the default (no mask environment).
+      - name: Run full server suite without terminal packages (legacy fake engines opt out of the strict name guard)
         shell: bash
         run: |
-          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest discover -s terminal/serve -p 'test_*.py'
+          STRATA_TOOL_MASK_STRICT=0 "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest discover -s terminal/serve -p 'test_*.py'
+      - name: Verify request-driven constraints without mask environment
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
+        shell: bash
+        run: |
+          cd terminal
+          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -c 'from serve import constrain; assert constrain.available()'
+          env -u STRATA_TOOL_MASK -u STRATA_TOOL_NAME_ENUM -u STRATA_TOOL_MASK_STRICT \
+            "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest serve.test_tool_name_constraint serve.test_constrain
+      - name: Verify optional JSON Schema postvalidation
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m pip install 'jsonschema==4.26.0'
+          cd terminal
+          STRATA_TOOL_MASK_STRICT=0 "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest serve.test_constrain serve.test_structured

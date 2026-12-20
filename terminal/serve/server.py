@@ -398,6 +398,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
+from serve import constrain  # noqa: E402   (constrained decoding: token masks, optional llguidance)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -575,12 +576,17 @@ class MockEngine:
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
+        self.last_sampling_constraint = (sampling or {}).get(constrain.KEY)
         if len(self.scripts) > 1:
             if self.cycle:
                 self.script = self.scripts[self.turns % len(self.scripts)]
             else:
                 self.script = self.scripts[min(self.turns, len(self.scripts) - 1)]
             self.turns += 1
+        c = (sampling or {}).get(constrain.KEY) if getattr(self, "supports_mask", False) else None
+        if c is not None:                                   # tests: MockEngine.supports_mask = True
+            yield from c.mock_replay(self.script, max_new, cancel, self.delay)
+            return
         for t in self.script[:max_new]:
             if cancel.is_set():
                 return
@@ -1547,6 +1553,22 @@ class StrataEngine:
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
 
+    @property
+    def supports_mask(self) -> bool:
+        """The engine takes a token mask per window (INFO token_mask=1, serve/constrain.py); not with batch slots.
+        token_mask=2 also means it can mask a whole MTP window (MQ with drafts -> MKN); the server answers both."""
+        return str((getattr(self, "info", None) or {}).get("token_mask", 0)) in ("1", "2") \
+            and not getattr(self, "batch", 0)
+    def _mask_reply(self, c, line="MQ"):
+        # "MQ d1 d2 ..." (token_mask=2): the drafts become the multi-row lookahead (serve/constrain.py 1-2);
+        # a bare "MQ" is answered as before, so an older engine never sees MKN.
+        drafts = [int(w) for w in line.split()[1:] if w.lstrip("-").isdigit()]
+        line = "MF" if c is None else c.reply(drafts=drafts or None)
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except OSError:                                  # the pipe is gone: the engine died (not the client)
+            raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
@@ -2964,6 +2986,9 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
+        c = (sampling or {}).get(constrain.KEY) if self.supports_mask and not embeddings else None
+        if c is not None:
+            head += " mask=1"                               # the engine asks MQ before every window
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3022,13 +3047,21 @@ class StrataEngine:
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
+
                 if stall_state:
                     stall_state.clear()
+
+                if line.startswith("MQ"):                           # serve/constrain.py: the mask for the next window
+                    self._mask_reply(c, line)
+                    continue
+
                 if line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
                         return
                     t = int(line[2:])
+                    if c is not None:
+                        c.feed(t)
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
@@ -3102,6 +3135,9 @@ class StrataEngine:
                     except queue.Empty:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
+                    if line is not None and line.startswith("MQ"):   # stopped: it still waits for an answer
+                        self._mask_reply(None)
+                        continue
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("STAT "):
@@ -4843,6 +4879,60 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
 
+    def mask_available(self) -> bool:
+        """The engine takes token masks and llguidance is importable: a JSON response format is worth
+        wiring even with tools (the answer|calls grammar masks the turn).  Bare test engines without
+        the INFO key fall back to the prompt directive and the validation after the turn."""
+        return bool(getattr(self.engine, "supports_mask", False)) and constrain.available()
+
+    def _with_constraint(self, sampling, tools, thinking, force=None):
+        """Request-driven constraints: declared tools activate the persistent name guard;
+        response_format/text.format activate JSON masking. Only an explicit
+        STRATA_TOOL_MASK_STRICT=0 opts out of the additional name guard.
+        The inherited JSON-only path retains its post-validation fallback."""
+        fmt = constrain.format_of(sampling) if isinstance(sampling, dict) else None
+        strict_tools = bool(tools) and os.environ.get("STRATA_TOOL_MASK_STRICT", "1") != "0"
+        if strict_tools:
+            if not getattr(self.engine, "supports_mask", False) or not constrain.available():
+                raise ValueError("strict tool-name masking requires a token-mask engine and llguidance")
+            if getattr(self, "family", None) == "deepseek41":
+                raise ValueError("strict tool-name masking currently supports Qwen XML tools only")
+            vocab = self.__dict__.get("_llg_vocab")
+            if vocab is None:
+                vocab = self.__dict__.setdefault("_llg_vocab", constrain.Vocab(self.tok, self.stop_ids))
+            names = constrain.safe_tool_names(tools)
+            if len(names) != len(tools):
+                raise ValueError("strict tool names must be unique ASCII identifiers")
+            inner = None
+            if fmt is not None and force is None:
+                inner = constrain.Constraint(vocab, constrain.grammar(fmt, True, vocab), armed=not thinking)
+            guard = constrain.ToolNameConstraint(vocab, names, inner=inner)
+            if force is not None:
+                guard.observe(self.tok.encode(self.force_text(force), parse_special=True))
+            return {**(sampling or {}), constrain.KEY: guard}
+        if fmt is None or force is not None:
+            # a forced tool_choice appends the call's opening tag to the prompt; the grammar starts at that
+            # tag and would wait for one that is already there - the directive and the validation stand in
+            return sampling
+        if not getattr(self.engine, "supports_mask", False):
+            constrain.note_once("constrained decoding off: the engine does not take token masks (an engine with "
+                                "token_mask=1 or 2 in its INFO line is needed); JSON is validated after the turn")
+            return sampling
+        if not constrain.available():
+            constrain.note_once("constrained decoding off: python -m pip install llguidance to turn it on; JSON is "
+                                "validated after the turn")
+            return sampling
+        try:
+            vocab = self.__dict__.get("_llg_vocab")
+            if vocab is None:
+                vocab = self.__dict__.setdefault("_llg_vocab", constrain.Vocab(self.tok, self.stop_ids))
+            c = constrain.Constraint(vocab, constrain.grammar(fmt, bool(tools), vocab),
+                                     armed=not thinking)
+        except Exception as e:                           # noqa: BLE001 - an unsupported schema keyword, a vocab problem
+            constrain.note_once(f"constrained decoding off for a request: {str(e).splitlines()[0][:200]}")
+            return sampling
+        constrain.note_once("constrained decoding on: JSON answers are masked token by token (llguidance)")
+        return {**sampling, constrain.KEY: c}
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
@@ -4997,12 +5087,21 @@ class Service:
             return self.admission_reserved
 
     def cancel_owned_requests(self) -> int:
-        """Cancel only requests admitted by this Service, never unrelated GPU work."""
+        """Cancel only requests admitted by this Service, never unrelated GPU work.  A request still running is marked
+        as cancelled by the server (server_cancelled): its client may still be waiting, so it is told so (a 503 or an
+        error event), never given the text so far as if it were the whole answer."""
         with self.status_lock:
             active = list(self.active_cancels)
-        for cancel in active:
-            cancel.set()
+            for cancel in active:
+                if not cancel.is_set():                  # (one its client already left stays the client's)
+                    cancel._strata_server_cancel = True
+                cancel.set()
         return len(active)
+
+    def stopping(self) -> ServerStopping:
+        """The error for a request the server cancelled while its client may still be waiting."""
+        return ServerStopping("this instance is draining; retry against the next instance" if self.draining
+                              else "the server cancelled this request; retry it")
 
     def slot_action(self, slot: str, action: str, filename) -> tuple[int, dict]:
         """llama-server's POST /slots/{id}?action=save|restore {"filename": ...}: the conversation the engine holds,
@@ -6011,7 +6110,9 @@ class Service:
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+                                  "constrained_decoding": bool(getattr(self.engine, "supports_mask", False) and constrain.available()),
+                                  "tools_with_json": self.mask_available(),   # /v1/chat/completions takes tools + a JSON format together when the mask is on
+                                  "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -6687,7 +6788,8 @@ class Service:
             return out
         forced_text = force                             # (a): the retry opens a forced call again (tool_choice)
         opening = []                                    # without thinking the prompt ends with the forced opening:
-        if force and not thinking:                      # the parser reads it as if the model had written it
+        forced = force                                  # a forced call keeps the mask unarmed even once the
+        if force and not thinking:                      # opening has been fed (see _with_constraint)
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
@@ -6825,6 +6927,7 @@ class Service:
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
+                    sampling = self._with_constraint(sampling, tools, thinking, force=forced)   # serve/constrain.py (or unchanged)
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
@@ -7051,6 +7154,8 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                if (sampling or {}).get(constrain.KEY) is not None:
+                                    sampling[constrain.KEY].observe(extra)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7162,6 +7267,8 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        if (sampling or {}).get(constrain.KEY) is not None:
+                            sampling[constrain.KEY].observe(extra)       # the wrap-up ends in </think>: the answer is constrained
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -7263,7 +7370,8 @@ class Service:
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
-                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            if (finish == "length" and not (repeated or looped) and n >= max_new
+                                    and parser.state in ("reasoning", "rcall")):   # #530 (a repetition stop is no budget)
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -7510,6 +7618,19 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
+def server_cancelled(cancel) -> bool:
+    """The server ended this request (Service.cancel_owned_requests, at a drain deadline), not its client: the client
+    may still be waiting for an answer and is told the request failed."""
+    return bool(getattr(cancel, "_strata_server_cancel", False))
+
+
+def client_left(cancel) -> bool:
+    """The client ended this request (Service.note_client_disconnect: the watcher saw it hang up, or a write failed):
+    nothing is written to it any more."""
+    return (cancel is not None and cancel.is_set() and not server_cancelled(cancel)
+            and getattr(cancel, "_strata_cancel_why", None) is not None)
+
+
 # ------------------------------------------------------------------------------------------------ OpenAI
 
 
@@ -7609,6 +7730,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
                 calls += 1
         else:
+            if x["finish"] == "cancel" and client_left(cancel):
+                raise ClientGone()                 # no reply to a client that left
+            if x["finish"] == "cancel" and server_cancelled(cancel):
+                raise svc.stopping()               # a 503 or the stream's error object, never a cut-off "stop"
             answered_done = True
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             yield from first()                     # an empty answer still opens with the role
@@ -7673,6 +7798,12 @@ def structured_chunks(chunks, validator):
             return
         result = openai_collect(buffered)
         choice = result["choices"][0]
+        if choice.get("finish_reason") == "tool_calls" or choice["message"].get("tool_calls"):
+            # a turn that calls a tool is not the final answer: the schema validates the answer, not the
+            # call (the same reading as /v1/responses #782) - pass the call through as it came
+            for chunk in buffered:
+                yield chunk
+            return
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
@@ -7750,6 +7881,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
+            if x["finish"] == "cancel" and client_left(cancel):
+                raise ClientGone()                 # no reply to a client that left
+            if x["finish"] == "cancel" and server_cancelled(cancel):
+                raise svc.stopping()               # a 503 or an error event, never a cut-off "end_turn"
             if open_kind is not None:
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
@@ -8691,8 +8826,13 @@ def make_handler(svc: Service):
             except EngineStuck as e:                         # an unload or restart that could not end the engine
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
+            except ServerStopping as e:                      # the server cancelled it before the answer started
+                self._server_stopped(path, e)
             except ClientGone:                               # #1999: the client left while the request was prepared
-                self._note(outcome="disconnected")
+                if server_cancelled(self.cancel_event):      # ... or the server cancelled it: the client still waits
+                    self._server_stopped(path, svc.stopping())
+                else:
+                    self._note(outcome="disconnected")
             except (ConnectionError, TimeoutError):
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
@@ -9024,11 +9164,16 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            wants_tools = bool(tools) or req.get("strata_mcp") is True
+            # a JSON format with strata_mcp: on an engine that takes token masks the answer|calls grammar masks
+            # the turn (the call goes through, the schema binds the final answer, as on /v1/responses #782);
+            # without the masks the old 400 stays. Plain tools answer either way (#782): the call passes through
+            # and the schema binds the final answer, masked or not
             native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))     # NemoChonk: the schema goes into [MODEL_SETTINGS], no directive in the prompt
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools), inject_prompt=not native_format)
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=wants_tools, inject_prompt=not native_format)
             if validator is not None and native_format:
                 kw = {**kw, "json_schema": format_schema(req.get("response_format"))}
-            if validator is not None and req.get("strata_mcp"):
+            if validator is not None and req.get("strata_mcp") is True and not svc.mask_available():
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
@@ -9122,6 +9267,8 @@ def make_handler(svc: Service):
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
                 self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
+            except ServerStopping as e:                      # the server cancelled it: no finish_reason, an error
+                self._chat_failed(str(e), "server_error", self._stopping_code())
             except ClientGone:
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
@@ -9132,6 +9279,20 @@ def make_handler(svc: Service):
             import traceback
             print("[strata] error in a started stream:\n" + traceback.format_exc(), flush=True)
             return "the server failed while answering; the server's log has the details"
+
+        def _stopping_code(self):
+            return "server_draining" if svc.draining else "server_error"
+
+        def _server_stopped(self, path, e):
+            """A request the server cancelled before its answer started: a 503 the client can retry, in the route's
+            error format.  Once the answer has started the route's stream says it with its own error event."""
+            error = {"type": "server_error", "code": self._stopping_code(), "message": str(e)}
+            self._note(error=error)
+            if getattr(self, "answer_started", False):
+                return
+            body = responses_error_body(str(e), "server_error", code=error["code"]) if path == "/v1/responses" \
+                else {"error": error}
+            self._json(503, body, retry_after=1)
 
         def _chat_failed(self, message, kind="server_error", code=None):
             """A chat stream that cannot finish: the error object, then [DONE] (#5633).  No chunk with a made-up
@@ -9173,6 +9334,8 @@ def make_handler(svc: Service):
             try:
                 ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
             except ClientGone:
+                if server_cancelled(cancel):                 # the server cancelled it: the client still waits
+                    return self._server_stopped("/v1/responses", svc.stopping())
                 self._note(outcome="disconnected")
                 return
             except ResponsesError as e:
@@ -9185,7 +9348,19 @@ def make_handler(svc: Service):
                                   headers={"Retry-After": int(ra)} if ra else None)
 
             def check(text, finish):
-                return validated_json(text, validator, finish)
+                try:
+                    return validated_json(text, validator, finish)
+                except StructuredOutputError:
+                    # STRATA_SOCKET_DIAGNOSTICS: a rejected answer is an output failure on an intact connection
+                    audit = getattr(self.server, "socket_diagnostics", None)
+                    if audit is not None and not req.get("stream"):
+                        try:
+                            audit.emit({"event": "strata_structured_output_failed", "at_ns": time.time_ns(),
+                                        "http_status": 502, "peer_port": self.client_address[1],
+                                        "finish": finish if finish in ("length", "stop") else "other"})
+                        except Exception:
+                            pass                             # the diagnostic cannot change the response
+                    raise
 
             def events():
                 yield from asm.start()
@@ -9207,12 +9382,15 @@ def make_handler(svc: Service):
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                     yield from asm.finish(done, check)
+                elif client_left(cancel):
+                    raise ClientGone()                       # nothing is written to a client that left
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
-                    # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
-                    if svc.draining:
-                        raise ServerStopping("this instance is draining; retry against the next instance")
-                    raise ClientGone()
+                    # end without response.failed.  Cancelled by the server (cancel_owned_requests) or by the engine
+                    raise svc.stopping()
+                else:                                        # no done at all: never a delta taken for the answer
+                    raise ResponsesError("generation ended without a final result", code="server_error",
+                                         status=500, kind="server_error")
             items = self._capture(events(), "responses")
             if not req.get("stream"):
                 try:
@@ -9224,7 +9402,7 @@ def make_handler(svc: Service):
                     return self._json(429, responses_error_body(str(e), "server_error",
                                                                 code="queue_wait_timeout"), retry_after=1)
                 except ServerStopping as e:                  # as a request refused while draining
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
+                    return self._json(503, responses_error_body(str(e), "server_error", code=self._stopping_code()),
                                       retry_after=1)
                 except EngineDied as e:
                     return self._json(503, responses_error_body(died_note(e), "server_error",
@@ -9447,6 +9625,8 @@ def make_handler(svc: Service):
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+            except ServerStopping as e:                      # the server cancelled it: an error event, no message_stop
+                self._anthropic_failed(str(e), "api_error")
             except ClientGone:
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
