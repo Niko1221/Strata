@@ -328,8 +328,10 @@ class ConversationCacheCard(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
             with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
-                c = json.loads(r.read())["conversation_cache"]
+                m = json.loads(r.read())
+            c = m["conversation_cache"]
             self.assertEqual(c["requests"], 1)
+            self.assertNotIn("replica", m["requests"][0])               # one engine: no replica key in its history
             self.assertGreater(c["last_prompt"], 0)
             engine.info = {}
             with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
