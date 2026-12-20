@@ -989,6 +989,7 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (pcie_cs_) cudaStreamSynchronize(pcie_cs_);
+    if (pc_cs_) cudaStreamSynchronize(pc_cs_);
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -1063,6 +1064,9 @@ Verifier::~Verifier() {
     if (pcie_cs_) cudaStreamDestroy(pcie_cs_);
     if (pcie_fork_) cudaEventDestroy(pcie_fork_);
     if (pcie_join_) cudaEventDestroy(pcie_join_);
+    if (pc_cs_) cudaStreamDestroy(pc_cs_);
+    if (ev_pc_fork_) cudaEventDestroy(ev_pc_fork_);
+    if (ev_pc_join_) cudaEventDestroy(ev_pc_join_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
@@ -1917,6 +1921,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
+    }
+    if (const char* v = std::getenv("STRATA_PCIE_SIDE"); v != nullptr && v[0] == '1') {
+        if (make_stream(&pc_cs_, gp_mid) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_pc_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_pc_join_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "verify: PCIe side stream create failed";
+            return false;
+        }
     }
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
@@ -5219,8 +5231,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
-            stamp(l, 19, grp);
+            // STRATA_PCIE_SIDE=1: the PCIe share (disjoint entries and hit_out rows after the VRAM ones)
+            // runs on pc_cs_ beside the hit experts instead of serially after them; cs joins before combine.
+            const bool pc_side = pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip && m_bal_ == nullptr && !remote_opt_;
+            auto pcie_share = [&] {
+                if (use_skip) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+#ifdef STRATA_WITH_LOOP
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
+#else
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+#endif
+                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                }
+                stamp(l, 21, grp);
+                // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
+                // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
+                grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+                stamp(l, 22, grp);
+            };
             if (pcie_fetch_ov) {
+                stamp(l, 19, grp);
                 strata::dispatch::notef("experts layer: pcie_fetch_overlap=1 ctas=%ld", (long) pcie_fetch_ctas);
                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -5240,10 +5277,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: PCIe fetch overlap branch could not join";
                     return false;
                 }
-            }
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
-            stamp(l, 20, grp);
-            if (pcie_fetch_ov) {
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
                 // Under pcie_mode == 2 (no copy-engine DMA; m_bal_ == nullptr), flagB carries no additional data
                 // beyond flagA (and under device PCIe fill fast path, resident_plan_pcie already populated p_ptr2/p_dst2/p_counts[2]
                 // directly in GPU memory); joining pcie_join_ synchronizes both fetch_blobs writes and rebased p_ptr2.
@@ -5251,28 +5286,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: main stream could not join PCIe fetch overlap branch";
                     return false;
                 }
+                stamp(l, 21, grp);
+                grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+                stamp(l, 22, grp);
             } else {
-                if (use_skip) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-#ifdef STRATA_WITH_LOOP
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
-#else
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-#endif
-                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
-                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                    const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
-                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                if (pc_side) {
+                    const cudaStream_t cs_main = cs;
+                    cudaEventRecord(ev_pc_fork_, cs);
+                    cudaStreamWaitEvent(pc_cs_, ev_pc_fork_, 0);
+                    cs = pc_cs_;   // grouped() and the waits launch on cs
+                    pcie_share();
+                    cs = cs_main;
+                    cudaEventRecord(ev_pc_join_, pc_cs_);
                 }
+                stamp(l, 19, grp);
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                if (!pc_side) pcie_share();
             }
-            stamp(l, 21, grp);
-            // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
-            // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
-            stamp(l, 22, grp);
             if (!l2pf.empty() && !use_skip && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (the join
@@ -5323,6 +5354,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
+            if (pc_side) cudaStreamWaitEvent(cs, ev_pc_join_, 0);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld, zero copy=%ld", (long) fuse_rows, (long) hits_in_combine, (long) zc_here);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
             if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
