@@ -262,6 +262,14 @@ inline bool nc_peer_swap_safe(const NcHostLink& primary, const NcHostLink& peer)
     return std::fabs(a - b) <= 0.05 * std::max(a, b);
 }
 
+// Per-head scratch for nc_mqa_attention. A short final window can use more slots
+// than a full chunk: MQA16 splits each of up to 8 rows 32 ways. Other paths
+// need at most 16 * 4 slots or one per row.
+inline constexpr size_t nc_mqa_split_slots(size_t max_rows) {
+    const size_t short_window = std::min<size_t>(max_rows, 8) * 32;
+    return std::max(max_rows, std::max<size_t>(64, short_window));
+}
+
 // Longest draft (MTP depth or --lookup proposal) one verify pass can check: the verify runs [last, drafts...] as ONE
 // forward of `drafts + 1` tokens, and must stay one chunk, since each chunk would restart the GDP history at slot 0
 // and the lm_head reads the verify rows from a max_chunk-row buffer. 0 means plain decode.

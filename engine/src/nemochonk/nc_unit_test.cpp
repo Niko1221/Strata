@@ -20,6 +20,13 @@
 
 using namespace strata::nemochonk;
 
+static_assert(nc_mqa_split_slots(1) == 64);
+static_assert(nc_mqa_split_slots(3) >= 3 * 32);
+static_assert(nc_mqa_split_slots(8) >= 8 * 32);
+static_assert(nc_mqa_split_slots(128) >= 8 * 32);  // 136 tokens leave an 8-row tail
+static_assert(nc_mqa_split_slots(256) == 256);
+static_assert(nc_mqa_split_slots(4096) == 4096);
+
 static inline uint16_t f32_to_bf16(float x) {
     uint32_t u; std::memcpy(&u, &x, 4);
     uint32_t lsb = (u >> 16) & 1u;
