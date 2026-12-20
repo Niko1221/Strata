@@ -1,0 +1,169 @@
+{
+  "runner_sha256": "49d429425abc589f22a3c0dbad051554703a73181552ddfdce6ba1010d24eddf",
+  "qsa": false,
+  "input_ids": [
+    15,
+    198
+  ],
+  "temperature": 0,
+  "ctx": 128,
+  "ram_mib": 12288,
+  "reserve_mib_per_gpu": 1536,
+  "results": {
+    "dense": {
+      "warmup": {
+        "tokens": [
+          27,
+          157938,
+          2363,
+          6716,
+          4790,
+          4790,
+          2073,
+          26304
+        ],
+        "pp_ms": 606.8,
+        "tg_ms": 331.4,
+        "tps": 21.122510561255282
+      },
+      "runs": [
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 93.6,
+          "tg_ms": 326.5,
+          "tps": 21.43950995405819
+        },
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 91.6,
+          "tg_ms": 326.8,
+          "tps": 21.41982864137087
+        },
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 92.9,
+          "tg_ms": 334.0,
+          "tps": 20.95808383233533
+        }
+      ],
+      "median_tps": 21.41982864137087,
+      "median_pp_ms": 92.9,
+      "repeatable": true,
+      "peak_sampled_device_mib": {
+        "RTX 3080": 6236,
+        "RTX 5060 Ti": 9899
+      },
+      "load_s": 154.188,
+      "placement": "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,20), CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [20,52)",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf"
+    },
+    "moe4": {
+      "warmup": {
+        "tokens": [
+          27,
+          157938,
+          2363,
+          6716,
+          4790,
+          4790,
+          2073,
+          26304
+        ],
+        "pp_ms": 5308.6,
+        "tg_ms": 16478.9,
+        "tps": 0.42478563496349875
+      },
+      "runs": [
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 4731.2,
+          "tg_ms": 16492.4,
+          "tps": 0.42443792292207316
+        },
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 4720.2,
+          "tg_ms": 16513.2,
+          "tps": 0.4239033016011433
+        },
+        {
+          "tokens": [
+            27,
+            157938,
+            2363,
+            6716,
+            4790,
+            4790,
+            2073,
+            26304
+          ],
+          "pp_ms": 4703.6,
+          "tg_ms": 16517.7,
+          "tps": 0.42378781549489336
+        }
+      ],
+      "median_tps": 0.4239033016011433,
+      "median_pp_ms": 4720.2,
+      "repeatable": true,
+      "peak_sampled_device_mib": {
+        "RTX 3080": 8202,
+        "RTX 5060 Ti": 14600
+      },
+      "load_s": 1009.203,
+      "placement": "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,20), CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [20,52)",
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored-moe4.gguf"
+    }
+  },
+  "summary": {
+    "dense_tps": 21.41982864137087,
+    "moe4_tps": 0.4239033016011433,
+    "moe4_delta_percent": -98.02097715766782,
+    "matching_positions": 8,
+    "first_difference": null
+  }
+}

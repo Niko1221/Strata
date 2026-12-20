@@ -20,7 +20,7 @@ Use Python with the Terminal dependencies and a CUDA build of the Muse runner. S
 ```powershell
 $env:STRATA_MUSE_PYTHON = (Get-Command python.exe).Source
 $env:STRATA_MUSE_SCRIPT = (Resolve-Path terminal/strata_cli/muse_bench.py).Path
-$env:STRATA_MUSE_ENGINE = 'C:\Strata\muse-check-20261220\muse-qsa.exe'
+$env:STRATA_MUSE_ENGINE = 'C:\Strata\muse-check-20261220\muse-qsa-r2.exe'
 $env:STRATA_MUSE_DENSE = 'C:\Strata\models\muse-glimmer-q4k\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf'
 $env:STRATA_MUSE_MOE4 = 'C:\Strata\models\muse-glimmer-q4k-moe4\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored-moe4.gguf'
 & $env:STRATA_MUSE_ENGINE --list-devices
@@ -51,6 +51,17 @@ Run the following command with a new output directory. It records the native pro
 ```powershell
 python tools/evolution/compare_muse.py --engine $env:STRATA_MUSE_ENGINE --dense $env:STRATA_MUSE_DENSE --moe4 $env:STRATA_MUSE_MOE4 --out muse-comparison
 ```
+
+### Measured on 20 December 2026
+
+The local CUDA 13.5 test runner split layers 0–19 onto an RTX 3080 and 20–51 onto an RTX 5060 Ti. QSA was off. This was a development build linked with existing CUDA libraries. The native command used --gpus 0,1 --ctx 128 --serve --reserve-mib 1536 --ram-budget-mib 12288. No NVMe spill directory was supplied. [Raw timings and token IDs](muse-dual-20261220.json) include the discarded warmup.
+
+| Model | Startup to READY | Median prefill, 2 tokens | Median decode |
+|---|---:|---:|---:|
+| Dense | 154.188 s | 92.9 ms | 21.420 tok/s |
+| MoE-4 | 1009.203 s | 4720.2 ms | 0.424 tok/s |
+
+All three measured runs of both models emitted the same eight IDs. Dense decoded about 50.5 times faster in this test. A separate single-card trial used an older executable and diverged at token three. Cross-device parity is unresolved. The two-card test used compressed local files and ran alongside other checks. The memory guard trimmed the MoE process working set during loading. Startup is a single observation per model.
 
 ## QSA indexer
 
