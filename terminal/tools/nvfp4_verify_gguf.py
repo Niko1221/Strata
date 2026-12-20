@@ -43,34 +43,78 @@ def tensor_map(reader: GGUFReader) -> dict:
     return {t.name: t for t in reader.tensors}
 
 
+def _infer_expert_grid(T: dict) -> tuple[int, int]:
+    layers = sorted({int(n.split(".")[1]) for n in T if n.startswith("blk.") and n.endswith(".ffn_gate_exps.weight")})
+    if not layers or layers != list(range(len(layers))):
+        raise ValueError("unexpected expert layers in GGUF: %r" % (layers,))
+    n_experts = int(T["blk.0.ffn_gate_exps.weight"].shape[2])
+    return len(layers), n_experts
+
+
 def check_experts(model: pathlib.Path, T: dict, samples: int, rng: random.Random) -> int:
     index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    n_layers, n_experts = _infer_expert_grid(T)
     bad = 0
+    # Verify complete .scale and .input_scale tensors on every (layer, role) so CalibratedW4A4 engages on sm_120a.
+    n_scale_ok = n_iscale_ok = 0
+    for layer in range(n_layers):
+        for role in PROJ:
+            stem = "blk.%d.ffn_%s_exps" % (layer, role)
+            s_t = T.get(stem + ".scale")
+            is_t = T.get(stem + ".input_scale")
+            if s_t is None or s_t.tensor_type != Q.F32 or list(s_t.shape) != [n_experts]:
+                print("  MISSING/BAD %s.scale: %s" % (stem, None if s_t is None else (s_t.tensor_type.name, list(s_t.shape))))
+                bad += 1
+            else:
+                arr = np.asarray(s_t.data, dtype=np.float32).reshape(-1)
+                if not np.all(np.isfinite(arr) & (arr > 0)):
+                    print("  NON-POSITIVE/NAN %s.scale" % stem)
+                    bad += 1
+                else:
+                    n_scale_ok += 1
+            if is_t is None or is_t.tensor_type != Q.F32 or list(is_t.shape) != [n_experts]:
+                print("  MISSING/BAD %s.input_scale: %s" % (stem, None if is_t is None else (is_t.tensor_type.name, list(is_t.shape))))
+                bad += 1
+            else:
+                arr = np.asarray(is_t.data, dtype=np.float32).reshape(-1)
+                if not np.all(np.isfinite(arr) & (arr > 0)):
+                    print("  NON-POSITIVE/NAN %s.input_scale" % stem)
+                    bad += 1
+                else:
+                    n_iscale_ok += 1
+    print("  scale completeness: .scale %d/%d ok, .input_scale %d/%d ok (n_layers=%d, n_experts=%d)"
+          % (n_scale_ok, n_layers * len(PROJ), n_iscale_ok, n_layers * len(PROJ), n_layers, n_experts))
+
     for _ in range(samples):
-        layer, expert, role = rng.randrange(48), rng.randrange(512), rng.choice(list(PROJ))
+        layer, expert, role = rng.randrange(n_layers), rng.randrange(n_experts), rng.choice(list(PROJ))
         g = T["blk.%d.ffn_%s_exps.weight" % (layer, role)]
         s = T["blk.%d.ffn_%s_exps.scale" % (layer, role)]
+        ins = T["blk.%d.ffn_%s_exps.input_scale" % (layer, role)]
         if g.tensor_type != Q.NVFP4:
             print("  blk.%d.ffn_%s_exps is %s, not NVFP4" % (layer, role, g.tensor_type.name))
             bad += 1
             continue
-        raw = np.asarray(g.data).reshape(512, -1)[expert]                 # one expert's block_nvfp4 bytes
+        raw = np.asarray(g.data).reshape(n_experts, -1)[expert]            # one expert's block_nvfp4 bytes
         rows = int(g.shape[1])                                             # ggml shape: [cols, rows, experts]
         cols = int(g.shape[0])
         got = quants.dequantize(np.ascontiguousarray(raw), Q.NVFP4).reshape(rows, cols).astype(np.float32)
         scale_file = float(np.asarray(s.data).reshape(-1)[expert])
+        iscale_file = float(np.asarray(ins.data).reshape(-1)[expert])
         src = "model.language_model.layers.%d.mlp.experts.%d.%s.weight" % (layer, expert, PROJ[role])
         with safe_open(model / index[src], framework="pt") as f:
             w = f.get_tensor(src)
             sc = f.get_tensor(src.replace(".weight", ".weight_scale"))
             s2 = f.get_tensor(src.replace(".weight", ".weight_scale_2"))
+            isc = f.get_tensor(src.replace(".weight", ".input_scale"))
         ref = modelopt_dequant(w, sc, s2)
         got = got * np.float32(scale_file)
         same = np.array_equal((ref + np.float32(0)).view(np.uint32), (got + np.float32(0)).view(np.uint32))
         scale_ok = scale_file == float(s2.float())
-        print("  blk.%-2d expert %-3d %-4s  weights %s  scale %s (%.6g)"
-              % (layer, expert, role, "bitwise" if same else "DIFFER ", "ok" if scale_ok else "WRONG", scale_file))
-        bad += (not same) + (not scale_ok)
+        iscale_ok = iscale_file == float(isc.float())
+        print("  blk.%-2d expert %-3d %-4s  weights %s  scale %s (%.6g)  input_scale %s (%.6g)"
+              % (layer, expert, role, "bitwise" if same else "DIFFER ", "ok" if scale_ok else "WRONG", scale_file,
+                 "ok" if iscale_ok else "WRONG", iscale_file))
+        bad += (not same) + (not scale_ok) + (not iscale_ok)
     return bad
 
 
@@ -134,24 +178,40 @@ def check_ple(model: pathlib.Path, ple: pathlib.Path, samples: int, rng: random.
         return 1
     table = np.asarray(t.data).reshape(rows, -1)
     index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
-    shard_rows = 2500012
+    shard0 = next(n for n in index if n.endswith(".ngram_embedding.shard_0.weight"))
+    global_scale_name = shard0.rsplit(".shard_", 1)[0] + ".weight_scale"
+    global_scale = None
+    if global_scale_name in index:
+        with safe_open(model / index[global_scale_name], framework="pt") as f:
+            global_scale = float(f.get_tensor(global_scale_name).float().reshape(-1)[0])
+    with safe_open(model / index[shard0], framework="pt") as f:
+        shard_rows = int(f.get_slice(shard0).get_shape()[0])
     worst, sims = 1.0, []
     for _ in range(samples):
         r = rng.randrange(rows)
         shard, off = divmod(r, shard_rows)
-        name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d.weight" % shard
+        name = shard0.replace(".shard_0.weight", ".shard_%d.weight" % shard)
         with safe_open(model / index[name], framework="pt") as f:
             src = f.get_slice(name)[off:off + 1].float().numpy().reshape(-1)
             sname = name.replace(".weight", ".weight_scale")
             if sname in f.keys():
                 src = src * float(f.get_tensor(sname).float())
+            elif global_scale is not None:
+                src = src * global_scale
         mine = decode(np.ascontiguousarray(table[r])).reshape(-1)
+        if not (np.all(np.isfinite(src)) and np.all(np.isfinite(mine))):
+            print("  PLE row %d contains non-finite values" % r)
+            return 1
         cos = float(np.dot(src, mine) / (np.linalg.norm(src) * np.linalg.norm(mine) + 1e-30))
+        rel_err = float(np.max(np.abs(src - mine)) / (np.max(np.abs(src)) + 1e-30))
+        if t.tensor_type == Q.I8 and rel_err > 1e-5:
+            print("  PLE row %d FP8 scale/value mismatch: max rel_err %.4g" % (r, rel_err))
+            return 1
         sims.append(cos)
         worst = min(worst, cos)
     print("  PLE rows vs FP8 source: cosine mean %.4f, worst %.4f over %d random rows"
           % (float(np.mean(sims)), worst, samples))
-    return 0 if worst > 0.95 else 1
+    return 0 if (np.isfinite(worst) and worst > 0.95) else 1
 
 
 def main() -> int:
