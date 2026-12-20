@@ -808,6 +808,7 @@ struct NcEngine::Impl {
     NcMmprojEncoder mmproj;
     bool is_gguf = false;
     bool is_strata = false;
+    double pcie_frac = 1.0;   // --pcie-frac: share of cold experts streamed over PCIe (needs cold staging on)
     int  mix_chunk = 0;   // STRATA_NC_MIX_CHUNK: prefill sub-chunk for mixer / dense FFN / shared expert (0 = whole chunk)
     bool has_mtp_gguf = false;
     bool has_mtp_strata = false;
@@ -4289,6 +4290,42 @@ struct NcEngine::Impl {
                     }
                 }
             }
+            if (use_pcie_cold && pcie_frac < 0.9999 && !plan.cold_pcie.empty()) {
+                // --pcie-frac: a share of the cold experts goes over PCIe to the GPU, the rest stays on the CPU
+                // pool; both run at the same time (Flash-Next prompt-path split). The GPU takes the experts with
+                // the most tokens: staging costs bytes per expert, the CPU costs time per token.
+                size_t n_gpu = (size_t)(pcie_frac * (double)plan.cold_pcie.size() + 0.5);
+                if (pcie_frac > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
+                std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
+                                 [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
+                                    const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
+                                     return a.second.size() > b.second.size();
+                                 });
+                for (size_t i = n_gpu; i < plan.cold_pcie.size(); ++i) {
+                    const int e = plan.cold_pcie[i].first;
+                    const auto& cbl = plan.cold_pcie[i].second;
+                    const size_t cpu_group_step =
+                        (m.slices[(size_t)e].fmt == ExpertFmt::KQUANT && nc_cpu_has_avx512()) ? (size_t)NC_KQUANT_MAX_GROUP : 8u;
+                    for (size_t j = 0; j < cbl.size(); j += cpu_group_step) {
+                        int c = (int)std::min<size_t>(cpu_group_step, cbl.size() - j);
+                        CpuExpertGroup cg;
+                        cg.fmt       = m.slices[(size_t)e].fmt;
+                        cg.w1_qtype  = m.w1_qtype;
+                        cg.w2_qtype  = m.w2_qtype;
+                        cg.w1_packed = m.host_w1_p(e);
+                        cg.w1_scale  = m.host_w1_s(e);
+                        cg.w2_packed = m.host_w2_p(e);
+                        cg.w2_scale  = m.host_w2_s(e);
+                        cg.count     = c;
+                        for (int k2 = 0; k2 < c; ++k2) {
+                            cg.token_idx[k2] = cbl[j + k2].first;
+                            cg.weight[k2]    = cbl[j + k2].second;
+                        }
+                        plan.cpu_groups.push_back(cg);
+                    }
+                }
+                plan.cold_pcie.resize(n_gpu);
+            }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
             plan.n_peer_tasks = p_tok_off;
@@ -5133,6 +5170,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+        impl_->pcie_frac = opts.pcie_frac;
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
         if (impl_->seg_graphs_on) {
             std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
