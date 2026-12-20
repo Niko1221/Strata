@@ -1399,6 +1399,10 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
+  add_executable(backend_provider_test src/core/backend_provider_test.cpp)
+  target_include_directories(backend_provider_test PRIVATE include src)
+  target_compile_features(backend_provider_test PRIVATE cxx_std_17)
+  add_test(NAME backend_provider_test COMMAND backend_provider_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----

@@ -9,6 +9,7 @@
 #pragma push_macro("max")
 #undef min
 #undef max
+#include "strata/backends/provider.hpp"
 #include "strata/operations/moe_block.hpp"
 #include "strata/operations/prepared_prefill.hpp"
 #include "strata/operations/prefill_schedule.hpp"
@@ -489,6 +490,47 @@ inline std::optional<Provider> make_cuda_provider(const CudaExecutionConfig& cfg
     const auto policy = resolve_experts(reported, profile.policy_code, knobs, cfg.ceiling);
     const bool nt512 = knobs.nt512 >= 0 ? knobs.nt512 != 0 : (reported == 120 || reported == 89);
     return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes);
+}
+
+// Non-breaking conformance adapters from cuda_provider types to the backend-neutral
+// strata::backends contract. Existing cuda_provider APIs and defaults are unchanged.
+constexpr backends::OptimizationTier to_optimization_tier(Tier tier) noexcept {
+    switch (tier) {
+    case Tier::portable: return backends::OptimizationTier::portable;
+    case Tier::family:   return backends::OptimizationTier::family;
+    case Tier::device:   return backends::OptimizationTier::device;
+    }
+    return backends::OptimizationTier::portable;
+}
+
+constexpr backends::BackendProfile to_backend_profile(const Profile& p,
+                                                      std::string_view arch_name = {}) noexcept {
+    const auto max_tier = (p.tuning == Tuning::unsupported || p.emulated)
+        ? backends::OptimizationTier::portable
+        : backends::OptimizationTier::device;
+    return {
+        p.device,
+        arch_name,
+        p.hardware_code,
+        p.policy_code,
+        p.graph_threads,
+        p.shared_per_block,
+        p.emulated,
+        max_tier,
+    };
+}
+
+constexpr backends::ProviderContract to_provider_contract(const Profile& p,
+                                                          std::string_view arch_name = {}) noexcept {
+    const auto bp = to_backend_profile(p, arch_name);
+    const bool ready = p.device.backend == execution::Backend::cuda &&
+                       p.tuning != Tuning::unsupported;
+    return {
+        backends::BackendKind::cuda,
+        bp,
+        backends::make_operations(ready, ready, ready, ready, ready, ready,
+                                  bp.max_tier, execution::Quality::bitwise, ready),
+    };
 }
 } // namespace strata::cuda_provider
 
