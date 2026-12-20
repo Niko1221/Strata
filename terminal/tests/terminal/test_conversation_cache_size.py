@@ -118,5 +118,68 @@ class Args(unittest.TestCase):
         self.assertEqual(C.model_mib(["--max-context", "4096"]), 0.0)
 
 
+def _grow(fh, size: int) -> None:
+    """Make an open file `size` bytes long without writing zeros on Windows NTFS."""
+    if sys.platform != "win32":
+        fh.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    ctypes.windll.kernel32.DeviceIoControl(ctypes.c_void_p(msvcrt.get_osfhandle(fh.fileno())), 0x000900C4,  # FSCTL_SET_SPARSE
+                                           None, 0, None, 0, ctypes.byref(ctypes.c_ulong(0)), None)
+    if size <= 0:
+        fh.truncate(0)
+        return
+    fh.seek(size - 1)
+    fh.write(b"\0")
+
+
+class PleTable(unittest.TestCase):
+    """The follow-up (momo 2026-12-16): the residency policy may lock the whole --ple-gguf table in RAM, and
+    locked RAM is not free however the start reads it. The budget takes the table off the free RAM like the trunk."""
+
+    def _file(self, d, name, size_mib):
+        f = Path(d, name)
+        with open(f, "wb") as h:
+            _grow(h, int(size_mib * (1 << 20)))             # sparse on POSIX and Windows NTFS: stat reads the size
+        return str(f)
+
+    def test_the_table_is_summed_with_the_trunk(self):
+        with tempfile.TemporaryDirectory() as d:
+            args = ["--native", self._file(d, "trunk.gguf", 3), "--ple-gguf", self._file(d, "table.gguf", 2)]
+            self.assertAlmostEqual(C.model_mib(args), 5.0)
+
+    def test_the_same_path_counts_once(self):
+        # one trunk view named on two flags is one file, not two
+        with tempfile.TemporaryDirectory() as d:
+            trunk = self._file(d, "trunk.gguf", 3)
+            self.assertAlmostEqual(C.model_mib(["--native", trunk, "--ple-gguf", trunk]), 3.0)
+
+    def test_a_missing_table_counts_as_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            trunk = self._file(d, "trunk.gguf", 3)
+            self.assertAlmostEqual(C.model_mib(["--native", trunk, "--ple-gguf", "/no/such/table.gguf"]), 3.0)
+
+    def test_momo_the_oom_arithmetic(self):
+        # The 2026-12-16 shape: a 62.7 GiB PC with 52.8 GiB free at start, a 19.0 GiB trunk and a 20.3 GiB
+        # Q8_0 table the residency policy locked whole. Without the table in the sum the PC is flagged above
+        # the engine's cap over a 20.3 GiB mlock; with it, 40 % of the ~7.0 GiB left is below the cap and the
+        # start is left to the engine, exactly as a model that fills the RAM is today.
+        without_table = C.budget_mib(62.7 * GIB, 52.8 * GIB, 19491)
+        with_table = C.budget_mib(62.7 * GIB, 52.8 * GIB, 19491 + 20753)
+        self.assertGreater(without_table, C.ENGINE_AUTO_CAP_MIB)
+        self.assertIsNone(with_table)
+
+    def test_the_end_to_end_flag_sees_the_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            trunk = self._file(d, "trunk.gguf", 19491)
+            table = self._file(d, "table.gguf", 20753)
+            ram = (62.7 * GIB, 52.8 * GIB)
+            bare = ["--native", trunk, "--max-context", "1048576"]
+            locked = ["--native", trunk, "--ple-gguf", table, "--max-context", "1048576"]
+            self.assertGreater(int(C.args_with_budget(bare, ram=ram)[-1]), C.ENGINE_AUTO_CAP_MIB)
+            self.assertIs(C.args_with_budget(locked, ram=ram), locked)
+
+
 if __name__ == "__main__":
     unittest.main()
