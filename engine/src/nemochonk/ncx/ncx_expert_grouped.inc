@@ -17,6 +17,15 @@
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 
 #if !defined(STRATA_USE_HIP)
+// Peer dispatch changes the current device on the same host thread.
+static int grouped_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || (unsigned)dev >= 16) {
+        std::fprintf(stderr, "ncx: grouped experts require a CUDA device ordinal below 16\n");
+        std::abort();
+    }
+    return dev;
+}
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
@@ -113,6 +122,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (!d.base) return;  // owned by the other GPU
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., false>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (warp < COLS / 128) {  // warp w owns latent chunk w of every token row
@@ -173,6 +183,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (!d.base) return;  // owned by the other GPU
     const uint8_t* base = d.base + d.w2off;
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., true>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -233,8 +244,6 @@ struct GroupedScratch {
     int* ng = nullptr;
     int cap = 0, cap2 = 0;
 };
-static GroupedScratch g_gs;
-static bool g_grouped_attr = false;
 
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
@@ -242,6 +251,15 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
     if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+#if defined(STRATA_USE_HIP)
+    static GroupedScratch g_gs;
+#else
+    static GroupedScratch scratch[16];
+    static bool attrs[16] = {};
+    const int dev = grouped_device();
+    auto& g_gs = scratch[dev];
+    bool& g_grouped_attr = attrs[dev];
+#endif
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }
