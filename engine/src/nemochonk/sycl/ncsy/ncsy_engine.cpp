@@ -785,6 +785,17 @@ bool Engine::pp_borrow_begin(int prompt_len) {
     const int eff_chunk = (prompt_len >= 6144) ? pp_chunk : std::min(pp_chunk, 2048);
     if (eff_chunk <= CH) return false;
     const size_t use_bytes = std::min(pp_arena_bytes, pp_bind_arena(nullptr, eff_chunk, false));
+    const uint8_t* lo = pp_arena;
+    const uint8_t* hi = pp_arena + use_bytes;
+    size_t disp_tot = 0, disp_unbacked = 0;
+    for (size_t i = 0; i < exp_dev.size(); ++i) {
+        if (exp_dev[i] >= lo && exp_dev[i] < hi) {
+            ++disp_tot;
+            if (!exp_host[i] && !exp_page[i]) ++disp_unbacked;
+        }
+    }
+    // Never borrow tail VRAM experts if they lack host RAM backing (would convert VRAM hits into SSD reads!)
+    if (disp_tot > 0 && disp_unbacked * 4 > disp_tot) return false;
     complete_active_promos();
     q.wait();
     for (int r = 0; r < kPfring; ++r) pf_ring_used[r] = false;
@@ -792,8 +803,6 @@ bool Engine::pp_borrow_begin(int prompt_len) {
     pf_early_active = false;
 
     pp_saved_exps.clear();
-    const uint8_t* lo = pp_arena;
-    const uint8_t* hi = pp_arena + use_bytes;
     for (size_t i = 0; i < exp_dev.size(); ++i) {
         if (exp_dev[i] >= lo && exp_dev[i] < hi) {
             pp_saved_exps.push_back({static_cast<int>(i), exp_dev[i]});
