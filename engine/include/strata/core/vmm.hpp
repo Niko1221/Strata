@@ -11,17 +11,22 @@
 
 namespace strata::core {
 
-/// Whether HIP virtual memory (hipMemMap / hipMemUnmap) is enabled for a device.
+/// Whether HIP virtual memory (hipMemMap / hipMemUnmap) is enabled for a device and host OS.
 /// Explicit STRATA_HIP_VMM=0 disables it everywhere; STRATA_HIP_VMM=1 opts in everywhere.
-/// When unset/empty: disabled by default on Linux gfx103x (RX 6000 / RDNA2), where ROCm 7.10-7.13
-/// intermittently hits a UTCL2 write page fault ("Page not present") on hipMemUnmap -> hipMemMap (#7884).
-inline bool hip_vmm_enabled_for_arch(const char* gcn_arch, bool linux_host, const char* env) noexcept {
+/// When unset/empty: disabled by default on Windows HIP (WDDM silent corruption on gfx1201) and
+/// on Linux gfx103x (RX 6000 / RDNA2, ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884).
+inline bool hip_vmm_enabled(const char* gcn_arch, bool linux_host, bool win_host, const char* env) noexcept {
     if (env != nullptr && env[0] != '\0') {
         if (env[0] == '0') return false;
         if (env[0] == '1') return true;
     }
+    if (win_host) return false;
     if (linux_host && gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0) return false;
     return true;
+}
+
+inline bool hip_vmm_enabled_for_arch(const char* gcn_arch, bool linux_host, const char* env) noexcept {
+    return hip_vmm_enabled(gcn_arch, linux_host, false, env);
 }
 
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.

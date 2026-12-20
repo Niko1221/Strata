@@ -79,10 +79,10 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
 /// (restore, snapshot save / restore, the parked copies, the session file, the serve loop at each request).  No-op
 /// when nothing is in flight.
 /// `only` (non-null): wait only when the copy in flight is into that checkpoint's GDN bytes.
-void conversation_checkpoint_join(const void* only = nullptr);
+bool conversation_checkpoint_join(const void* only = nullptr);
 /// STRATA_PARK_ASYNC: waits until the last parked image's K/V has landed in its host buffers (no-op otherwise); the
 /// readers of a parked image's K/V call it first, and the image itself before it frees them (SavedConversation::pending).
-void conversation_park_join();
+bool conversation_park_join();
 /// STRATA_PARK_ASYNC=1 (CUDA, opt-in): between begin and launch, conversation_kv_save copies the device K/V device to
 /// device into a VRAM stage (only while 1.5 GB of VRAM stays free beside it; else as before) and records where it
 /// goes; launch moves the stage into the host buffers on a background thread (4 MiB pieces through two pinned

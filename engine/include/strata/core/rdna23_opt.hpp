@@ -106,7 +106,9 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         (p.multiProcessorCount == 18 || p.multiProcessorCount == 36) &&
         p.totalGlobalMem >= (9ull << 30) && p.totalGlobalMem <= (11ull << 30)) {
         const bool name_ok = p.name != nullptr && std::strstr(p.name, "RX 6700") != nullptr &&
-                             std::strstr(p.name, "6700 XT") == nullptr;
+                             std::strstr(p.name, "6700 XT") == nullptr &&
+                             std::strstr(p.name, "6700M") == nullptr &&
+                             std::strstr(p.name, "6700S") == nullptr;
         if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73dfu)) return Rdna23Card::Rx6700;
     }
 

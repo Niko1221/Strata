@@ -230,7 +230,7 @@ constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query
 
 bool df2_bf16_ring_supported() {
     const char* e = std::getenv("STRATA_DF2_KV_BF16");
-    return !(e && e[0] == '0');
+    return e != nullptr && e[0] == '1';
 }
 
 namespace {

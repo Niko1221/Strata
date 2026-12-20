@@ -209,10 +209,20 @@ const Api& api() {
 #else
         constexpr bool kLinuxHost = false;
 #endif
-        if (!hip_vmm_enabled_for_arch(arch, kLinuxHost, env)) {
-            std::fprintf(stderr, "strata: HIP virtual memory: off by default on Linux %s "
-                                 "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884; set STRATA_HIP_VMM=1 to opt in)\n",
-                         arch != nullptr ? arch : "gfx103x");
+#if defined(_WIN32)
+        constexpr bool kWinHost = true;
+#else
+        constexpr bool kWinHost = false;
+#endif
+        if (!hip_vmm_enabled(arch, kLinuxHost, kWinHost, env)) {
+            if (kWinHost) {
+                std::fprintf(stderr, "strata: HIP virtual memory: off by default on Windows HIP "
+                                     "(set STRATA_HIP_VMM=1 to opt in)\n");
+            } else {
+                std::fprintf(stderr, "strata: HIP virtual memory: off by default on Linux %s "
+                                     "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884; set STRATA_HIP_VMM=1 to opt in)\n",
+                             arch != nullptr ? arch : "gfx103x");
+            }
             return;
         }
         int vmm = 0;

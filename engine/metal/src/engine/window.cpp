@@ -571,6 +571,8 @@ private:
     struct RowGrp { int slot = 0, set = 0, row0 = 0, n_rows = 0; int64_t pos0 = 0; };
     RowGrp rows_grp_[MAXT] = {};
     std::vector<float> rows_tail_snap_;   // saved QSA indexer tails [g * n_qsa * 4 * G_ID] for exact rollback on rejected drafts
+    std::vector<float> solo_tail_snap_;   // saved QSA indexer tails for solo Window::run() -> commit() partial-accept rollback
+    int64_t solo_pos0_ = 0;
     static mtl::Buffer view_of(const mtl::Buffer& big, size_t off, size_t bytes) {
         mtl::Buffer v = big;
         v.ptr = (char*) big.ptr + off;
@@ -1529,7 +1531,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         nb_ = true;
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
         nb_ = true;
-        const bool save_ikr = rows_ && rows_multi_ && ikrL_.handle != nullptr;
+        const bool save_ikr = ((rows_ && rows_multi_) || (!rows_ && ntok > 1)) && ikrL_.handle != nullptr;
         const size_t o_ikr = save_ikr ? (size_t) qi * MAXT * G_ID * 4 : 0;
         gemv(ds, T(b + "indexer.k_proj.weight"), XA_, save_ikr ? ikrL_ : ikr_, G_ID, ntok, o_ikr);
         loop_lora(ds, l, kQsaQ, XA_.b, N, qfull_, 0, G_QFULL, ntok);
@@ -2012,7 +2014,7 @@ void Window::ple_cpu(int Tn) {
 bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
-    if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    if (pos0 < 0 || pos0 >= max_cells_ - Tn - 1) { err = "metal window: the window runs past the context"; return false; }
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
@@ -2079,7 +2081,17 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             if (kind == 2) d.grid[0] = (uint32_t) (((pos0 + Tn) / 4 + 1 + 7) / 8);
         }
         seg_T_ = Tn;
-        const double r0 = now_ms();
+        if (!rows_ && Tn > 1) {
+        solo_pos0_ = pos0;
+        const size_t nq = tail_.size();
+        const size_t tail_floats = TAIL_B / sizeof(float);
+        solo_tail_snap_.resize(nq * tail_floats);
+        for (size_t qi = 0; qi < nq; ++qi)
+            std::memcpy(solo_tail_snap_.data() + qi * tail_floats, tail_[qi].ptr, TAIL_B);
+    } else if (!rows_) {
+        solo_tail_snap_.clear();
+    }
+    const double r0 = now_ms();
         last_gpu_ms_ = 1000.0 * run_ds(c);
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
@@ -2182,6 +2194,16 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cuts_ = nullptr;
     cut_l_ = nullptr;
     seg_T_ = Tn;
+    if (!rows_ && Tn > 1) {
+        solo_pos0_ = pos0;
+        const size_t nq = tail_.size();
+        const size_t tail_floats = TAIL_B / sizeof(float);
+        solo_tail_snap_.resize(nq * tail_floats);
+        for (size_t qi = 0; qi < nq; ++qi)
+            std::memcpy(solo_tail_snap_.data() + qi * tail_floats, tail_[qi].ptr, TAIL_B);
+    } else if (!rows_) {
+        solo_tail_snap_.clear();
+    }
     const double r0 = now_ms();
     last_gpu_ms_ = 1000.0 * run_ds(cw);
     tp_rg_ = now_ms() - r0;
@@ -2199,8 +2221,10 @@ bool Window::run_rows(const int* rows, int S, const int32_t* tokens, const int64
     int ng = 0;
     for (int t = 0; t < S; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; return false; }
+        if (pos[t] < 0 || pos[t] >= max_cells_ - 2) { err = "metal window: batch row position out of range"; return false; }
         if (t > 0 && rows[t] == rows[t - 1]) {
             if (!kqp_metal_on_) { err = "metal window: two rows of one batch window are the same slot"; return false; }
+            if (pos[t] != pos[t - 1] + 1) { err = "metal window: repeated slot positions must be consecutive"; return false; }
             multi = true;
             ++rows_grp_[ng - 1].n_rows;
         } else {
@@ -3172,6 +3196,19 @@ bool Window::commit(int n_keep, std::string& err) {
     if (n_keep < 1 || n_keep > last_T_) { err = "metal window: commit count out of range"; return false; }
     using namespace strata::kernels;
     if (last_T_ > 1) {
+        if (!rows_ && n_keep < last_T_ && !solo_tail_snap_.empty()) {
+            const size_t nq = tail_.size();
+            const size_t tail_floats = TAIL_B / sizeof(float);
+            for (size_t qi = 0; qi < nq; ++qi) {
+                float* dst = tail_[qi].as<float>();
+                std::memcpy(dst, solo_tail_snap_.data() + qi * tail_floats, TAIL_B);
+                const float* ik = ikrL_.as<float>() + qi * MAXT * G_ID;
+                for (int r = 0; r < n_keep; ++r) {
+                    const uint32_t cell = (uint32_t) (solo_pos0_ + r);
+                    std::memcpy(dst + (size_t) (cell & 15u) * G_ID, ik + (size_t) r * G_ID, (size_t) G_ID * 4);
+                }
+            }
+        }
         // the GDN layers: the kept prefix folded into the state (gdn_step over n_keep tokens from the window's own
         // inputs, with commit; bitwise the window's trajectory).  K/V and indexer cells past the prefix are rewritten
         // when those positions run again, before anything reads them.
@@ -4715,7 +4752,7 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
         scv_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
         sci_ = cx_->alloc(4 * (size_t) MAXT * PARTS * 64);
     }
-    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+    const bool greedy = sp.greedy || strata::kernels::sampler_temperature_greedy(sp.temperature);
     uint32_t flags = greedy ? 2u : 0u;
     // the logit bias: a device array of n_vocab floats (unified memory: read as it is, copied into the sampler's own buffer)
     if (sp.logit_bias != nullptr) {

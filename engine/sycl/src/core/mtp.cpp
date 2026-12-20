@@ -646,6 +646,17 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         if (!q4s_experts_) {
 #endif
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
+        {
+            if (FILE* pf = std::fopen((rt_dir + "/experts.bin").c_str(), "rb")) {
+                char hdr[16] = {};
+                const size_t got = std::fread(hdr, 1, 15, pf);
+                std::fclose(pf);
+                if (got >= 15 && std::memcmp(hdr, "strata-pack-map", 15) == 0) {
+                    err = "mtp: mapped pack files (qwen4_direct.py) are not supported on SYCL; prepare with tools/iq_pack.py";
+                    return false;
+                }
+            }
+        }
         uint64_t actual_bytes = 0;
         if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
         if (actual_bytes != bytes) {

@@ -1283,13 +1283,17 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     return true;
 }
 
-void conversation_park_join() {
+bool conversation_park_join() {
     ParkAsync& a = park_async();
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid()) {
         const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+            return false;
+        }
     }
+    return true;
 }
 
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms) {

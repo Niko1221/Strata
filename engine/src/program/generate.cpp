@@ -9210,7 +9210,7 @@ int main(int argc, char** argv) {
             uint64_t f1 = 0, f2 = 0;   // what the files stand for: a map (pack_file.hpp) is far smaller than its weights
             const bool ok1 = strata::PackFile::size_of(o.mtp + "/dense.bin", f1);
             const bool ok2 = strata::PackFile::size_of(o.mtp + "/experts.bin", f2);
-            const uint64_t mtp_wt = (ok1 && ok2 && f1 + f2 > 0)
+            const uint64_t mtp_wt = (ok1 && ok2 && f2 <= UINT64_MAX - f1 && (f1 + f2) > 0)
                 ? (f1 + f2)
                 : (uint64_t) g.n_expert * (uint64_t) elay.max_blob + (96ull << 20);
             fixed_b += mtp_wt + (160ull << 20);   // MTP weights + draft head/logits/buffers
@@ -17896,15 +17896,21 @@ int main(int argc, char** argv) {
             }
         };
         // Wait for any async checkpoint or K/V DMA still filling `img`'s host buffers before reading or handing it off.
-        auto spill_join = [](const strata::core::SavedConversation& img) {
-            strata::core::conversation_checkpoint_join(img.live.gdn.data());
-            for (const auto& c : img.checkpoints) strata::core::conversation_checkpoint_join(c.gdn.data());
-            strata::core::conversation_park_join();
+        // Returns false if any async copy failed so callers never persist an incomplete snapshot.
+        auto spill_join = [](const strata::core::SavedConversation& img) -> bool {
+            bool ok = strata::core::conversation_checkpoint_join(img.live.gdn.data());
+            for (const auto& c : img.checkpoints)
+                ok = strata::core::conversation_checkpoint_join(c.gdn.data()) && ok;
+            ok = strata::core::conversation_park_join() && ok;
+            return ok;
         };
         // writes it now, on this thread (the RAM floor after a capture needs the memory back at once)
         auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
             if (!spill_ready(img, why)) return false;
-            spill_join(img);
+            if (!spill_join(img)) {
+                std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
+                return false;
+            }
             return spill_write(img, why) != 0;
         };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
@@ -17951,7 +17957,10 @@ int main(int argc, char** argv) {
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_held(v)) return;   // the idle writer put this very conversation on the SSD tier already
                 if (spill_ready(v, "evicted from RAM")) {
-                    spill_join(v);
+                    if (!spill_join(v)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: dropping evicted snapshot after failed async copy\n");
+                        return;
+                    }
                     spill_writer->push(std::move(v));
                 }
             });
@@ -17967,7 +17976,10 @@ int main(int argc, char** argv) {
         if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
             spill_direct = [&](const strata::core::SavedConversation& img) -> bool {
                 if (!spill_ready(img, "direct")) return false;
-                spill_join(img);
+                if (!spill_join(img)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skipping direct spill after failed async copy\n");
+                    return false;
+                }
                 const uint64_t key = spill_key(img);
                 const uint64_t serial = spill_write(img, "direct");
                 if (serial != 0) {
@@ -17983,15 +17995,18 @@ int main(int argc, char** argv) {
                     const uint64_t key = spill_key(*img);
                     if (spill_held_key(key) || spill_failed.count(key)) continue;   // present on SSD, or tried and failed/refused
                     if (!spill_ready(*img, why)) { spill_failed.insert(key); continue; }
-                    spill_join(*img);
+                    if (!spill_join(*img)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
+                        spill_failed.insert(key);
+                        continue;
+                    }
                     const uint64_t serial = spill_write(*img, why);
                     if (serial != 0) {
                         spill_done[key] = serial;
                         spill_failed.erase(key);
-                    } else {
-                        spill_failed.insert(key);
+                        return true;
                     }
-                    return true;
+                    spill_failed.insert(key);
                 }
                 return false;
             };
