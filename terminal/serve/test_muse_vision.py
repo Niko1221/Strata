@@ -17,6 +17,19 @@ class MuseImages(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 vision.validate([source])
 
+    def test_tool_history_cannot_block_user_images(self):
+        good = "data:image/png;base64,YQ=="
+        sources = ["strata-tool-media:" + "a" * 64 + ".png", "https://example.org/x", "/tmp/x",
+                   "data:image/png;base64,!", good, good]
+        parts = [{"type": "image", "source": source} for source in sources]
+        messages = [{"role": "tool", "content": parts}]
+        vision.prepare_tool_images(messages, [good] * 3)
+        self.assertEqual(parts[4], {"type": "image", "source": good})
+        for part in parts[:4] + parts[5:]:
+            self.assertTrue(part["text"].startswith("[image omitted:"))
+        with self.assertRaises(ValueError):
+            vision.prepare_tool_images(messages, ["/tmp/x"])
+
     def test_bounds(self):
         with self.assertRaises(ValueError):
             vision.validate(["data:image/png;base64,YQ=="] * 5)

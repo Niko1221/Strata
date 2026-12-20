@@ -3,6 +3,7 @@ import base64
 import io
 import struct
 
+MAX_IMAGES = 4
 MAX_BYTES = 8 * 1024 * 1024
 PATCH, START, END = 200092, 200080, 200081
 
@@ -23,10 +24,31 @@ def inline(source):
 
 
 def validate(sources):
-    if len(sources) > 4:
+    if len(sources) > MAX_IMAGES:
         raise ValueError("Muse accepts up to four images per request")
     for src in sources:
         inline(src)
+
+
+def prepare_tool_images(messages, other_sources):
+    """Reserve space for user pictures. Never fetch a URL or open a tool path."""
+    validate(other_sources)
+    remaining = MAX_IMAGES - len(other_sources)
+    for message in messages:
+        content = message.get("content")
+        if message.get("role") != "tool" or not isinstance(content, list):
+            continue
+        for index, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") != "image":
+                continue
+            try:
+                if not remaining:
+                    raise ValueError("Muse accepts up to four images per request")
+                inline(part.get("source"))
+            except ValueError as error:
+                content[index] = {"type": "text", "text": f"[image omitted: {error}]"}
+            else:
+                remaining -= 1
 
 
 def rgb(data, *, force=False):
