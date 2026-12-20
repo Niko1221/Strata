@@ -28821,10 +28821,50 @@ int main(int argc, char** argv) {
                         }
                     }
                     const auto tco = Clock::now();
-                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
-                                 used.size(), (long long) lead.n);
+                    // STRATA_COALESCE_COLD_DF2=1 (opt-in, default OFF): DFlash2 only consumes prompt taps
+                    // from [max(0, n - 2047), n). Pausing tap_layers_ via set_taps({}) (not clear_taps(),
+                    // which frees tap_dev_ and clears on_taps) for the pre-tail prefix [q, min(r, n - 2047))
+                    // unlocks joint layer-major prefill (sp.run_multi) for cold bursts, then RAII-restores
+                    // taps to run lead's <= 2047-token tail bit-exact.
+                    static const bool coalesce_cold_df2 =
+                        strata::core::coalesce_cold_df2_enabled(std::getenv("STRATA_COALESCE_COLD_DF2"));
+                    strata::core::CoReadDf2SplitPlan df2_split{};
+#if defined(STRATA_HAVE_DFLASH2)
+                    df2_split = strata::core::co_read_df2_plan(
+                        coalesce_cold_df2, use_df2, multi_gpu, df2.sparse_kv_enabled(),
+                        !df2.tap_layers().empty(), n, q, r);
+#else
+                    (void) coalesce_cold_df2;
+                    df2_split.multi_n = r - q;
+                    df2_split.tail_pos = r;
+#endif
+                    if (df2_split.split) segs[0].n = df2_split.multi_n;
+                    std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens%s\n",
+                                 used.size(), (long long) segs[0].n,
+                                 df2_split.tail_n > 0 ? " (+DF2 tail)" : "");
                     std::fflush(stderr);
-                    if (!sp.run_multi(segs, ce)) {
+                    bool multi_ok = false;
+                    {
+#if defined(STRATA_HAVE_DFLASH2)
+                        struct Df2TapPauseGuard {
+                            strata::prefill::Prefill& pf;
+                            const std::vector<int>& layers;
+                            int64_t first_pos;
+                            bool block_input;
+                            bool active;
+                            Df2TapPauseGuard(strata::prefill::Prefill& p, const std::vector<int>& l,
+                                             int64_t fp, bool bi, bool act)
+                                : pf(p), layers(l), first_pos(fp), block_input(bi), active(act) {
+                                if (active) pf.set_taps({}, 0, 2048, block_input);
+                            }
+                            ~Df2TapPauseGuard() {
+                                if (active) pf.set_taps(layers, first_pos, 2048, block_input);
+                            }
+                        } tap_pause(sp, df2.tap_layers(), df2_split.df2_tail_first, o.draft_tap_block, df2_split.split);
+#endif
+                        multi_ok = sp.run_multi(segs, ce);
+                    }
+                    if (!multi_ok) {
                         if (!fence()) return false;
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0 ||
                             strata::core::shared_kv_is_pool_oom_error(ce)) {   // nothing was read: the usual run
@@ -28848,9 +28888,21 @@ int main(int argc, char** argv) {
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
                     std::fflush(stdout);
+                    if (df2_split.tail_n > 0) {
+#ifdef STRATA_WITH_LOOP
+                        if (req_la.loaded())
+                            sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                think_before(df2_split.tail_pos));
+#endif
+                        if (!sp.run(ids.data() + df2_split.tail_pos, df2_split.tail_n, df2_split.tail_pos, ce)) {
+                            fence();
+                            return false;
+                        }
+                    }
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
-                                         "(%.0f ms)\n", used.size(), (long long) lead.n,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
+                                         "(%.0f ms%s)\n", used.size(), (long long) segs[0].n,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - tco).count(),
+                                 df2_split.tail_n > 0 ? ", +DF2 tail" : "");
                     co_set.clear();
                     return true;
                 };
