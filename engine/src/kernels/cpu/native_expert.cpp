@@ -705,7 +705,23 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }();
     // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
     // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
-    if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() &&
+    // STRATA_CPU_IQ_EXACT1_TYPES=16,18,21 (opt-in, with STRATA_CPU_IQ_ALL_EXACT1=1): only the listed ggml types take the exact
+    // rows, the others keep their one-token path.  Bitwise the same either way (every path is ggml's AVX2 dot bit for bit).
+    // Ryzen 7 5700X3D, q4_lite build, one thread, 2048 x 512, pool_rows_bench, one-token gate/up against the default path:
+    // exact rows IQ3_XXS -23 %, IQ3_S -14 %, IQ2_XXS -15 %, but IQ2_XS +4 %, IQ2_S +17 %.
+    static const uint64_t exact_types = []() -> uint64_t {
+        const char* v = std::getenv("STRATA_CPU_IQ_EXACT1_TYPES");
+        if (v == nullptr || v[0] == '\0') return ~0ull;
+        uint64_t m = 0;
+        for (const char* p = v; *p;) {
+            const int t = std::atoi(p);
+            if (t >= 0 && t < 64) m |= 1ull << t;
+            while (*p && *p != ',') ++p;
+            if (*p) ++p;
+        }
+        return m;
+    }();
+    if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() && ((exact_types >> f.gu_type) & 1) &&
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
         static std::once_flag announced;
         std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
