@@ -6254,6 +6254,8 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "nemochonk", False):
+                    ids = self._expand_nemochonk_images(ids, written)
             images = []
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -6511,6 +6513,16 @@ class Service:
             except OSError:
                 pass
         return None
+
+    def _expand_nemochonk_images(self, ids, paths):
+        """`ids` with each NemoChonk [IMG] placeholder expanded to its picture's grid (serve/nemochonk_kind.expand_images), sized from the written files; a
+        picture or count that does not fit is a ValueError and its files are deleted first, so a refused request leaves nothing behind."""
+        try:
+            return nemochonk_kind.expand_images(ids, [nemochonk_kind.picture_size(p) for p in paths])
+        except ValueError:
+            self.embeddings.hy4 = None
+            self._drop_hy4_images(paths)
+            raise
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:

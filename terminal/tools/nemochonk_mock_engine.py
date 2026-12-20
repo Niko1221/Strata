@@ -6,7 +6,7 @@ the protocol and the gaps against the other engines):
     nemochonk_mock_engine.py --serve --model D --ctx 8192 --chunk 256 --script ids.json --record gens.txt
     nemochonk_mock_engine.py --info --model D          -> the human summary the real `--info` prints (no key=value facts line)
 
-stdout: `INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1`, `READY <ctx> stop`, per request `[RESUME n]`, `PP done total ms tok/s`,
+stdout: `INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1` (plus `images=1` when `--vision` is passed), `READY <ctx> stop`, per request `[RESUME n]`, `PP done total ms tok/s`,
 `T <id>`, `DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|stopped> <mtp_accepted> <mtp_drafted> <reused>` (8 fields), `ERR <code>` (invalid_max_new, empty_prompt, prompt_exceeds_ctx).
 stdin: `GEN <max_new> [temperature=|temp=] [top_p=] [min_p=] [top_k=] [seed=] [prefill=1] <id,id,...>`; an unknown key=value is ignored, as the real one ignores it; `STOP`, `QUIT` / `EXIT`.
 NEMOCHONK_MOCK_PREDICT=1 is the nc/fastmtp engine (ncx_serve.inc): it takes the GEN key `predict=<ids>` (greedy requests only) and its DONE is 12 numbers long:
@@ -85,7 +85,9 @@ def main(argv=None) -> int:
         data = json.loads(open(opts["--script"], encoding="utf-8").read())
         scripts = data if data and isinstance(data[0], list) else [data]
     record = open(opts["--record"], "a", encoding="utf-8") if "--record" in opts else None
-    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}")
+    vision = 1 if "--vision" in opts else 0
+    say(f"INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus={gpus} blocks={BLOCKS} vocab={VOCAB} chunk={chunk} vram_experts=6468/14336 mtp={mtp}"
+        + (f" images={vision}" if vision else ""))
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []

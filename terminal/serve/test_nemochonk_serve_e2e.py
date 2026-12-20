@@ -9,6 +9,7 @@ tokenizer/chat_template.jinja) and a small byte-level tokenizer in the real file
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -18,6 +19,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -571,6 +573,62 @@ class NemochonkServeE2E(unittest.TestCase):
         import inspect
         from serve import server
         self.assertIn('nemochonk_engine", False) is True', inspect.getsource(server.Service.v1_status))
+
+
+def png_data_url(width: int, height: int) -> str:
+    from serve.test_inkling_serve_e2e import _make_png_bytes
+    return "data:image/png;base64," + base64.b64encode(_make_png_bytes(width, height)).decode("ascii")
+
+
+def picture_message(*urls):
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": u}} for u in urls] + [{"type": "text", "text": "what is it?"}]}]
+
+
+def vision_harness(tmp: Path, scripts=None, **kw):
+    vis = tmp / "NemoChonk-Nano-95B-A7B-Vision.strata"
+    vis.write_bytes(b"STRATA\x00\x01")
+    cfg = {**(kw.pop("cfg_extra", None) or {}), "nemochonk_vision": str(vis)}
+    return Harness(tmp, scripts or ["I see a picture." + EOS] * 4, cfg_extra=cfg, **kw)
+
+
+def image_keys(head) -> list[str]:
+    return [urllib.parse.unquote(w[len("image="):]) for w in head if w.startswith("image=")]
+
+
+class NemochonkPicturesE2E(unittest.TestCase):
+    def test_a_picture_is_expanded_to_the_grid_the_engine_asks_for(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(Path(td)) as h:
+            self.assertTrue(get_json(h.base + "/v1/status")["nemochonk"]["images"])
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": picture_message(png_data_url(64, 64))})
+            self.assertEqual(r["choices"][0]["message"]["content"], "I see a picture.")
+            head, prompt, ids = h.gens()[0]
+            grid_3x3 = [10, 10, 10, 12, 10, 10, 10, 12, 10, 10, 10, 13]      # 64 x 64: 3 rows of 3 [IMG], rows separated by [IMG_BREAK], the last ended by [IMG_END]
+            self.assertEqual([t for t in ids if t in (10, 12, 13)], grid_3x3)
+            self.assertEqual(ids.count(10), 9)
+            keys = image_keys(head)
+            self.assertEqual(len(keys), 1)
+            path = Path(keys[0])
+            self.assertTrue(path.name.endswith(".png"))
+            self.assertEqual(path.parent.name, "strata-nemochonk-images")
+            self.assertFalse(path.exists(), "the picture file is gone after the request")
+            self.assertEqual(r["usage"]["prompt_tokens"], len(ids))         # the engine's prompt count is the expanded prompt
+
+    def test_two_pictures_take_their_own_grids_in_prompt_order(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(Path(td)) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": picture_message(png_data_url(64, 64), png_data_url(8, 8))})
+            self.assertEqual(r["choices"][0]["message"]["content"], "I see a picture.")
+            head, prompt, ids = h.gens()[0]
+            grid_3x3 = [10, 10, 10, 12, 10, 10, 10, 12, 10, 10, 10, 13]
+            grid_1x1 = [10, 13]                                             # 8 x 8: one row, one [IMG]
+            self.assertEqual([t for t in ids if t in (10, 12, 13)], grid_3x3 + grid_1x1)
+            self.assertEqual(len(image_keys(head)), 2)
+
+    def test_text_only_with_vision_enabled_is_unchanged(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, vision_harness(Path(td), scripts=["ok" + EOS]) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "plain"}], "reasoning_effort": "none"})
+            head, prompt, ids = h.gens()[0]
+            self.assertEqual(prompt, "<s>[INST]plain[/INST][THINK][/THINK]")
+            self.assertEqual(image_keys(head), [])
 
 
 if __name__ == "__main__":

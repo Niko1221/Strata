@@ -10,12 +10,13 @@ The protocol (what nc_main.cpp --serve does today, checked against its source):
     start    strata-nemochonk --serve --model PATH [--ctx N] [--chunk N] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
              [--peer-device ID] [--peer-direct 0|1] [--vram-experts-gb F] [--vram-reserve-gb F] [--expert-profile P] [--overlap 0|1] [--mtp 0|1] [--mtp-dir PATH | --mtp-gguf PATH] [--mtp-depth K]
              [--mtp-adaptive 0|1] [--mtp-sample 0|1] [--mmproj PATH] [--cuda-graph 0|1]       (serve puts `--serve` first; --model is a safetensors folder or a GGUF file today)
-    stdout   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1
+    stdout   INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N blocks=N vocab=N chunk=N vram_experts=A/B mtp=0|1 [images=1]   (images=1 when the ncx engine started with --vision PACK)
              READY <max_ctx> stop
              per request:  [RESUME n]  PP <done> <total> <ms> <tok/s>  (T <id>)...  DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <mtp_accepted> <mtp_drafted> <reused>      ERR <code or text>
              finish = stop | length | stopped (a STOP; the other engines say cancel: serve reads both)
     stdin    GEN <max_new> [temperature=T | temp=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [prefill=1] <id>,<id>,...      STOP      QUIT | EXIT
-             Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  An unknown key=value is IGNORED (no error): `image=<path>` does nothing here yet.
+             Defaults of the engine: greedy (temperature 0), top_p 1.0, min_p 0.005, top_k 0, seed 42.  Unknown key=value pairs are IGNORED (no error);
+             `image=<path>` names a picture file the ncx engine reads (one key per picture, in prompt order; its [IMG] ids must be expanded to the encoder's grid, see expand_images).
              Serve applies the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005) to a request that names none.
              Predicted outputs (nc/fastmtp, ncx_serve.inc): the GEN key `predict=<id,id,...>` (the client's `prediction` as ids; GREEDY requests only, a sampled request decodes plain) and, in DONE,
              two more fields after the expert hits and lookups: `... <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>` (the engine has no INFO flag for it: an engine that does not
@@ -24,8 +25,8 @@ The protocol (what nc_main.cpp --serve does today, checked against its source):
              (the model's own tekken.json; the engine's nc_tekken.hpp has the same).
 
 Where it differs from Ling's engine protocol (the gaps, for the engine lane): no `--info FILE --kv` facts line (`--info --model DIR` prints a human summary), so serve cannot ask the program what it
-takes: the INFO line is all it knows; no `images=` / `vision=` in INFO and no `image=<path>` GEN key (the PR reads pictures only on its HTTP route, `--mmproj` + a `data:` URL), so serve answers a
-picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO (only `vram_experts=A/B`); no STAT line; no expert hit/lookup counts in DONE (8 fields, not 11); finish `stopped`;
+takes: the INFO line is all it knows; the ncx engine started with `--vision PACK` says `images=1` and reads `image=<path>` GEN keys (serve expands each picture's [IMG] placeholder to the encoder's
+grid before sending); no `tier=` / `kv=` / per-tier expert counts in INFO (only `vram_experts=A/B`); no STAT line; no expert hit/lookup counts in DONE (8 fields, not 11); finish `stopped`;
 `--serve` and `--port` are separate modes (the line protocol on stdin/stdout, or the HTTP server).
 """
 from __future__ import annotations
@@ -53,8 +54,8 @@ REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B en
 #: (the engine's log, bytes read); this is the window (seconds) used when the config says none ("engine_ready_s").
 READY_WINDOW_S = 1800.0
 STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate")
-NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read pictures over its serve line protocol yet; send the text of the picture, or update Strata "
-                   "(an engine that reads images says images=1 at its start)")
+NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine was started without its Vision shard (no images=1 at its start), so it cannot read pictures; send the text of the picture, "
+                   "or start it with --vision PACK")
 
 
 def _base(exe) -> str:
@@ -136,15 +137,77 @@ def predict_ids(tokenizer, req) -> list[int] | None:
 
 
 def encode_path(path) -> str:
-    """A file path as a GEN `image=` value (it ends at the next space: a space is %20, a percent sign %25).  The engine ignores the key today (see the module's note)."""
+    """A file path as a GEN `image=` value (it ends at the next space: a space is %20, a percent sign %25)."""
     return str(path).replace("%", "%25").replace(" ", "%20")
 
 
 def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
-    """The picture files of one request, in prompt order (serve/hy4_kind.write_images, with a folder of its own); used once the engine takes `image=` keys."""
+    """The picture files of one request, in prompt order (serve/hy4_kind.write_images, with a folder of its own)."""
     import tempfile
     from serve import hy4_kind
     return hy4_kind.write_images(sources, load, normalize, cancel, folder or Path(tempfile.gettempdir()) / "strata-nemochonk-images")
+
+
+#: the encoder's longest side and the patch size of ncx_load_image_rgb (engine/src/nemochonk/ncx/ncx_vision_img.cpp)
+IMAGE_MAX_SIDE = 1540
+IMAGE_PATCH = 28
+
+
+def picture_size(path) -> tuple[int, int]:
+    """(width, height) of a picture file as written by write_images (already upright and in a format the engine decodes); a ValueError when Pillow cannot read it."""
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+    except Exception as e:  # noqa: BLE001 - a picture Pillow cannot open is the caller's 400
+        raise ValueError(f"cannot read the picture's size: {e}") from e
+    if w <= 0 or h <= 0:
+        raise ValueError("the picture has no pixels")
+    return int(w), int(h)
+
+
+def image_grid(width: int, height: int, max_side: int = IMAGE_MAX_SIDE) -> tuple[int, int]:
+    """(rows, cols) of encoder tokens ncx_load_image_rgb computes for a picture: the longer side is shrunk to max_side, both scaled sides are rounded half away from zero
+    (std::round), then each side is rounded up to a multiple of IMAGE_PATCH (tw = ((int)ww - 1) / 28 * 28 + 28)."""
+    import math
+    ww, hh = float(width), float(height)
+    ratio = max(hh / max_side, ww / max_side)
+    if ratio > 1.0:
+        ww = math.floor(ww / ratio + 0.5)
+        hh = math.floor(hh / ratio + 0.5)
+    cols = max(1, math.ceil(ww / IMAGE_PATCH))
+    rows = max(1, math.ceil(hh / IMAGE_PATCH))
+    return rows, cols
+
+
+def image_tokens(rows: int, cols: int) -> list[int]:
+    """One picture's ids in ncx_vision_image_tokens' layout: each row is `cols` [IMG] followed by [IMG_BREAK], and the last row's break is [IMG_END]."""
+    fam = nemochonk_family
+    out: list[int] = []
+    for r in range(rows):
+        out += [fam.IMG_ID] * cols
+        out.append(fam.IMG_END_ID if r + 1 == rows else fam.IMG_BREAK_ID)
+    return out
+
+
+def expand_images(ids, sizes) -> list[int]:
+    """`ids` with each [IMG] placeholder (the chat template writes one per picture, in prompt order) replaced by that picture's layout: the ncx engine counts the [IMG] ids
+    and demands one per encoder token (ncx_serve.inc: `image_token_count N placeholders vs M image tokens`), and reads the embeddings in ncx_vision_image_tokens' layout.
+    `sizes` holds one (width, height) per picture; any other count is a ValueError (a 400), never a silently mismatched prompt.  `ids` is left unchanged."""
+    fam = nemochonk_family
+    sizes = list(sizes)
+    placeholders = sum(1 for t in ids if t == fam.IMG_ID)
+    if placeholders != len(sizes):
+        raise ValueError(f"the prompt has {placeholders} image placeholder(s) for {len(sizes)} picture(s)")
+    out: list[int] = []
+    it = iter(sizes)
+    for t in ids:
+        if t == fam.IMG_ID:
+            w, h = next(it)
+            out += image_tokens(*image_grid(w, h))
+        else:
+            out.append(t)
+    return out
 
 
 def _drop(args: list[str], flag: str) -> list[str]:
