@@ -146,7 +146,7 @@ __device__ __forceinline__ float d_clamped_relu2_fp32(float x, float clamp_scale
 }
 
 __device__ __forceinline__ float d_e8m0_to_f32(uint8_t e) {
-    if (e == 0) return 0.0f;
+    if (e == 0 || e == 255) return 0.0f;
     return __uint_as_float(static_cast<uint32_t>(e) << 23);
 }
 
