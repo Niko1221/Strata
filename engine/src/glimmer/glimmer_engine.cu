@@ -163,7 +163,7 @@ struct DeviceWorkspace {
     std::vector<int8_t*> cache_k8;
     std::vector<int8_t*> cache_v8;
     // Split-KV + GQA-16 Q8_0 scratch (allocated only when kv_mode == Q8_0 && use_kv_split)
-    static constexpr int kMaxKvSplits = 128;
+    static constexpr int kMaxKvSplits = 64;
     float* kv_part_o = nullptr; // [kMaxDraft, n_head, kMaxKvSplits, head_dim] (16.0 MiB)
     float* kv_part_m = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
     float* kv_part_l = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
