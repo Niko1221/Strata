@@ -2,8 +2,9 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_strata.hpp"
-#ifndef STRATA_USE_HIP
+#if !defined(STRATA_USE_HIP) && __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>   // NC_PROF_LAST_TG (CUDA only)
+#define NC_HAVE_CUDA_PROFILER_API 1
 #endif
 #include "nc_tekken.hpp"
 #include "nc_image_ids.hpp"
@@ -1205,8 +1206,10 @@ int main(int argc, char** argv) {
 
                 eng.reset_stats();
                 const bool prof_tg = std::getenv("NC_PROF_LAST_TG") && rep == bench_repeats - 1;   // nsys --capture-range=cudaProfilerApi
-#ifndef STRATA_USE_HIP
+#ifdef NC_HAVE_CUDA_PROFILER_API
                 if (prof_tg) cudaProfilerStart();
+#else
+                (void)prof_tg;
 #endif
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
@@ -1229,7 +1232,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 auto tg1 = std::chrono::steady_clock::now();
-#ifndef STRATA_USE_HIP
+#ifdef NC_HAVE_CUDA_PROFILER_API
                 if (prof_tg) cudaProfilerStop();
 #endif
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();
