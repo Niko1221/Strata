@@ -152,13 +152,19 @@ static constexpr size_t gdp_history_bytes(size_t ngdp) {
     return ngdp * (size_t)HIST_SLOTS * ((size_t)(DQ + DK + DV) * 3 * sizeof(bf16) + (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float));
 }
 
-// A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
+// A trunk linear [N,K]: S8_K (int8 + per-64 float scale), native sub-byte (S4_K / S3_K / MXFP4), or plain BF16
 struct QLin {
     int N = 0, K = 0;
+    int code = 0;         // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
     bool fwht = false;
     int8_t* q = nullptr;
     float* sc = nullptr;
+    uint8_t* raw = nullptr;   // S4_K: q4[N,K/2]; S3_K: lo2[N,K/4]; MXFP4: nib[N,K/2]
+    uint8_t* hi = nullptr;    // S3_K: hi1[N,K/8]; MXFP4: ue8m0[N,K/32]
+    uint16_t* sd = nullptr;   // S4_K / S3_K: fp16 D[N,K/256]
+    uint32_t* su = nullptr;   // S4_K / S3_K: u8x4[N,K/256]
     bf16* bf = nullptr;
+    bool is_qsub() const { return code == ncx::C_S4_K || code == ncx::C_S3_K || code == ncx::C_MXFP4; }
 };
 
 struct Gdp {
@@ -637,27 +643,57 @@ struct Engine {
         return d;
     }
 
-    // trunk linear: S8_K -> int8 + scales on the GPU (no BF16 expansion), anything else -> BF16
+    // trunk linear: S8_K / S4_K / S3_K / MXFP4 stay quantized on the GPU (no BF16 expansion), anything else -> BF16
     QLin up_q(const std::string& name, int64_t N, int64_t K) {
         const ncx::Tensor* t = need(name);
         QLin w;
         w.N = (int)N;
         w.K = (int)K;
-        if (t->code != ncx::C_S8_K || (K % 512) != 0) {
+        const bool ok_qsub = (t->code == ncx::C_S4_K || t->code == ncx::C_S3_K || t->code == ncx::C_MXFP4);
+        if ((t->code != ncx::C_S8_K && !ok_qsub) || (K % 512) != 0) {
             w.bf = up_bf16(name, N, K);
             return w;
         }
         if (t->numel() != N * K || K % 512) {
-            std::fprintf(stderr, "tensor %s: bad shape for the int8 path\n", name.c_str());
+            std::fprintf(stderr, "tensor %s: bad shape for the quantized trunk path\n", name.c_str());
             std::exit(3);
         }
-        w.fwht = t->fwht;
-        w.q = dalloc<int8_t>((size_t)(N * K), &bytes_trunk);
-        w.sc = dalloc<float>((size_t)(N * K / 64), &bytes_trunk);
-        ensure_stage(t->bytes);
-        CK(cudaMemcpy(d_stage, P->ptr(*t), t->bytes, cudaMemcpyHostToDevice));
-        ncx::launch_relayout_s8(d_stage, (size_t)(N * K / 256), w.q, w.sc, st);
-        CK(cudaStreamSynchronize(st));
+        w.code = t->code;
+        w.fwht = (t->code == ncx::C_MXFP4) ? false : t->fwht;
+        if (t->code == ncx::C_S8_K) {
+            w.q = dalloc<int8_t>((size_t)(N * K), &bytes_trunk);
+            w.sc = dalloc<float>((size_t)(N * K / 64), &bytes_trunk);
+            ensure_stage(t->bytes);
+            CK(cudaMemcpy(d_stage, P->ptr(*t), t->bytes, cudaMemcpyHostToDevice));
+            ncx::launch_relayout_s8(d_stage, (size_t)(N * K / 256), w.q, w.sc, st);
+            CK(cudaStreamSynchronize(st));
+        } else if (t->code == ncx::C_S4_K) {
+            const size_t nsb = (size_t)(N * K / 256);
+            w.raw = dalloc<uint8_t>((size_t)(N * K / 2), &bytes_trunk);
+            w.sd = dalloc<uint16_t>(nsb, &bytes_trunk);
+            w.su = dalloc<uint32_t>(nsb, &bytes_trunk);
+            ensure_stage(t->bytes);
+            CK(cudaMemcpy(d_stage, P->ptr(*t), t->bytes, cudaMemcpyHostToDevice));
+            ncx::launch_relayout_s4(d_stage, nsb, w.raw, w.sd, w.su, st);
+            CK(cudaStreamSynchronize(st));
+        } else if (t->code == ncx::C_S3_K) {
+            const size_t nsb = (size_t)(N * K / 256);
+            w.raw = dalloc<uint8_t>((size_t)(N * K / 4), &bytes_trunk);
+            w.hi = dalloc<uint8_t>((size_t)(N * K / 8), &bytes_trunk);
+            w.sd = dalloc<uint16_t>(nsb, &bytes_trunk);
+            w.su = dalloc<uint32_t>(nsb, &bytes_trunk);
+            ensure_stage(t->bytes);
+            CK(cudaMemcpy(d_stage, P->ptr(*t), t->bytes, cudaMemcpyHostToDevice));
+            ncx::launch_relayout_s3(d_stage, nsb, w.raw, w.hi, w.sd, w.su, st);
+            CK(cudaStreamSynchronize(st));
+        } else if (t->code == ncx::C_MXFP4) {
+            const size_t wb = (size_t)(N * K / 2), sb = (size_t)(N * K / 32);
+            w.raw = dalloc<uint8_t>(wb, &bytes_trunk);
+            w.hi = dalloc<uint8_t>(sb, &bytes_trunk);
+            const uint8_t* src = P->ptr(*t);
+            CK(cudaMemcpy(w.raw, src, wb, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(w.hi, src + wb, sb, cudaMemcpyHostToDevice));
+        }
         if (name.find("layers.") == 0 || name == "output.weight") wscratch_elems = std::max(wscratch_elems, name == "output.weight" ? (size_t)0 : (size_t)(N * K));
         return w;
     }
@@ -694,6 +730,13 @@ struct Engine {
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
         if (w.bf) { nc_bf16_linear(cb, x, w.bf, y, M, w.N, w.K, st); return; }
+        if (w.is_qsub()) {
+            if (M <= 8) { ncx::launch_gemv_qsub_bf16(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+            if (use_pp && M >= 16 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_qsub_bf16(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
+            ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_wscratch, st);
+            nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
+            return;
+        }
         if (use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
         if (M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, false, CLAMP, y, st); return; }
@@ -711,6 +754,13 @@ struct Engine {
     }
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
+        if (w.is_qsub()) {
+            if (M <= 8) { ncx::launch_gemv_qsub_bf16(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+            if (use_pp && M >= 16 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_qsub_bf16(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
+            nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
+            qlin(w, x, M, y);
+            return;
+        }
         if (!w.bf && use_pp && M >= 32 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
         if (!w.bf && M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_bf16(w.q, w.sc, x, M, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
         if (!w.bf && M == 1 && use_fused && ncx::gemv_fused_supported(w.K)) { ncx::launch_gemv_q8f_bf16(w.q, w.sc, x, w.N, w.K, w.fwht, true, CLAMP, y, st); return; }
@@ -738,7 +788,7 @@ struct Engine {
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
     void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
-        if (!w.bf && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
+        if (!w.bf && !w.is_qsub() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
@@ -751,6 +801,29 @@ struct Engine {
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
         if (w.bf) { nc_bf16_linear_f32(cb, x, w.bf, y, M, w.N, w.K, st); return; }
+        if (w.is_qsub()) {
+            if (M <= 8) { ncx::launch_gemv_qsub_f32(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, y, st); return; }
+            if (use_pp && M >= 16 && ncx::pp_trunk_ready(M, w.K)) { ncx::launch_pp_gemm_qsub_f32(w.code, w.raw, w.hi, w.sd, w.su, x, M, w.N, w.K, w.fwht, y, st); return; }
+#if defined(STRATA_USE_HIP)
+            constexpr int NCH = 32768;
+            if (!d_lm_scratch) { CK(cudaMalloc(&d_lm_scratch, (size_t)NCH * w.K * 2)); CK(cudaMalloc(&d_lm_tmp, (size_t)Tmax * NCH * 4)); }
+            for (int n0 = 0; n0 < w.N; n0 += NCH) {
+                const int nn = std::min(NCH, w.N - n0);
+                const uint8_t* rp = w.raw + (w.code == ncx::C_S3_K ? (size_t)n0 * (w.K / 4) : (size_t)n0 * (w.K / 2));
+                const uint8_t* hp = w.hi ? (w.hi + (w.code == ncx::C_S3_K ? (size_t)n0 * (w.K / 8) : (size_t)n0 * (w.K / 32))) : nullptr;
+                const uint16_t* sdp = w.sd ? (w.sd + (size_t)n0 * (w.K / 256)) : nullptr;
+                const uint32_t* sup = w.su ? (w.su + (size_t)n0 * (w.K / 256)) : nullptr;
+                ncx::launch_dequant_qsub(w.code, rp, hp, sdp, sup, nn, w.K, w.fwht, d_lm_scratch, st);
+                nc_bf16_linear_f32(cb, x, d_lm_scratch, d_lm_tmp, M, nn, w.K, st);
+                CK(cudaMemcpy2DAsync(y + n0, (size_t)w.N * 4, d_lm_tmp, (size_t)nn * 4, (size_t)nn * 4, (size_t)M, cudaMemcpyDeviceToDevice, st));
+            }
+#else
+            if (!d_lm_scratch) CK(cudaMalloc(&d_lm_scratch, (size_t)w.N * w.K * 2));
+            ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_lm_scratch, st);
+            nc_bf16_linear_f32(cb, x, d_lm_scratch, y, M, w.N, w.K, st);
+#endif
+            return;
+        }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
         static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
         if (M == 1 && w.N >= 65536 && head_split) {  // sp-trunk: the LM head prepares x once (the fused kernel repeats the prologue in each of its 32768 blocks)
@@ -803,6 +876,9 @@ struct Engine {
             if (t.name.rfind("sq.", 0) == 0 || t.name == "tok_embeddings.weight") continue;
             const double n = (double)t.numel();
             if (t.code == ncx::C_S8_K) trunk += n * 17.0 / 16.0;
+            else if (t.code == ncx::C_S4_K && (t.cols() % 512) == 0) trunk += n * 134.0 / 256.0;
+            else if (t.code == ncx::C_S3_K && (t.cols() % 512) == 0) trunk += n * 102.0 / 256.0;
+            else if (t.code == ncx::C_MXFP4 && (t.cols() % 512) == 0) trunk += n * 136.0 / 256.0;
             else if (t.code == ncx::C_F32 && (t.name.find("read_logit") != std::string::npos || t.name.find("write_logit") != std::string::npos ||
                                                t.name.find("retention_logit") != std::string::npos || t.name.find("A_log") != std::string::npos ||
                                                t.name.find("dt_bias") != std::string::npos || t.name.find("router_biases") != std::string::npos))
@@ -813,7 +889,10 @@ struct Engine {
         const ncx::Tensor* et = pack.find("tok_embeddings.weight");
         const double emb_rb = et ? (double)ncx::matrix_bytes(et->code, 1, H) : 0.0;
         double wsc_elems = 1;
-        for (const auto& t : pack.tensors) if (t.code == ncx::C_S8_K && t.name != "output.weight" && t.name != "tok_embeddings.weight") wsc_elems = std::max(wsc_elems, (double)t.numel());
+        for (const auto& t : pack.tensors)
+            if ((t.code == ncx::C_S8_K || t.code == ncx::C_S4_K || t.code == ncx::C_S3_K || t.code == ncx::C_MXFP4) &&
+                t.name != "output.weight" && t.name != "tok_embeddings.weight")
+                wsc_elems = std::max(wsc_elems, (double)t.numel());
         double state = 0;
         int ngdp = 0, ndsa = 0;
         for (int lid : pack.layer_ids) {
@@ -1124,6 +1203,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         {   // L2 warm-up ranges (sp-trunk)
             auto addq = [&](const QLin& w) {
                 if (w.q) { l.pf.emplace_back(w.q, (size_t)w.N * w.K); l.pf.emplace_back(w.sc, (size_t)w.N * w.K / 64 * 4); }
+                else if (w.code == ncx::C_S4_K) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 2); l.pf.emplace_back(w.sd, (size_t)w.N * w.K / 256 * 2); l.pf.emplace_back(w.su, (size_t)w.N * w.K / 256 * 4); }
+                else if (w.code == ncx::C_S3_K) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 4); l.pf.emplace_back(w.hi, (size_t)w.N * w.K / 8); l.pf.emplace_back(w.sd, (size_t)w.N * w.K / 256 * 2); l.pf.emplace_back(w.su, (size_t)w.N * w.K / 256 * 4); }
+                else if (w.code == ncx::C_MXFP4) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 2); l.pf.emplace_back(w.hi, (size_t)w.N * w.K / 32); }
                 else if (w.bf) l.pf.emplace_back(w.bf, (size_t)w.N * w.K * 2);
             };
             if (l.mixer == 1) { addq(l.gdp.w_in); addq(l.gdp.wo); }
@@ -1172,7 +1254,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const char* ppx = std::getenv("NCX_PP_X16");
-        if (Tmax >= 32 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : 1);
+        if (Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : 1);
     }
 #endif
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
@@ -2331,15 +2413,35 @@ void Engine::forward(const int* ids, int T) {
             // 2 = the next GDP layer's input matrix + scales, 4 = the first 96 MiB of the LM head from the last layer, 16 = every range of the next layer
             // sp-mega: with the shared expert running right behind the mixer (NCX_SH_EARLY) the layer-start warm-up of its weights (bit 1) hurts: the DRAM is busy with the w_in GEMV and the routed experts (PRO 6000: all steps on 201.5 tok/s with mode 3, 233.5 with mode 2)
             const bool sh_will_early = sh_early_on && ov && !fuse_decode_ok(T);
+            auto pf_qlin = [&](const QLin& w, bool with_sc, size_t cap_bytes = 0) {
+                auto go = [&](const void* p, size_t b) {
+                    if (!p || !b) return;
+                    if (cap_bytes && b > cap_bytes) b = cap_bytes;
+                    ncx::launch_l2_prefetch(p, b, d_pf_sink, pfb, stp);
+                };
+                if (w.q) {
+                    go(w.q, (size_t)w.N * w.K);
+                    if (with_sc) go(w.sc, (size_t)w.N * w.K / 64 * 4);
+                } else if (w.code == ncx::C_S4_K) {
+                    go(w.raw, (size_t)w.N * w.K / 2);
+                    if (with_sc) { go(w.sd, (size_t)w.N * w.K / 256 * 2); go(w.su, (size_t)w.N * w.K / 256 * 4); }
+                } else if (w.code == ncx::C_S3_K) {
+                    go(w.raw, (size_t)w.N * w.K / 4);
+                    go(w.hi, (size_t)w.N * w.K / 8);
+                    if (with_sc) { go(w.sd, (size_t)w.N * w.K / 256 * 2); go(w.su, (size_t)w.N * w.K / 256 * 4); }
+                } else if (w.code == ncx::C_MXFP4) {
+                    go(w.raw, (size_t)w.N * w.K / 2);
+                    if (with_sc) go(w.hi, (size_t)w.N * w.K / 32);
+                }
+            };
             if ((pfm & 1) && l.ffn == 2 && !sh_will_early) {
-                ncx::launch_l2_prefetch(l.sh_w1.q, (size_t)l.sh_w1.N * l.sh_w1.K, d_pf_sink, pfb, stp);
-                ncx::launch_l2_prefetch(l.sh_w2.q, (size_t)l.sh_w2.N * l.sh_w2.K, d_pf_sink, pfb, stp);
+                pf_qlin(l.sh_w1, false);
+                pf_qlin(l.sh_w2, false);
             }
             if ((pfm & 2) && li + 1 < L.size() && L[li + 1].mixer == 1) {
-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.q, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K, d_pf_sink, pfb, stp);
-                ncx::launch_l2_prefetch(L[li + 1].gdp.w_in.sc, (size_t)L[li + 1].gdp.w_in.N * L[li + 1].gdp.w_in.K / 64 * 4, d_pf_sink, pfb, stp);
+                pf_qlin(L[li + 1].gdp.w_in, true);
             }
-            if ((pfm & 4) && li + 1 == L.size() && lm_head.q) ncx::launch_l2_prefetch(lm_head.q, (size_t)96 << 20, d_pf_sink, pfb, stp);
+            if ((pfm & 4) && li + 1 == L.size()) pf_qlin(lm_head, false, (size_t)96 << 20);
             if ((pfm & 8) && li + 1 < L.size())  // the small matrices of the next layer (wo, router gate, down, up: < 8 MiB each)
                 for (auto& r : L[li + 1].pf) if (r.second < ((size_t)8 << 20)) ncx::launch_l2_prefetch(r.first, r.second, d_pf_sink, pfb, stp);
             if ((pfm & 16) && li + 1 < L.size())
