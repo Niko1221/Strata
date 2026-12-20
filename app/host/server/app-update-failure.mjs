@@ -6,7 +6,7 @@
 // STRATA_APP_UPDATE_FAILURE_FILE; the host reads it once, says it in the job and deletes it.
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 
-const RELEASES = 'https://github.com/Niko1221/Strata/releases/latest';
+const RELEASES = 'https://github.com/zapabob/Strata/releases/latest';
 
 /** The shell's record, or null when there is none, it cannot be read, or it is not about this update. Never throws. */
 export function readShellFailure(file, { from, to } = {}) {

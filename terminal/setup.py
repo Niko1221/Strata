@@ -11366,20 +11366,6 @@ LING32_FAMILIES = {
 #: NemoChonk-Nano-95B-A7B (GGUF architecture `nemochonk`, AtomicChat's quantization): the engine reads and checks
 #: its metadata and tensor layout, but no runner computes it yet.  Listed with this reason, never offered for install.
 #: Its own table like HY4_FAMILIES / LING32_FAMILIES; data/nemochonk-sources.json is the source list and release switch.
-NEMOCHONK_FAMILIES = {
-    nemochonk_family.FAMILY: {
-        "title": nemochonk_family.TITLE, "by": nemochonk_family.BY, "tag": nemochonk_family.TAG,
-        "name": nemochonk_family.FAMILY, "arch": nemochonk_family.ARCH, "nemochonk": True,
-        "about": "a 95B-A7B hybrid mixture-of-experts model (7B active): it runs in the one Strata engine (strata.exe), which dispatches NemoChonk",
-        "license": nemochonk_family.LICENSE_NOTE,
-        # The release switch: the family is listed as unavailable until an engine component is distributed; a local
-        # engine build counts for this PC (nemochonk_family.available, asked live by the catalog and by install_nemochonk).
-        "available": False, "unavailable_reason": nemochonk_family.UNAVAILABLE_REASON,
-        "engine": "strata",
-        "models": {"local": {"about": "your own NemoChonk GGUF file, used where it is (the engine takes --model and --ctx)",
-                              "ram_gb": 8}},
-    }
-}
 # Muse-Glimmer 1.5 30B (GGUF architecture muse-glimmer), AtomicChat's dense 30B GQA model: the engine's reader and
 # layout know it and a reference module exists (engine/src/muse_glimmer), but no serving path is distributed yet, so
 # it is listed as unavailable, never offered for install.  Its own table like NEMOCHONK_FAMILIES.
@@ -16082,58 +16068,6 @@ def dsv41_pack_changed(pack: Path) -> str | None:
         if st.st_size != size or st.st_mtime_ns != mtime:
             return Path(name).name
     return None
-
-
-def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
-    """Steps 2-7 for NemoChonk-Nano-95B-A7B when an engine that carries it is present (strata.exe, or an old dedicated build): nothing is downloaded (the
-    release switch stays false until an engine component is distributed); the person's GGUF is used where it is, the tokenizer
-    and the chat template are read from it, and a run config for serve is written (the engine takes --model and --ctx only).
-    No engine: the same plain refusal as before."""
-    fam = NEMOCHONK_FAMILIES[family]
-    say()
-    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
-    ok(f"model: {fam['title']}")
-    say(f"  Its license: {fam['license']}")
-    exe = nemochonk_family.local_engine(ROOT / "engine")
-    if exe is None:
-        fail(f"{fam['title']}: {nemochonk_family.UNAVAILABLE_REASON}", nemochonk_family.UNAVAILABLE_ADVICE)
-    gguf = nemochonk_family.gguf_at(a.gguf_dir) if a.gguf_dir else nemochonk_family.local_model(Path(a.models_dir))
-    if gguf is None:
-        fail("No NemoChonk GGUF file was found",
-             "put the model's .gguf in <models>/nemochonk, or name its folder with --gguf-dir (in the launch: --model-path)")
-    ctx = int(a.context or nemochonk_family.DEFAULT_CONTEXT)
-    if ctx < 1024 or ctx > nemochonk_family.CONTEXT:
-        fail(f"context {ctx} is not one NemoChonk reads",
-             f"--context takes 1024 up to {nemochonk_family.CONTEXT} (its own maximum); the default is {nemochonk_family.DEFAULT_CONTEXT}")
-    ok(f"engine: {exe}")
-    ok(f"model file: {gguf} ({gguf.stat().st_size / 1e9:.1f} GB, used where it is)")
-    tag = fam["tag"] + "local"
-    tok = Path(a.models_dir).parent / "packs" / tag.lower() / "tokenizer"
-    if not (tok / "vocab.json").exists():
-        step(3, "reading the tokenizer and the chat template from the model file")
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(tok)])
-        if not (tok / "vocab.json").exists():
-            fail("the tokenizer could not be read from the model file", "the file may be incomplete: check it, then run setup again")
-    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--ctx", str(ctx)], "cwd": str(exe.parent),
-           "tokenizer": str(tok), "model_name": nemochonk_family.FAMILY, "arch": nemochonk_family.ARCH,
-           "log": str(home() / f"strata-{tag.lower()}.log"), "port": port, "engine_ready_s": 3600, "drafting": "off"}
-    if a.host:
-        cfg["host"] = a.host
-    if a.api_key:
-        cfg["api_key"] = a.api_key
-    if a.browser is not None:
-        cfg["open_browser"] = a.browser
-    cfg_path = home() / f"strata-{tag.lower()}.json"
-    step(7, "writing the start script")
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
-    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
-    ok(f"start script: {script.name}")
-    say()
-    say("All set.")
-    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
-    if a.no_start:
-        return 0
-    return start(cfg_path, port)
 
 
 def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted, all_cards=None):

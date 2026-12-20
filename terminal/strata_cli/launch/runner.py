@@ -2783,15 +2783,6 @@ class Runner:
                 return m, d, folder
         return None
 
-    def is_nemochonk(self) -> bool:
-        """This launch is for NemoChonk-Nano-95B-A7B (its family, or its run config's arch)."""
-        if self.s.family == "nemochonk":
-            return True
-        try:
-            return self.config_path is not None and read_config(self.config_path).get("arch") == "nemochonk"
-        except (OSError, ValueError):
-            return False
-
     def nemochonk_files(self) -> bool:
         """--model-path names NemoChonk's GGUF (its header says nemochonk): it is that model, whatever the Flash-Next fingerprint table
         says.  True when it did (s.family / s.model / s.model_path set); the engine is checked at the start."""

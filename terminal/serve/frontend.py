@@ -339,8 +339,9 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
-    if _FAMILY == "nemochonk":                               # its template writes no reasoning markers: the answer is text from the first token
-        return False
+    if _FAMILY == "nemochonk":                               # no [MODEL_SETTINGS] block (and the empty thinking in the prompt) is thinking off
+        from serve import nemochonk_dialect
+        return nemochonk_dialect.wants_thinking(kwargs)
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 

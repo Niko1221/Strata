@@ -1299,6 +1299,8 @@ if(MSVC)
       target_link_options(${_hakua_tgt} PRIVATE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
     endif()
   endforeach()
+endif()
+
 # ---- NemoChonk pack libraries (.strata v1.2/v3.1 loader, verifier, tiers, DMTP-5, EP planner; CPU sim or GPU) ----
 # OFF in the root build; the runtime itself is src/nemochonk (STRATA_BUILD_NEMOCHONK below).
 option(STRATA_BUILD_NEMOCHONK_PACK "Build the NemoChonk pack libraries + strata-nemochonk-pack + CTest suite" OFF)

@@ -642,8 +642,8 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
-        return {"reasoning_effort": "low"}
+        return {"enable_thinking": False}
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use low, high or max")
-    return {"reasoning_effort": EFFORT[key]}
+    return {"reasoning_effort": EFFORT[key] or "none"}

@@ -197,6 +197,11 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve import perf131k_e2e as perf_e2e  # noqa: E402
+from serve import memory_harness  # noqa: E402
+from serve import private_cache  # noqa: E402
+from serve.native_family import is_q36_config, native_admission, native_admission_from_env  # noqa: E402
+from serve.native_family import NativeAdmission, native_merged_args, q36_memory_mode, validate_q36_memory_args, valid_q36_memory_capability  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402

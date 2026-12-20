@@ -2480,8 +2480,8 @@ class Strata:
                 nemo = None
                 q4 = None
                 if d.get("nemochonk"):                        # Mistral 5 NemoChonk-Nano-95B-A7B: the engine's own placement arithmetic (strata_control/nemochonk_fit.py)
-                    memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     nemo = self.nemochonk_fit_row(m, ram, usable)
+                    memory_gb = fit_gb = round(sum(((nemo or {}).get("placement") or {}).values()), 2) if nemo else d.get("footprint_gb", 0.0)
                     verdict = None if nemo is None else ("may run slower" if nemo["mode"] == "cross_tier_ssd" or not nemo["feasible"] else "fits")
                 elif d.get("qwen4"):                            # Qwen Qwen4-35B-A3B: the build rule and the engine-pick table (strata_control/qwen4_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
