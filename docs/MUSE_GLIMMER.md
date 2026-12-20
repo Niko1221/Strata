@@ -59,18 +59,13 @@ copy of the same 213 MiB blob measures **7.4 GB/s** on the dell-u2 box (i9-11900
 i.e. ~28 ms per cold layer per token, of which the overlap can only hide the layer's compute
 (~3 ms). The split curve follows from that.
 
-## Measured split (ctx 8192, greedy, 16 tokens, RTX 4080 SUPER)
+## Host-tiering performance note
 
-| `--tier-hot` | decode t/s | VRAM free after load | tiered / token |
-|---|---|---|---|
-| 52 (all resident) | 6.65 | 1.08 GiB | 0 |
-| 48 | 4.94 | 1.48 GiB | 808 MiB |
-| 44 | 3.26 | 2.27 GiB | 1.6 GiB |
-| 40 | 2.44 | 3.07 GiB | 2.4 GiB |
-
-Every row produced the same 16 tokens. The first serialized implementation (copy, then multiply,
-no overlap) measured 3.77 / 2.63 / 2.02 t/s at 48 / 44 / 40; moving to the two-blob pipeline was
-worth ~30%.
+Tiering is a capacity feature, not the recommended fast path when all 52 layers fit. The two-blob
+pipeline overlaps the next cold layer's copy with the current layer's compute, but a cold layer's
+213 MiB transfer still costs about 28 ms at the measured 7.4 GB/s host-link rate. The current
+performance baseline is therefore the all-resident `--tier-hot 52` Q8 configuration below, not the
+early naive-FP16 tiering numbers from the first implementation.
 
 ## Windowed layers: the ring and the batched prefill
 
@@ -96,6 +91,21 @@ plus the 82 MiB of window cells. Verified allocations and decodes: 65536 at `--t
 (0.77 GiB free), 131072 at 44 (0.75 GiB), 262144 at 36 (0.71 GiB). The pack's nominal million
 tokens does not fit this card: the full-layer KV alone is ~13.6 GiB even before weights.
 
+## Q8 attention and activation reuse
+
+The Q8 fast path uses one warp per cached position for this model's 128-wide heads. Each lane owns
+four adjacent values. A Q8 scale covers 32 values (eight lanes) and is applied **before** the
+cross-lane dot-product reduction. Eight warps keep independent online-softmax states, which are
+merged with log-sum-exp rescaling before the sigmoid output gate. The same kernel handles batched
+prefill as a grid of `(head, query-row)` blocks; the previous tiled kernel remains the fallback for
+other head widths. This changes accumulation order, so it is mathematically equivalent rather than
+bitwise identical. Synthetic greedy prompts can diverge after a near-tie even when the independent
+tool regression and window/chunk parity matrix pass.
+
+Normalized activations are quantized once for projections that share them. Q/K/gate reuse one
+activation in this IQ4_XS pack; its Q5_K V projection keeps the original float-input path. FFN
+gate/up share another. Other tensor types retain the generic fallback.
+
 ## Reproduce
 
 ```sh
@@ -112,7 +122,9 @@ check batching, but agreement between the two Strata programs does not verify th
 `engine/tests/muse_parity.sh` requires strict reference parity at 1000 and 2048 tokens. At 2049
 and 2100 it instead requires identical engine output with chunk 1 and chunk 256: the reference's
 per-token GEMV and the engine's batched GEMM can flip a top-two near-tie there even on the same
-baseline, so exact reference equality is not a valid boundary assertion.
+baseline, so exact reference equality is not a valid boundary assertion. The exact performance
+binary passed both strict-reference cases, both chunk-consistency cases, the tiered case and the
+Q8 case, as well as the independent tool/rewind regression below.
 
 Use the independent tool regression on the Muse-Glimmer-1.5-30B-Uncensored IQ4_XS pack, with
 serve's Python environment and an idle GPU:
@@ -139,8 +151,47 @@ serve matches the result ID to the preceding assistant's call **before** droppin
 IDs. Otherwise Muse rejects the next request with `tool message has no name and no matching
 tool_call_id`. Missing or ambiguous IDs are never guessed.
 
-## Speed status
+## Current Q8 measurements
 
-These numbers are the exactness reference's naive path: one CUDA block per output row, no batched
-rows, no graph capture. They are not a claim about the engine's final speed and should not be
-compared against llama.cpp figures on this model yet.
+Measurements use the stdio serve engine on an RTX 4080 SUPER, IQ4_XS, Q8 KV, `--tier-hot 52`,
+`--chunk 256`, and a 131,072-position allocation. Each depth has a distinct cold synthetic prompt.
+Decode uses 128 generated tokens from the same prompt after a one-token cache rewind; EOS is ignored
+so every row has the same token count. These are engine timings, not a comparison with another runtime.
+
+| prompt tokens | baseline cold prompt t/s | baseline decode t/s | decode-only candidate t/s | decode delta |
+|---:|---:|---:|---:|---:|
+| 16 | 85.65 | 28.98 | 29.35 | +1.2% |
+| 1,024 | 128.11 | 23.01 | 26.21 | +13.9% |
+| 4,096 | 81.15 | 17.70 | 22.76 | +28.6% |
+| 8,192 | 69.26 | 15.19 | 21.01 | +38.3% |
+| 16,384 | 57.19 | 11.83 | 18.21 | +53.9% |
+| 32,768 | 43.67 | 8.23 | 14.39 | +74.8% |
+| 65,536 | 30.00 | 5.10 | 10.15 | +99.0% |
+
+The 4,096-token cached-prefix control processed only its new 128-token suffix in 2.10 s. Candidate
+prompt-processing figures are within 0.1% of baseline, as expected because that candidate changes
+decode attention only. The resumed candidate baseline at 16 tokens is 29.01 t/s (28.98 in the first
+baseline run). The shallow synthetic comparison matches 45 of 128 baseline tokens after a near-tie;
+the 65,536-token comparison matches all 128. These token counts are not bitwise-quality metrics.
+The independent tool regression and complete exact-binary GPU matrix pass.
+
+The combined prefill/activation-reuse candidate has also started its matrix:
+
+| case | baseline prompt t/s | combined prompt t/s | prompt delta | baseline decode t/s | combined decode t/s |
+|---|---:|---:|---:|---:|---:|
+| 1,024 cold | 128.11 | 163.99 | +28.0% | 23.01 | 26.40 |
+| 4,096 cold | 81.15 | 154.80 | +90.8% | 17.70 | 22.90 |
+| 8,192 cold | 69.26 | 149.99 | +116.6% | 15.19 | 21.14 |
+| 16,384 cold | 57.19 | 142.89 | +149.9% | 11.83 | 18.32 |
+| 32,768 cold | 43.67 | 130.78 | +199.5% | 8.23 | 14.49 |
+| 65,536 cold | 30.00 | 111.90 | +273.0% | 5.10 | 10.20 |
+| 4,224 cold cache control | 80.51 | 154.04 | +91.3% | 17.76 | 23.09 |
+| 4,096 cached suffix | 61.09 | 132.49 | +116.9% | 17.76 | 23.09 |
+
+The combined candidate's prefill accumulation order diverges earlier on synthetic prompts (14/128
+at 1,024 and 13/128 at 4,096 against the decode-only candidate; all 128 match at 8,192, 16,384 and 32,768, and 4 match at 65,536). The
+independent tool regression and exact-binary parity matrix remain the quality gates. Both full
+matrices are complete. The repeated combined candidate measured 164.02 / 154.83 / 150.02 / 142.91 /
+130.81 / 111.85 prompt t/s at 1k / 4k / 8k / 16k / 32k / 65k and 26.41 / 22.89 / 21.14 / 18.35 /
+14.48 / 10.20 decode t/s, within 0.2% of the first pass. The 65k repeat processed its prompt in
+585.9 s, compared with 2,187.4 s for the repeated baseline.
