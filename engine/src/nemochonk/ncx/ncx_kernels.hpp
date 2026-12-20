@@ -77,6 +77,7 @@ void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st);
 void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st);
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st);
+void launch_row_cands(const float* lg, int n, const float* d_mx, float cut, int cap, int* d_cnt, int* d_ids, float* d_vals, cudaStream_t st);  // NCX_SAMPLE_GPU
 void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
                           cudaStream_t st);
 void launch_gemv_q8f_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float* y, cudaStream_t st);
