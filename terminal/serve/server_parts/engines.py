@@ -1111,14 +1111,24 @@ def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
 HIP_IGPU_ARCHS = engine_component.HIP_IGPU_ARCHS      # one list, also what the package choice counts (#6650)
 
 
+def _norm_pci_bus(bus: str) -> str:
+    """Normalize a PCI bus ID (e.g. `00000000:03:00.0`, `0000:03:00.0`, `03:00.0`) to `dddd:bb:dd.f`, or `""`."""
+    s = str(bus or "").strip().lower()
+    m = re.fullmatch(r"(?:([0-9a-f]{1,8}):)?([0-9a-f]{1,2}):([0-9a-f]{1,2})(?:\.([0-9a-f]))?", s)
+    if not m:
+        return ""
+    dom, bus_num, dev, fn = m.groups()
+    return f"{int(dom or '0', 16):04x}:{int(bus_num, 16):02x}:{int(dev, 16):02x}.{int(fn or '0', 16):x}"
+
+
 def parse_hip_devices(text: str) -> list[dict]:
-    """`strata-device --list-devices`: [{"index", "name", "arch", "vram_gb", "integrated", "cannot_run"}], numbered as the HIP runtime numbers them."""
+    """`strata-device --list-devices`: [{"index", "name", "arch", "vram_gb", "bus", "integrated", "cannot_run"}], numbered as the HIP runtime numbers them."""
     found: list[dict] = []
     for line in text.splitlines():
         s = line.strip()
         m = re.match(r"device\s+(\d+):\s*(.*)$", s)
         if m:
-            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "integrated": False, "cannot_run": None})
+            found.append({"index": int(m.group(1)), "name": m.group(2).strip(), "arch": "", "vram_gb": 0.0, "bus": "", "integrated": False, "cannot_run": None})
             continue
         if not found:
             continue
@@ -1126,8 +1136,15 @@ def parse_hip_devices(text: str) -> list[dict]:
         if a and not found[-1]["arch"]:
             found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), float(a.group(2))
             found[-1]["integrated"] = "integrated" in a.group(3)      # a newer engine says so itself
+            p = re.search(r"\b(?:pci|bus)\s*:?\s*([0-9a-fA-F:.]+)", a.group(3), re.IGNORECASE)
+            if p:
+                found[-1]["bus"] = _norm_pci_bus(p.group(1))
         elif s.startswith("cannot run:"):
             found[-1]["cannot_run"] = s[len("cannot run:"):].strip()
+        elif not found[-1]["bus"]:
+            p = re.match(r"^(?:pci(?:\s+bus(?:\s+id)?)?|bus)\s*:?\s+([0-9a-fA-F:.]+)$", s, re.IGNORECASE)
+            if p:
+                found[-1]["bus"] = _norm_pci_bus(p.group(1))
     for d in found:
         d["integrated"] = d["integrated"] or d["arch"] in HIP_IGPU_ARCHS
     return found
@@ -1159,6 +1176,133 @@ def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]
         return ([d["index"] for d in runnable] if len(runnable) < len(devices) else None), None
     best = max(pool, key=lambda d: (round(d["vram_gb"]), -d["index"]))
     return [best["index"]], None
+
+
+def _norm_hip_card_name(name: str) -> str:
+    """Normalize a GPU display name (or `gpu_cards` entry like `RX 9060 XT|0000:03:00.0`) for OS-to-HIP matching."""
+    n = str(name or "").split("|", 1)[0].strip()
+    for junk in ("NVIDIA GeForce ", "NVIDIA ", "GeForce ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
+        if n.lower().startswith(junk.lower()):
+            n = n[len(junk):]
+            break
+    n = re.sub(r"\((?:tm|r)\)|[™®]", "", n, flags=re.IGNORECASE)
+    return " ".join(n.lower().split())
+
+
+def _split_hip_card_entry(value: str) -> tuple[str, str]:
+    """Split a `gpu_cards` entry (`name|bus`) into `(normalized_name, normalized_pci_bus)`."""
+    parts = str(value or "").split("|", 1)
+    return _norm_hip_card_name(parts[0]), (_norm_pci_bus(parts[1]) if len(parts) > 1 else "")
+
+
+def explain_hip_device_map(indices: list[int], gpu_cards: dict | None, devices: list[dict]) -> tuple[list[int] | None, str | None]:
+    """Translate OS/UI card indices (`gpu_cards`) to HIP runtime ordinals from `strata-device --list-devices`.
+    Matches unique PCI bus IDs first when supplied by both sides, then unique normalized card names (never guessing on duplicate
+    identities). Returns `(mapped_ordinals, ambiguity_reason)`."""
+    if not indices or not isinstance(gpu_cards, dict) or not gpu_cards or not devices:
+        return None, None
+    os_cards: list[tuple[int, str, str, str]] = []
+    for k, v in gpu_cards.items():
+        try:
+            os_idx = int(str(k).strip())
+        except ValueError:
+            continue
+        raw = str(v or "").split("|", 1)[0].strip()
+        want, bus = _split_hip_card_entry(str(v or ""))
+        os_cards.append((os_idx, want, bus, raw))
+    if not os_cards:
+        return None, None
+    os_cards.sort(key=lambda item: item[0])
+    hip_devs = [
+        (int(d["index"]), _norm_hip_card_name(str(d.get("name") or "")), _norm_pci_bus(str(d.get("bus") or d.get("pci_bus_id") or "")))
+        for d in devices
+        if "index" in d
+    ]
+    if not hip_devs:
+        return None, None
+
+    used_os: set[int] = set()
+    used_hip: set[int] = set()
+    os_to_hip: dict[int, int] = {}
+
+    # Pass 1: unique PCI bus ID on both sides.
+    os_bus_counts: dict[str, int] = {}
+    for _, _, bus, _ in os_cards:
+        if bus:
+            os_bus_counts[bus] = os_bus_counts.get(bus, 0) + 1
+    hip_bus_map: dict[str, list[int]] = {}
+    for hip_idx, _, bus in hip_devs:
+        if bus:
+            hip_bus_map.setdefault(bus, []).append(hip_idx)
+    for os_idx, _, bus, _ in os_cards:
+        if bus and os_bus_counts.get(bus) == 1 and len(hip_bus_map.get(bus, ())) == 1:
+            hip_idx = hip_bus_map[bus][0]
+            if hip_idx not in used_hip:
+                os_to_hip[os_idx] = hip_idx
+                used_os.add(os_idx)
+                used_hip.add(hip_idx)
+
+    # Pass 2: unique normalized card name across remaining unmapped cards/devices.
+    rem_os = [(os_idx, want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os]
+    rem_hip = [(hip_idx, dn) for hip_idx, dn, _ in hip_devs if hip_idx not in used_hip]
+    os_name_counts: dict[str, int] = {}
+    for _, want, _ in rem_os:
+        if want:
+            os_name_counts[want] = os_name_counts.get(want, 0) + 1
+    hip_exact_map: dict[str, list[int]] = {}
+    for hip_idx, dn in rem_hip:
+        if dn:
+            hip_exact_map.setdefault(dn, []).append(hip_idx)
+    for os_idx, want, _ in rem_os:
+        if want and os_name_counts.get(want) == 1 and len(hip_exact_map.get(want, ())) == 1:
+            hip_idx = hip_exact_map[want][0]
+            if hip_idx not in used_hip:
+                os_to_hip[os_idx] = hip_idx
+                used_os.add(os_idx)
+                used_hip.add(hip_idx)
+
+    # Pass 2b: unique 1-to-1 substring match among still-unmapped cards/devices.
+    rem_os = [(os_idx, want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os]
+    rem_hip = [(hip_idx, dn) for hip_idx, dn, _ in hip_devs if hip_idx not in used_hip]
+    sub_cands: dict[int, list[int]] = {}
+    hip_claims: dict[int, int] = {}
+    for os_idx, want, _ in rem_os:
+        if not want:
+            continue
+        cands = [hip_idx for hip_idx, dn in rem_hip if dn and (want in dn or dn in want)]
+        sub_cands[os_idx] = cands
+        for hip_idx in cands:
+            hip_claims[hip_idx] = hip_claims.get(hip_idx, 0) + 1
+    for os_idx, want, _ in rem_os:
+        cands = sub_cands.get(os_idx, [])
+        if want and os_name_counts.get(want) == 1 and len(cands) == 1 and hip_claims.get(cands[0]) == 1:
+            os_to_hip[os_idx] = cands[0]
+            used_os.add(os_idx)
+            used_hip.add(cands[0])
+
+    if all(i in os_to_hip for i in indices):
+        return [os_to_hip[i] for i in indices], None
+
+    rem_os_by_idx = {os_idx: (want, raw) for os_idx, want, _, raw in os_cards if os_idx not in used_os}
+    ambig: list[str] = []
+    for i in indices:
+        if i in os_to_hip or i not in rem_os_by_idx:
+            continue
+        want, raw = rem_os_by_idx[i]
+        cands = sub_cands.get(i, [])
+        if want and (os_name_counts.get(want, 0) > 1 or len(cands) > 1 or (len(cands) == 1 and hip_claims.get(cands[0], 0) > 1)):
+            label = raw or want
+            if label not in ambig:
+                ambig.append(label)
+    if ambig:
+        return None, f"ambiguous duplicate card name ({', '.join(ambig)}) without PCI bus IDs from strata-device"
+    return None, None
+
+
+def map_hip_devices_by_cards(indices: list[int], gpu_cards: dict | None, devices: list[dict]) -> list[int] | None:
+    """Translate OS/UI card indices (Windows WMI/DXGI order in `gpu_cards`) to HIP runtime ordinals from `strata-device --list-devices`.
+    Returns mapped HIP ordinals in the same stage order as `indices`, or None when any selected card cannot be uniquely matched."""
+    return explain_hip_device_map(indices, gpu_cards, devices)[0]
 
 
 def parallel_slots(cfg: dict) -> int:
