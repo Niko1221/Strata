@@ -7,8 +7,10 @@
 #include "nc_image_ids.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +41,7 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 #  include <netinet/tcp.h>
 #  include <poll.h>
 #  include <signal.h>
+#  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
 #  include <unistd.h>
@@ -742,7 +745,8 @@ inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
                                   const NcHttpServerConfig& scfg,
-                                  const NcSampleFn& sample_fn) {
+                                  const NcSampleFn& sample_fn,
+                                  volatile std::sig_atomic_t* stop_flag = nullptr) {
     using namespace http_detail;
 #ifdef _WIN32
     WSADATA wsa{};
@@ -812,6 +816,28 @@ inline int run_openai_http_server(NcEngine& eng,
     uint64_t req_counter = 0;
 
     for (;;) {
+        if (stop_flag && *stop_flag) break;
+        if (stop_flag) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(srv, &rfds);
+            timeval tv{0, 200000};
+#ifdef _WIN32
+            int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+            if (r == 0) continue;
+            if (r == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                break;
+            }
+#else
+            int r = ::select(srv + 1, &rfds, nullptr, nullptr, &tv);
+            if (r == 0) continue;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+#endif
+        }
         sockaddr_in cli_addr{};
 #ifdef _WIN32
         int cli_len = sizeof(cli_addr);

@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -921,6 +922,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     return 0;
 }
 
+volatile std::sig_atomic_t g_nc_http_stop = 0;
+void nc_http_signal_handler(int) { g_nc_http_stop = 1; }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1113,7 +1117,12 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
-        return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+        g_nc_http_stop = 0;
+        std::signal(SIGINT, nc_http_signal_handler);
+        std::signal(SIGTERM, nc_http_signal_handler);
+        const int rc = run_openai_http_server(eng, tok, opts, http_cfg, sample_logits, &g_nc_http_stop);
+        eng.unload();
+        return rc;
     }
 
     // NC_KL_DUMP=OUT with NC_BENCH_PROMPT_FILE and --bench: teacher-forced decode for KL comparisons between weight
