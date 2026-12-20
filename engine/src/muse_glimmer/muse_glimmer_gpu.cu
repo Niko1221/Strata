@@ -555,8 +555,11 @@ public:
                 if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
                 if (!final_kv) launch_rms_norm(q_, L.qn, D, H);
                 launch_rms_norm(key_row, L.kn, D, KVH);
-                if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
-                k_rope<<<KVH, 64>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base);
+                // Match Muse iRoPE even when the final prefill step only computes K/V.
+                if (!full_attention_layer(g, l)) {
+                    if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
+                    k_rope<<<KVH, 64>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base);
+                }
                 if (final_kv) {
                     cuda_check(cudaGetLastError(), "prefill cache update");
                     cuda_check(cudaDeviceSynchronize(), "prefill completion");

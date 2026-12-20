@@ -9,7 +9,7 @@
 //   q = Wq h   k = Wk h   v = Wv h   z = Wz h        32 Q heads, 2 KV heads, head_dim 128 (GQA: 16 Q per KV)
 //   q = rms_norm_per_head(q, q_norm)                  per-head RMSNorm over the 128 values
 //   k = rms_norm_per_head(k, k_norm)
-//   q, k = rope(q, k, position, base 500000)          interleaved rotation over the whole head, no scaling
+//   q, k = rope(q, k, position, base 500000)          interleaved rotation on sliding layers only
 //   o = softmax(q k^T / sqrt(128) + mask) v           causal; on a sliding-window layer only the last
 //                                                    `attention.sliding_window` keys are visible
 //   o *= sigmoid(z)                                  the output gate (the separate attn_gate projection)
@@ -201,7 +201,10 @@ inline Routing route_token(const float* logits, const float* bias, int64_t n_exp
 /// The forward's recurrent state: one decode step at a time, positions 0.. in order.
 class Model final : public Runner {
 public:
-    Model(Config config, const WeightSource& weights) : cfg_(std::move(config)), w_(weights) {
+    // Optional CPU validation hook. Layer -1 is the normalized token embedding.
+    using Trace = void (*)(int64_t position, int64_t layer, const std::vector<float>& residual);
+    Model(Config config, const WeightSource& weights, Trace trace = nullptr)
+        : cfg_(std::move(config)), w_(weights), trace_(trace) {
         const core::ModelGeometry& g = cfg_.g;
         if (g.family != ModelFamily::MuseGlimmer)
             throw std::runtime_error("Muse-Glimmer forward: the geometry is not the Muse-Glimmer family");
@@ -248,6 +251,7 @@ public:
                 const float* row = e.row(token);
                 std::copy(row, row + N, x.begin());
                 rms_norm(x.data(), nullptr, N, cfg_.rms_eps);
+                if (trace_) trace_(pos_, -1, x);
             }
             std::vector<float> h, q, k, v, z, o, aout, fg, fu, fd;
             for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -270,8 +274,11 @@ public:
                 const float* kn = need_vec(tn(l, "attn_k_norm.weight"), D);
                 for (int64_t i = 0; i < H; ++i) rms_norm(q.data() + i * D, qn, D, cfg_.rms_eps);
                 for (int64_t i = 0; i < KVH; ++i) rms_norm(k.data() + i * D, kn, D, cfg_.rms_eps);
-                rope(q.data(), H, D, pos_, cfg_.rope_base);
-                rope(k.data(), KVH, D, pos_, cfg_.rope_base);
+                // Muse iRoPE follows the SWA pattern. Full attention has no rotary positions.
+                if (!full_attention_layer(g, l)) {
+                    rope(q.data(), H, D, pos_, cfg_.rope_base);
+                    rope(k.data(), KVH, D, pos_, cfg_.rope_base);
+                }
                 // this position's K/V, two blocks per position ([K | V])
                 std::vector<float>& cache = kv_[(size_t) l];
                 std::copy(k.begin(), k.end(), cache.begin() + (ptrdiff_t) (2 * pos_ * KVW));
@@ -295,6 +302,7 @@ public:
                     dense_ffn(l, h, fd);
                 rms_norm(fd.data(), need_vec(tn(l, "post_ffw_norm.weight"), N), N, 1e-8f);
                 for (int64_t i = 0; i < N; ++i) x[(size_t) i] += fd[(size_t) i];
+                if (trace_) trace_(pos_, l, x);
             }
             // ---- the head: output_norm, the output projection, the scale, the softcap
             rms_norm(x.data(), need_vec("output_norm.weight", N), N, cfg_.rms_eps);
@@ -455,6 +463,7 @@ private:
 
     Config cfg_;
     const WeightSource& w_;
+    Trace trace_;
     int64_t pos_ = 0, cap_ = 0;
     std::vector<std::vector<float>> kv_;   // per layer: [cap][K | V]
 };
