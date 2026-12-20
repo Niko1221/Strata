@@ -438,8 +438,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
         const bool has_img = !image_paths.empty();
-        if (has_img) park_live();  // preserve the outgoing text conversation before cur_img flips to true
-        cur_img = has_img;
         e.img_active = false;
         if (has_img) {
             // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
@@ -464,6 +462,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+            park_live();  // preserve the outgoing text conversation before cur_img flips to true
+            cur_img = true;
             e.img_emb.swap(all);
             e.img_count = total;
             e.img_next = 0;
@@ -498,6 +498,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size())) {
             best_parked->used = ++park_clock;
             park_live(best_parked);
+            cur_img = false;
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
@@ -522,6 +523,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
+            cur_img = false;
             if (!best->mtp_ok) mtp_live = false;
             have_prev = true;
             ncx_ckpt_restore(e, *best);
@@ -532,6 +534,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("RESUME %d\n", reused);
         } else {
             park_live();
+            cur_img = has_img;
             e.reset();
             e.mtp.mpos = 0;
             live.clear();
