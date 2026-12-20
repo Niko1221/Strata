@@ -168,6 +168,98 @@ inline void gemm_i8(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t
     gemm_i8_launch<4>(q, W, N, K, Xq, Sx, Y, M);
 }
 
+// Carry-free SWAR unpack of 2 packed nibble bytes (4 weights q in [0..15]) -> 4 signed int8 holding (2*q - 15) in [-15, +15].
+inline uint32_t s4_unpack4_i8(uint32_t b2) {
+    const uint32_t n0 = b2 & 15u, n1 = (b2 >> 4) & 15u, n2 = (b2 >> 8) & 15u, n3 = (b2 >> 12) & 15u;
+    const uint32_t q2 = (n0 << 1) | (n1 << 9) | (n2 << 17) | (n3 << 25);
+    return (q2 + 0x71717171u) ^ 0x80808080u;
+}
+
+// Y[M][N] = X . W^T for W in native C_S4R layout (q4 [N][K/2], fp16 half-scales [N][K/64]).
+// Unpacks 16 bytes -> 32 signed int8 weights directly into SLM B-tile for s8 x s8 -> s32 XMX DPAS (0 register spills).
+template <int MT>
+inline void gemm_i8_s4r_launch(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t* Xq, const float* Sx, float* Y, int M) {
+    namespace jx = sycl::ext::oneapi::experimental::matrix;
+    const int ntile = N / 16;
+    const int mblk = (M + 8 * MT - 1) / (8 * MT);
+    const int ng = K >> 6;
+    const size_t halfK = static_cast<size_t>(K) >> 1;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> sb(sycl::range<1>(4 * 128), h);
+        sycl::local_accessor<int32_t, 1> sc(sycl::range<1>(4 * 128), h);
+        sycl::local_accessor<float, 1> ss(sycl::range<1>(4 * (16 + 8 * MT)), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(mblk), ((static_cast<size_t>(ntile) + 3) / 4 * 4) * 16), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const int mb = static_cast<int>(it.get_group(0));
+            const int sgi = static_cast<int>(it.get_local_id(1)) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            const int nt = static_cast<int>(it.get_group(1)) * 4 + sgi;
+            if (nt >= ntile) return;
+            const int n0 = nt * 16, m0 = mb * 8 * MT;
+            uint32_t* b32 = sb.get_multi_ptr<sycl::access::decorated::no>().get() + sgi * 128;
+            int32_t* c32 = sc.get_multi_ptr<sycl::access::decorated::no>().get() + sgi * 128;
+            float* sw = ss.get_multi_ptr<sycl::access::decorated::no>().get() + sgi * (16 + 8 * MT);
+            float* sx = sw + 16;
+            const uint8_t* wrow = W + static_cast<size_t>(n0 + l) * halfK;
+            const sycl::half* wsc = reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * halfK) + static_cast<size_t>(n0 + l) * ng;
+            float acc[MT][8];
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc[m][r] = 0.f;
+            for (int g = 0; g < ng; ++g) {
+                jx::joint_matrix<sycl::sub_group, int32_t, jx::use::accumulator, 8, 16> C[MT];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) jx::joint_matrix_fill(sg, C[m], 0);
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const int k0 = g * 64 + hf * 32;
+                    const sycl::vec<uint32_t, 4> qw = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wrow + (k0 >> 1));
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t u = qw[j];
+                        b32[(2 * j + 0) * 16 + l] = s4_unpack4_i8(u & 0xFFFFu);
+                        b32[(2 * j + 1) * 16 + l] = s4_unpack4_i8(u >> 16);
+                    }
+                    sycl::group_barrier(sg);
+                    jx::joint_matrix<sycl::sub_group, int8_t, jx::use::b, 32, 16, jx::layout::ext_intel_packed> B;
+                    jx::joint_matrix_load(sg, B, sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(reinterpret_cast<int8_t*>(b32)), 64);
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        jx::joint_matrix<sycl::sub_group, int8_t, jx::use::a, 8, 32, jx::layout::row_major> A;
+                        jx::joint_matrix_load(sg, A, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(Xq + static_cast<size_t>(m0 + 8 * m) * K + k0), K);
+                        jx::joint_matrix_mad(sg, C[m], A, B, C[m]);
+                    }
+                    sycl::group_barrier(sg);
+                }
+                sw[l] = static_cast<float>(wsc[g]);
+                for (int r = l; r < 8 * MT; r += 16) sx[r] = (m0 + r < M) ? Sx[static_cast<size_t>(m0 + r) * ng + g] : 0.f;
+                sycl::group_barrier(sg);
+                const float swl = sw[l];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    jx::joint_matrix_store(sg, C[m], sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(c32), 16, jx::layout::row_major);
+                    sycl::group_barrier(sg);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) acc[m][r] += static_cast<float>(c32[r * 16 + l]) * (sx[8 * m + r] * swl);
+                    sycl::group_barrier(sg);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = m0 + 8 * m + r;
+                    if (row < M) Y[static_cast<size_t>(row) * N + n0 + l] = acc[m][r];
+                }
+        });
+    });
+}
+
+inline void gemm_i8_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t* Xq, const float* Sx, float* Y, int M) {
+    gemm_i8_s4r_launch<4>(q, W, N, K, Xq, Sx, Y, M);
+}
+
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Grouped expert GEMMs (MXFP4 / S2_E8P / S3_K weights decoded to int8 tiles; activations int8 per row and 64 values).

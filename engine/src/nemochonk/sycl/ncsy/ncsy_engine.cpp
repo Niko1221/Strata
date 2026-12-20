@@ -36,6 +36,32 @@ static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
     for (auto& t : th) t.join();
 }
 
+// S4_K superblocks [fp16 D][4 x u8 group scale][128 x packed u4] -> q4 [N][K/2] followed by fp16 half-scales [N][K/64] (0.5 * D * scale / 255)
+static void repack_s4k(const uint8_t* src, int N, int K, uint8_t* dst) {
+    const int nsb = K >> 8;
+    const size_t halfK = static_cast<size_t>(K) >> 1;
+    uint8_t* wq = dst;
+    uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * halfK);
+    const int nth = static_cast<int>(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+    std::vector<std::thread> th;
+    for (int ti = 0; ti < nth; ++ti) {
+        th.emplace_back([=]() {
+            for (int n = ti; n < N; n += nth) {
+                for (int i = 0; i < nsb; ++i) {
+                    const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 134;
+                    const float D = rd_half(bp);
+                    std::memcpy(wq + static_cast<size_t>(n) * halfK + static_cast<size_t>(i) * 128, bp + 6, 128);
+                    for (int g = 0; g < 4; ++g) {
+                        const float eff_half = 0.5f * D * div255(bp[2 + g]);
+                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff_half));
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+}
+
 void Engine::load(const Opts& op) {
     o = op;
     CH = o.chunk;
@@ -100,15 +126,22 @@ void Engine::load(const Opts& op) {
     }
     // upload the trunk (everything except what the host reads itself) into one device arena
     const double t0 = now_s();
-    // S8_K trunk matrices are repacked while they are uploaded (int8 [N][K] + fp16 group scales: 16-byte aligned loads in the decode GEMV)
-    if (!std::getenv("NCSY_NO_S8R")) {
-        for (auto& kv : tens) {
-            Tensor& t = kv.second;
-            if (t.code == C_S8K && kv.first != "tok_embeddings.weight" && t.rows > 0 && t.cols % 256 == 0) {
-                t.repack = true;
-                t.code = C_S8R;
-                t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
-            }
+    // S8_K and S4_K trunk matrices are repacked while uploaded into contiguous aligned device layouts (C_S8R / C_S4R)
+    const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
+    const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
+    int n_s4r = 0;
+    for (auto& kv : tens) {
+        Tensor& t = kv.second;
+        if (kv.first == "tok_embeddings.weight" || t.rows <= 0 || (t.cols % 256) != 0) continue;
+        if (allow_s8r && t.code == C_S8K) {
+            t.repack = true;
+            t.code = C_S8R;
+            t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
+        } else if (allow_s4r && t.code == C_S4K) {
+            t.repack = true;
+            t.code = C_S4R;
+            t.bytes = mat_bytes(C_S4R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
+            ++n_s4r;
         }
     }
     size_t total = 0;
@@ -125,7 +158,8 @@ void Engine::load(const Opts& op) {
         const uint8_t* srcp = t.host;
         if (t.repack) {
             tmp.resize(t.bytes);
-            repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            if (t.code == C_S8R) repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            else if (t.code == C_S4R) repack_s4k(t.host, t.rows, t.cols, tmp.data());
             srcp = tmp.data();
         }
         // copy in <=256 MiB pieces
@@ -136,7 +170,7 @@ void Engine::load(const Opts& op) {
         q.wait();
     }
     e8p = tens.at("sq.e8p_tables").dev;
-    std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors)\n", total / 1073741824.0, now_s() - t0, tens.size());
+    std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors, %d native S4_K)\n", total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
 
     alloc_state();
 

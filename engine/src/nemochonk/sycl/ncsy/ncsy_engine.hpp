@@ -214,12 +214,13 @@ public:
     Tile* tiles_h = nullptr;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (fp16 DPAS) for prefill chunks, the scalar kernels for decode and odd shapes
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (int8/fp16 DPAS) for prefill chunks, vectorized kernels for decode and verify
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
-            if (code == C_S8R && i8pf && K % 64 == 0 && K <= 12288) {  // int8 DPAS: the activations are quantized once per chunk and matrix, the int8 weights are used as they are
+            if ((code == C_S8R || code == C_S4R) && i8pf && K % 64 == 0 && K <= 12288) {
                 quant_rows64(q, X, xq8, sx8, M, K);
-                gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                if (code == C_S8R) gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                else gemm_i8_s4r(q, W, N, K, xq8, sx8, Y, M);
                 return;
             }
             to_half(q, X, xh, static_cast<size_t>(M) * K);

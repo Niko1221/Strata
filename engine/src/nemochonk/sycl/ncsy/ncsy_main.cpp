@@ -290,6 +290,75 @@ static int bench_i8(int N, int K, int M) {
 
 
 
+static int bench_s4(int N, int K, int M) {
+    sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()});
+    const size_t wb_wire = ncsy::mat_bytes(ncsy::C_S4K, N, K);
+    const size_t wb_rep = ncsy::mat_bytes(ncsy::C_S4R, N, K);
+    uint8_t* Ww = sycl::malloc_device<uint8_t>(wb_wire + 4096, q);
+    uint8_t* Wr = sycl::malloc_device<uint8_t>(wb_rep + 4096, q);
+    float* X = sycl::malloc_device<float>(static_cast<size_t>(M + 64) * K, q);
+    int8_t* Xq = sycl::malloc_device<int8_t>(static_cast<size_t>(M + 64) * K, q);
+    float* Sx = sycl::malloc_device<float>(static_cast<size_t>(M + 64) * (K / 64), q);
+    float* Yw = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* Yr = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    float* Yx = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+    uint8_t* e8 = sycl::malloc_device<uint8_t>(2048, q);
+    std::vector<uint8_t> hw(wb_wire), hr(wb_rep);
+    uint32_t s = 17;
+    const int nsb = K >> 8;
+    for (int n = 0; n < N; ++n) {
+        for (int i = 0; i < nsb; ++i) {
+            uint8_t* bp = hw.data() + (static_cast<size_t>(n) * nsb + i) * 134;
+            const sycl::half dv = static_cast<sycl::half>(0.05f + ((n * 31 + i * 17) % 50) * 0.002f);
+            std::memcpy(bp, &dv, 2);
+            for (int g = 0; g < 4; ++g) { s = s * 1664525u + 1013904223u; bp[2 + g] = static_cast<uint8_t>(50 + (s >> 25)); }
+            for (int j = 0; j < 128; ++j) { s = s * 1664525u + 1013904223u; bp[6 + j] = static_cast<uint8_t>(s >> 24); }
+            std::memcpy(hr.data() + static_cast<size_t>(n) * (K >> 1) + static_cast<size_t>(i) * 128, bp + 6, 128);
+            const float D = static_cast<float>(dv);
+            uint16_t* scp = reinterpret_cast<uint16_t*>(hr.data() + static_cast<size_t>(N) * (K >> 1));
+            for (int g = 0; g < 4; ++g) {
+                const float eff_half = 0.5f * D * ncsy::div255(bp[2 + g]);
+                scp[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff_half));
+            }
+        }
+    }
+    std::vector<float> hx(static_cast<size_t>(M + 64) * K, 0.f);
+    for (size_t i = 0; i < static_cast<size_t>(M) * K; ++i) { s = s * 1664525u + 1013904223u; hx[i] = ((static_cast<int>(s >> 20) % 2000) - 1000) * 0.001f; }
+    q.memcpy(Ww, hw.data(), wb_wire).wait();
+    q.memcpy(Wr, hr.data(), wb_rep).wait();
+    q.memcpy(X, hx.data(), hx.size() * 4).wait();
+    ncsy::gemv(q, ncsy::C_S4K, Ww, N, K, X, Yw, M, e8);
+    ncsy::gemv(q, ncsy::C_S4R, Wr, N, K, X, Yr, M, e8);
+    ncsy::quant_rows64(q, X, Xq, Sx, M, K);
+    ncsy::gemm_i8_s4r(q, Wr, N, K, Xq, Sx, Yx, M);
+    q.wait();
+    std::vector<float> a(static_cast<size_t>(M) * N), b(a.size()), c(a.size());
+    q.memcpy(a.data(), Yw, a.size() * 4).wait();
+    q.memcpy(b.data(), Yr, b.size() * 4).wait();
+    q.memcpy(c.data(), Yx, c.size() * 4).wait();
+    double sr = 0, sx = 0, sv = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        sr += (static_cast<double>(a[i]) - b[i]) * (a[i] - b[i]);
+        sx += (static_cast<double>(a[i]) - c[i]) * (a[i] - c[i]);
+        sv += static_cast<double>(a[i]) * a[i];
+    }
+    std::printf("S4R N %d K %d M %d: rel rms vs wire S4_K: gemv_s4r %.3g, int8_xmx_s4r %.3g (bytes %.1f MB)\n", N, K, M, std::sqrt(sr / sv), std::sqrt(sx / sv), wb_rep / 1e6);
+    auto time = [&](const char* name, auto&& fn) {
+        for (int i = 0; i < 3; ++i) fn();
+        q.wait();
+        const int it = 20;
+        const double t0 = now_s();
+        for (int i = 0; i < it; ++i) fn();
+        q.wait();
+        const double dt = (now_s() - t0) / it;
+        std::printf("   %-22s %8.1f us  %6.0f GB/s  %7.2f TMAC/s\n", name, dt * 1e6, wb_rep / dt / 1e9, 1.0 * N * K * M / dt / 1e12);
+    };
+    time("gemv_s4r (M=1)", [&] { ncsy::gemv(q, ncsy::C_S4R, Wr, N, K, X, Yr, 1, e8); });
+    time("gemv_s4r (M=4)", [&] { ncsy::gemv(q, ncsy::C_S4R, Wr, N, K, X, Yr, 4, e8); });
+    time("int8 xmx s4r (q+mm)", [&] { ncsy::quant_rows64(q, X, Xq, Sx, M, K); ncsy::gemm_i8_s4r(q, Wr, N, K, Xq, Sx, Yx, M); });
+    return 0;
+}
+
 static int bench_xmx(int code, int N, int K, int M) {
     sycl::queue q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()});
     const size_t wb = ncsy::mat_bytes(code, N, K);
@@ -492,6 +561,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--decode-check") return decode_check(argv[i + 1], argv[i + 2]);
     for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-i8") return bench_i8(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
+    for (int i = 1; i + 3 < argc; ++i) if (std::string(argv[i]) == "--bench-s4") return bench_s4(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]));
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-xmx") return bench_xmx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
