@@ -918,7 +918,7 @@ struct GlimmerEngine::Impl {
             reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
             reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
             w.df_cands, w.df_gate, w.df_scores, anchor_id, dc.selector_rank);
-        kernels::k_dflash_choose<<<1, 1, 0, w.stream>>>(w.df_cands, w.df_scores, w.df_ids, anchor_id);
+        kernels::k_dflash_choose<<<1, 32, 0, w.stream>>>(w.df_cands, w.df_scores, w.df_ids, anchor_id);
 
         std::vector<int32_t> out(M);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
