@@ -1197,6 +1197,15 @@ With a compact Q8_0 mmproj on CUDA, set `"env": {"STRATA_VIT_Q8_REUSE_WORKSPACE"
 to reuse the reader's temporary buffers for FP16 dequantization. Keep any other entries in that `"env"` object.
 This option defaults to off. The reader uses a dedicated workspace if its existing buffers are too small.
 
+**Fused attention on NVIDIA (opt-in).** With `"env": {"STRATA_VIT_FA": "1"}` in this section, the GPU encoder computes its
+attention in one kernel instead of the cuBLAS products and needs no VRAM for the attention scores. It needs a card with compute
+capability 7.5 or newer and an encoder built with code for it: the released cuda12 and cuda13 packages carry it for RTX 20, 30,
+40 and 50 cards, the cuda12 package also for the A100 and as PTX for the H100 (an RTX 2080 Ti and an RTX 3090 ran it so far). On
+Turing (RTX 20), it accumulates two FP16 K=8 matrix operations in place of Ampere's K=16 operation. It rounds in other places
+than the cuBLAS path, so its results are close to the default's, not bit for bit the same. On an unsupported card or build, or
+with a head size greater than 96 or not a multiple of 8, the encoder prints one line and keeps the cuBLAS path. Unset or `0`,
+nothing changes.
+
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
