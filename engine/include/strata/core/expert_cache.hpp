@@ -148,6 +148,8 @@ public:
     bool grow(int64_t want_bytes, std::string& err);
     /// The number of leading slots that fit wholly inside the first `bytes` bytes.
     int64_t slots_within(int64_t bytes) const;
+    /// Exact `slots()` that `shrink(keep_bytes)` would leave (segment-aligned), without mutating the cache.
+    int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
