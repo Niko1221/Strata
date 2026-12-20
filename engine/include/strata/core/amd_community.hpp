@@ -57,7 +57,7 @@ inline constexpr RocblasTable kRocblasTables[] = {
     {"gfx1030", "5.4.0.ad84daa81c", "#3343 elightcap"},
     {"gfx1030", "5.2.0.dabb6df2b98-dirty", "#3924 schmittcn"},
     {"gfx1030", "5.8.0.", "#9561 elightcap"},
-    {"gfx1031", "5.4.0.ad84daa81c", "Alon-W"},
+    {"gfx1031", "5.4.0.ad84daa81c", "#8400 Chaussure-sous-tes-pieds (allowlist #9808 Alon-W)"},
 };
 
 /// True when (arch, version) names one of the community tables above.  `arch` may carry feature suffixes ("gfx1030:xnack-").

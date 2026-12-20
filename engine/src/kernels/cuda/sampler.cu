@@ -1378,7 +1378,7 @@ bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow*
     if (n_blocks > kSplitMaxBlocks) return false;
     for (int i = 0; i < n_rows; ++i) {
         const auto& r = rows[i];
-        if (r.logits_row < 0 || r.out_idx < 0 || r.params.greedy || r.params.temperature <= 0.0f ||
+        if (r.logits_row < 0 || r.out_idx < 0 || r.params.greedy || sampler_temperature_greedy(r.params.temperature) ||
             (r.params.penalty_last_n > 0 && (!r.history || r.history_len <= 0))) return false;
     }
     const size_t entries = (size_t) n_rows * n_blocks * kSelMax;
@@ -1753,7 +1753,7 @@ spec_draft_merge_select_kernel(const int2* __restrict__ cand, int n_blocks, int 
         });
         __syncwarp();
         int n_keep = 1;
-        if (p.greedy || p.temperature <= 0.0f) {
+        if (p.greedy || sampler_temperature_greedy(p.temperature)) {
             if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
             __syncwarp();
         } else {

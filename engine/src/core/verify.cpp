@@ -4741,9 +4741,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const char* v = std::getenv("STRATA_ROUTE_W64");
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
+#if defined(STRATA_USE_HIP)
+                    const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on)
+                                                     ? std::min<int>((int) strata::kernels::kVerifyMaxT, 64)
+                                                     : 8;
+#else
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on)
                                                      ? (int) strata::kernels::kVerifyMaxT
                                                      : 8;
+#endif
                     if (ar_want_fused_plan && K == 8 && n <= route_plan_max_n) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
@@ -9601,7 +9607,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
     std::vector<SamplerSlotRow> sampled;
     sampled.reserve(draws.size());
     for (const auto& row : draws) {
-        if (row.params.greedy || row.params.temperature <= 0.0f)
+        if (row.params.greedy || strata::kernels::sampler_temperature_greedy(row.params.temperature))
             strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
                                           row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
         else sampled.push_back(row);

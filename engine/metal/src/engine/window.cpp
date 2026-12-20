@@ -2230,12 +2230,13 @@ bool Window::run_rows(const int* rows, int S, const int32_t* tokens, const int64
         }
         // Snapshot QSA indexer raw tails for any multi-row group so rejected drafts can never corrupt pre-window cells
         const size_t nq = tail_.size();
-        rows_tail_snap_.resize((size_t) ng * nq * 4 * G_ID);
+        const size_t tail_floats = TAIL_B / sizeof(float);
+        rows_tail_snap_.resize((size_t) ng * nq * tail_floats);
         for (int g = 0; g < ng; ++g) {
             if (rows_grp_[g].n_rows <= 1) continue;
             SeqSet& s = *sets_[(size_t) rows_grp_[g].set];
             for (size_t qi = 0; qi < nq; ++qi)
-                std::memcpy(rows_tail_snap_.data() + ((size_t) g * nq + qi) * 4 * G_ID, s.tail[qi].ptr, TAIL_B);
+                std::memcpy(rows_tail_snap_.data() + ((size_t) g * nq + qi) * tail_floats, s.tail[qi].ptr, TAIL_B);
         }
     }
     rows_ = true;
@@ -2303,13 +2304,14 @@ bool Window::commit_slot_prefixes(const int* keep, std::string& err) {
         gi_buf[4 * g + 3] = (uint32_t) kp;
         if (rg.n_rows > 1 && kp < rg.n_rows) {
             SeqSet& s = *sets_[(size_t) rg.set];
+            const size_t tail_floats = TAIL_B / sizeof(float);
             for (size_t qi = 0; qi < nq; ++qi) {
                 float* dst = s.tail[qi].as<float>();
-                std::memcpy(dst, rows_tail_snap_.data() + ((size_t) g * nq + qi) * 4 * G_ID, TAIL_B);
+                std::memcpy(dst, rows_tail_snap_.data() + ((size_t) g * nq + qi) * tail_floats, TAIL_B);
                 const float* ik = ikrL_.as<float>() + qi * MAXT * G_ID;
                 for (int r = 0; r < kp; ++r) {
                     const uint32_t cell = (uint32_t) (rg.pos0 + r);
-                    std::memcpy(dst + (size_t) (cell & 3u) * G_ID, ik + (size_t) (rg.row0 + r) * G_ID, (size_t) G_ID * 4);
+                    std::memcpy(dst + (size_t) (cell & 15u) * G_ID, ik + (size_t) (rg.row0 + r) * G_ID, (size_t) G_ID * 4);
                 }
             }
         }

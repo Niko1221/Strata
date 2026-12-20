@@ -397,6 +397,7 @@ void test_contract() {
     check(!can_use_indirect_pools(1, true, false, false, true, false, false, false), "precond !native_rope rejected");
     check(!can_use_indirect_pools(1, true, false, false, true, true, true, false), "precond split_attn rejected");
     check(!can_use_indirect_pools(1, true, false, false, true, true, false, true), "precond latched disabled rejected");
+    check(!can_use_indirect_pools(1, true, false, false, true, true, false, false, true), "precond any_kv_fp8 rejected");
     if (kBackendSupported) {
         check(can_use_indirect_pools(1, true, false, false, true, true, false, false), "precond mode=1 accepted");
         check(can_use_indirect_pools(2, true, false, false, true, true, false, false), "precond mode=2 accepted");

@@ -2608,6 +2608,7 @@ inline void launch_pre75_pipe_batch(int kv_mode, bool fp8, bool pipe_kv, int ski
                                     const int32_t* steps, int n_kv_heads, int page_size, float scale,
                                     float* part_acc, float* part_m, float* part_l, int n_chunks, int cap,
                                     long long stride) {
+    if (kv_mode == kKvModeFp8) { kv_mode = 1; fp8 = true; }
     strata::dispatch::note("attn_chunk_pre75_pipe");
     if (kv_mode == 1) {
 #if defined(STRATA_KV_FP8)
@@ -2648,6 +2649,7 @@ inline void launch_pre75_pipe_slots(int kv_mode, bool use64, bool fp8, bool pipe
                                     const QsaAttnSlotPtrs64& compact, const int32_t* ids, const int32_t* steps,
                                     int n_kv_heads, int page_size, float scale, float* part_acc, float* part_m,
                                     float* part_l, int n_chunks, int cap, long long stride) {
+    if (kv_mode == kKvModeFp8) { kv_mode = 1; fp8 = true; }
     strata::dispatch::note("attn_chunk_pre75_pipe");
     if (use64) {
         if (kv_mode == 1) {
@@ -2712,6 +2714,7 @@ inline void launch_pre75_pipe_rows(int kv_mode, bool fp8, bool pipe_kv, int skip
                                    const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids,
                                    const int32_t* steps, int n_kv_heads, int page_size, float scale, float* part_acc,
                                    float* part_m, float* part_l, int n_chunks, int cap, long long stride) {
+    if (kv_mode == kKvModeFp8) { kv_mode = 1; fp8 = true; }
     strata::dispatch::note("attn_chunk_pre75_pipe");
     if (kv_mode == 1) {
 #if defined(STRATA_KV_FP8)
@@ -3004,7 +3007,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     } else
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (kernel < 0 && !lane_cell && strata::core::r9700_q4_attn_wmma()) {
+    if (kernel < 0 && !lane_cell && kv_mode != kKvModeFp8 && strata::core::r9700_q4_attn_wmma()) {
         if (kv_mode == 3)
             launch_pdl(attn_chunk_wmma_r97_kernel<3>, grid, dim3(128), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                        (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -3026,7 +3029,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     else
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
-    if (kernel < 0 && pre && n_q >= 2 && strata::core::r9700_q4_active()) {
+    if (kernel < 0 && pre && n_q >= 2 && kv_mode != kKvModeFp8 && strata::core::r9700_q4_active()) {
         const dim3 grid_sw((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) n_chunks);
         if (kv_mode == 3)
             launch_pdl(attn_chunk_kernel_pre75<3, 8, true, true>, grid_sw, dim3(THREADS), 0, st, q, pools, ids, steps,
@@ -3308,7 +3311,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (fp8) {
             for (int64_t z = 0; z < n_q; ++z) all_fp8 &= qsa_pools_fp8(pools.p[z]);
         }
-        if (pm != 0 && (!fp8 || all_fp8)) {
+        if (pm != 0 && (!fp8 || (all_fp8 && !use64))) {
             launch_pre75_pipe_slots(kv_mode, use64, all_fp8, attn_pre75_pipe_use_lookahead(pm),
                                     attn_pre75_pipe_skip_dead_writes(pm, attn_merge_v2() != 0) ? 1 : 0, grid, st, q,
                                     legacy, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc,
@@ -3335,7 +3338,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         static const bool r97_slots_wmma = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_SLOTS_WMMA", false);
         static const int r97_slots_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_SLOTS_SPLITS", 0);
-        if (use64 && r97_slots_wmma && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+        if (use64 && r97_slots_wmma && kv_mode != kKvModeFp8 && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
             n_q >= 8 && cap >= 256) {
             const int want_sp = (r97_slots_splits_env > 0) ? r97_slots_splits_env
                                 : (n_q >= 32 ? 4 : (n_q >= 16 ? 8 : 16));
@@ -3358,7 +3361,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
             return true;
         }
         static const bool r97_r12 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_R12", true);
-        if (use64 && r97_r12 && strata::core::r9700_q4_active() && n_q >= 8) {
+        if (use64 && r97_r12 && kv_mode != kKvModeFp8 && strata::core::r9700_q4_active() && n_q >= 8) {
             if (kv_mode == 3)      attn_chunk_slots64_r97_kernel<3><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else if (kv_mode == 2) attn_chunk_slots64_r97_kernel<2><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else if (kv_mode == 1) attn_chunk_slots64_r97_kernel<1><<<grid, dim3(THREADS), 0, st>>>(q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -3400,11 +3403,11 @@ bool qsa_decode_attn_slots_indirect(const float* q, const QsaAttnPools* pools_d,
     return false;
 #else
     if (n_q <= 0) return true;
+    if (fp8 || kv_mode == kKvModeFp8) return false;
     if (pools_d == nullptr || n_q > kQsaAttnMaxSlots || kv_mode < 0 || kv_mode > 3) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
         return false;
     }
-    (void) fp8;
     const bool lane_cell = lane_cell_attn();
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;

@@ -5219,7 +5219,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
         if (vsort_mode > 0 && n_tok <= 64) {
             route_and_plan_256x8_vsort_r97_kernel<<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, vsort_mode);
-        } else {
+        } else if (n_tok <= 64) {
             route_and_plan_256x8_w64_kernel<false><<<dim3(1), dim3(32, 16), 0, st>>>(
                 logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
         }
@@ -5232,17 +5232,17 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     cudaStream_t st = (cudaStream_t) stream;
     volatile uint32_t* err = (volatile uint32_t*) plan_err;
     if (n_tok == 1) {
-        route_and_plan_256x8_t1_kernel<<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
+        route_and_plan_256x8_t1_kernel<false><<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
     } else if (n_tok <= 4) {
-        route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
-                                                                       plan, capx, err);
+        route_and_plan_256x8_m4_kernel<false><<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                              plan, capx, err);
     } else if (n_tok <= 8) {
-        route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
-                                                                       plan, capx, err);
+        route_and_plan_256x8_m8_kernel<false><<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                              plan, capx, err);
 #if STRATA_VERIFY_MAX_T >= 16
-    } else {
-        route_and_plan_256x8_w64_kernel<<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
-                                                                     plan, capx, err);
+    } else if (n_tok <= 64) {
+        route_and_plan_256x8_w64_kernel<false><<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                            plan, capx, err);
 #endif
     }
     check("route_and_plan_256x8");

@@ -133,10 +133,11 @@ inline std::array<uintptr_t, 4> make_graph_key(int n_cu, int chunk, uint32_t kv_
 inline bool can_use_indirect_pools(int mode, bool buffers_ready, bool any_host_spill,
                                    bool any_kv_hybrid, bool all_same_kv_mode,
                                    bool native_rope_on, bool split_attn_on = false,
-                                   bool indirect_disabled = false) noexcept {
+                                   bool indirect_disabled = false,
+                                   bool any_kv_fp8 = false) noexcept {
     return kBackendSupported && mode >= 1 && buffers_ready && !any_host_spill &&
            !any_kv_hybrid && all_same_kv_mode && native_rope_on && !split_attn_on &&
-           !indirect_disabled;
+           !indirect_disabled && !any_kv_fp8;
 }
 
 }  // namespace strata::core::mtp_indirect

@@ -4308,6 +4308,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         bool any_kv_hybrid = false;
         bool all_same_kv = true;
         bool kv_fp8 = false;
+        bool any_kv_fp8 = false;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[(size_t) (base + i)];
             const BatchSlotDraft& it = items[idx];
@@ -4320,8 +4321,10 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             if (st_i->kv_hybrid) any_kv_hybrid = true;
             if (i == 0) {
                 kv_fp8 = strata::kernels::qsa_pools_fp8(qsa_attn_pools(*st_i));
+                any_kv_fp8 |= kv_fp8;
             } else {
                 const bool fp8_i = strata::kernels::qsa_pools_fp8(qsa_attn_pools(*st_i));
+                any_kv_fp8 |= fp8_i;
                 if (st_i->kv_q4 != states_acc[0]->kv_q4 || st_i->kv_int8 != states_acc[0]->kv_int8 ||
                     st_i->kv_rot != states_acc[0]->kv_rot || fp8_i != kv_fp8) {
                     all_same_kv = false;
@@ -4337,7 +4340,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         }();
         bool use_indirect = !use_direct && strata::core::mtp_indirect::can_use_indirect_pools(
             imode, bm_pools_ != nullptr && bm_R_src_ != nullptr, any_host_spill, any_kv_hybrid, all_same_kv,
-            strata::kernels::native_rope_enabled(), split_attn_on, bm_indirect_disabled_);
+            strata::kernels::native_rope_enabled(), split_attn_on, bm_indirect_disabled_, any_kv_fp8);
         int n_cu = 0;
         if (use_indirect || strata::core::r9700_q4_active() || multi_mode) {
             for (int i = 0; i < chunk; ++i) {
