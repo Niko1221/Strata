@@ -57,9 +57,10 @@ def tearDownModule():
 
 class OfferedBuilds(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(F, "engine_has_program", return_value=None)           # no engine installed on this computer: the packages' tables decide
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(F, "engine_has_program", return_value=None),
+                        mock.patch.object(F, "intel_card_archs", return_value=["bmg-g21"])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_every_offered_build_has_a_program_the_package_of_its_backend_holds(self):
         for backend in BACKENDS:
@@ -69,7 +70,7 @@ class OfferedBuilds(unittest.TestCase):
                 self.assertIn(F.program_for(build, backend), F.PACKAGE_PROGRAMS[backend], (backend, build))
 
     def test_intel_arc_offers_the_gguf_builds_first_then_the_tiers_and_opens_on_ud_q4_k_xl(self):
-        # Owner decision 2026-12-14 (one engine): the tiers run on `strata` on Intel Arc too, so the lists carry them (after the UD builds, which stay the recommendation); no SYCL strata-q4-lite decides it any more.
+        # On the simulated B580, the .strata tiers follow the GGUF builds. UD-Q4_K_XL is still the recommendation.
         UD = tuple(g for g in OFFERED_GGUF if g not in F.GSQ_BUILDS)
         with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
             self.assertEqual(F.offered_builds("sycl"), OFFERED_GGUF + tuple(F.BUILDS))
@@ -119,6 +120,7 @@ class OfferedBuilds(unittest.TestCase):
 
     def test_the_catalog_rows_follow_the_backend_of_the_pc(self):
         profiles = {"nvidia": hw("nvidia", "RTX 4090", 24.0), "amd": hw("amd", "RX 7900 XTX", 24.0), "mac": hw("apple", "Apple M4 Max", ram=64.0, mac=True), "intel": hw("intel", "Arc B580", 12.0)}
+        profiles["intel"]["gpus"][0]["arch"] = "bmg-g21"
         for name, h in profiles.items():
             with self.subTest(pc=name), tempfile.TemporaryDirectory() as d, mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 s = M.Strata(Path(d), HERE.parent)
@@ -126,7 +128,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 if name == "intel":
-                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
+                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the B580 lists UD-Q4_K_XL first and the tiers after the other GGUF builds")
                 elif rows:
                     want = list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
                     self.assertEqual(models, want, name)

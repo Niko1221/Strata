@@ -530,7 +530,8 @@ class PicturesParallelTuning(Base):
             for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
                       mock.patch("strata_control.shape_engine.planned_package", return_value=None),
                       mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "windows-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
-                      mock.patch.object(F, "sycl_tiers_platform", return_value=True)):
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True),
+                      mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"])):
                 st.enter_context(p)
 
             async def case(app, pilot, ctx):
@@ -563,7 +564,8 @@ class PicturesParallelTuning(Base):
             for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
                       mock.patch("strata_control.shape_engine.planned_package", return_value=None),
                       mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "linux-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
-                      mock.patch.object(F, "sycl_tiers_platform", return_value=True), mock.patch.object(catalog_mod.Catalog, "pictures_not_on_card", linux_rule)):
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True),
+                      mock.patch.object(F, "intel_card_archs", return_value=["bmg-g31"]), mock.patch.object(catalog_mod.Catalog, "pictures_not_on_card", linux_rule)):
                 st.enter_context(p)
 
             async def case(app, pilot, ctx):
