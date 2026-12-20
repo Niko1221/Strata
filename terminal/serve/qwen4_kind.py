@@ -422,6 +422,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
+            if gguf:
+                from strata_control import user_args
+                # Only an explicit depth overrides the sidecar. The generated plain --spec 2 is not a choice.
+                for group in user_args.groups(user_args.capture(cfg)):
+                    if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+                        spec_k = int(group[1])
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
                                                  main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)

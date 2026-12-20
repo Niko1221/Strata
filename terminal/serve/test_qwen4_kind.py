@@ -84,6 +84,20 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "off"}), EXE, announce=False)
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
 
+    def test_explicit_gguf_spec_wins_over_mtp_depth(self):
+        from strata_control import arg_layers
+
+        (self.td / "dense.bin").touch()
+        for depth in ("2", "4"):
+            with self.subTest(depth=depth), with_info({"mtp": "1", "images": "1"}):
+                cfg = self.cfg(qwen4_mtp=str(self.td), qwen4_mtp_mode="on", qwen4_mtp_spec=3)
+                arg_layers.layer(cfg, {"--spec": depth})
+                args = server.engine_args(cfg, EXE, announce=False)
+                self.assertIn("--mtp", args)
+                self.assertEqual(args.count("--spec"), 1)
+                self.assertEqual(args[args.index("--spec") + 1], depth)
+                self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
