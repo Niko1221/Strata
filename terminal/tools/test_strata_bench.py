@@ -57,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         s = self.server
         if self.path == "/health":
-            self.send_json({"status": "ok", "service": "strata", "loaded": True})
+            self.send_json(getattr(s, "health", {"status": "ok", "service": "strata", "loaded": True}))
         elif self.path == "/v1/models":
             self.send_json({"object": "list", "data": [{"id": "fake", "meta": {"n_ctx": s.ctx}}]})
         elif self.path == "/props":
@@ -115,6 +115,25 @@ class SuiteTests(unittest.TestCase):
 
     def suite(self, **kw):
         return B.Suite(self.srv.base, "", kw.pop("ctx", 32768), kw.pop("runs", 3), False, log=lambda *a: None, **kw)
+
+    def test_is_strata_health_payloads(self):
+        cases = [
+            ({"service": "strata"}, True),
+            ({"status": "ok", "arch": "nemochonk", "model": "name"}, True),
+            ({"status": "ok"}, False),
+            ({"status": "ok", "arch": "other", "model": "name"}, False),
+            ({"status": "ok", "service": "other", "arch": "nemochonk", "model": "name"}, False),
+            ({"status": "loading", "arch": "nemochonk", "model": "name"}, False),
+            ({"status": "ok", "arch": "nemochonk"}, False),
+            ({"status": "ok", "arch": "nemochonk", "model": "   "}, False),
+            ({"status": "ok", "arch": "nemochonk", "model": 123}, False),
+            ([], False),
+        ]
+        self.assertTrue(B.is_strata(self.srv.base, ""))
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                self.srv.health = payload
+                self.assertEqual(B.is_strata(self.srv.base, ""), expected)
 
     def test_full_suite_shapes_and_medians(self):
         out = self.suite(want_clients=3).run()

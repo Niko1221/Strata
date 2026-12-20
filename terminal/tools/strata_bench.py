@@ -790,7 +790,19 @@ def find_configs(folder: Path = ROOT) -> list[Path]:
 
 def is_strata(base: str, key: str) -> bool:
     h = try_json(base, "/health", key, 5)
-    return bool(h and h.get("service") == "strata")
+    if not isinstance(h, dict):
+        return False
+    if h.get("service") == "strata":
+        return True
+    # The standalone NemoChonk HTTP server reports its architecture and model instead of a service name.
+    model = h.get("model")
+    return (
+        "service" not in h
+        and h.get("status") == "ok"
+        and h.get("arch") == "nemochonk"
+        and isinstance(model, str)
+        and bool(model.strip())
+    )
 
 
 def without_profile_save(cfg: dict) -> tuple[dict, bool]:
