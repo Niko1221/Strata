@@ -614,6 +614,7 @@ KNOWN_TEMPLATES = {
     "55d4931433fe": "Qwen3.6-35B-A3B (Unsloth MTP files)",
     "50383841da44": "Qwen4-35B-A3B (Unsloth)",
     "06cada875e3a": "DeepSeek-V4.1-Flash (Unsloth)",
+    "d673296f198f": "Sharp Qwen4 v1.0.0 (peculiar-ragdoll; the Nail-Qwen4 files embed it)",
 }
 
 

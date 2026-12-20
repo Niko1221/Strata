@@ -860,6 +860,22 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
                 call["_written"], call["_order"] = got   # ChatTemplate.render uses them (the values: an XML-form template only)
 
 
+# Names the renderer or the thinking-level mapping already own (a client's `chat_template_kwargs` may not set them directly),
+# and the two history switches that change what the model sees of earlier turns: those are #4932's (and #5346's) to add.
+_RESERVED_TEMPLATE_KWARGS = frozenset({"messages", "tools", "add_generation_prompt", "enable_thinking", "reasoning_effort",
+                                       "thinking_mode", "preserve_thinking", "preserve_reasoning"})
+
+
+def custom_template_kwargs(ctk: dict) -> dict:
+    """The switches of a model's own (embedded or fine-tuned) chat template that a client sets per request, e.g. the Sharp
+    Qwen4 template's `terse: false` (the Nail GGUFs embed it).  Only plain values (bool / number / string) under
+    a valid template variable name pass; the thinking level keeps its own mapping (effort_kwargs).  A name the loaded
+    template never reads is ignored by Jinja, so passing it is harmless."""
+    return {k: v for k, v in ctk.items()
+            if isinstance(k, str) and k.isidentifier() and k not in _RESERVED_TEMPLATE_KWARGS
+            and isinstance(v, (bool, int, float, str))}
+
+
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
@@ -911,6 +927,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs.update(effort_kwargs(v))
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
         kwargs = dict(_OFF_KWARGS)
+    if _FAMILY == "qwen4":
+        kwargs.update(custom_template_kwargs(ctk))
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
