@@ -1069,17 +1069,28 @@ struct Engine {
     struct Mtp {
         bool loaded = false;
         ncx::Pack pack;
-        Layer l;  // the MTP block: dsa, attn_norm, sc_norm, ffn_norm, gate, router_bias, down, up, shared experts
+        Layer l;  // the MTP block: dsa (no indexer), attn_norm, sc_norm, ffn_norm, gate, router_bias, down, up, shared experts
         bf16 *norm_e = nullptr, *norm_h = nullptr, *norm_out = nullptr;
         QLin linear;
         uint8_t* d_sec4 = nullptr;
         ncx::ExpDesc* d_exp = nullptr;
+        uint8_t* d_res_mask = nullptr;  // [NEXP] 1 = resident hot expert, 0 = omitted cold expert (null = all 512 resident)
+        int hot_experts = 64;           // NCX_MTP_HOT_EXPERTS (default 64 MXFP4-only; 512 = all experts)
+        int topk = 6;                   // NCX_MTP_TOPK (default 6 for fast MTP)
+        int W_mtp = 8192;               // NCX_MTP_WINDOW (power-of-2 bounded INT8 NoPE KV ring)
+        int scratch_rows = 256;         // MTP chunk cap for scratch buffers
+        int8_t *kc_i8 = nullptr, *vc_i8 = nullptr;
+        float *ks_f32 = nullptr, *vs_f32 = nullptr;
+        ncx::MtpRingMeta* d_ring_meta = nullptr;
+        ncx::MtpRingMeta* h_ring_meta = nullptr;
         bf16 *slot_pos = nullptr, *lora_A = nullptr, *lora_B = nullptr, *w_tree = nullptr;
         std::vector<float> conf_w;
         float conf_b = 0.f;
-        bf16* head = nullptr;  // [32768, 3072] bf16 (decoded MXFP4 draft head)
+        bf16* head = nullptr;  // [32768, 3072] bf16 (replaced by 2-bit proxy head in Milestone 2)
         std::vector<int32_t> ids32k;
         int mpos = 0;
+        int mpos_lo = 0;
+        int ring_max_written = 0;
         bf16 *pe = nullptr, *ph = nullptr, *pair = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr, *h_prev = nullptr, *hid4 = nullptr,
              *slot_off = nullptr, *pair1 = nullptr, *hlow = nullptr, *delta = nullptr, *qbuf = nullptr, *cproj = nullptr, *pall = nullptr;
         float* d_lg = nullptr;  // [4, 32768]
@@ -1091,6 +1102,7 @@ struct Engine {
         NcRollbackDesc* d_rb = nullptr;
         int n_rb = 0;
         size_t rb_max = 0;
+        void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; }
     } mtp;
     bool load_dmtp(const std::string& path);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
@@ -3574,7 +3586,11 @@ int main(int argc, char** argv) {
             e.vision_gib_plan = 1.9;
         }
     }
-    if (!dmtp_path.empty()) e.mtp_gib_plan = 1.25;
+    if (!dmtp_path.empty()) {
+        const int hot_req = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
+        // Include ~0.23 GiB GDP verify-window history allocated inside load_dmtp (not yet allocated during setup_experts)
+        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.78 : 1.50;
+    }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {

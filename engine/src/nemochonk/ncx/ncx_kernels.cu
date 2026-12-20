@@ -1139,5 +1139,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
 
+#include "ncx_mtp_kernels.cuh"
+
 // Section 5 helper: decode n elements of a [1, n] row into floats (and the fwht'ed x dot) - used by ncx s5check
 }  // namespace ncx

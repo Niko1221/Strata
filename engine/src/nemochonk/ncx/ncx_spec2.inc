@@ -246,24 +246,62 @@ struct Spec2 {
 };
 
 // ---- the MTP chain (the DMTP-5 passes of spec_generate, factored out) and its K/V-only catch-up ----
-// K/V-only MTP cells for N (token, trunk hidden) pairs: u0 -> attn_norm -> wk, wv, indexer key -> caches; no q, no attention, no MoE, no head
+// K/V-only MTP cells for N (token, trunk hidden) pairs: u0 -> attn_norm -> wk, wv -> INT8 KV ring; no indexer, no q, no attention, no MoE, no head
 static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
     Engine::Mtp& m = e.mtp;
     Layer& l = m.l;
-    e.embed_rows(tok, N);
-    nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, N, H, EPS, e.st);
-    nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, e.st);
-    nc_concat_bf16(m.pe, m.ph, m.pair, N, H, e.st);
-    e.qlin(m.linear, m.pair, N, m.u0);
-    nc_rmsnorm_bf16(m.u0, l.attn_norm, e.d_normed, N, H, EPS, e.st);
     Dsa& d = l.dsa;
-    nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, N, ATT_HD, H, e.st);
-    nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, N, ATT_HD, H, e.st);
-    nc_bf16_linear(e.cb, e.d_normed, d.idx_wk, e.d_idx_k, N, IDX_HD, H, e.st);
-    nc_kv_cache_append(e.d_dsa_k, e.d_dsa_v, d.kc, d.vc, m.mpos, N, ATT_HD, e.st, NcKvType::BF16);
-    nc_layernorm_bf16(e.d_idx_k, d.kn_w, d.kn_b, e.d_idx_kn, N, IDX_HD, DSA_EPS, e.st);
-    nc_idx_k_cache_append(e.d_idx_kn, d.ikc, m.mpos, N, IDX_HD, e.st);
-    m.mpos += N;
+    const int cap = std::max(1, m.scratch_rows);
+    for (int off = 0; off < N; off += cap) {
+        const int n = std::min(cap, N - off);
+        e.embed_rows(tok + off, n);
+        nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
+        nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
+        nc_concat_bf16(m.pe, m.ph, m.pair, n, H, e.st);
+        e.qlin(m.linear, m.pair, n, m.u0);
+        nc_rmsnorm_bf16(m.u0, l.attn_norm, e.d_normed, n, H, EPS, e.st);
+        nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, n, ATT_HD, H, e.st);
+        nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, n, ATT_HD, H, e.st);
+        ncx::launch_mtp_kv_ring_append(e.d_dsa_k, e.d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
+                                       nullptr, m.mpos, n, m.W_mtp, e.st);
+        m.mpos += n;
+        m.ring_max_written = std::max(m.ring_max_written, m.mpos);
+    }
+}
+
+// Tail-only batched prefill catch-up for chunk [o, o + T) of a prompt of length Pn.
+// Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + d_final_h[0..T-2]) into mtp_kv_only(..., T).
+static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev) {
+    Engine::Mtp& m = e.mtp;
+    const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
+    const int c_beg = have_prev ? (o - 1) : o;
+    const int c_end = o + T - 1;
+    const int run_beg = std::max(c_beg, first_cell);
+    const int run_end = std::min(c_end, Pn - 1);
+    if (run_beg < run_end) {
+        if (m.mpos < run_beg) {
+            m.mpos = run_beg;
+            m.mpos_lo = std::max(m.mpos_lo, run_beg);
+        }
+        if (have_prev && run_beg == o - 1) {
+            // Batched catch-up: combine h_prev (cell o-1) + d_final_h[0..N-2] (cells o..run_end-1) into one batched slice
+            const int N = run_end - run_beg;  // == T when run_end == o + T - 1
+            const int c0 = std::min(N, m.scratch_rows);
+            CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
+            mtp_kv_only(e, prompt + o, m.u1, c0);
+            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
+        } else {
+            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg);
+        }
+    } else if (c_end > m.mpos) {
+        m.mpos = c_end;
+        m.mpos_lo = std::max(m.mpos_lo, c_end);
+    }
+    if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
+        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        have_prev = true;
+    }
 }
 
 // Pass 1 (+ Pass 2 when confident) of the DMTP-5 draft: chain of drafts after y_cur; commits the MTP cell of (h_prev, y_cur).

@@ -6,18 +6,13 @@
 static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_mtp) {
     Engine::Mtp& m = e.mtp;
     e.reset();
-    m.mpos = 0;
+    m.reset_ring(0);
     const int Pn = (int)prompt.size();
     bool have_prev = false;
     for (int o = 0; o < Pn; o += e.Tmax) {
         const int T = std::min(e.Tmax, Pn - o);
         e.forward(prompt.data() + o, T);
-        if (with_mtp) {
-            if (have_prev) { int t0 = prompt[(size_t)o]; mtp_kv_only(e, &t0, m.h_prev, 1); }
-            if (T > 1) mtp_kv_only(e, prompt.data() + o + 1, e.d_final_h, T - 1);
-            CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-            have_prev = true;
-        }
+        if (with_mtp) mtp_prefill_chunk(e, prompt.data(), o, T, Pn, have_prev);
         if (o + T == Pn) e.logits(T - 1, 1);
     }
 }
