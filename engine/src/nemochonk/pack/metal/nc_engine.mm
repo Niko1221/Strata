@@ -445,6 +445,7 @@ struct Engine {
 
     // ---- prefill dense GEMM on the GPU matrix units through MPS: dequantize W to fp16, A to fp16, fp32 result ----
     bool use_mps = true, use_mpp = true; uint32_t force_ts = 0, expert_t128 = 64;
+    bool use_dense_mpp = getenv("NC_DENSE_MPP") != nullptr;
     uint32_t mps_min_m = 128;
     id<MTLBuffer> XHH = nil, WHH = nil;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
@@ -522,6 +523,19 @@ struct Engine {
             mps_gemm_f32(w, x, ldx, y, M);
             return;
         }
+        if (use_dense_mpp && use_mpp && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
+            const uint32_t bm = (M >= 64) ? 64u : 32u;
+            PSO_SET(bm == 64u ? "nc_dense_gemm_mpp_64" : "nc_dense_gemm_mpp_32");
+            [E setBuffer:sec1 offset:w.off atIndex:0];
+            [E setBuffer:x offset:xoff atIndex:1];
+            [E setBuffer:y offset:yoff atIndex:2];
+            GemvP gp{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
+            [E setBytes:&gp length:sizeof(gp) atIndex:3];
+            [E setBuffer:sec1 offset:e8p_off atIndex:4];
+            [E dispatchThreadgroups:MTLSizeMake((w.rows + rb_mpp - 1) / rb_mpp, (M + bm - 1) / bm, 1)
+                 threadsPerThreadgroup:MTLSizeMake(rb_mpp * 2, 1, 1)];
+            return;
+        }
         if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
             mps_gemm(w, x, ldx, y, M, acc);
@@ -540,8 +554,8 @@ struct Engine {
             [E dispatchThreadgroups:MTLSizeMake((w.rows + 63) / 64, (M + bm - 1) / bm, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
-        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M <= 4) ? 4 : 8;
-        const char* nm = (nt == 1) ? "nc_gemv_1" : (nt == 2) ? "nc_gemv_2" : (nt == 4) ? "nc_gemv_4" : "nc_gemv_8";
+        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
+        const char* nm = (nt == 1) ? "nc_gemv_1" : (nt == 2) ? "nc_gemv_2" : (nt == 3) ? "nc_gemv_3" : (nt == 4) ? "nc_gemv_4" : "nc_gemv_8";
         PSO_SET(nm);
         [E setBuffer:sec1 offset:w.off atIndex:0];
         [E setBuffer:x offset:xoff atIndex:1];
@@ -549,7 +563,7 @@ struct Engine {
         GemvP p{w.rows, w.cols, ldx, ldy, M, acc ? 1u : 0u, w.code, 0};
         [E setBytes:&p length:sizeof(p) atIndex:3];
         [E setBuffer:E8F offset:0 atIndex:4];
-        [E dispatchThreadgroups:MTLSizeMake((w.rows + 3) / 4, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake((w.rows + 7) / 8, (M + nt - 1) / nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     // y = W.(x rotated if the tensor is stored rotated)
@@ -925,7 +939,7 @@ struct Engine {
 
     // ================= fused decode / small-batch path (T <= fuse_max_t) =================
     uint32_t fuse_max_t = 8;
-    id<MTLBuffer> QKV = nil, MOEF = nil, QIW = nil, PACC = nil, PML = nil;
+    id<MTLBuffer> QKV = nil, MOEF = nil, QIW = nil, PACC = nil, PML = nil, SMGRP = nil, SMMETA = nil;
 
     // E8P decode tables for the decode kernels: [256][8] float magnitudes, then [256][8] uint sign masks (bit 31 where the sign bit is set)
     id<MTLBuffer> E8F = nil;
@@ -942,6 +956,8 @@ struct Engine {
         QIW = nb(T * (512 + 4) * 4);
         PACC = nb(size_t(64) * 8 * 16 * 256 * 4);
         PML = nb(size_t(64) * 8 * 16 * 2 * 4);
+        SMGRP = nb(64 * 24);
+        SMMETA = nb(16);
     }
 
     void read2(id<MTLBuffer> st, const std::string& rl, const std::string& nw, uint32_t T, bool want_h, id<MTLBuffer> out,
@@ -1017,8 +1033,8 @@ struct Engine {
             j.tile0 = tiles;
             tiles += (j.rows + 3) / 4;
         }
-        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M <= 4) ? 4 : 8;
-        const char* nm = (nt == 1) ? "nc_multi_gemv_1" : (nt == 2) ? "nc_multi_gemv_2" : (nt == 4) ? "nc_multi_gemv_4" : "nc_multi_gemv_8";
+        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
+        const char* nm = (nt == 1) ? "nc_multi_gemv_1" : (nt == 2) ? "nc_multi_gemv_2" : (nt == 3) ? "nc_multi_gemv_3" : (nt == 4) ? "nc_multi_gemv_4" : "nc_multi_gemv_8";
         PSO_SET(nm);
         [E setBuffer:sec1 offset:0 atIndex:0];
         [E setBuffer:x0 offset:x0off atIndex:1];
@@ -1031,8 +1047,8 @@ struct Engine {
 
     // y = rot(relu2(W x)) with 128 rows per threadgroup
     void gemv_act_rot(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t ldy, uint32_t M) {
-        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M <= 4) ? 4 : 8;
-        const char* nm = (nt == 1) ? "nc_gemv_act_rot_1" : (nt == 2) ? "nc_gemv_act_rot_2" : (nt == 4) ? "nc_gemv_act_rot_4" : "nc_gemv_act_rot_8";
+        const uint32_t nt = (M == 1) ? 1 : (M == 2) ? 2 : (M == 3) ? 3 : (M == 4) ? 4 : 8;
+        const char* nm = (nt == 1) ? "nc_gemv_act_rot_1" : (nt == 2) ? "nc_gemv_act_rot_2" : (nt == 3) ? "nc_gemv_act_rot_3" : (nt == 4) ? "nc_gemv_act_rot_4" : "nc_gemv_act_rot_8";
         PSO_SET(nm);
         [E setBuffer:sec1 offset:w.off atIndex:0];
         [E setBuffer:x offset:0 atIndex:1];
@@ -1172,36 +1188,71 @@ struct Engine {
         [E setBuffer:ZINH offset:0 atIndex:6];
         set_u32(fix_exp, 7);
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
-        if (T <= 2 && fused_moe && !skm) {
-            // plain decode: routed stage + the shared expert's matching matrix in ONE dispatch per stage (the shared matrix streams at
-            // bandwidth while the routed kernels wait on latency); item 10 of HQ / AQ / AHQ holds the shared expert's hidden vector
+        if (T <= 4 && fused_moe && !skm) {
             struct FusedPH { uint32_t stage, moe_slot, nrouted, T, sh_rows, sh_K, sh_code, R; };
             const size_t shoff = size_t(T) * 10 * 4096 * 4;
-            for (uint32_t st = 1; st <= 2; ++st) {
-                const Tensor& sw = (st == 1) ? sw1 : sw2;
-                PSO_SET("nc_moe_fused");
-                [E setBuffer:sec3 offset:0 atIndex:1];
-                [E setBuffer:IDX offset:0 atIndex:2];
-                [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:3];
-                [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
-                [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
-                const uint32_t fr = (st == 1) ? fr1 : fr2;
-                const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / (4u * fr);
-                const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
-                FusedPH fp{st, uint32_t(slot), nrouted, T, shr, sw.cols, sw.code, fr};
-                [E setBytes:&fp length:sizeof(fp) atIndex:6];
-                [E setBuffer:E8F offset:0 atIndex:7];
-                [E setBuffer:sec1 offset:sw.off atIndex:8];
-                if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:9];
-                else [E setBuffer:AHQ offset:shoff atIndex:9];
-                [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
-                [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                if (st == 1) {
-                    PSO_SET("nc_expert_act");
-                    [E setBuffer:HQ offset:0 atIndex:0];
-                    [E setBuffer:AQ offset:0 atIndex:1];
-                    [E setBuffer:AHQ offset:0 atIndex:2];
-                    [E dispatchThreads:MTLSizeMake(size_t(T) * 11 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (T == 1) {
+                for (uint32_t st = 1; st <= 2; ++st) {
+                    const Tensor& sw = (st == 1) ? sw1 : sw2;
+                    PSO_SET("nc_moe_fused");
+                    [E setBuffer:sec3 offset:0 atIndex:1];
+                    [E setBuffer:IDX offset:0 atIndex:2];
+                    [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:3];
+                    [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:4];
+                    [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:5];
+                    const uint32_t fr = (st == 1) ? fr1 : fr2;
+                    const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / (4u * fr);
+                    const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
+                    FusedPH fp{st, uint32_t(slot), nrouted, T, shr, sw.cols, sw.code, fr};
+                    [E setBytes:&fp length:sizeof(fp) atIndex:6];
+                    [E setBuffer:E8F offset:0 atIndex:7];
+                    [E setBuffer:sec1 offset:sw.off atIndex:8];
+                    if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:9];
+                    else [E setBuffer:AHQ offset:shoff atIndex:9];
+                    [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:10];
+                    [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (st == 1) {
+                        PSO_SET("nc_expert_act");
+                        [E setBuffer:HQ offset:0 atIndex:0];
+                        [E setBuffer:AQ offset:0 atIndex:1];
+                        [E setBuffer:AHQ offset:0 atIndex:2];
+                        [E dispatchThreads:MTLSizeMake(size_t(T) * 11 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+            } else {
+                // T in {2, 3, 4} (verify): deduplicate shared routed experts across tokens + fuse shared expert
+                PSO_SET("nc_moe_dedup_small");
+                [E setBuffer:IDX offset:0 atIndex:0];
+                [E setBuffer:SMGRP offset:0 atIndex:1];
+                [E setBuffer:SMMETA offset:0 atIndex:2];
+                set_u32(T * 10u, 3);
+                [E dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                for (uint32_t st = 1; st <= 2; ++st) {
+                    const Tensor& sw = (st == 1) ? sw1 : sw2;
+                    PSO_SET("nc_moe_fused_dedup");
+                    [E setBuffer:sec3 offset:0 atIndex:1];
+                    [E setBuffer:SMGRP offset:0 atIndex:2];
+                    [E setBuffer:SMMETA offset:0 atIndex:3];
+                    [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:4];
+                    [E setBuffer:(st == 1 ? ZINH : AHQ) offset:0 atIndex:5];
+                    [E setBuffer:(st == 1 ? HQ : YQ) offset:0 atIndex:6];
+                    const uint32_t nrouted = T * 10u * ((st == 1) ? 4096u : 768u) / 8u;
+                    const uint32_t shr = (st == 1 && mv3) ? 0u : sw.rows;
+                    FusedPH fp{st, uint32_t(slot), nrouted, T, shr, sw.cols, sw.code, 2u};
+                    [E setBytes:&fp length:sizeof(fp) atIndex:7];
+                    [E setBuffer:E8F offset:0 atIndex:8];
+                    [E setBuffer:sec1 offset:sw.off atIndex:9];
+                    if (st == 1) [E setBuffer:(sw.fwht ? XH : X) offset:0 atIndex:10];
+                    else [E setBuffer:AHQ offset:shoff atIndex:10];
+                    [E setBuffer:(st == 1 ? HQ : UPD2) offset:(st == 1 ? shoff : 0) atIndex:11];
+                    [E dispatchThreadgroups:MTLSizeMake(nrouted + (shr + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (st == 1) {
+                        PSO_SET("nc_expert_act");
+                        [E setBuffer:HQ offset:0 atIndex:0];
+                        [E setBuffer:AQ offset:0 atIndex:1];
+                        [E setBuffer:AHQ offset:0 atIndex:2];
+                        [E dispatchThreads:MTLSizeMake(size_t(T) * 11 * 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                 }
             }
         } else {
@@ -1265,7 +1316,7 @@ struct Engine {
         float eps = 1e-5f;
         [E setBytes:&eps length:4 atIndex:4];
         [E setBuffer:E8F offset:0 atIndex:5];
-        [E dispatchThreadgroups:MTLSizeMake(768, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(384, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void encode_forward_fast(uint32_t T, uint32_t pos0, uint32_t lrow0, uint32_t nlog, bool want_argmax) {
@@ -1534,7 +1585,7 @@ struct Engine {
         GemvP gp{32768, 3072, 3072, 32768, 1, 0, 9, 0};
         [E setBytes:&gp length:sizeof(gp) atIndex:3];
         [E setBuffer:E8F offset:0 atIndex:4];
-        [E dispatchThreadgroups:MTLSizeMake(32768 / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [E dispatchThreadgroups:MTLSizeMake(32768 / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         PSO_SET("nc_argmax1");
         [E setBuffer:DLG offset:0 atIndex:0];
         [E setBuffer:PV offset:0 atIndex:1];
