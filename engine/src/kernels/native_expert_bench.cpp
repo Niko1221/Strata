@@ -9,6 +9,12 @@
 // in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
 // reference mode's: the verify window's text depends on it.
 //
+// Environment: BENCH_CAP=n sizes the launch for n possible groups, G of them real (the engine passes tokens x top-k);
+// BENCH_GRID=n makes a strided call over n block groups, as decode's calls are (the engine log's `grid 64 x 4 (cap 8
+// groups)`): with BENCH_CAP = 8 x T and BENCH_GRID = G the bench times what one decode token or verify window launches.
+// A strided call keeps layout 0 (and EXPDEC where it covers the format), so the mode arguments then only pick the
+// reference; give `-1 -1` and compare env settings across processes by the printed `hash` lines.
+//
 // --nibble (STRATA_EXPERT_NIBBLE, strata/core/expert_nibble.hpp): the layer's 512 experts as GGUF blobs (P, the
 // production kernels) and as 4-bit slots made by the engine's transcoder (N: native_expert_layout_nib); the verify
 // window's whole expert step (gate/up + SwiGLU/q8_1 + down) and its gate/up phase alone, per (T, sharing) over
