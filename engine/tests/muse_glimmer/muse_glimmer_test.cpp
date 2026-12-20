@@ -1116,6 +1116,20 @@ int main(int argc, char** argv) {
         using strata::muse_glimmer::TierBudget;
         using strata::muse_glimmer::plan_matrix_placement;
         const std::vector<MatFootprint> feet = {{"a", 0, 3ull << 30}, {"b", 0, 2ull << 30}, {"c", 1, 1ull << 30}};
+        std::vector<MatFootprint> jt = {{"other", 1, 900000000},
+            {"blk.0.ffn_gate_inp.weight", 0, 1}, {"blk.0.ffn_down_exps.weight", 0, 1},
+            {"blk.0.ffn_gate_exps.weight", 0, 100}, {"blk.0.ffn_up_exps.weight", 0, 100}};
+        strata::muse_glimmer::account_julietta(jt);
+        TierBudget jb;
+        jb.vram_bytes = 531734528 + 200;
+        jb.ram_bytes = 2000000000;
+        const auto fit = plan_matrix_placement(jt, jb);
+        check(fit.fits && fit.tier_bytes[0] == 531734728 && fit.mats[0].tier == Tier::kRam,
+              "Julietta reserves its FP32 router, projection and selected input matrices first");
+        --jb.vram_bytes;
+        const auto short_plan = plan_matrix_placement(jt, jb);
+        check(!short_plan.fits && short_plan.resident_overflow,
+              "Julietta refuses a resident deficit even when RAM is available");
         const PlacementPlan resident = plan_matrix_placement(feet, TierBudget{});
         check(resident.mats[0].tier == Tier::kVram && resident.mats[1].tier == Tier::kVram &&
                   resident.mats[2].tier == Tier::kVram && resident.ms_per_token == 0.0,

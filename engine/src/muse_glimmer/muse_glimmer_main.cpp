@@ -556,7 +556,7 @@ int run(int argc, char** argv) {
         return 2;
     }
     try {
-        if (!placement.julietta_layer0.empty() && (device < 0 || placement.print_placement)) {
+        if (!placement.julietta_layer0.empty() && device < 0) {
             std::fprintf(stderr, "--julietta-layer0 requires CUDA execution\n");
             return 2;
         }

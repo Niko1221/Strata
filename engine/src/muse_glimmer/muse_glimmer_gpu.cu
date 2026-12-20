@@ -640,7 +640,7 @@ private:
     JuliettaRoute* jt_route_ = nullptr;
 
     void load_julietta(const std::string& path) {
-        constexpr size_t bytes = 6656ULL * (4 + 19968) * sizeof(float);
+        constexpr size_t bytes = julietta_bytes;
         std::ifstream stream(path, std::ios::binary | std::ios::ate);
         char tag[8];
         if (!stream || stream.tellg() != bytes + 8 || !stream.seekg(bytes).read(tag, 8) ||
@@ -732,6 +732,7 @@ private:
                              : (m.name == "token_embd.weight" ? !first_ : last_ == cfg_.g.n_layers))
                 feet.push_back(m);
         }
+        if (!o.julietta_layer0.empty()) account_julietta(feet);
         const TierBudget budget = budget_of(o, dev_);
         int64_t stage = 0;
         PlacementPlan best;
@@ -745,6 +746,8 @@ private:
             if (want == stage) break;
             stage = want;
         }
+        if (best.resident_overflow)
+            throw std::runtime_error("Julietta layer-zero weights exceed available VRAM");
         if (o.vram_only && stage > 0)
             throw std::runtime_error("VRAM-only inference excludes host weight staging");
         if (!best.fits)
@@ -1316,7 +1319,13 @@ std::string placement_table_for(const Config& cfg, const WeightSource& weights, 
             err = "CUDA device " + std::to_string(device) + " is not there (" + std::to_string(count) + " visible)";
             return {};
         }
-        const std::vector<MatFootprint> feet = footprints_of(cfg, weights);
+        auto feet = footprints_of(cfg, weights);
+        if (!placement.julietta_layer0.empty()) {
+            if (cfg.g.n_embd != 6656 || cfg.g.n_ff != 5120 || cfg.g.n_layers != 52 ||
+                cfg.g.n_expert != 4 || cfg.g.n_expert_used != 4)
+                throw std::runtime_error("Julietta requires the 52-layer Muse Q4_K MoE-4 layout");
+            account_julietta(feet);
+        }
         const TierBudget budget = budget_of(placement, device);
         return placement_table(plan_matrix_placement(feet, budget));
     } catch (const std::exception& e) {

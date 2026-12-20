@@ -28,7 +28,7 @@ python tools/evolution/export_muse_julietta.py routed.npz layer0.mgjt
 python tools/evolution/muse_julietta_reference.py data/layer.bin layer0.mgjt reference
 ```
 
-Pass `--julietta-layer0 layer0.mgjt` to the native runner or Terminal benchmark with a verified compact MoE-4. Set `STRATA_MUSE_JULIETTA_LAYER0` to its absolute sidecar path for the desktop MoE preset. Dense ignores this desktop setting. The sidecar adds about 532 MB of FP32 parameters. It requires VRAM for the layer-zero gate and up matrices. Confirm that the runner logs `Julietta top-3 active on layer 0`.
+Pass `--julietta-layer0 layer0.mgjt` to the native runner or Terminal benchmark with a verified compact MoE-4. Set `STRATA_MUSE_JULIETTA_LAYER0` to its absolute sidecar path for the desktop MoE preset. Dense ignores this desktop setting. The sidecar adds about 532 MB of FP32 parameters. It requires VRAM for the layer-zero gate and up matrices. For one GPU, pass `--print-placement --julietta-layer0 layer0.mgjt` to the native runner to estimate residency before loading. The estimate replaces the first router and down projection with 531,734,528 bytes of trained parameters and reserves the layer-zero gate and up matrices on the same device. This estimate does not validate the sidecar contents. Confirm that the runner logs `Julietta top-3 active on layer 0`.
 
 Use the original GGUF or one complete converted GGUF. The unfinished part00, part01 and part02 byte ranges are not independently loadable GGUF shards.
 
