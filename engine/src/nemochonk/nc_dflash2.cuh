@@ -775,6 +775,68 @@ __global__ void k_df2_dequant_q8_g64(const int8_t* __restrict__ q, const float* 
     out[i] = __float2bfloat16((float)q[i] * s[i >> 6]);
 }
 
+// Direct Q8 (g64, fp32 scale) GEMM for N_tok == 16 (DFlash2 draft_body):
+// Y[n, m] = sum_k W_q[m, k] * s[m, k/64] * X[n, k]
+// Reads int8 weights once with 128-bit coalesced loads; zero d_wscratch traffic.
+// Grid: (M_out + 3) / 4, Block: 128 (4 warps, 1 warp per output row m).
+__global__ void __launch_bounds__(128) k_df2_gemm_q8_g64_n16(
+    const int8_t* __restrict__ Wq, const float* __restrict__ Ws,
+    const __nv_bfloat16* __restrict__ X, __nv_bfloat16* __restrict__ Y,
+    int M_out, int K_in) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m = blockIdx.x * 4 + warp;
+    if (m >= M_out) return;
+
+    const int n_groups = K_in >> 6;
+    const int8_t* wrow = Wq + (size_t)m * K_in;
+    const float* srow = Ws + (size_t)m * n_groups;
+
+    float acc[16];
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) acc[n] = 0.0f;
+
+    for (int k0 = 0; k0 < K_in; k0 += 512) {
+        const int k = k0 + (lane << 4);
+        const int4 wv4 = *reinterpret_cast<const int4*>(wrow + k);
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv4);
+        const float sc = srow[k >> 6];
+
+        float wf[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) wf[j] = (float)wb[j] * sc;
+
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            const uint4 xv4_0 = *reinterpret_cast<const uint4*>(X + (size_t)n * K_in + k);
+            const uint4 xv4_1 = *reinterpret_cast<const uint4*>(X + (size_t)n * K_in + k + 8);
+            const __nv_bfloat162* x0 = reinterpret_cast<const __nv_bfloat162*>(&xv4_0);
+            const __nv_bfloat162* x1 = reinterpret_cast<const __nv_bfloat162*>(&xv4_1);
+            float dot = acc[n];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f0 = __bfloat1622float2(x0[j]);
+                dot = fmaf(wf[2 * j],     f0.x, dot);
+                dot = fmaf(wf[2 * j + 1], f0.y, dot);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f1 = __bfloat1622float2(x1[j]);
+                dot = fmaf(wf[8 + 2 * j],     f1.x, dot);
+                dot = fmaf(wf[8 + 2 * j + 1], f1.y, dot);
+            }
+            acc[n] = dot;
+        }
+    }
+
+    #pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        float v = acc[n];
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+        if (lane == 0) Y[(size_t)n * M_out + m] = __float2bfloat16(v);
+    }
+}
+
 struct NcDFlash2 {
     bool loaded = false;
     bool q8 = false;
@@ -1119,6 +1181,11 @@ struct NcDFlash2 {
         if (q8) {
             auto it = qmap.find((const void*)W);
             if (it != qmap.end()) {
+                if (N_tok == 16 && (K_in & 511) == 0 && M_out > 0) {
+                    k_df2_gemm_q8_g64_n16<<<(M_out + 3) / 4, 128, 0, stream>>>(
+                        reinterpret_cast<const int8_t*>(W), it->second.scale, X, Y, M_out, K_in);
+                    return;
+                }
                 const size_t n = it->second.n;
                 k_df2_dequant_q8_g64<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
                     reinterpret_cast<const int8_t*>(W), it->second.scale, d_wscratch, n);
