@@ -557,7 +557,7 @@ struct Engine {
     int pp_super_T = 0;              // super-batch token capacity (>= pp_T; S = ceil(pp_super_T / pp_T) chunks)
     size_t pp_borrow_start = 0;      // byte offset of borrowed tail in tier.d_pool
     size_t pp_arena_lo = 0, pp_arena_hi = 0;
-    int pp_stg_used_hi = 0;          // max staging slot index written in [pp_old_nslots, tier.nslots)
+    int pp_stg_used_hi = 0;          // 1 + max scratch slot index written while pp_on; every fetch into a scratch slot must raise it (pp_end reuses evicted experts past it without a copy)
     ncx::ExpDesc* d_pp_res_tab = nullptr;
     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
     std::vector<PPStgGroup> pp_stg_groups;
@@ -3532,6 +3532,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int count = (int)std::min<size_t>((size_t)pf_half, missing.size() - pf_next);
             const int slot0 = pf_sbase + h * pf_half;
             fetch_prefill_readahead(missing.data() + pf_next, count, base_g, slot0);
+            // #10519: during a borrowed prefill the upper half of the scratch region reaches into the staging slots lent from the hot pool.
+            // pp_end() reuses an evicted expert without a copy only when its slot lies past pp_stg_used_hi, so every path that writes a
+            // scratch slot must raise it (the branch below does it per slot); otherwise those hot slots come back holding other experts.
+            if (pp_on && count > 0 && slot0 + count > pp_stg_used_hi) pp_stg_used_hi = slot0 + count;
             for (int n = 0; n < count; ++n) {
                 const int e = missing[pf_next++];
                 const int g = base_g + e;
