@@ -1,3 +1,4 @@
+#include "strata/kernels/greedy_top1.cuh"
 #include "strata/kernels/trunk_project.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Strata Contributors
@@ -417,7 +418,7 @@ bool ErgoCudaEngine::init(ErgoWeightStore* store, const ErgoRuntimeOpts& opts, s
     return true;
 }
 
-bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err) {
+bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err, bool skip_head, int* pick, float* score) {
     auto t0 = std::chrono::steady_clock::now();
     auto& d = *impl_;
     const auto& cfg = d.cfg;
@@ -585,6 +586,11 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
         strata::trunk_project::gpu(il, d.d_x, 1, cs);
     }
 
+    if (skip_head) {
+        if (!ck(cudaStreamSynchronize(cs), "sync prefill", err)) return false;
+        d.tel.last_step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     // 10. Final RMSNorm + Chunked LM Head
     cuda::k_rmsnorm_f32<<<1, 256, 0, cs>>>(d.d_x, d.final_norm_dev, d.d_cur, H, cfg.rms_norm_eps);
     const int vchunk = d.plan.lm_head_chunk_rows;
@@ -597,9 +603,18 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
         cuda::k_bf16_gemv_f32<<<(vc + 3) / 4, 128, 0, cs>>>(d.lm_head_chunk_dev, d.d_cur, d.d_logits + v0, vc, H, 0);
     }
 
-    logits.resize(static_cast<size_t>(cfg.vocab_size));
-    if (!ck(cudaMemcpyAsync(logits.data(), d.d_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float),
-                            cudaMemcpyDeviceToHost, cs), "d2h logits", err)) return false;
+    if (pick && score) {
+        // Reuse two distinct workspace buffers after the projection.
+        ::strata::greedy::k_top1<<<1, 256, 0, cs>>>(d.d_logits, cfg.vocab_size,
+                                                     reinterpret_cast<int*>(d.d_x), d.d_cur);
+        if (!ck(cudaGetLastError(), "greedy pick", err)) return false;
+        if (!ck(cudaMemcpyAsync(pick, d.d_x, sizeof(int), cudaMemcpyDeviceToHost, cs), "token", err)) return false;
+        if (!ck(cudaMemcpyAsync(score, d.d_cur, sizeof(float), cudaMemcpyDeviceToHost, cs), "score", err)) return false;
+    } else {
+        logits.resize(static_cast<size_t>(cfg.vocab_size));
+        if (!ck(cudaMemcpyAsync(logits.data(), d.d_logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+                                cudaMemcpyDeviceToHost, cs), "d2h logits", err)) return false;
+    }
     if (!ck(cudaStreamSynchronize(cs), "sync forward", err)) return false;
 
     auto t1 = std::chrono::steady_clock::now();

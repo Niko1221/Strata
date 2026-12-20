@@ -61,19 +61,20 @@ def features(root, test=False, with_input=False):
     data = read(root, 'layer.bin', 'e74cc6a84754330353863bea483a0dd749fd7789aaa9192f648a3423e5c4da4f')
     base = 1542379936
 
-    def norm(x, offset):
+    def norm(x, offset, eps=1e-5):
         w = np.frombuffer(data, '<f4', 6656, offset-base)
-        return x * (1 / np.sqrt(np.mean(x*x, axis=1, keepdims=True) + 1e-5)) * w
+        return x * (1 / np.sqrt(np.mean(x*x, axis=1, keepdims=True) + eps)) * w
 
     def project(x, offset, n, k=6656):
         return jt.linear(gpu(x), gpu(q4(data, offset-base, n, k)), None).cpu().numpy().copy()
 
     x = q4(emb, 0, 2048, 6656)
+    x /= np.sqrt(np.mean(x*x, axis=1, keepdims=True) + 1e-5)
     h = norm(x, 1798289824)
     v = project(h, base, 256).reshape(2048, 2, 128)
     z = project(h, 1543338400, 4096)
     o = np.repeat(v, 16, axis=1).reshape(z.shape) / (1 + np.exp(-z))
-    x += norm(project(o, 1558673824, 6656, 4096), 1798343072)
+    x += norm(project(o, 1558673824, 6656, 4096), 1798343072, 1e-8)
     h = norm(x, 1798316448)
     g = project(h, 1574009248, 19968)
     f = (g / (1 + np.exp(-g))) * project(h, 1648769440, 19968)

@@ -169,7 +169,7 @@ class GgufArray:
 class GgufHeader:
     """A GGUF's metadata records (raw bytes, in file order) and tensor directory; data stays on disk."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, external_payload_bytes: int = 0):
         self.path = Path(path)
         self.records: list[tuple[str, bytes]] = []      # (key, key + type + value, exactly as in the file)
         self.values: dict[str, object] = {}
@@ -177,7 +177,7 @@ class GgufHeader:
         self.version = 0
         self.alignment = DEFAULT_ALIGNMENT
         self.data_start = 0
-        self._size = self.path.stat().st_size
+        self._size = self.path.stat().st_size + external_payload_bytes
         with self.path.open("rb") as fh:
             buf = bytearray()
             pos = 0

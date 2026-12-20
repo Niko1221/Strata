@@ -5,6 +5,7 @@
 // engine/src/ergo/ergo_main.cpp - CLI entrypoint for `strata-ergo` (Amazon-FMR/Ergo 12 GB VRAM engine).
 
 #include <algorithm>
+#include <type_traits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -231,6 +232,25 @@ int main(int argc, char** argv) {
     int pos = 0;
 
     auto run_greedy = [&](auto& engine) -> bool {
+#ifdef STRATA_ERGO_ENABLE_CUDA
+        if constexpr (std::is_same_v<std::decay_t<decltype(engine)>, ErgoCudaEngine>) {
+            if (!std::getenv("STRATA_ERGO_FULL_LOGITS")) {
+                int id = -1;
+                float score = 0;
+                for (size_t i = 0; i < prompt.size(); ++i) {
+                    if (!engine.forward_token(prompt[i], pos++, logits, err, i + 1 < prompt.size(), &id, &score))
+                        return false;
+                }
+                for (int g = 0; g < max_tokens; ++g) {
+                    if (id < 0 || id >= cfg.vocab_size) { err = "invalid greedy token"; return false; }
+                    std::printf("gen[%d]: token_id=%d logit=%.6f\n", g, id, score);
+                    if (g + 1 < max_tokens && !engine.forward_token(id, pos++, logits, err, false, &id, &score))
+                        return false;
+                }
+                return true;
+            }
+        }
+#endif
         for (size_t i = 0; i < prompt.size(); ++i) {
             if (!engine.forward_token(prompt[i], pos++, logits, err)) return false;
         }

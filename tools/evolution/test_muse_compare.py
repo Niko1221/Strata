@@ -104,3 +104,38 @@ def test_interrupted_run_keeps_partial_trace(tmp_path, monkeypatch):
         execute(tmp_path, tmp_path, [], [((1, 2), 2)], base, 8)
     assert base.with_suffix(".protocol").read_bytes().endswith(b"PP 1 2 0 0\n")
     assert not (tmp_path / "result.json").exists()
+
+
+def test_compact_publication_offline(tmp_path, monkeypatch):
+    hub = pytest.importorskip("huggingface_hub")
+    api = Mock()
+    api.whoami.return_value = {"name": "zapabobouj"}
+    model = tmp_path / "model"
+    model.write_bytes(b"fixture")
+    receipt = dict(candidate=upload.digest(model))
+    result = dict(exact=True, speed_target=True, julietta_sha256=None, rates={},
+                  kl=dict(rows=2, exact_rows=2, max_kl=0), flags=["private-path"])
+    license_file = tmp_path / "LICENSE"
+    license_file.write_bytes(b"license fixture")
+    monkeypatch.setattr(upload, "LICENSE_SHA", upload.digest(license_file))
+    api.model_info.return_value = SimpleNamespace(sha="changed", siblings=[])
+    with pytest.raises(ValueError, match="remote changed"):
+        upload.publish_compact(api, model, receipt, result)
+    api.create_commit.assert_not_called()
+    with pytest.raises(ValueError, match="license"):
+        upload.release_files(receipt, result, b"bad")
+    with pytest.raises(ValueError, match="unqualified"):
+        upload.release_files(receipt, dict(result, exact=False), license_file.read_bytes())
+    files = upload.release_files(receipt, result, license_file.read_bytes())
+    assert b"private-path" not in files["verification.json"]
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    monkeypatch.setattr(hub, "hf_hub_download", lambda repo, name, revision: str(tmp_path / name))
+    item = SimpleNamespace(rfilename=upload.COMPACT_NAME, size=7, lfs=SimpleNamespace(sha256=receipt["candidate"]))
+    api.model_info.side_effect = [SimpleNamespace(sha=upload.REVIEWED_HEAD, siblings=[]),
+                                  SimpleNamespace(siblings=[item])]
+    api.create_commit.return_value.oid = "new"
+    upload.publish_compact(api, model, receipt, result)
+    call = api.create_commit.call_args.kwargs
+    assert call["parent_commit"] == upload.REVIEWED_HEAD
+    assert {op.path_in_repo for op in call["operations"]} == {*files, upload.COMPACT_NAME}

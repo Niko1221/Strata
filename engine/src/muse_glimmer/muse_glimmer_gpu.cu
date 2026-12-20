@@ -1,10 +1,11 @@
+#include "strata/kernels/greedy_top1.cuh"
 // src/muse_glimmer/muse_glimmer_gpu.cu - the Muse-Glimmer CUDA forward (C++20, CUDA 13.5).
 //
 // The same block and head as the CPU reference in forward.hpp, on one card:
-//   RMSNorm (pre- and post-norms), the q/k projections with their per-head RMSNorm, the half-split RoPE, GQA
+//   RMSNorm (pre- and post-norms), the q/k projections with their per-head RMSNorm, the interleaved RoPE, GQA
 //   attention (32 query / 2 KV heads x 128) under the causal sliding-window-2048 mask (only the [T,T,T,F]
 //   layers with a window mask; the full layers attend to everything), the sigmoid output gate, the SwiGLU
-//   FFN, and the head's softcap 20 then logit_scale.
+//   FFN, and the head's logit_scale then softcap 20.
 //
 // The kernels are written for exactness first: F32 everywhere, one block a row for the matrix-vector
 // products, one warp a query head for the attention (an online softmax, no score buffer).  A weight matrix
@@ -31,6 +32,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <algorithm>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -117,7 +119,7 @@ __device__ float block_sum(float v, float* sh) {
 }
 
 /// out[row] = rms_norm(x[row]) * w over n, one block a row (in place allowed).
-__global__ void k_rms_norm(const float* x, const float* w, float* out, int n, float eps) {
+__global__ void k_rms_norm(const float* x, const float* w, float* out, int n, float eps, bool residual = false) {
     extern __shared__ float sh[];
     const float* xr = x + (size_t) blockIdx.x * n;
     float* orow = out + (size_t) blockIdx.x * n;
@@ -125,7 +127,11 @@ __global__ void k_rms_norm(const float* x, const float* w, float* out, int n, fl
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
     s = block_sum(s, sh);
     const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = xr[i] * r * w[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        // Preserve the separate FP32 rounding before adding the residual.
+        const float v = __fmul_rn(xr[i] * r, w ? w[i] : 1.0f);
+        orow[i] = residual ? orow[i] + v : v;
+    }
 }
 
 /// y[r] = dot(W row r, x), one block a row.
@@ -138,7 +144,7 @@ __global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
     if (threadIdx.x == 0) y[blockIdx.x] = s;
 }
 
-/// The half-split rotation, the CPU reference's formula: pair (i, i + D/2) turns by pos * base^(-2i/D);
+/// The interleaved rotation, the CPU reference's formula: pair (2i, 2i + 1) turns by pos * base^(-2i/D);
 /// one block a head, the angle in double as on the host.
 __global__ void k_rope(float* x, int D, int pos, float base) {
     float* v = x + (size_t) blockIdx.x * D;
@@ -146,9 +152,9 @@ __global__ void k_rope(float* x, int D, int pos, float base) {
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         const double theta = (double) pos * pow((double) base, -2.0 * (double) i / (double) D);
         const float cs = (float) cos(theta), sn = (float) sin(theta);
-        const float a = v[i], b = v[i + half];
-        v[i] = a * cs - b * sn;
-        v[i + half] = a * sn + b * cs;
+        const float a = v[2 * i], b = v[2 * i + 1];
+        v[2 * i] = a * cs - b * sn;
+        v[2 * i + 1] = a * sn + b * cs;
     }
 }
 
@@ -161,7 +167,7 @@ __device__ float warp_all_sum(float v) {
 /// One warp a query head: GQA (KV head = head / (H / KVH)), causal over [lo, pos] (lo is the window's first
 /// position on a sliding layer, 0 on a full one), an online softmax with no score buffer, D <= 256.
 __global__ void k_attention(const float* q, const float* cache, float* out, int H, int KVH, int D, int pos, int lo,
-                            int kvw, const uint8_t* page_mask) {
+                            int kvw, const uint8_t* page_mask, const float* gate) {
     const int h = blockIdx.x, lane = threadIdx.x;
     const int kvh = h / (H / KVH);
     const float* qh = q + (size_t) h * D;
@@ -197,14 +203,11 @@ __global__ void k_attention(const float* q, const float* cache, float* out, int 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = lane + 32 * j;
-        if (d < D) o[d] = acc[j] / s;
+        if (d < D) {
+            const float z = gate[(size_t) h * D + d];
+            o[d] = (acc[j] / s) * (1.0f / (1.0f + expf(-z)));
+        }
     }
-}
-
-/// o[i] *= sigmoid(z[i]).
-__global__ void k_gate_sigmoid_mul(float* o, const float* z, int n) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x)
-        o[i] *= 1.0f / (1.0f + expf(-z[i]));
 }
 
 /// g[i] = silu(g[i]) * u[i].
@@ -213,9 +216,7 @@ __global__ void k_swiglu(float* g, const float* u, int n) {
         g[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
 }
 
-__global__ void k_add(float* x, const float* y, int n) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) x[i] += y[i];
-}
+
 
 /// acc[i] += w * eout[i], accumulated in double: an exactly uniform router over identical experts
 /// sums to the dense result exactly.
@@ -228,14 +229,17 @@ __global__ void k_moe_finalize(const double* acc, float* y, int n) {
         y[i] = (float) acc[i];
 }
 
-/// The head's last two steps: the softcap (tanh(t / cap) * cap, when cap > 0), then the logit scale.
+/// The head's last two steps: the logit scale followed by softcapping.
 __global__ void k_head_finalize(float* t, int n, float cap, float scale) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
-        float v = t[i];
+        float v = t[i] * scale;
         if (cap > 0.0f) v = cap * tanhf(v / cap);
-        t[i] = v * scale;
+        t[i] = v;
     }
 }
+
+
+
 
 // ---- the model -------------------------------------------------------------------------------------
 
@@ -431,7 +435,7 @@ public:
             kv_[(size_t) l] = (float*) kv_own_[(size_t) l].get();
         }
         cap_ = kInitialContext;
-        x_ = alloc(N); h_ = alloc(N); q_ = alloc(QW); k_ = alloc(KVW); v_ = alloc(KVW); z_ = alloc(QW);
+        x_ = alloc(N); h_ = alloc(N); q_ = alloc(QW); z_ = alloc(QW);
         o_ = alloc(QW); aout_ = alloc(N); fg_ = alloc(FF); fu_ = alloc(FF); fd_ = alloc(N); logits_ = alloc(V);
         if (std::getenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY") != nullptr) {
             // the test hook: both slots look occupied by not-yet-used tensors, so every streamed use
@@ -492,7 +496,11 @@ public:
                                     !std::getenv("STRATA_MUSE_EXPERT_PROBE");
         return forward_step(token, logits, err, enabled && last_ == cfg_.g.n_layers);
     }
-    bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only) {
+    bool step_top1(int64_t token, std::vector<float>& scratch, int64_t& best, std::string& err) override {
+        return forward_step(token, scratch, err, false, &best);
+    }
+    bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only,
+                      int64_t* best = nullptr) {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab)
@@ -519,34 +527,36 @@ public:
                 } else {
                     cuda_check(cudaMemcpy(x_, E.f32 + token * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the embedding row");
                 }
+                launch_rms_norm(x_, nullptr, N, 1);
                 done(emb_);
                 prefetch_next();
             }
             // a gemv whose weight may be streamed: prefetch the next one while this runs
-            auto gemv_t = [&](TieredMat& W, const float* x, float* y) {
+            auto gemv_t = [&](TieredMat& W, const float* x, float* y, int64_t* shared_cols = nullptr) {
                 const GpuMat& M = use(W);
-                gemv(M, x, y);
+                gemv_rows(M, x, y, 0, M.rows, shared_cols);
                 done(W);
                 prefetch_next();
             };
             for (int64_t l = first_; l < last_; ++l) {
                 Layer& L = layers_[(size_t) l];
-                cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
-                launch_rms_norm(h_, L.an, N, 1);
+                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
                 const auto it = index_.find(l);
                 const auto* mask = it == index_.end() ? nullptr : select_pages(it->second);
                 const bool final_kv = kv_only && l + 1 == g.n_layers;
-                if (!final_kv) gemv_t(L.wq, h_, q_);
-                gemv_t(L.wk, h_, k_);
-                gemv_t(L.wv, h_, v_);
-                if (!final_kv) gemv_t(L.wg, h_, z_);
-                if (!final_kv) launch_rms_norm(q_, L.qn, D, H);
-                launch_rms_norm(k_, L.kn, D, KVH);
-                if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
-                k_rope<<<KVH, 64>>>(k_, (int) D, (int) pos_, (float) cfg_.rope_base);
+                // All four projections consume the same normalized hidden state.
+                // Keep the activation local to this group so stale Q8 data cannot cross a layer.
+                int64_t attn_cols = 0;
+                if (!final_kv) gemv_t(L.wq, h_, q_, &attn_cols);
                 float* cache = kv_[(size_t) l];
-                cuda_check(cudaMemcpy(cache + 2 * pos_ * KVW, k_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the K cache");
-                cuda_check(cudaMemcpy(cache + (2 * pos_ + 1) * KVW, v_, (size_t) KVW * sizeof(float), cudaMemcpyDeviceToDevice), "the V cache");
+                float* key_row = cache + 2 * pos_ * KVW;
+                gemv_t(L.wk, h_, key_row, &attn_cols);
+                gemv_t(L.wv, h_, key_row + KVW, &attn_cols);
+                if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
+                if (!final_kv) launch_rms_norm(q_, L.qn, D, H);
+                launch_rms_norm(key_row, L.kn, D, KVH);
+                if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
+                k_rope<<<KVH, 64>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base);
                 if (final_kv) {
                     cuda_check(cudaGetLastError(), "prefill cache update");
                     cuda_check(cudaDeviceSynchronize(), "prefill completion");
@@ -556,13 +566,10 @@ public:
                     return true;
                 }
                 const int lo = full_attention_layer(g, l) ? 0 : (int) std::max<int64_t>(0, pos_ - cfg_.sliding_window + 1);
-                k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW, mask);
-                k_gate_sigmoid_mul<<<blocks_of(QW), kThreads>>>(o_, z_, (int) QW);
+                k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW, mask, z_);
                 gemv_t(L.wo, o_, aout_);
-                launch_rms_norm(aout_, L.pa, N, 1);
-                k_add<<<blocks_of(N), kThreads>>>(x_, aout_, (int) N);
-                cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
-                launch_rms_norm(h_, L.fn, N, 1);
+                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(aout_, L.pa, x_, (int) N, 1e-8f, true);
+                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(x_, L.fn, h_, (int) N, cfg_.rms_eps);
                 if (L.julietta) {
                     jt_forward(h_, jt_weights_, jt_route_, L.gate_exps.resident.raw, L.up_exps.resident.raw,
                                jt_weights_ + 4 * N, moe_fg_, fd_, true);
@@ -633,13 +640,13 @@ public:
                     done(L.down_exps);
                     k_moe_finalize<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (int) N);
                 } else {
-                    gemv_t(L.fg, h_, fg_);
-                    gemv_t(L.fu, h_, fu_);
+                    int64_t ffn_cols = 0;
+                    gemv_t(L.fg, h_, fg_, &ffn_cols);
+                    gemv_t(L.fu, h_, fu_, &ffn_cols);
                     k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
                     gemv_t(L.fd, fg_, fd_);
                 }
-                launch_rms_norm(fd_, L.pf, N, 1);
-                k_add<<<blocks_of(N), kThreads>>>(x_, fd_, (int) N);
+                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(fd_, L.pf, x_, (int) N, 1e-8f, true);
                 dump_hidden(l, N);
             }
             if (last_ < g.n_layers) {
@@ -657,10 +664,18 @@ public:
             launch_rms_norm(x_, out_norm_, N, 1);
             gemv_t(out_, x_, logits_);
             k_head_finalize<<<blocks_of(V), kThreads>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
-            cuda_check(cudaGetLastError(), "a kernel launch");
-            cuda_check(cudaDeviceSynchronize(), "the forward");
-            logits.assign((size_t) V, 0.0f);
-            cuda_check(cudaMemcpy(logits.data(), logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost), "the logits");
+            if (best) {
+                int id = -1;
+                ::strata::greedy::k_top1<<<1, 256>>>(logits_, (int) V, reinterpret_cast<int*>(x_));
+                cuda_check(cudaGetLastError(), "greedy selection");
+                cuda_check(cudaMemcpy(&id, x_, sizeof(id), cudaMemcpyDeviceToHost), "greedy token");
+                if (id < 0 || id >= V) throw std::runtime_error("invalid GPU token");
+                *best = id;
+            } else {
+                cuda_check(cudaGetLastError(), "a kernel launch");
+                logits.resize((size_t) V);
+                cuda_check(cudaMemcpy(logits.data(), logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost), "the logits");
+            }
             ++pos_;
             ++step_no_;
             return true;
@@ -1238,18 +1253,21 @@ private:
     }
 
     // ---- launches ----------------------------------------------------------------------------------
-    void launch_rms_norm(float* x, const float* w, int n, int rows) {
-        k_rms_norm<<<rows, kThreads, (size_t) kThreads * sizeof(float)>>>(x, w, x, n, cfg_.rms_eps);
+    void launch_rms_norm(float* x, const float* w, int n, int rows, float eps = 0.0f) {
+        k_rms_norm<<<rows, kThreads, (size_t) kThreads * sizeof(float)>>>(x, w, x, n, eps > 0 ? eps : cfg_.rms_eps);
     }
     /// y = W x: the F32 reference kernel for F32 weights, the engine's quantized matvec (iq_mmvq) for the
     /// GGUF blocks, its activation quantized to q8_1 on the device first.
     /// y[r] = W row (row0 + r) . x, r < nrows (the MoE's experts are row ranges of one tensor).
-    void gemv_rows(const GpuMat& W, const float* x, float* y, int64_t row0, int64_t nrows) {
+    void gemv_rows(const GpuMat& W, const float* x, float* y, int64_t row0, int64_t nrows, int64_t* shared_cols = nullptr) {
         if (W.f32 != nullptr) {
             k_gemv<<<(int) nrows, kThreads, (size_t) kThreads * sizeof(float)>>>(W.f32 + row0 * W.cols, x, y, (int) W.cols);
             return;
         }
-        kernels::quantize_q8_1_rows(x, 1, W.cols, xq_, nullptr);
+        if (!shared_cols || *shared_cols != W.cols) {
+            kernels::quantize_q8_1_rows(x, 1, W.cols, xq_, nullptr);
+            if (shared_cols) *shared_cols = W.cols;
+        }
         kernels::iq_mmvq(W.type, (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols), xq_,
                          y, (int) W.cols, (int) nrows, 1, nullptr);
     }
@@ -1341,8 +1359,6 @@ private:
     float* x_ = nullptr;
     float* h_ = nullptr;
     float* q_ = nullptr;
-    float* k_ = nullptr;
-    float* v_ = nullptr;
     float* z_ = nullptr;
     float* o_ = nullptr;
     float* aout_ = nullptr;
@@ -1360,6 +1376,27 @@ private:
 // stage consumes the residual vector before replacing it with vocabulary logits.
 class SplitRunner final : public Runner {
     std::unique_ptr<CudaModel> a_, b_;
+    // At most one residual is in flight. Only the worker touches b_ until get().
+    bool pipeline_ = false;
+    std::future<std::string> pending_;
+    bool drain(std::string& err) {
+        if (pending_.valid()) {
+            try { err = pending_.get(); }
+            catch (const std::exception& e) { err = e.what(); return false; }
+            if (!err.empty()) return false;
+        }
+        return true;
+    }
+    bool advance(int64_t token, std::vector<float>& x, std::string& err) {
+        if (!pending_.valid() && a_->position() != b_->position()) {
+            err = "reset required after incomplete CUDA step";
+            return false;
+        }
+        const bool ok = a_->step(token, x, err);
+        std::string prev;
+        if (!drain(prev)) { err = prev; return false; }
+        return ok;
+    }
 public:
     SplitRunner(const Config& cfg, const WeightSource& w, int a, int b, const PlacementOptions* options) {
         cudaDeviceProp pa{}, pb{};
@@ -1374,6 +1411,8 @@ public:
             cuda_check(cudaDeviceCanAccessPeer(&peer, a, b), "peer access check");
             if (!peer) throw std::runtime_error("VRAM-only inference needs CUDA P2P, host relay refused");
         }
+        pipeline_ = !peer && !std::getenv("STRATA_MUSE_SERIAL_PREFILL") &&
+                    !std::getenv("STRATA_MUSE_GLIMMER_DUMP");
         if (local.ram_budget_mib > 0) local.ram_budget_mib /= 2;
         a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
         b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
@@ -1391,14 +1430,28 @@ public:
     }
     const Config& config() const override { return a_->config(); }
     int64_t position() const override { return a_->position(); }
-    void reset() override { a_->reset(); b_->reset(); }
+    void reset() override {
+        if (pending_.valid()) { pending_.wait(); pending_ = {}; }
+        a_->reset();
+        b_->reset();
+    }
     bool prefill_step(int64_t token, std::vector<float>& logits, std::string& err) override {
-        if (a_->position() != b_->position()) { err = "reset required after incomplete CUDA step"; return false; }
-        return a_->step(token, logits, err) && b_->prefill_step(token, logits, err);
+        if (!advance(token, logits, err)) return false;
+        if (!pipeline_) return b_->prefill_step(token, logits, err);
+        try {
+            pending_ = std::async(std::launch::async, [this, token, x = std::move(logits)]() mutable {
+                std::string message;
+                if (b_->prefill_step(token, x, message)) return std::string{};
+                return message.empty() ? std::string("second GPU prefill failed") : message;
+            });
+            return true;
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    }
+    bool step_top1(int64_t token, std::vector<float>& x, int64_t& best, std::string& err) override {
+        return advance(token, x, err) && b_->step_top1(token, x, best, err);
     }
     bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
-        if (a_->position() != b_->position()) { err = "reset required after incomplete CUDA step"; return false; }
-        return a_->step(token, logits, err) && b_->step(token, logits, err);
+        return advance(token, logits, err) && b_->step(token, logits, err);
     }
 };
 

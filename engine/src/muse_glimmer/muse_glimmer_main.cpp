@@ -327,8 +327,14 @@ struct Serve {
         const auto t0 = Clock::now();
         std::vector<float> logits;
         std::string err;
+        const bool greedy = smp.temperature <= 0 && smp.repeat == 1 && smp.freq == 0 && smp.present == 0 &&
+                            !std::getenv("STRATA_MUSE_FULL_LOGITS");
+        int64_t picked = -1;
+        auto next = [&](int64_t id) {
+            return greedy ? m.step_top1(id, logits, picked, err) : m.step(id, logits, err);
+        };
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (!(i + 1 == ids.size() ? m.step(ids[i], logits, err)
+            if (!(i + 1 == ids.size() ? (prompt_logits ? m.step(ids[i], logits, err) : next(ids[i]))
                                       : m.prefill_step(ids[i], logits, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
@@ -361,7 +367,7 @@ struct Serve {
         const char* finish = "length";
         const auto d0 = Clock::now();
         for (;;) {
-            const int64_t nx = smp.pick(logits, hist, rng);
+            const int64_t nx = picked >= 0 ? picked : smp.pick(logits, hist, rng);
             emit((int32_t) nx);
             ++produced;
             hist.push_back((int32_t) nx);
@@ -374,7 +380,7 @@ struct Serve {
                 break;
             }
             if (produced >= max_new) break;
-            if (!m.step(nx, logits, err)) {
+            if (!next(nx)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 return;
@@ -683,6 +689,7 @@ int run(int argc, char** argv) {
             for (int64_t v = 1; v < (int64_t) logits.size(); ++v)
                 if (logits[(size_t) v] > logits[(size_t) best]) best = v;
             gen.push_back(best);
+            if (i + 1 == max_new && dump.empty()) break;
             if (!m.step(best, logits, err)) {
                 std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
                 return 2;

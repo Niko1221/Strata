@@ -4,7 +4,20 @@
 
 [Build one engine](docs/MUSE_MOE4.md#build-one-windows-cuda-engine) for Muse-Glimmer and DeepSeek-V4.1-Flash-1214. Check `strata.exe --families` for `muse-glimmer` and `deepseek41`. For a local DeepSeek pack, use `strata.exe --dsv41 --pack <directory> --pack-info`. This reads the pack description without loading weights.
 
-[Run Muse-Glimmer](docs/MUSE_MOE4.md) from the development app or Terminal. The 15.99 GB compact Q4_K model keeps four experts active. On an RTX 3080 and RTX 5060 Ti, the local CUDA build with QSA matched Dense logits at all 56 tested positions. [Julietta top-3](docs/MUSE_MOE4.md#julietta-top-3) changes the layer-zero projection and produced different logits. [Measurements and file checks](docs/MUSE_RESEARCH.ja.md) cover these local candidates. Avoid distributing the damaged originals.
+[Run Muse-Glimmer](docs/MUSE_MOE4.md) for completion and benchmarking. The compact 15.99 GB Q4_K model keeps all four experts active. The optional Julietta top-3 checkpoint changes the first layer and has not matched Dense logits. The [earlier comparison](docs/MUSE_RESEARCH.ja.md) predates the embedding, RoPE and normalization fixes. Recheck speed and quality before distributing a new build.
+
+### Split a verified compact MoE-4 model
+
+Use an empty destination on a healthy disk. Keep both numbered GGUF files together. Keep the JSON receipt and original header for restoration.
+
+```powershell
+python tools/hakua/muse_moe4_split.py model.gguf shards
+python tools/hakua/muse_moe4_split.py --restore shards/model.split.json restored.gguf
+```
+
+### Compare greedy decoding
+
+The CUDA candidates for Muse, Q38 and the NemoChonk reference runner can select a single token on the GPU. Set the corresponding environment variable to `1` for the full-score baseline, then remove it to compare. Use `STRATA_MUSE_FULL_LOGITS`, `STRATA_Q38_FULL_LOGITS` or `STRATA_NEMO_FULL_LOGITS`. For Muse, set `STRATA_MUSE_SERIAL_PREFILL=1` to disable overlap between the two cards. Compare token IDs with the same prompts before timing. See [engine coverage](docs/GREEDY_READBACK.md).
 
 ## Published Windows builds
 

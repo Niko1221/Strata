@@ -1,3 +1,4 @@
+#include "strata/kernels/greedy_top1.cuh"
 // Strata-owned dense Qwen35/Q38 inference. No external inference runtime.
 #include "strata/qwen38/admission.hpp"
 #include "strata/qwen38/universal_layer.hpp"
@@ -68,7 +69,7 @@ struct Engine {
     std::unique_ptr<Q::KvCache> mtp_kv;
     Q::KvSelection kv_selection;
     std::map<int,Q::Buffer> signs;Q::Buffer rotated;
-    Q::Buffer x,h,y,qkv,z,al,be,hc,gdn,qg,k,v,q,gate,att,fg,fu,scores,logits,embrow,error,xq8;
+    Q::Buffer x,h,y,qkv,z,al,be,hc,gdn,qg,k,v,q,gate,att,fg,fu,scores,logits,greedy_id,embrow,error,xq8;
     Q::Buffer bscratch;
     Q::Buffer mtp_hidden,mtp_eh,mtp_logits;
     uint64_t cache_bytes=0,scratch_bytes=0;size_t emb_stride=0;const strata::TensorInfo* embedding=nullptr;
@@ -259,7 +260,7 @@ struct Engine {
         auto a=[](Q::Buffer& b,size_t n){b.allocate(n*4);};
         a(x,G.hidden);a(h,G.hidden);a(y,G.hidden);a(qkv,G.gdn_qkv_channels());a(hc,G.gdn_qkv_channels());a(z,G.inner);a(gdn,G.inner);a(al,G.rank);a(be,G.rank);
         a(qg,G.attn_q_rows());a(k,G.attn_kv_rows());a(v,G.attn_kv_rows());a(q,G.attn_out_rows());a(gate,G.attn_out_rows());a(att,G.attn_out_rows());a(fg,G.ffn);a(fu,G.ffn);
-        a(scores,scores_elems);a(logits,G.vocab);a(error,1);
+        a(scores,scores_elems);a(logits,G.vocab);a(greedy_id,1);a(error,1);
         embrow.allocate(emb_stride);
         if(emb_stride>0){
             const int want_slots=(size_t(prefill_chunk)*emb_stride<=16ull*1024*1024)?std::max(1,prefill_chunk):1;
@@ -482,6 +483,7 @@ struct Engine {
         Q::ck(cudaMemcpyAsync(mtp_hidden.data,x.data,size_t(G.hidden)*4,cudaMemcpyDeviceToDevice,stream.s));
         rms_h(x.as(),mtp_name("nextn.shared_head_norm.weight"));
         mm("output.weight",h,logits);
+        if(!std::getenv("STRATA_Q38_FULL_LOGITS"))return pick_gpu(logits.as());
         auto lg=read_logits();
         return int(std::max_element(lg.begin(),lg.end())-lg.begin());
     }
@@ -757,6 +759,15 @@ struct Engine {
         int bad=0;Q::ck(cudaMemcpyAsync(&bad,error.data,4,cudaMemcpyDeviceToHost,stream.s));Q::ck(cudaStreamSynchronize(stream.s));
         Q::require(!bad,"non-finite MTP verify logits");
     }
+    int pick_gpu(const float* row) {
+        int id = -1;
+        ::strata::greedy::k_top1<<<1,256,0,stream.s>>>(row,G.vocab,greedy_id.as<int>());
+        Q::ck(cudaGetLastError());
+        Q::ck(cudaMemcpyAsync(&id,greedy_id.data,sizeof(id),cudaMemcpyDeviceToHost,stream.s));
+        Q::ck(cudaStreamSynchronize(stream.s));
+        Q::require(id>=0 && id<G.vocab,"invalid greedy token");
+        return id;
+    }
     std::vector<float> read_mtp_logits(int row){
         std::vector<float> v(G.vocab);
         Q::ck(cudaMemcpy(v.data(),mtp_logits.as()+size_t(row)*G.vocab,v.size()*4,cudaMemcpyDeviceToHost));
@@ -811,9 +822,14 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
             if(force.empty()&&(token==e.admission.eos||token==248044)){finish="eos";return false;}
             return true;
         };
+        const bool gpu_pick = sampling.temperature <= 0 && !sampling.needs_logits() &&
+                              !e.japanese && !std::getenv("STRATA_Q38_FULL_LOGITS");
+        auto select_token = [&](int row) {
+            if (gpu_pick) return e.pick_gpu(row < 0 ? e.logits.as() : e.mtp_logits.as()+size_t(row)*e.G.vocab);
+            return Q::sample(row < 0 ? e.read_logits() : e.read_mtp_logits(row),sampling,hist,rng,e.orthography.get());
+        };
         if(e.mtp_ready&&e.spec_draft_n_max>0&&force.empty()&&!out.is_open()&&count>0){
-            auto ts0=Clock::now();auto lg0=e.read_logits();
-            int tok0=Q::sample(lg0,sampling,hist,rng,e.orthography.get());
+            auto ts0=Clock::now();int tok0=select_token(-1);
             sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts0).count();
             if(emit(tok0)&&produced<count){
                 const float* h_last=(last_chunk_len>0)
@@ -825,7 +841,7 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
                     const int k=std::min(e.spec_draft_n_max,count-produced);
                     if(k<=0||e.position+k+1>e.ctx||mtp_pos+k>e.ctx){
                         auto td0=Clock::now();e.step(tok0,stop,true);decode_forward_ms+=std::chrono::duration<double,std::milli>(Clock::now()-td0).count();++decode_steps;
-                        auto ts1=Clock::now();auto lg=e.read_logits();tok0=Q::sample(lg,sampling,hist,rng,e.orthography.get());sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts1).count();
+                        auto ts1=Clock::now();tok0=select_token(-1);sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts1).count();
                         if(!emit(tok0))break;continue;
                     }
                     std::vector<int32_t> batch(1+k);
@@ -842,8 +858,7 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
                     int next_tok=0;
                     bool ended=false;
                     for(int j=0;j<k;++j){
-                        auto ts1=Clock::now();auto row_lg=e.read_mtp_logits(j);
-                        int target=Q::sample(row_lg,sampling,hist,rng,e.orthography.get());
+                        auto ts1=Clock::now();int target=select_token(j);
                         sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts1).count();
                         if(!emit(target)){ended=true;break;}
                         if(target==batch[1+j]&&produced<count){
@@ -855,8 +870,7 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
                     }
                     if(ended)break;
                     if(accepted==k&&produced<count){
-                        auto ts1=Clock::now();auto row_lg=e.read_mtp_logits(k);
-                        next_tok=Q::sample(row_lg,sampling,hist,rng,e.orthography.get());
+                        auto ts1=Clock::now();next_tok=select_token(k);
                         sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts1).count();
                         if(!emit(next_tok))break;
                         mtp_pos+=k;
@@ -878,8 +892,8 @@ static void run(Engine& e,const std::vector<int32_t>& prompt,int count,Sampling 
         }else{
             for(int i=0;i<count;++i){if(stop.load())throw Cancelled{};
                 auto ts0=Clock::now();
-                auto lg=e.read_logits();if(out.is_open()){out.write(reinterpret_cast<const char*>(lg.data()),lg.size()*4);Q::require(bool(out),"logits write failed");}
-                int token=size_t(i)<force.size()?force[i]:Q::sample(lg,sampling,hist,rng,e.orthography.get());
+                std::vector<float> lg;if(out.is_open()){lg=e.read_logits();out.write(reinterpret_cast<const char*>(lg.data()),lg.size()*4);Q::require(bool(out),"logits write failed");}
+                int token=size_t(i)<force.size()?force[i]:(out.is_open()?Q::sample(std::move(lg),sampling,hist,rng,e.orthography.get()):select_token(-1));
                 sampling_ms+=std::chrono::duration<double,std::milli>(Clock::now()-ts0).count();
                 if(e.orthography)e.orthography->accept(token);++produced;hist.push_back(token);
                 if(protocol)std::printf("T %d\n",token);else std::printf("%s%d",i?",":"",token);std::fflush(stdout);
@@ -922,7 +936,7 @@ static void serve(Engine& e){
     // All INFO values are fixed ASCII tokens or numbers, never file metadata.
     const auto& c=e.kv->config();
     std::printf("INFO output_language=%s orthography=%s session_reset=every_request private_kv=unsupported\n",e.japanese?"ja":"model-default",e.japanese?Q::orthography_version:"off");
-    std::printf("INFO backend=strata_native_cuda engine=qwen38_dense weight_runtime=strata cuda_arch=120 context=%d sampling=strata_cpu weights=original_gpu embedding=host_mmap_row_upload kv=%s kv_k=%s kv_v=%s kv_requested=%s kv_selection_reason=%s kv_required_with_reserve=%llu kv_available_at_admission=%llu kv_reserve=%llu spin8_view=%s spin8_profile_sha256=%s spin8_matrix_sha256=%s recurrent=f32 weight_bytes=%llu cache_bytes=%llu kv_payload_bytes=%llu kv_scratch_bytes=%llu kv_coefficient_bytes=%llu prefix=0 graph=0 batch=1 drafting=off\nREADY %d stop\n",e.ctx,c.name(),c.key_format(),c.value_format(),e.kv_selection.requested.c_str(),e.kv_selection.reason.c_str(),(unsigned long long)e.kv_selection.required,(unsigned long long)e.kv_selection.available,(unsigned long long)e.kv_selection.reserve,c.view_name(),c.profile_sha.c_str(),c.matrix_sha.c_str(),(unsigned long long)e.admission.gpu_weights,(unsigned long long)e.cache_bytes,(unsigned long long)e.kv->persistent_bytes(),(unsigned long long)e.kv->scratch_bytes(),(unsigned long long)e.kv->coefficient_bytes(),e.ctx);std::fflush(stdout);
+    std::printf("INFO backend=strata_native_cuda engine=qwen38_dense weight_runtime=strata cuda_arch=120 context=%d sampling=strata_cpu greedy_gpu_capable=1 weights=original_gpu embedding=host_mmap_row_upload kv=%s kv_k=%s kv_v=%s kv_requested=%s kv_selection_reason=%s kv_required_with_reserve=%llu kv_available_at_admission=%llu kv_reserve=%llu spin8_view=%s spin8_profile_sha256=%s spin8_matrix_sha256=%s recurrent=f32 weight_bytes=%llu cache_bytes=%llu kv_payload_bytes=%llu kv_scratch_bytes=%llu kv_coefficient_bytes=%llu prefix=0 graph=0 batch=1 drafting=off\nREADY %d stop\n",e.ctx,c.name(),c.key_format(),c.value_format(),e.kv_selection.requested.c_str(),e.kv_selection.reason.c_str(),(unsigned long long)e.kv_selection.required,(unsigned long long)e.kv_selection.available,(unsigned long long)e.kv_selection.reserve,c.view_name(),c.profile_sha.c_str(),c.matrix_sha.c_str(),(unsigned long long)e.admission.gpu_weights,(unsigned long long)e.cache_bytes,(unsigned long long)e.kv->persistent_bytes(),(unsigned long long)e.kv->scratch_bytes(),(unsigned long long)e.kv->coefficient_bytes(),e.ctx);std::fflush(stdout);
     Q38Protocol::Event ev{};
     while(state.next(ev)){
         if(ev.kind!=Q38Protocol::Kind::command){state.finish_reply([&]{std::puts(ev.kind==Q38Protocol::Kind::busy?"ERR single session is busy":"ERR input queue full");std::fflush(stdout);});continue;}

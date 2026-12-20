@@ -103,6 +103,17 @@ public:
     virtual ~Runner() = default;
     virtual const Config& config() const = 0;
     virtual void reset() = 0;
+    virtual bool prefill_step(int64_t token, std::vector<float>& scratch, std::string& err) {
+        return step(token, scratch, err);
+    }
+    // Greedy without penalties. Other samplers still require all scores.
+    virtual bool step_top1(int64_t token, std::vector<float>& scratch, int64_t& best, std::string& err) {
+        if (!step(token, scratch, err)) return false;
+        best = 0;
+        for (size_t i = 1; i < scratch.size(); ++i)
+            if (scratch[i] > scratch[(size_t) best]) best = (int64_t) i;
+        return true;
+    }
     virtual bool step(int64_t token, std::vector<float>& logits, std::string& err) = 0;
     virtual int64_t position() const = 0;
 };

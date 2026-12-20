@@ -1,5 +1,6 @@
 """Validate the single Muse-Glimmer MoE-4 GGUF before optional HF publication."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -54,6 +55,78 @@ def publish(api, path, filename, sha):
     print(json.dumps(dict(repo=REPO, file=filename, sha256=sha)))
 
 
+SOURCE = "joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored"
+REVISION = "6f336a8c48a080c430df90e3987da1d4f4e41495"
+REVIEWED_HEAD = "8c718215f00f563f89c65cc48224d31e4e46db4c"
+LICENSE_SHA = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+
+def release_files(receipt, result, license_bytes):
+    if hashlib.sha256(license_bytes).hexdigest() != LICENSE_SHA:
+        raise ValueError("source license mismatch")
+    kl = result["kl"]
+    if (not result["exact"] or not result["speed_target"] or kl["rows"] <= 0
+            or kl["exact_rows"] != kl["rows"] or kl["max_kl"] != 0
+            or result["julietta_sha256"] is not None):
+        raise ValueError("unqualified compact model")
+    summary = dict(receipt, source=SOURCE, revision=REVISION, rates=result["rates"],
+                   checked_rows=kl["rows"], max_kl=kl["max_kl"])
+    card = f"""---
+license: apache-2.0
+base_model: {SOURCE}
+tags: [moe, gguf, strata, expertified]
+---
+
+# Muse-Glimmer 1.5 30B MoE-4 Q4_K
+
+This is a mechanical conversion of the [uncensored Q4_K source](https://huggingface.co/{SOURCE}/tree/{REVISION}).
+The 52 feed-forward layers use four contiguous groups of 20, 20, 19 and 19 quantization
+blocks. The two shorter groups have zero padding. All four experts run on each token.
+This file excludes the experimental Julietta top-3 weights and the separate QSA index.
+
+Use a Strata build with Muse MoE-4 support. Verify the GGUF SHA-256 before loading.
+
+`{receipt["candidate"]}`
+
+The matched run reproduced Dense logits at {kl["rows"]} checked positions.
+This comparison covers only the tested inputs and build. See [verification.json](verification.json)
+for the engine and model hashes and measured rates in tokens per second.
+The timing prompt repeats token IDs 15 and 198 to 512 tokens with 32 output tokens.
+Rates are medians of three runs following one warmup.
+
+[Historical build and measurements](https://huggingface.co/{REPO}/blob/{REVIEWED_HEAD}/README.md)
+"""
+    return {"README.md": card.encode(), "LICENSE": license_bytes,
+            "verification.json": json.dumps(summary, indent=2, allow_nan=False).encode()}
+
+
+def publish_compact(api, path, receipt, result):
+    from huggingface_hub import CommitOperationAdd, hf_hub_download
+    if api.whoami()["name"] != REPO.split("/")[0]:
+        raise ValueError("unexpected HF account")
+    info = api.model_info(REPO, files_metadata=True)
+    if info.sha != REVIEWED_HEAD:
+        raise ValueError("remote changed since review")
+    if any(f.rfilename in {COMPACT_NAME, "LICENSE", "verification.json"} for f in info.siblings):
+        raise ValueError("release object already exists")
+    license_path = hf_hub_download(SOURCE, "LICENSE", revision=REVISION)
+    files = release_files(receipt, result, Path(license_path).read_bytes())
+    ops = [CommitOperationAdd(path_in_repo=k, path_or_fileobj=v) for k, v in files.items()]
+    ops.append(CommitOperationAdd(path_in_repo=COMPACT_NAME, path_or_fileobj=str(path)))
+    if ops[-1].upload_info.sha256.hex() != receipt["candidate"]:
+        raise ValueError("model changed during staging")
+    commit = api.create_commit(repo_id=REPO, parent_commit=info.sha, operations=ops,
+                               commit_message="Publish verified compact Q4_K MoE-4 and provenance")
+    current = api.model_info(REPO, revision=commit.oid, files_metadata=True)
+    remote = next(f for f in current.siblings if f.rfilename == COMPACT_NAME)
+    if not remote.lfs or remote.lfs.sha256 != receipt["candidate"] or remote.size != path.stat().st_size:
+        raise ValueError("published GGUF metadata mismatch")
+    for name, data in files.items():
+        if Path(hf_hub_download(REPO, name, revision=commit.oid)).read_bytes() != data:
+            raise ValueError("published metadata mismatch: " + name)
+    print(json.dumps(dict(repo=REPO, revision=commit.oid, file=COMPACT_NAME)))
+
+
 def qualify(path, args):
     dtype, filename = validate(path)
     print(json.dumps(dict(layers=52, experts=4, active=4, dtype=dtype, bytes=path.stat().st_size)), flush=True)
@@ -84,8 +157,11 @@ def qualify(path, args):
     if args.publish_sha256:
         from huggingface_hub import HfApi
         api = HfApi()
-        api.whoami()
-        publish(api, path, filename, sha)
+        if dtype == "Q4_K":
+            publish_compact(api, path, receipt, result)
+        else:
+            api.whoami()
+            publish(api, path, filename, sha)
 
 
 def main():

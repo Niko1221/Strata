@@ -646,6 +646,7 @@ int dequant_check(const std::string& path, const std::string& name) {
 }
 #endif
 
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
 /// --dot-check FILE TENSOR [ROWS]: the first ROWS rows of a real tensor, dotted with one activation,
 /// by the CPU reference (full row dequant, double accumulation) and by the GPU's quantized matvec
 /// (q8_1 activation + iq_mmvq): the arithmetic difference the two engine paths carry, per matrix.
@@ -706,6 +707,7 @@ int dot_check(const std::string& path, const std::string& name, int64_t nrows) {
                 name.c_str(), t->type, (long long) nrows, (long long) cols, worst);
     return 0;
 }
+#endif
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -936,7 +938,12 @@ int main(int argc, char** argv) {
     }
     {
         // the head by hand: every matrix zero, norms one, output = I, a known embedding:
-        // logits = softcap(rms(e)) * logit_scale
+        float pair[] = {1.f, 0.f, 0.f, 1.f};
+        strata::muse_glimmer::rope(pair, 1, 4, 1, 100.);
+        check(near_vec({pair[0], pair[1], pair[2], pair[3]},
+                       {std::cos(1.f), std::sin(1.f), -std::sin(.1f), std::cos(.1f)}),
+              "Muse NORM RoPE rotates adjacent coordinates at distinct frequencies");
+        // logits = softcap(scale * rms(rms(e)))
         Config cfg = tiny_config(d.path);
         const auto& gt = cfg.g;
         MapWeights W;
@@ -954,9 +961,10 @@ int main(int argc, char** argv) {
         const bool ok = m.step(1, logits, err);
         std::vector<float> want = e;
         rms_inplace(want, std::vector<float>((size_t) gt.n_embd, 1.0f), cfg.rms_eps);
-        for (float& t : want) t = cfg.logit_softcap * std::tanh(t / cfg.logit_softcap) * cfg.logit_scale;
+        rms_inplace(want, std::vector<float>((size_t) gt.n_embd, 1.0f), cfg.rms_eps);
+        for (float& t : want) t = cfg.logit_softcap * std::tanh(t * cfg.logit_scale / cfg.logit_softcap);
         check(ok && near_vec(logits, want),
-              "the head: output_norm, the projection, softcap(tanh(x/20)*20) then the logit scale" +
+              "the head: embedding RMS, output norm, projection, scale then softcap" +
                   (ok ? std::string() : ": " + err));
     }
     {
@@ -1057,6 +1065,24 @@ int main(int argc, char** argv) {
         {
             int only = -1;
             if (const char* e = std::getenv("STRATA_MUSE_GLIMMER_DEVICE")) only = std::atoi(e);
+            if (only < 0 && strata::muse_glimmer::cuda_devices().size() >= 2) {
+                auto split = strata::muse_glimmer::make_cuda_model(moe_cfg, W, 0, err, nullptr, 1);
+                std::vector<float> ref, got;
+                bool ok = bool(split);
+                for (int t : {3, 1, 4, 2}) ok = ok && split->step(t, ref, err);
+                if (split) split->reset();
+                ok = ok && split->prefill_step(3, got, err);
+                if (split) split->reset(); // discard in-flight work
+                for (int t : {3, 1, 4}) ok = ok && split->prefill_step(t, got, err);
+                ok = ok && split->step(2, got, err);
+                check(ok && !ref.empty() && ref == got && split->position() == 4,
+                      "dual GPU MoE prefill and reset match serial logits exactly " + err);
+                if (split) split->reset();
+                int64_t id = -1;
+                for (int t : {3, 1, 4, 2}) ok = ok && split->step_top1(t, got, id, err);
+                check(ok && !ref.empty() && id == std::max_element(ref.begin(), ref.end()) - ref.begin(),
+                      "dual GPU top-1 matches the first maximum of full logits " + err);
+            }
             for (const strata::muse_glimmer::CudaDevice& dev : strata::muse_glimmer::cuda_devices()) {
                 if (only >= 0 && dev.index != only) continue;
                 const std::string label = "CUDA device " + std::to_string(dev.index) + " (" + dev.name + ")";

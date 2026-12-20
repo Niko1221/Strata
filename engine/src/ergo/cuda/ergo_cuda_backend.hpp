@@ -37,7 +37,7 @@ public:
     ErgoCudaEngine& operator=(const ErgoCudaEngine&) = delete;
 
     bool init(ErgoWeightStore* store, const ErgoRuntimeOpts& opts, std::string& err);
-    bool forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err);
+    bool forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err, bool skip_head = false, int* pick = nullptr, float* score = nullptr);
     void reset_kv();
 
     const ErgoVramPlan& plan() const noexcept;

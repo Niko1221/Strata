@@ -9,7 +9,7 @@
 //   q = Wq h   k = Wk h   v = Wv h   z = Wz h        32 Q heads, 2 KV heads, head_dim 128 (GQA: 16 Q per KV)
 //   q = rms_norm_per_head(q, q_norm)                  per-head RMSNorm over the 128 values
 //   k = rms_norm_per_head(k, k_norm)
-//   q, k = rope(q, k, position, base 500000)          half-split rotation over the whole head, no scaling
+//   q, k = rope(q, k, position, base 500000)          interleaved rotation over the whole head, no scaling
 //   o = softmax(q k^T / sqrt(128) + mask) v           causal; on a sliding-window layer only the last
 //                                                    `attention.sliding_window` keys are visible
 //   o *= sigmoid(z)                                  the output gate (the separate attn_gate projection)
@@ -25,11 +25,10 @@
 // ([True, True, True, False] repeated 13 times, iRoPE-style): read as qsa_interval 4, full attention on
 // layers 3, 7, ... (core::is_qsa_layer).
 //
-// The head: rms_norm(x, output_norm); logits = Wout x; the logit softcapping (tanh(logits / 20) * 20)
-// and then the logit scale (0.1961161345243454 = 1/sqrt(26)) from the metadata.
+// Normalize embeddings before the first block. Scale head logits before softcapping.
 //
 // Where the file's metadata does not pin a detail, the choice is the one the engine's other GGUF paths
-// make, and it is named here: RoPE is the half-split rotation (llama.cpp's NORM style), the gate is
+// make, and it is named here: RoPE is the interleaved rotation (llama.cpp's NORM style), the gate is
 // sigmoid, and the post-norms normalize the sublayer output before the residual add.
 //
 // Header-only and GPU-free: the runner (src/muse_glimmer) backs WeightSource with a GGUF, the tests with
@@ -53,6 +52,21 @@
 #include <vector>
 
 namespace strata::muse_glimmer {
+
+/// The interleaved rotation (llama.cpp's NORM style): pair (2i, 2i + 1) turns by pos * base^(-2i/D).
+inline void rope(float* x, int64_t n_heads, int64_t D, int64_t pos, double base) {
+    const int64_t half = D / 2;
+    for (int64_t h = 0; h < n_heads; ++h) {
+        float* v = x + h * D;
+        for (int64_t i = 0; i < half; ++i) {
+            const double theta = (double) pos * std::pow(base, -2.0 * (double) i / (double) D);
+            const float cs = (float) std::cos(theta), sn = (float) std::sin(theta);
+            const float a = v[2 * i], b = v[2 * i + 1];
+            v[2 * i] = a * cs - b * sn;
+            v[2 * i + 1] = a * sn + b * cs;
+        }
+    }
+}
 
 /// One model tensor as a 2-D matrix: `rows` output rows of `cols` inputs (GGUF shape [cols, rows],
 /// dim 0 contiguous).
@@ -89,7 +103,7 @@ struct Config {
     double rope_base = 500000.0;     ///< rope.freq_base
     float rms_eps = 1e-5f;           ///< attention.layer_norm_rms_epsilon
     float logit_softcap = 20.0f;     ///< final_logit_softcapping; 0 turns it off
-    float logit_scale = 1.0f;        ///< logit_scale, applied after the softcap
+    float logit_scale = 1.0f;        ///< logit_scale, applied before the softcap
 };
 
 /// Fills `cfg` from a `muse-glimmer` GGUF's metadata: the geometry and the numeric settings the forward
@@ -134,6 +148,14 @@ public:
     virtual ~Runner() = default;
     virtual const Config& config() const = 0;
     virtual void reset() = 0;
+    // Greedy without penalties. Other samplers still require all scores.
+    virtual bool step_top1(int64_t token, std::vector<float>& scratch, int64_t& best, std::string& err) {
+        if (!step(token, scratch, err)) return false;
+        best = 0;
+        for (size_t i = 1; i < scratch.size(); ++i)
+            if (scratch[i] > scratch[(size_t) best]) best = (int64_t) i;
+        return true;
+    }
     virtual bool step(int64_t token, std::vector<float>& logits, std::string& err) = 0;
     // Consume a non-final prompt token. Only the KV/index state is needed.
     virtual bool prefill_step(int64_t token, std::vector<float>& scratch, std::string& err) {
@@ -225,6 +247,7 @@ public:
                 Mat e = need_mat("token_embd.weight", g.n_vocab, N);
                 const float* row = e.row(token);
                 std::copy(row, row + N, x.begin());
+                rms_norm(x.data(), nullptr, N, cfg_.rms_eps);
             }
             std::vector<float> h, q, k, v, z, o, aout, fg, fu, fd;
             for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -260,7 +283,7 @@ public:
                     Mat mo = layer_mat(l, "attn_output.weight", N, QW);
                     gemv(mo, o.data(), aout.data());
                 }
-                rms_norm(aout.data(), need_vec(tn(l, "post_attention_norm.weight"), N), N, cfg_.rms_eps);
+                rms_norm(aout.data(), need_vec(tn(l, "post_attention_norm.weight"), N), N, 1e-8f);
                 for (int64_t i = 0; i < N; ++i) x[(size_t) i] += aout[(size_t) i];
                 // ---- FFN half
                 h = x;
@@ -270,17 +293,17 @@ public:
                     moe_ffn(l, h, fd);
                 else
                     dense_ffn(l, h, fd);
-                rms_norm(fd.data(), need_vec(tn(l, "post_ffw_norm.weight"), N), N, cfg_.rms_eps);
+                rms_norm(fd.data(), need_vec(tn(l, "post_ffw_norm.weight"), N), N, 1e-8f);
                 for (int64_t i = 0; i < N; ++i) x[(size_t) i] += fd[(size_t) i];
             }
-            // ---- the head: output_norm, the output projection, the softcap, the scale
+            // ---- the head: output_norm, the output projection, the scale, the softcap
             rms_norm(x.data(), need_vec("output_norm.weight", N), N, cfg_.rms_eps);
             Mat out = need_mat("output.weight", g.n_vocab, N);
             logits.assign((size_t) g.n_vocab, 0.0f);
             gemv(out, x.data(), logits.data());
             for (float& t : logits) {
-                if (cfg_.logit_softcap > 0.0f) t = cfg_.logit_softcap * std::tanh(t / cfg_.logit_softcap);
                 t *= cfg_.logit_scale;
+                if (cfg_.logit_softcap > 0.0f) t = cfg_.logit_softcap * std::tanh(t / cfg_.logit_softcap);
             }
             ++pos_;
             return true;
@@ -303,22 +326,9 @@ private:
         double s = 0.0;
         for (int64_t i = 0; i < n; ++i) s += (double) x[i] * x[i];
         const float r = 1.0f / std::sqrt((float) (s / (double) n) + eps);
-        for (int64_t i = 0; i < n; ++i) x[i] = x[i] * r * w[i];
+        for (int64_t i = 0; i < n; ++i) x[i] = x[i] * r * (w ? w[i] : 1.0f);
     }
-    /// The half-split rotation (llama.cpp's NORM style): pair (i, i + D/2) turns by pos * base^(-2i/D).
-    static void rope(float* x, int64_t n_heads, int64_t D, int64_t pos, double base) {
-        const int64_t half = D / 2;
-        for (int64_t h = 0; h < n_heads; ++h) {
-            float* v = x + h * D;
-            for (int64_t i = 0; i < half; ++i) {
-                const double theta = (double) pos * std::pow(base, -2.0 * (double) i / (double) D);
-                const float cs = (float) std::cos(theta), sn = (float) std::sin(theta);
-                const float a = v[i], b = v[i + half];
-                v[i] = a * cs - b * sn;
-                v[i + half] = a * sn + b * cs;
-            }
-        }
-    }
+
     /// y[r] = dot(W row (row0 + r), x), r < nrows.
     static void gemv_rows(Mat& m, const float* x, float* y, int64_t row0, int64_t nrows) {
         for (int64_t r = 0; r < nrows; ++r) {

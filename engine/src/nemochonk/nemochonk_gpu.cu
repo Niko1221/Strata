@@ -1,3 +1,4 @@
+#include "strata/kernels/greedy_top1.cuh"
 // src/nemochonk/nemochonk_gpu.cu - the NemoChonk CUDA forward (opt-in: STRATA_NEMOCHONK_CUDA=1).
 //
 // The same forward as forward.hpp's CPU reference over the same WeightSource, on one CUDA device:
@@ -332,7 +333,16 @@ public:
 
     const Config& config() const override { return cfg_; }
     void reset() override;
-    bool step(int64_t token, std::vector<float>& logits, std::string& err) override;
+    bool step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        return forward(token, logits, err, false, nullptr);
+    }
+    bool prefill_step(int64_t token, std::vector<float>& logits, std::string& err) override {
+        return forward(token, logits, err, true, nullptr);
+    }
+    bool step_top1(int64_t token, std::vector<float>& logits, int64_t& id, std::string& err) override {
+        return forward(token, logits, err, false, &id);
+    }
+    bool forward(int64_t token, std::vector<float>& logits, std::string& err, bool skip_head, int64_t* id);
     int64_t position() const override { return pos_; }
 
 private:
@@ -1109,7 +1119,7 @@ void GpuModel::moe_ffn(int64_t l, const float* x, const float* routed_in, float*
     }
 }
 
-bool GpuModel::step(int64_t token, std::vector<float>& logits, std::string& err) {
+bool GpuModel::forward(int64_t token, std::vector<float>& logits, std::string& err, bool skip_head, int64_t* id) {
     try {
         const auto& g = cfg_.g;
         if (token < 0 || token >= g.n_vocab) {
@@ -1139,13 +1149,28 @@ bool GpuModel::step(int64_t token, std::vector<float>& logits, std::string& err)
                 dense_ffn(l, d_cur_, d_y_);
             write_streams(l, "hc_ffn_mix.weight", "hc_ffn_write.weight", d_y_);
         }
+        if (skip_head) {
+            ck(cudaStreamSynchronize(stream_), "prefill");
+            ++pos_;
+            return true;
+        }
         read_streams(-1, "hc_head_read.weight", "output_norm.weight", d_x_);
         Mat out = need_mat("output.weight", g.n_vocab, n_embd_);
         gemv("output.weight", out, 0, g.n_vocab, d_x_, d_logits_);
-        logits.resize((size_t) g.n_vocab);
-        ck(cudaMemcpyAsync(logits.data(), d_logits_, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost, stream_),
-           "logits copy");
-        ck(cudaStreamSynchronize(stream_), "step");
+        if (id) {
+            int pick = -1;
+            ::strata::greedy::k_top1<<<1, 256, 0, stream_>>>(d_logits_, (int) g.n_vocab, reinterpret_cast<int*>(d_x_));
+            ck(cudaGetLastError(), "greedy selection");
+            ck(cudaMemcpyAsync(&pick, d_x_, sizeof(pick), cudaMemcpyDeviceToHost, stream_), "token copy");
+            ck(cudaStreamSynchronize(stream_), "step");
+            if (pick < 0 || pick >= g.n_vocab) throw std::runtime_error("invalid greedy token");
+            *id = pick;
+        } else {
+            logits.resize((size_t) g.n_vocab);
+            ck(cudaMemcpyAsync(logits.data(), d_logits_, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost, stream_),
+               "logits copy");
+            ck(cudaStreamSynchronize(stream_), "step");
+        }
         ++pos_;
         return true;
     } catch (const std::exception& e) {

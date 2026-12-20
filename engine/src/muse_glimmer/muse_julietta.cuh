@@ -1,7 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#include "../../include/strata/kernels/hp_control.hpp"
+#include "strata/kernels/hp_control.hpp"
 
 namespace strata::muse_glimmer {
 namespace {
