@@ -335,24 +335,28 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
 
     def test_the_runner_default_follows_the_card_class(self):
         cases = (([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", "C:/m/" + F.MODEL_FILES["Compact"]]}, True),
-                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", PACK]}, False),          # Ultra on a 5090: under 40 % resident with the drafter (live engine 39 %)
+                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", {"args": ["--model", PACK]}, True),
                  ([{"name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "arch": "120", "vram_gb": 95.0}], "nvidia", {"args": []}, True),
-                 ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", {"backend": "hip"}, False),    # RDNA4: on when asked, not by default (0.2.35.1)
-                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", None, True),                 # no installed config yet: the card's make
-                 ([{"name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], "nvidia", {"args": []}, False),
-                 ([{"name": "NVIDIA GeForce RTX 4090", "arch": "89", "vram_gb": 23.5}], "nvidia", {"args": []}, False),
-                 ([{"name": "NVIDIA GeForce RTX 5080", "arch": "120", "vram_gb": 15.5}], "nvidia", {"args": []}, False),
-                 ([{"name": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "vram_gb": 15.9}], "amd", {"backend": "hip"}, False),   # under 40 % of the experts resident
-                 ([{"name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}], "amd", {"backend": "hip"}, False),              # Strix Halo
-                 ([{"name": "NVIDIA GB10", "arch": "121", "uma": True}], "nvidia", {"args": []}, False),                         # DGX Spark
-                 ([{"name": "Intel Arc Pro B70", "vram_gb": 31.0}], "intel", {"backend": "sycl"}, False))
+                 ([{"name": "AMD Radeon AI PRO R9700", "arch": "gfx1201", "vram_gb": 31.9}], "amd", {"backend": "hip"}, True),
+                 ([{"name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_gb": 31.4}], "nvidia", None, True),
+                 ([{"name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], "nvidia", {"args": []}, True),
+                 ([{"name": "NVIDIA GeForce RTX 4090", "arch": "89", "vram_gb": 23.5}], "nvidia", {"args": []}, True),
+                 ([{"name": "NVIDIA GeForce RTX 5080", "arch": "120", "vram_gb": 15.5}], "nvidia", {"args": []}, True),
+                 ([{"name": "AMD Radeon RX 9070 XT", "arch": "gfx1201", "vram_gb": 15.9}], "amd", {"backend": "hip"}, True),
+                 ([{"name": "AMD Radeon RX 7900 XT", "arch": "gfx1100", "vram_gb": 19.6}], "amd", {"backend": "hip"}, True),
+                 ([{"name": "AMD Radeon 8060S", "arch": "gfx1151", "uma": True}], "amd", {"backend": "hip"}, True),              # Strix Halo
+                 ([{"name": "NVIDIA GB10", "arch": "121", "uma": True}], "nvidia", {"args": []}, True),                         # DGX Spark
+                 ([{"name": "Intel Arc Pro B70", "vram_gb": 31.0}], "intel", {"backend": "sycl"}, True),                        # B70 SYCL Fast Partial-MTP
+                 ([{"name": "NVIDIA GeForce RTX 3060", "arch": "86", "vram_gb": 11.8}], "nvidia", {"args": []}, False),         # 12 GB Ampere: below 24 GB default floor
+                 ([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], "nvidia", {"args": []}, False),      # Turing: unsupported
+                 ([{"name": "AMD Radeon RX 6700 XT", "arch": "gfx1031", "vram_gb": 11.9}], "amd", {"backend": "hip"}, False))   # RDNA2: unsupported
         for gpus, vendor, base, want in cases:
             r, patch = self.runner_on(gpus, vendor)
             with patch:
                 self.assertEqual(r.nemochonk_dmtp5_default(base), want, gpus[0]["name"])
 
     def test_mtp_on_is_refused_where_the_card_does_not_draft(self):
-        r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}], mtp="on")
+        r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}], mtp="on")
         with patch:
             self.assertFalse(r.nemochonk_drafts_here({"args": []}))
             self.assertEqual(r.drafting_plan_line(), F.DRAFT_NOT_ON_THIS_CARD_WORDS)
@@ -364,6 +368,9 @@ class DraftingDefaultAtLaunch(unittest.TestCase):
         with patch:
             self.assertIn("on by default on this card", r.drafting_plan_line())
         r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}])
+        with patch:
+            self.assertIn("on by default on this card", r.drafting_plan_line())
+        r, patch = self.runner_on([{"name": "NVIDIA GeForce RTX 2080 Ti", "arch": "75", "vram_gb": 11.0}])
         with patch:
             self.assertEqual(r.drafting_plan_line(), "Drafting: off (this card does not draft with DMTP-5)")
         with tempfile.TemporaryDirectory() as td:                     # the shard beside the pack is not loaded on such a card, even when asked

@@ -257,25 +257,33 @@ DEFAULT_DMTP5_METAL = True
 #: (DRAFT_NOT_ON_THIS_CARD_WORDS): no download, no video memory, no crash.  Strix Halo (RDNA3.5, measured +4 %) and DGX Spark (GB10) are off; Intel Arc (sycl, no drafter) is off and never
 #: downloads the shard; the Mac is unchanged (on).  `--mtp off` and the person's saved Off always win.  DEFAULT_DMTP5 above stays False: it is the answer when the card is not known, and the
 #: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
-DRAFT_DEFAULT_BACKENDS = ("cuda", "hip")
-DRAFT_ARCHES = ("bw_big", "rdna4")              # the classes whose engine drafts with DMTP-5: `--mtp on` is taken there
-#: the classes that draft BY DEFAULT: BW_BIG only in 0.2.35.1.  RDNA4 waits (live-qa-winmac 12-19, R9700 through the app with the live HIP row: no gain as shipped, 78.4-79.7 off vs
-#: 79.5-81.3 tok/s on; the engine drafted with the shard only with NCX_SPEC_MTP=1, +8 %): an R9700 drafts when asked (`--mtp on`) and gets the default once a measured start shows the gain.
-DRAFT_DEFAULT_ARCHES = ("bw_big",)
+DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
+DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
+#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
+DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
+DRAFT_DEFAULT_MIN_VRAM_GIB = {
+    "bw_big": 15.0,
+    "bw_small": 15.0,   # 16 GB+ Blackwell (RTX 5080 / 5070 Ti / 5060 Ti 16G)
+    "ada": 23.0,        # 24 GB+ Ada (RTX 4090 / RTX 6000 Ada)
+    "ampere": 23.0,     # 24 GB+ Ampere (RTX 3090 / A6000)
+    "gb10": 0.0,        # DGX Spark unified pool
+    "rdna4": 15.0,      # R9700 / RX 9070 XT 16 GB+
+    "rdna3": 19.0,      # RX 7900 XT 20 GB / 7900 XTX 24 GB
+    "rdna35": 0.0,      # Strix Halo unified pool
+    "sycl": 15.0,       # Intel Arc Pro B70 (ncsy Fast Partial-MTP)
+}
 DRAFT_BW_BIG_MIN_SMS = 160                       # ncx_arch.hpp classify_arch: sm_120 with >= 160 SMs is BW_BIG
 DRAFT_BW_BIG_NAMES = ("rtx 5090", "rtx pro 6000")   # the GB202 cards (170 / 188 SMs): nvidia-smi gives no SM count, the name does
-DRAFT_MIN_RESIDENT = 0.40                        # ncx_main.cu: serve drafts when at least 40 % of the experts are in the VRAM pool
-#: the video memory a drafting start keeps free beside the engine's own plan (live-qa-lin 12-19: on a 3090 the engine's pool filled the card and DMTP-5 or the GPU picture reader then failed to
-#: allocate): the engine's own DMTP-5 figure (ncx_main.cu mtp_gib_plan 1.25) and, when pictures are read on the card, its picture figure (vision_gib_plan 1.9).  serve passes `--vram-gib` = the card
-#: less this (and less the person's "GPU memory for other apps") whenever the drafter is in the start.
-DRAFT_HOLD_DMTP5_GIB = 1.25
+DRAFT_MIN_RESIDENT = 0.40                        # legacy plain-start speculative vision hold threshold
+#: the video memory a drafting start keeps free beside the engine's own plan: Fast Partial-MTP (0.31-0.34 GiB) -> 0.35 GiB, and when pictures are read on the card, 1.9 GiB.
+DRAFT_HOLD_DMTP5_GIB = 0.35
 DRAFT_HOLD_VISION_GIB = 1.9
 #: what a start says when drafting would be on by default but the shard is not on the disk (a model installed by 0.2.35, before drafting was a default): it starts plain, never fails
 DRAFT_NOT_DOWNLOADED_WORDS = ("Drafting: off for this start - this model was set up before drafting was on by default on this card; "
                               "`strata launch --mtp on` (or installing the model again) turns it on and downloads the 1 GiB drafter file once if it is not there.")
 #: what `--mtp on` says on a card whose engine does not draft with DMTP-5 (the shard is not downloaded or loaded)
-DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (the engine drafts on an RTX 5090, an RTX PRO 6000 Blackwell and an AMD Radeon RX 9000 / "
-                                "R9700 card), so the 1 GiB drafter file is not loaded.")
+DRAFT_NOT_ON_THIS_CARD_WORDS = ("Drafting: off - this graphics card does not draft with DMTP-5 (supported on NVIDIA Ampere / Ada / Blackwell / DGX Spark, "
+                                "AMD RDNA 3 / RDNA 4 / Strix Halo, Intel Arc B70 and Apple Silicon), so the 1 GiB drafter file is not loaded.")
 
 
 def _arch_number(card: dict) -> int:
@@ -288,51 +296,83 @@ def _arch_number(card: dict) -> int:
         return 0
 
 
+def _card_vram(card: dict | None) -> float | None:
+    if not isinstance(card, dict):
+        return None
+    for k in ("vram_gb", "vram_gib", "memory_gb", "gb"):
+        v = card.get(k)
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
 def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
-    """The engine's drafting class of one card (ncx_arch.hpp classify_arch / detect_arch), "bw_big" or "rdna4", or None for a card whose engine does not draft with DMTP-5 (or that is not known).
-    NVIDIA: compute capability 12.0 with 160 SMs or more (the SM count when the card dict has one, else the name: RTX 5090, RTX PRO 6000 Blackwell).  AMD: gfx1200 / gfx1201 (the arch, or the name of
-    an RX 9070 / 9060 / R9700)."""
+    """The engine's drafting class of one card ("bw_big", "bw_small", "ada", "ampere", "gb10", "rdna4", "rdna3", "rdna35", "sycl"), or None for a card whose engine does not draft with DMTP-5."""
     if not isinstance(card, dict):
         return None
     b = str(backend or "").strip().lower()
     vendor = str(card.get("vendor") or "").lower()
     name = str(card.get("name") or "").lower()
     text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
-    if card.get("uma") or card.get("unified_gb") or card.get("integrated"):
-        return None                                  # an APU / unified pool (Strix Halo, DGX Spark): not a drafting class
+    if b == "sycl" or vendor == "intel" or "intel" in name or "arc " in name or "bmg" in text:
+        if vendor in ("nvidia", "amd") or "nvidia" in name or "geforce" in name or "radeon" in name or "gfx" in text:
+            return None
+        return "sycl"
     if b in ("hip", "rocm") or vendor == "amd" or "gfx" in text or "radeon" in name:
         if "gfx1200" in text or "gfx1201" in text or any(n in name for n in ("rx 9070", "rx 9060", "r9700", "ai pro r9700")):
             return "rdna4"
+        if "gfx1151" in text or any(n in name for n in ("strix halo", "8060s", "8050s")):
+            return "rdna35"
+        if any(g in text for g in ("gfx1100", "gfx1101", "gfx1102")) or any(n in name for n in ("rx 7900", "rx 7800", "rx 7700", "rx 7600", "w7900", "w7800")):
+            return "rdna3"
         return None
     if b not in ("", "cuda") or vendor not in ("", "nvidia"):
         return None
-    if _arch_number(card) not in (0, 120):          # 0: not given (the name decides below)
-        return None                                  # sm_100 (B200: 148 SMs) and sm_121 (GB10) are not BW_BIG; Ada / Ampere and older have no DMTP-5 chain
-    sms = card.get("sm_count") or card.get("multiprocessors") or card.get("sms")
-    try:
-        if sms:
-            return "bw_big" if int(sms) >= DRAFT_BW_BIG_MIN_SMS else None
-    except (TypeError, ValueError):
-        pass
-    if "laptop" in name or "mobile" in name or "max-q" in name and "pro 6000" not in name:
-        return None                                  # an RTX 5090 Laptop GPU is a GB203 (BW_SMALL)
-    return "bw_big" if any(n in name for n in DRAFT_BW_BIG_NAMES) else None
+    cc = _arch_number(card)
+    if cc == 121 or "gb10" in name or "dgx spark" in name:
+        return "gb10"
+    if card.get("uma") or card.get("unified_gb") or card.get("integrated"):
+        return None
+    if cc == 120 or (cc == 0 and any(n in name for n in ("rtx 50", "rtx pro 6000", "rtx pro 5000", "rtx pro 4500", "rtx pro 4000"))):
+        sms = card.get("sm_count") or card.get("multiprocessors") or card.get("sms")
+        try:
+            if sms:
+                return "bw_big" if int(sms) >= DRAFT_BW_BIG_MIN_SMS else "bw_small"
+        except (TypeError, ValueError):
+            pass
+        if "laptop" in name or "mobile" in name or ("max-q" in name and "pro 6000" not in name):
+            return "bw_small"
+        return "bw_big" if any(n in name for n in DRAFT_BW_BIG_NAMES) else "bw_small"
+    if cc == 89 or (cc == 0 and any(n in name for n in ("rtx 40", "6000 ada", "5000 ada", "4500 ada", "4000 ada", "l40", "l4 "))):
+        return "ada"
+    if cc in (80, 86) or (cc == 0 and any(n in name for n in ("rtx 30", "a6000", "a5000", "a4500", "a4000", "a100", "a40", "a10"))):
+        return "ampere"
+    return None
 
 
-def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None) -> bool:
-    """The drafting default of a start (nothing said, or `auto`): ON for the Mac (metal); ON for a discrete card of a drafting class (draft_arch: BW_BIG, RDNA4) when the plan keeps at least
-    DRAFT_MIN_RESIDENT of the experts in video memory (`resident`, 0..1; None = not planned yet, the class alone); OFF for everything else (sycl, other cards, a unified pool, no card)."""
+def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None, vram_gib: float | None = None) -> bool:
+    """The drafting default of a start (nothing said, or `auto`): ON for Metal Mac and all verified Fast Partial-MTP winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
+    gb10 DGX Spark, rdna4 16 GB+, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70); OFF for smaller/untested cards or unknown discrete cards."""
     b = str(backend or "").strip().lower()
     if b == "metal":
         return DEFAULT_DMTP5_METAL
     if b == "rocm":
         b = "hip"
-    if b not in DRAFT_DEFAULT_BACKENDS or unified or draft_arch(card, b) not in DRAFT_DEFAULT_ARCHES:
+    if b not in DRAFT_DEFAULT_BACKENDS:
         return DEFAULT_DMTP5
-    try:
-        return resident is None or float(resident) >= DRAFT_MIN_RESIDENT
-    except (TypeError, ValueError):
+    if unified and card is None:
+        return b in ("cuda", "hip")
+    arch = draft_arch(card, b)
+    if arch not in DRAFT_DEFAULT_ARCHES:
         return DEFAULT_DMTP5
+    min_vram = DRAFT_DEFAULT_MIN_VRAM_GIB.get(arch, 0.0)
+    card_vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    if not unified and min_vram > 0.0 and card_vram is not None and card_vram < min_vram:
+        return DEFAULT_DMTP5
+    return True
 
 
 def drafting_hold_gib(vision_on_gpu: bool = False) -> float:

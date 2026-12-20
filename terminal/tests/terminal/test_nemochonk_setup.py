@@ -172,8 +172,9 @@ class Install(unittest.TestCase):
                 self.assertEqual(args[args.index("--ctx") + 1], "65536")
                 self.assertEqual(cfg["nemochonk_plan"]["tier_mode"], tier, (vram, ram))
                 self.assertEqual(cfg["model_name"], "nemochonk-compact")
-                self.assertNotIn("--dmtp5", args)                                   # an Ampere card (sm_86) has no DMTP-5 chain: no drafter even with the shard in the folder
-                self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+                want_dmtp5 = vram >= 23.0                                            # Ampere >= 24 GB drafts by default with Fast Partial-MTP; 8 GB stays off
+                self.assertEqual("--dmtp5" in args, want_dmtp5, vram)
+                self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want_dmtp5, vram)
                 self.assertNotIn("--mtp", args)
                 self.assertEqual(args[args.index("--vision") + 1], str(folder / F.VISION_FILE))        # ncx's flags: --vision PACK --vision-mode cpu|gpu
                 self.assertEqual(args[args.index("--vision-mode") + 1], "gpu" if vram >= 24.0 else "cpu", vram)
@@ -187,9 +188,12 @@ class Install(unittest.TestCase):
 
 
     def test_drafting_is_fetched_and_written_only_when_on(self):
-        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}       # BW_BIG: the engine drafts with DMTP-5
-        other = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vram_gb": 23.6, "arch": "86"}     # Ampere: it does not
-        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True), (other, None, False), (other, "off", False), (other, "on", False)):
+        big = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}       # BW_BIG: drafts by default
+        amp24 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vram_gb": 23.6, "arch": "86"}     # Ampere 24 GB: drafts by default (Fast Partial-MTP)
+        other = {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "vram_gb": 11.0, "arch": "75"}  # Turing: does not draft
+        for nv, mtp, want in ((big, None, True), (big, "off", False), (big, "on", True),
+                              (amp24, None, True), (amp24, "off", False), (amp24, "on", True),
+                              (other, None, False), (other, "off", False), (other, "on", False)):
             with tempfile.TemporaryDirectory(prefix="strata-nemo-inst-") as td:
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
@@ -273,7 +277,7 @@ class Install(unittest.TestCase):
                 home_dir = Path(td)
                 folder = home_dir / "models" / F.FAMILY
                 (folder / "tokenizer").mkdir(parents=True)
-                for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):
+                for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
                     with open(folder / n, "wb") as f:
                         sparse_sized(f, F.FILES[n][0])
                 for n in F.TOKENIZER_NEEDED:
@@ -292,7 +296,7 @@ class Install(unittest.TestCase):
             home_dir = Path(td)
             folder = home_dir / "models" / F.FAMILY
             (folder / "tokenizer").mkdir(parents=True)
-            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
                 with open(folder / n, "wb") as f:
                     sparse_sized(f, F.FILES[n][0])
             for n in F.TOKENIZER_NEEDED:

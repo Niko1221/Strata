@@ -403,9 +403,11 @@ def drafting_default_note(cfg: dict, args: list[str]) -> str:
         model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
         if not model.lower().endswith(".strata"):
             return ""
-        unified = _amd_apu(cfg)
-        card = None if unified else _lead_card(cfg, amd=backend in ("hip", "rocm"))
-        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified) else ""
+        unified = _amd_apu(cfg) or bool(cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma"))
+        amd = backend in ("hip", "rocm")
+        card = None if unified else _lead_card(cfg, amd=amd)
+        vram = None if unified else _card_gib(_gpu_indices(cfg)[0], amd)
+        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified, vram_gib=vram) else ""
     except Exception:  # noqa: BLE001 - a line, never a reason not to start
         return ""
 

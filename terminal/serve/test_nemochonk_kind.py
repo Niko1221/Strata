@@ -230,11 +230,12 @@ class DraftingDefaultNote(unittest.TestCase):
     PACK_ARGS = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "--ctx", "131072"]
     RTX5090 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 5090"}
     RTX3090 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 3090"}
+    RTX2080 = {"vendor": "nvidia", "name": "NVIDIA GeForce RTX 2080 Ti"}
     R9700 = {"vendor": "amd", "name": "AMD Radeon AI PRO R9700"}
 
-    def note(self, cfg, card):
+    def note(self, cfg, card, gib=31.4):
         from unittest import mock
-        with mock.patch.object(K, "_lead_card", return_value=card):
+        with mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib):
             return K.drafting_default_note(cfg, list(cfg["args"]))
 
     def args(self, cfg, card, gib):
@@ -245,15 +246,16 @@ class DraftingDefaultNote(unittest.TestCase):
 
     def test_the_line(self):
         from strata_control import nemochonk_family as F
-        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX5090), F.DRAFT_NOT_DOWNLOADED_WORDS)
-        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, self.R9700), "")                      # RDNA4: not a default in 0.2.35.1
-        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX3090), "")                           # a card that does not draft: plain is the default, nothing to say
-        self.assertEqual(self.note({"args": self.PACK_ARGS}, None), "")                                   # the card cannot be read
-        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "sycl"}, None), "")
-        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "metal"}, None), "")
-        self.assertEqual(self.note({"args": self.PACK_ARGS, "mtp": False}, self.RTX5090), "")            # the app's Off
-        self.assertEqual(self.note({"args": self.PACK_ARGS, F.DMTP5_CONFIG_KEY: "C:/m/D.strata"}, self.RTX5090), "")
-        self.assertEqual(self.note({"args": ["--model", "C:/m/x.gguf"]}, self.RTX5090), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX5090, 31.4), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "hip"}, self.R9700, 31.9), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX3090, 23.6), F.DRAFT_NOT_DOWNLOADED_WORDS)
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, self.RTX2080, 11.0), "")                      # Turing: does not draft
+        self.assertEqual(self.note({"args": self.PACK_ARGS}, None, None), "")                              # the card cannot be read
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "sycl"}, None, None), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "backend": "metal"}, None, None), "")
+        self.assertEqual(self.note({"args": self.PACK_ARGS, "mtp": False}, self.RTX5090, 31.4), "")        # the app's Off
+        self.assertEqual(self.note({"args": self.PACK_ARGS, F.DMTP5_CONFIG_KEY: "C:/m/D.strata"}, self.RTX5090, 31.4), "")
+        self.assertEqual(self.note({"args": ["--model", "C:/m/x.gguf"]}, self.RTX5090, 31.4), "")
 
     def test_the_line_is_said_once_and_the_args_are_unchanged(self):
         from unittest import mock
@@ -267,20 +269,23 @@ class DraftingDefaultNote(unittest.TestCase):
     def test_a_drafting_start_keeps_the_drafters_room(self):
         dm = {"nemochonk_dmtp5": "C:/m/D.strata"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **dm}, self.RTX5090, 31.4)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "30.15")                       # 31.4 - 1.25 (no pictures)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")                       # 31.4 - 0.35 Fast Partial-MTP (no pictures)
         vis = {**dm, "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **vis}, self.RTX5090, 31.4)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "28.25")                       # - 1.9 for the GPU picture reader
+        self.assertEqual(got[got.index("--vram-gib") + 1], "29.15")                       # 31.4 - 0.35 - 1.9 for GPU picture reader
         cpu = {**vis, "nemochonk_vision_device": "cpu"}
         got, _ = self.args({"args": list(self.PACK_ARGS), **cpu}, self.RTX5090, 31.4)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "30.15")
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.05")
         got, _ = self.args({"args": list(self.PACK_ARGS), **dm, "backend": "hip"}, self.R9700, 31.9)
-        self.assertEqual(got[got.index("--vram-gib") + 1], "30.65")
+        self.assertEqual(got[got.index("--vram-gib") + 1], "31.55")
+        got, _ = self.args({"args": list(self.PACK_ARGS), **dm}, self.RTX3090, 23.6)
+        self.assertIn("--dmtp5", got)
+        self.assertEqual(got[got.index("--vram-gib") + 1], "23.25")                       # RTX 3090 drafts with Fast Partial-MTP (0.35 GiB hold)
         plain, _ = self.args({"args": list(self.PACK_ARGS)}, self.RTX5090, 31.4)
-        self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card, as in 0.2.35
+        self.assertNotIn("--vram-gib", plain)                                              # no drafter, no pictures: ALL the card
         pics = {"nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         plainpic, _ = self.args({"args": list(self.PACK_ARGS), **pics}, self.RTX5090, 31.4)
-        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room (5090 plain OOM)
+        self.assertEqual(plainpic[plainpic.index("--vram-gib") + 1], "29.5")               # no drafter, pictures on the card, 40 % resident: the picture room
         cpupic, _ = self.args({"args": list(self.PACK_ARGS), **pics, "nemochonk_vision_device": "cpu"}, self.RTX5090, 31.4)
         self.assertNotIn("--vram-gib", cpupic)
         mine, _ = self.args({"args": list(self.PACK_ARGS), **dm, "user_args": ["--vram-gib", "20"]}, self.RTX5090, 31.4)
@@ -288,13 +293,13 @@ class DraftingDefaultNote(unittest.TestCase):
 
     def test_an_old_opt_in_on_a_card_that_does_not_draft_is_not_loaded(self):
         from strata_control import nemochonk_family as F
-        got, said = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, self.RTX3090, 23.6)
+        got, said = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata"}, self.RTX2080, 11.0)
         self.assertNotIn("--dmtp5", got)
         self.assertNotIn("--vram-gib", got)
         said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
         unknown, _ = self.args({"args": list(self.PACK_ARGS), "nemochonk_dmtp5": "C:/m/D.strata", "backend": "hip"}, None, 31.9)
         self.assertIn("--dmtp5", unknown)                                                  # an AMD card on Windows cannot be read: the key's word (setup wrote it from the plan)
-        hand, _ = self.args({"args": list(self.PACK_ARGS), "user_args": ["--dmtp5", "MY"]}, self.RTX3090, 23.6)
+        hand, _ = self.args({"args": list(self.PACK_ARGS), "user_args": ["--dmtp5", "MY"]}, self.RTX2080, 11.0)
         self.assertIn("--dmtp5", hand)                                                     # the person's own flag stays
 
     def test_layer_split_of_is_always_false_for_nemochonk(self):
