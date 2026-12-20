@@ -312,6 +312,16 @@ struct GlimmerEngine::Impl {
         return e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0);
     }();
     SuffixDrafter suffix;
+    const bool prof_ops = (std::getenv("GLIMMER_PROFILE_OPS") != nullptr &&
+                           std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0);
+    struct OpStat { double ms = 0.0; uint64_t calls = 0; double bytes = 0.0; };
+    OpStat op_stats[8];          // 0=qkvg, 1=attn, 2=wo, 3=ffn_gu, 4=ffn_dn, 5=lm_head, 6=norm_misc, 7=draft
+    OpStat qtype_stats[64];      // indexed by ggml_type (0..63)
+    int prof_op_cat = -1;
+    int prof_op_t_filter = 16;   // record ops when T == prof_op_t_filter (updated in generate)
+    bool prof_ops_active = false;
+    cudaEvent_t ev_op0 = nullptr;
+    cudaEvent_t ev_op1 = nullptr;
     static constexpr int kMaxDraft = 16;
 
     DeviceWorkspace ws[2];
@@ -524,6 +534,11 @@ struct GlimmerEngine::Impl {
         h_emb.resize(static_cast<size_t>(kMaxChunk) * H);
         h_logits.resize(cfg.vocab_size);
         h_ids.resize(kMaxDraft);
+        if (prof_ops && model.num_gpus == 1) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&ev_op0));
+            GLIMMER_CUDA_CHECK(cudaEventCreate(&ev_op1));
+        }
     }
 
     ~Impl() {
@@ -531,6 +546,8 @@ struct GlimmerEngine::Impl {
             cudaSetDevice(d);
             if (ws[d].stream) cudaStreamSynchronize(ws[d].stream);
         }
+        if (ev_op0) { cudaSetDevice(0); cudaEventDestroy(ev_op0); ev_op0 = nullptr; }
+        if (ev_op1) { cudaSetDevice(0); cudaEventDestroy(ev_op1); ev_op1 = nullptr; }
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
         if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
@@ -543,6 +560,28 @@ struct GlimmerEngine::Impl {
 
     void project(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                  int T, bool reuse_q8_1 = false) {
+        const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 &&
+                               prof_op_cat >= 0 && prof_op_cat < 8 && T == prof_op_t_filter;
+        if (time_this) cudaEventRecord(ev_op0, w.stream);
+        project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1);
+        if (time_this) {
+            cudaEventRecord(ev_op1, w.stream);
+            cudaEventSynchronize(ev_op1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev_op0, ev_op1);
+            op_stats[prof_op_cat].ms += ms;
+            op_stats[prof_op_cat].calls += 1;
+            op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
+            if (mat.ggml_type >= 0 && mat.ggml_type < 64 && prof_op_cat != 7) {
+                qtype_stats[mat.ggml_type].ms += ms;
+                qtype_stats[mat.ggml_type].calls += 1;
+                qtype_stats[mat.ggml_type].bytes += static_cast<double>(mat.bytes);
+            }
+        }
+    }
+
+    void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
+                       int T, bool reuse_q8_1 = false) {
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.nc_img_valid = false;
@@ -840,11 +879,14 @@ struct GlimmerEngine::Impl {
             }
 
             // Q, K, V, Gate (reuse x_norm quantization)
+            prof_op_cat = 0;
             project(w, lw.wq, w.x_norm, w.q, T, false);
             project(w, lw.wk, w.x_norm, w.k, T, true);
             project(w, lw.wv, w.x_norm, w.v, T, true);
             project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
 
+            const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_attn) cudaEventRecord(ev_op0, w.stream);
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
             if (kv_mode == KvMode::Q8_0) {
@@ -969,17 +1011,29 @@ struct GlimmerEngine::Impl {
             }
 
             kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
+            if (time_attn) {
+                cudaEventRecord(ev_op1, w.stream);
+                cudaEventSynchronize(ev_op1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0, ev_op1);
+                op_stats[1].ms += ms;
+                op_stats[1].calls += 1;
+            }
 
+            prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, false);
 
             kernels::k_residual_rmsnorm<<<T, 256, 0, w.stream>>>(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps);
 
             // FFN: gate, up, SwiGLU, down
+            prof_op_cat = 3;
             project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
             project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
             kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+            prof_op_cat = 4;
             project(w, lw.wffn_down, w.ffn_act, w.branch, T, false);
+            prof_op_cat = -1;
 
             const bool last = (l == cfg.n_layers - 1);
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
@@ -1028,7 +1082,9 @@ struct GlimmerEngine::Impl {
             const bool all_logits = (capture_taps && T <= kMaxDraft);
             const int logit_rows = all_logits ? T : 1;
             const float* logit_x = w.x_norm + (all_logits ? 0 : static_cast<size_t>(T - 1) * H);
+            prof_op_cat = 5;
             project(w, model.output_weight, logit_x, w.logits, logit_rows, false);
+            prof_op_cat = -1;
             kernels::k_softcap_scale<<<(logit_rows * cfg.vocab_size + 255) / 256, 256, 0, w.stream>>>(
                 w.logits, logit_rows * cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap);
         }
@@ -1059,7 +1115,7 @@ struct GlimmerEngine::Impl {
                                            static_cast<size_t>(T) * H * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
 
-        if (model.num_gpus == 1 && T == 1 && compute_logits && !capture_taps) {
+        if (!prof_ops_active && model.num_gpus == 1 && T == 1 && compute_logits && !capture_taps) {
             if (!graph_t1_tried) {
                 graph_t1_tried = true;
                 cudaGraph_t g = nullptr;
@@ -1085,7 +1141,7 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
-        if (model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
+        if (!prof_ops_active && model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
             if (!graph_t16_tried) {
                 graph_t16_tried = true;
                 cudaGraph_t g = nullptr;
@@ -1602,6 +1658,12 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     const double t_dec_start = now_sec();
+    if (impl_->prof_ops && impl_->model.num_gpus == 1) {
+        for (auto& s : impl_->op_stats) s = {};
+        for (auto& s : impl_->qtype_stats) s = {};
+        impl_->prof_op_t_filter = use_dflash ? impl_->model.df_cfg.block_size : 1;
+        impl_->prof_ops_active = true;
+    }
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
     int suffix_rounds = 0, suffix_accepted = 0;
     const bool suffix_active = use_dflash && impl_->use_suffix &&
@@ -1686,12 +1748,42 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
     const double t_end = now_sec();
+    const bool did_prof_ops = impl_->prof_ops_active;
+    impl_->prof_ops_active = false;
     stats.decode_s = t_end - t_dec_start;
     stats.wall_s = t_end - t_start;
     stats.generated_tokens = static_cast<int>(generated.size());
     stats.tok_s = (stats.generated_tokens > 1 && stats.decode_s > 0.0)
                       ? static_cast<double>(stats.generated_tokens - 1) / stats.decode_s
                       : 0.0;
+
+    if (did_prof_ops && stats.rounds > 1) {
+        const double r = static_cast<double>(stats.rounds - 1);
+        static const char* kCatNames[8] = {"qkvg", "attn", "wo", "ffn_gu", "ffn_dn", "lm_head", "misc", "draft"};
+        double sum_ms = 0.0;
+        std::fprintf(stderr, "[PROF_OPS] T=%d rounds=%.0f lm_head_gt=%d\n",
+                     impl_->prof_op_t_filter, r, impl_->model.output_weight.ggml_type);
+        for (int i = 0; i < 6; ++i) {
+            const auto& s = impl_->op_stats[i];
+            if (s.calls == 0) continue;
+            const double ms_r = s.ms / r;
+            const double gb_r = s.bytes / (r * 1e9);
+            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
+            sum_ms += ms_r;
+            std::fprintf(stderr, "[PROF_OPS]   cat=%-8s calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
+                         kCatNames[i], s.calls / r, ms_r, gb_r * 1000.0, gbps);
+        }
+        std::fprintf(stderr, "[PROF_OPS]   total_accounted=%.3f ms/r\n", sum_ms);
+        for (int gt = 0; gt < 64; ++gt) {
+            const auto& s = impl_->qtype_stats[gt];
+            if (s.calls == 0) continue;
+            const double ms_r = s.ms / r;
+            const double gb_r = s.bytes / (r * 1e9);
+            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
+            std::fprintf(stderr, "[PROF_OPS]   gt=%-2d calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
+                         gt, s.calls / r, ms_r, gb_r * 1000.0, gbps);
+        }
+    }
 
     if (prof && stats.rounds > 1) {
         const int r = stats.rounds - 1;
