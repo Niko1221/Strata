@@ -1,9 +1,17 @@
 import { Btn, Select } from './ui';
 import { useKept } from '../lib/kept-state';
-import { museLabel, museText as t, runMuse, useMuseRun, type MuseCard } from '../lib/muse-run';
+import { go, newSession, selectRemoteModel, setChatPreferences } from '../lib/store';
+import { useMuseChat, phaseName, museControl, museLabel, museText as t, runMuse, useMuseRun, type MuseCard } from '../lib/muse-run';
 
 export function MuseStatus() {
   const run = useMuseRun();
+  const chat = useMuseChat();
+  if (chat) return <div className="stack" role="status">
+    <strong>Muse-Glimmer · {museLabel(chat.key)} · {phaseName(chat)} {chat.pid && ' · PID '+chat.pid}</strong>
+    {chat.cards.map(c=><small key={c.bus ?? c.index}>GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
+    {chat.last && <small>{chat.turns} {t('ターン','turns')} · {t('プリフィル','Prefill')} {chat.last.prefillTps} tok/s · {t('デコード','Decode')} {chat.last.tps} tok/s</small>}
+    {chat.phase==='error' && <p className="inline-error">{t('GPUとモデルの設定を確認してください。','Check GPU and model settings.')}</p>}
+  </div>;
   if (!run) return null;
   const r = run.result;
   return <div className="stack" role="status" aria-live="polite">
@@ -26,7 +34,8 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
   const [ram, setRam] = useKept('muse.ram','');
   const [vram, setVram] = useKept('muse.vram','');
   const key = options.includes(chosen) ? chosen : options[0];
-  const busy = !!run?.busy || blocked;
+  const chat = useMuseChat();
+  const busy = !!run?.busy || blocked || !!chat;
   const valid = (s:string) => !s || (/^[1-9]\d*$/.test(s) && Number(s) <= 1048576);
   const budgetOk = valid(vram) && (only || valid(ram));
   const gpuOk = cards.length >= 1 && cards.length <= 2;
@@ -48,6 +57,14 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
       </div>
       {!budgetOk && <small className="inline-error">{t('上限は1〜1048576の整数で入力してください。','Enter 1–1048576 MiB.')}</small>}
     </section>}
+    <small>{t('常駐中はローカルの通常チャットでMuseを使います。テキスト専用、出力は最大128トークンです。','Resident Muse handles local text chats. Up to 128 output tokens.')}</small>
+    <div className="native-model-actions">
+      {chat ? <><Btn disabled={chat.phase==='stopping'} onClick={()=>void museControl('stop')}>{t('停止して解放','Unload')}</Btn>
+        <Btn variant="primary" disabled={chat.phase!=='ready'} onClick={()=>{
+          const s=newSession(); selectRemoteModel(null); setChatPreferences(s.id,{remoteModel:null,agent:false,useTools:false}); go('chat',s.id);
+        }}>{t('チャットを開く','Open chat')}</Btn></> :
+        <Btn variant="primary" disabled={busy || !key || !gpuOk || !budgetOk} onClick={()=>void museControl('start',key,{cards,qsa,vramOnly:only,ram:ram ? Number(ram):null,vram:vram ? Number(vram):null})}>{t('読み込んで常駐','Load for chat')}</Btn>}
+    </div>
     <label className="input-field"><span>{t('テキスト補完（任意）','Text completion (optional)')}</span>
       <textarea className="st-input" rows={3} style={{height:'auto',resize:'vertical'}} value={prompt} maxLength={12000} disabled={busy}
         onChange={e=>setPrompt(e.target.value)} placeholder={t('空欄でベンチマークを実行','Leave empty for the benchmark')}/></label>

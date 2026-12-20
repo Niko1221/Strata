@@ -31,3 +31,30 @@ export async function runMuse(key: string, prompt: string, options: Options) {
     publish({key, cards, busy:false, error:true});
   }
 }
+
+type Resident = { key:string; pid?:number; phase:'loading'|'ready'|'generating'|'stopping'|'error';
+  turns:number; cards:(MuseCard & {memoryMiB?:string; utilizationPct?:string; temperatureC?:string})[];
+  last?:{tps:number;prefillTps:number} };
+let resident:Resident|null = null;
+let serial = 0;
+export const getMuseChat = () => resident;
+export const useMuseChat = () => useSyncExternalStore(subscribe,getMuseChat,()=>null);
+export const phaseName = (r:Resident) => ({
+  loading:museText('読み込み中','Loading'),ready:museText('常駐中','Ready'),
+  generating:museText('生成中','Generating'),stopping:museText('解放中','Stopping'),error:museText('起動失敗','Failed')
+})[r.phase];
+export async function museControl(action?:'start'|'stop',key?:string,options?:Options) {
+  const ticket = ++serial;
+  const path = '/api/muse/chat';
+  type Reply = {resident:Resident|null};
+  try {
+    const result = action ? await api.post<Reply>(path,{action,key,options}) : await api.get<Reply>(path);
+    if (serial !== ticket) return;
+    resident = result.resident;
+  } catch {
+    if (serial !== ticket) return;
+    if (!resident && !action) return;
+    resident = {phase:'error',key:key ?? resident?.key ?? 'moe4',cards:options?.cards ?? [],turns:0};
+  }
+  listeners.forEach(listener=>listener());
+}

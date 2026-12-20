@@ -1,3 +1,4 @@
+import { getMuseChat } from './muse-run';
 import { workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';
@@ -2626,9 +2627,14 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
           ? previewSession.preferences.remoteModel
           : ((sessionId ? state.activeSession === sessionId : true) ? state.remoteModel : null),
       );
+  const muse = !previewRemote && !reattach ? getMuseChat() : null;
+  if (muse && (muse.phase !== 'ready' || !muse.pid || resume || planStart || options.webSearch || pendingChatPhotos(sessionId).length)) {
+    pushToast('info','Muse-Glimmer','常駐中のMuseには通常のテキストを送信してください。');
+    return;
+  }
   const previewModel = state.library?.loaded ?? state.library?.current ?? null;
   // Whatever sent this (the box, a loop, a plan): with no model to answer, say so in plain words and start nothing.
-  if (state.connection === 'live' && !reattach) {
+  if (state.connection === 'live' && !reattach && !muse) {
     // The first read of the engine's state has not come back yet: do not say "no model" about something not known yet, and do not send.
     if (!nativeState() && !previewRemote && !previewModel) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
     const why = noModelNotice(nativeState(), { remote: !!previewRemote, libraryLoaded: !!previewModel });
@@ -2762,11 +2768,11 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
         previousContextUsed: transcript.at(-1)?.contextUsed,
         model: turnModel,
         remoteModel: turnRemote,
-        nativeModelId: turnNativeId,
+        ...(muse ? {musePid:muse.pid} : {nativeModelId:turnNativeId}),
         ...(imageIds ? { imageIds } : {}),
-        useTools: turnPrefs.useTools,
+        useTools: !muse && turnPrefs.useTools,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
-        ...(turnPrefs.agent === false ? { agent: false } : {}),
+        ...(muse || turnPrefs.agent === false ? { agent: false } : {}),
         thinking: turnPrefs.thinking ?? ((() => { const n = nativeState(); const i: any = n?.instances.find((x: any) => x.id === n.defaultId) ?? n?.instances[0]; if (state.remoteModel || !i) return 'Medium'; const model = String(i.model ?? i.apiModelId ?? ''); const is = (family: string, re: RegExp) => i.arch === family || re.test(model); return is('nemochonk',/^nemochonk/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium'; })()),
         thinkingBudget: turnPrefs.thinkingBudget,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.

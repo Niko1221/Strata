@@ -1,3 +1,4 @@
+import { useMuseChat } from '../lib/muse-run';
 import {useReadAloud} from '../lib/read-aloud';
 import { WebSearchDialog } from '../components/WebSearchDialog';
 import { BtwReplies } from '../components/BtwReplies';
@@ -608,7 +609,8 @@ export function ChatScreen() {
         return () => window.removeEventListener('keydown', onKey);
     }, [focusMode]);
     const nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready')), queuedPhotos = useChatPhotos(session?.id);
-    const readyForChat = !!loaded || nativeReady;
+    const museReady = useMuseChat()?.phase === 'ready';
+    const readyForChat = museReady || !!loaded || nativeReady;
     const supervised = useStore(s => s.library?.mode === 'real' && !!s.library.loaded && s.engine?.engine.running === true);
     const autonomous = session?.preferences?.agent !== false && (supervised || nativeReady || !!(session?.preferences?.remoteModel ?? remote));
     const numberQuotes = useStore(s => s.numberQuotes);
@@ -690,7 +692,7 @@ export function ChatScreen() {
         }
         if (timeSkip === null) {
             // No model to answer: say so plainly (or show the download), and do not start a run.
-            const why = noModelNotice(nativeState(), { libraryLoaded: !!loaded });
+            const why = noModelNotice(nativeState(), { libraryLoaded: museReady || !!loaded });
             if (why) { pushToast('info', tr(why.title), tr(why.message)); return; }
         }
         actions.setDraft('');
@@ -698,7 +700,7 @@ export function ChatScreen() {
         if (session) clearQuotes(session.id);
         void sendMessage(session ? quotedMessage(quotes, text, numberQuotes) : text, webSearch && webSearch.sessionId === session?.id ? { webSearch } : {});
         setWebSearch(null);
-    }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, loaded, webSearch, autonomous]);
+    }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, loaded, museReady, webSearch, autonomous]);
     const onComposerKey = useCallback((_e: React.KeyboardEvent) => { }, []);
     if (!session) {
         return (<>
@@ -986,7 +988,7 @@ function Composer({ onSearch, searchControls, composerRef, loaded, streaming, on
     const defaultMode = useStore(s => s.chatDefaults.mode);
     const chatMode = session?.preferences?.mode ?? defaultMode;
     const remotePick = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
-    const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady });
+    const canChat = useMuseChat()?.phase === "ready" || hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady });
     const whileBusy = useStore(s => s.whileBusy), parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
     const quoteList = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));

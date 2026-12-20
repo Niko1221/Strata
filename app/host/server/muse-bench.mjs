@@ -36,3 +36,5 @@ export async function benchmark(key, prompt = '', env = process.env, launch = ex
     running = false;
   }
 }
+
+export const busy = () => running;

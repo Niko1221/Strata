@@ -9,7 +9,7 @@ globalThis.__monitorUI = {};
 globalThis.window = {location: {origin: 'http://127.0.0.1:12345'}};
 globalThis.localStorage = {getItem: () => null};
 const boundary = {
-  store: `const c=globalThis.__monitorUI; export const useStore=fn=>fn(c.store),liveChatIds=()=>c.working;
+  store: `export const selectRemoteModel=()=>{},setChatPreferences=()=>{}; const c=globalThis.__monitorUI; export const useStore=fn=>fn(c.store),liveChatIds=()=>c.working;
     export const bootstrap=()=>{c.retries++;return Promise.resolve()};
     export const bootOnce=()=>{},setNavOpen=()=>{},setFocus=()=>{},addWorkspace=()=>{},deleteSession=()=>{},deleteWorkspaceSessions=()=>{},moveSession=()=>{},newSession=()=>{},toggleArchive=()=>{},go=()=>{},isUnread=()=>false,pickWorkspace=()=>{},pushToast=()=>{},renameSession=()=>{},removeWorkspace=()=>{},renameWorkspace=()=>{},selectSession=()=>{},setActiveWorkspace=()=>{},togglePin=()=>{},toggleRail=()=>{},setTheme=()=>{},
     getState=()=>c.store,loopChatIds=()=>[],flushSessions=async()=>({}),markAutoUpdateChecked=()=>{},deleteSelectedSessions=async()=>true,deleteDamagedChat=async()=>{};`,

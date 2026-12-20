@@ -230,6 +230,7 @@ if (control) {
 const fileDownloads=createDownloads({control});
 import { NATIVE_FIELDS as expertFields, SPEED_SWITCHES as expertSwitches } from './native-settings.mjs';
 import { museSelection } from './muse-selection.mjs';
+import * as museChat from './muse-chat.mjs';
 import * as museBench from './muse-bench.mjs';
 import * as benchmarks from './benchmarks.mjs';
 // Control verifies process identity and the lost owner. Never stop another live desktop or CLI runtime.
@@ -1632,6 +1633,19 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/expert-catalog' && method==='GET') {
     return json(res,200,[...expertFields,...expertSwitches].map(({id,label,group})=>({id,label,group})));
   }
+  if(path==='/api/muse/chat') {
+    res.removeHeader('access-control-allow-origin');
+    if (!localReferenceControl(req)) return error(res,403,'Local Muse only');
+    if (method==='POST') {
+      const {action,key,options} = await readBody(req);
+      if (action==='stop') museChat.stop();
+      else if (action==='start') {
+        try { museChat.start(key,await museSelection(options)); }
+        catch { return error(res,409,'Check Muse settings or stop the current run.'); }
+      } else return error(res,400,'Unknown action');
+    }
+    return json(res,200,{resident:museChat.status()});
+  }
   if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets());
   if(path==='/api/benchmarks/muse' && method==='POST'){
     const {key,prompt,options}=await readBody(req);
@@ -1642,6 +1656,7 @@ async function api(req, res, path, method, url) {
       catch { return json(res,400,{error:'Invalid GPU selection or memory budget'}); }
     }
     try {
+      if (museChat.active()) return error(res,409,'Stop Muse chat first');
       const result = await museBench.benchmark(key,prompt,selection?.local);
       return json(res,200,selection ? {...result, cards:selection.chosen} : result);
     }
@@ -3136,6 +3151,21 @@ async function api(req, res, path, method, url) {
   // --- chat ---------------------------------------------------------------
   if ((path === '/api/chat/stream' || path === '/api/plan/start-goal') && method === 'POST') {
     const body = await readBody(req,12*1024*1024);
+    if (body.musePid !== undefined) {
+      res.removeHeader('access-control-allow-origin');
+      if (!localReferenceControl(req)) return error(res,403,'Local Muse only');
+      if (path !== '/api/chat/stream' || body.remoteModel || body.goalAction || body.webResultId ||
+          body.nativeModelId || body.imageIds || body.useTools || typeof body.message !== 'string' || !Array.isArray(body.history))
+        return error(res,400,'Muse supports ordinary text chat only');
+      res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','Cache-Control':'no-store'});
+      const controller = new AbortController();
+      res.on('close',()=>controller.abort());
+      const send = frame=>{ if (!res.destroyed) res.write(JSON.stringify(frame)+'\n'); };
+      try { await museChat.chat(body.musePid,[...body.history,{role:'user',content:body.message}],send,controller.signal); }
+      catch (e) { send({type:'error',message:e.message}); }
+      res.end();
+      return;
+    }
     let webReferences=null;
     if (body.webResultId !== undefined) {
       res.removeHeader('access-control-allow-origin');
@@ -3674,6 +3704,7 @@ let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
   llamaMemory.close();
+  museChat.stop();
   nativeHakuaChat.close();
   skillLearning.close();
   clearInterval(housekeepingTimer);

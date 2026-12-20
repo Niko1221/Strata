@@ -356,6 +356,8 @@ def parser() -> argparse.ArgumentParser:
                               help="require the runtime instance shown in a restart recipe plan")
             item.add_argument("--if-source-sha256", metavar="SHA256",
                               help="require the candidate run-config bytes shown in a restart recipe plan")
+    from strata_cli import muse_chat
+    muse_chat.configure(sp.add_parser("muse", help="Muse-Glimmer resident text chat"))
     bench = sp.add_parser("bench", help="explicit serving benchmark with local JSON evidence")
     bench_sp = bench.add_subparsers(dest="bench_command", required=True)
     from strata_cli import muse_bench
@@ -2541,6 +2543,13 @@ def main(argv: list[str] | None = None) -> int:
             print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
             return 2
         ap.error("unrecognized arguments: " + " ".join(extras))
+    if a.command == "muse":
+        from strata_cli import muse_chat
+        try:
+            return muse_chat.run(a)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Muse: {exc}", file=sys.stderr)
+            return 1
     if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")

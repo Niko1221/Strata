@@ -23,7 +23,7 @@ export const go=()=>{},setSettingsSection=()=>{};`,
  export const isNativeJobBusy=j=>j.state==='running'||j.state==='cancelling';
  export const loadNativeChatModel=model=>{window.__nativeLoads.push(model);return new Promise((resolve,reject)=>{window.__finishNative=ok=>{if(!ok){reject(new Error('Model load failed'));return;}const id='instance-'+model;put({instances:[{id,model,label:'Q38 test',status:'ready',gpus:[]}]});resolve(id);};});};
  export const selectNativeChatInstance=async id=>{window.__nativeSelections.push(id);put({defaultId:id});};`,
-  i18n: 'export const localeTag=()=>\'en-US\';export const tr=(value,args)=>typeof value===\'string\'?value.replace(/\\{(\\d+)\\}/g,(_,i)=>args?.[i]??_):value;',
+  i18n: 'export const currentLanguage=()=>localeTag();export const localeTag=()=>\'en-US\';export const tr=(value,args)=>typeof value===\'string\'?value.replace(/\\{(\\d+)\\}/g,(_,i)=>args?.[i]??_):value;',
   ui: `import React from 'react';export const Icon=()=>null,Bar=()=>null,ErrorNotice=({message})=><p role="alert">{message}</p>;
 export const Btn=({children,onClick,disabled})=><button onClick={onClick} disabled={disabled}>{children}</button>;
 export const Dialog=({open,title,children,actions})=>open?<section role="dialog" aria-label={title}>{children}{actions}</section>:null;`,
