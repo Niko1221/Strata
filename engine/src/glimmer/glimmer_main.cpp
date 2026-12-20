@@ -613,6 +613,7 @@ int main(int argc, char** argv) {
         std::string image_cache_dir;
         int image_cache_disk_mib = 2048;
         int image_cache_disk_days = 30;
+        int split_layer = 0;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
@@ -636,6 +637,7 @@ int main(int argc, char** argv) {
             else if (a == "--image-cache-dir" && i + 1 < argc) image_cache_dir = argv[++i];
             else if (a == "--image-cache-disk-mib" && i + 1 < argc) image_cache_disk_mib = std::max(0, std::stoi(argv[++i]));
             else if (a == "--image-cache-disk-days" && i + 1 < argc) image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
+            else if (a == "--split-layer" && i + 1 < argc) split_layer = std::max(0, std::stoi(argv[++i]));
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
@@ -678,7 +680,8 @@ int main(int argc, char** argv) {
 
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
                              mmproj_path, mmproj_keep_ram,
-                             image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days);
+                             image_cache_mib, image_cache_dir, image_cache_disk_mib, image_cache_disk_days,
+                             split_layer);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));

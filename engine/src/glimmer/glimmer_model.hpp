@@ -262,7 +262,7 @@ public:
         return m;
     }
 
-    void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus) {
+    void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int split_override = 0) {
         if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
         num_gpus = gpus;
 
@@ -316,7 +316,24 @@ public:
             cfg.vocab_size = tok_embd.vocab_size;
         }
 
-        split_layer = (num_gpus == 1) ? cfg.n_layers : (cfg.n_layers / 2);
+        if (num_gpus == 1) {
+            split_layer = cfg.n_layers;
+        } else if (split_override > 0 && split_override < cfg.n_layers) {
+            split_layer = split_override;
+        } else {
+            // Auto asymmetric split weighted by SM count x memory bus width (puts more layers on faster GPU, e.g. RTX 5080 vs 4060 Ti).
+            double bw0 = 1.0, bw1 = 1.0;
+            cudaDeviceProp p0{}, p1{};
+            if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
+                cudaGetDeviceProperties(&p1, 1) == cudaSuccess) {
+                bw0 = std::max(1.0, static_cast<double>(p0.multiProcessorCount) * p0.memoryBusWidth);
+                bw1 = std::max(1.0, static_cast<double>(p1.multiProcessorCount) * p1.memoryBusWidth);
+            }
+            const int auto_s = static_cast<int>(std::llround(cfg.n_layers * (bw0 / (bw0 + bw1))));
+            split_layer = std::max(1, std::min(cfg.n_layers - 1, auto_s));
+            std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
+                         split_layer, cfg.n_layers, bw0, bw1);
+        }
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
         layers.resize(cfg.n_layers);

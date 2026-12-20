@@ -40,7 +40,8 @@ public:
                   int image_cache_mib = 512,
                   const std::string& image_cache_dir = "",
                   int image_cache_disk_mib = 2048,
-                  int image_cache_disk_days = 30);
+                  int image_cache_disk_days = 30,
+                  int split_layer = 0);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;

@@ -228,6 +228,87 @@ __global__ void k_gqa_attention(const float* __restrict__ q,
     orow[lane + 96] = o3 * inv_l;
 }
 
+// Warp-parallel FP16 GQA attention (8 warps / 256 threads + vectorized half2 loads).
+// Replaces the 1-warp serial k_gqa_attention for decode/verify T<=16 and draft attention.
+// Grid: (n_head, T), Block: 256. head_dim=128 (32 lanes x 4 values = 2 half2 per lane).
+__global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
+    const float* __restrict__ q,
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+    int sw_win, bool causal, float scale) {
+    constexpr int kWarps = 8, kWidth = 128;
+    const int pos0 = *d_pos;
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int kv_h = h / (n_head / n_kv);
+    const int q_pos = pos0 + row;
+    const int end_p = causal ? (q_pos + 1) : pos0;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int n_pos = end_p - p0;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim + 4 * lane;
+    const float q0 = qr[0], q1 = qr[1], q2 = qr[2], q3 = qr[3];
+
+    float l = 0.0f, m = -INFINITY, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int p = warp; p < n_pos; p += kWarps) {
+        const int slot = (sw_win > 0) ? ((p0 + p) % sw_win) : (p0 + p);
+        const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + 4 * lane;
+        const __half2 kh0 = *reinterpret_cast<const __half2*>(cache_k + kv_off);
+        const __half2 kh1 = *reinterpret_cast<const __half2*>(cache_k + kv_off + 2);
+        const float2 kf0 = __half22float2(kh0);
+        const float2 kf1 = __half22float2(kh1);
+        float dot = q0 * kf0.x + q1 * kf0.y + q2 * kf1.x + q3 * kf1.y;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float s = dot * scale;
+        const float nm = fmaxf(m, s), corr = expf(m - nm), e = expf(s - nm);
+        l = l * corr + e;
+        m = nm;
+
+        const __half2 vh0 = *reinterpret_cast<const __half2*>(cache_v + kv_off);
+        const __half2 vh1 = *reinterpret_cast<const __half2*>(cache_v + kv_off + 2);
+        const float2 vf0 = __half22float2(vh0);
+        const float2 vf1 = __half22float2(vh1);
+        a0 = a0 * corr + e * vf0.x;
+        a1 = a1 * corr + e * vf0.y;
+        a2 = a2 * corr + e * vf1.x;
+        a3 = a3 * corr + e * vf1.y;
+    }
+
+    __shared__ float sh[kWarps][kWidth], sm[kWarps], sl[kWarps], sw[kWarps];
+    sh[warp][4 * lane + 0] = a0;
+    sh[warp][4 * lane + 1] = a1;
+    sh[warp][4 * lane + 2] = a2;
+    sh[warp][4 * lane + 3] = a3;
+    if (lane == 0) {
+        sm[warp] = m;
+        sl[warp] = l;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = sm[0], denom = 0.0f;
+        #pragma unroll
+        for (int w = 1; w < kWarps; ++w) mx = fmaxf(mx, sm[w]);
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            sw[w] = (sm[w] > -INFINITY) ? expf(sm[w] - mx) : 0.0f;
+            denom += sl[w] * sw[w];
+        }
+        sl[0] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+    if (threadIdx.x < kWidth) {
+        const int d = threadIdx.x;
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) v += sh[w][d] * sw[w];
+        out[(static_cast<size_t>(row) * n_head + h) * head_dim + d] = v * sl[0];
+    }
+}
+
 // GQA-tiled causal FlashAttention prefill for head_dim=128, n_head=32, n_kv=2 (group=16).
 // Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
 // Stages 32 KV tokens into shared memory once and reuses across 4 rows x 8 heads = 32 Q vectors.
@@ -528,9 +609,9 @@ __global__ void k_gqa_attention_q8_w(
         const int c = (sw_win > 0) ? ((p0 + p) % sw_win) : (p0 + p);
         const int8_t* kcell = cache_k8 + static_cast<size_t>(c) * stride;
         const int8_t* kp = kcell + kvh * head_dim;
-        float d = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) d += qv[j] * static_cast<float>(kp[4 * lane + j]);
+        const char4 kq = *reinterpret_cast<const char4*>(kp + 4 * lane);
+        const float d = qv[0] * static_cast<float>(kq.x) + qv[1] * static_cast<float>(kq.y) +
+                        qv[2] * static_cast<float>(kq.z) + qv[3] * static_cast<float>(kq.w);
         const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[g]);
         const float s = lane_sum(d * ks) * scale;
         const float nm = fmaxf(m, s), corr = expf(m - nm), e = expf(s - nm);
@@ -539,8 +620,12 @@ __global__ void k_gqa_attention_q8_w(
         const int8_t* vcell = cache_v8 + static_cast<size_t>(c) * stride;
         const int8_t* vp = vcell + kvh * head_dim;
         const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[g]);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) a[j] = a[j] * corr + e * static_cast<float>(vp[4 * lane + j]) * vs;
+        const float ev = e * vs;
+        const char4 vq = *reinterpret_cast<const char4*>(vp + 4 * lane);
+        a[0] = a[0] * corr + ev * static_cast<float>(vq.x);
+        a[1] = a[1] * corr + ev * static_cast<float>(vq.y);
+        a[2] = a[2] * corr + ev * static_cast<float>(vq.z);
+        a[3] = a[3] * corr + ev * static_cast<float>(vq.w);
     }
 
     __shared__ float sh[kWarps][kWidth], sm[kWarps], sl[kWarps], sw[kWarps];

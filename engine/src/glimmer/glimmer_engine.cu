@@ -306,7 +306,7 @@ struct GlimmerEngine::Impl {
     Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context,
          KvMode kv, bool use_elastic, int init_tokens, const std::string& mmproj, bool mmproj_ram,
          int image_cache_mib, const std::string& image_cache_dir,
-         int image_cache_disk_mib, int image_cache_disk_days)
+         int image_cache_disk_mib, int image_cache_disk_days, int split_override)
         : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
@@ -331,7 +331,7 @@ struct GlimmerEngine::Impl {
                 std::fprintf(stderr, "[glimmer] %s\n", log_line.c_str());
             }
         }
-        model.load(target_gguf, draft_gguf, gpus);
+        model.load(target_gguf, draft_gguf, gpus, split_override);
 
         const auto& cfg = model.cfg;
         if (cfg.head_dim != 128) {
@@ -836,7 +836,7 @@ struct GlimmerEngine::Impl {
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
                 } else {
-                    kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
+                    kernels::k_gqa_attention_fp16_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
                 }
@@ -1122,7 +1122,7 @@ struct GlimmerEngine::Impl {
                     w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
                     dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dsw, false);
 
-                kernels::k_gqa_attention<<<dim3(dc.n_head, M), 32, 0, w.stream>>>(
+                kernels::k_gqa_attention_fp16_w<<<dim3(dc.n_head, M), 256, 0, w.stream>>>(
                     w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
                     w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, false, attn_scale);
 
@@ -1202,11 +1202,11 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
                              bool elastic, int kv_init_tokens,
                              const std::string& mmproj_path, bool mmproj_keep_ram,
                              int image_cache_mib, const std::string& image_cache_dir,
-                             int image_cache_disk_mib, int image_cache_disk_days)
+                             int image_cache_disk_mib, int image_cache_disk_days, int split_layer)
     : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
                                    elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram,
                                    image_cache_mib, image_cache_dir,
-                                   image_cache_disk_mib, image_cache_disk_days)) {}
+                                   image_cache_disk_mib, image_cache_disk_days, split_layer)) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
