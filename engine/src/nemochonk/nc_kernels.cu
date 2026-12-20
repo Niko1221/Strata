@@ -2960,9 +2960,10 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     __shared__ uint32_t hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_rem;
-    __shared__ uint32_t s_write_cnt;
+    __shared__ uint32_t s_out;
+    __shared__ uint32_t s_ties;
 
-    if (tid == 0) { s_prefix = 0; s_rem = (uint32_t)topk; s_write_cnt = 0; }
+    if (tid == 0) { s_prefix = 0; s_rem = (uint32_t)topk; s_out = 0; s_ties = 0; }
     __syncthreads();
 
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -2991,20 +2992,90 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
         __syncthreads();
     }
 
+    // Tie-stable ordered emit (port of b45b1f651 k_topk_det): emit keys > thresh and the
+    // FIRST need_ties tied keys by position, strictly ascending, with zero atomicAdd races.
     const uint32_t thresh = s_prefix;
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) > thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
+    const uint32_t need_ties = s_rem;
+#if !defined(STRATA_USE_HIP)
+    __shared__ uint32_t s_weq[8];
+    __shared__ uint32_t s_wsel[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const uint32_t below = (1u << lane) - 1u;
+    for (int base = 0; base < kv_len; base += blockDim.x) {
+        if (s_out >= (uint32_t)topk) break;
+        const int j = base + tid;
+        uint32_t gt = 0, eq = 0;
+        if (j < kv_len) {
+            const uint32_t key = float_to_ordered_u32(s_row[j]);
+            gt = key > thresh;
+            eq = key == thresh;
         }
-    }
-    __syncthreads();
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) == thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
+        const uint32_t bq = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) s_weq[warp] = __popc(bq);
+        __syncthreads();
+        uint32_t eq_before = s_ties + __popc(bq & below);
+        for (int w = 0; w < warp; ++w) eq_before += s_weq[w];
+        const bool take_eq = eq && eq_before < need_ties;
+        const uint32_t sel = gt || take_eq;
+        const uint32_t bs = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) s_wsel[warp] = __popc(bs);
+        __syncthreads();
+        uint32_t pos = s_out + __popc(bs & below);
+        for (int w = 0; w < warp; ++w) pos += s_wsel[w];
+        if (sel && (int)pos < topk) dst[pos] = j;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ts = 0, so = 0;
+            for (int w = 0; w < 8; ++w) { ts += s_weq[w]; so += s_wsel[w]; }
+            s_ties += ts;
+            s_out += so;
         }
+        __syncthreads();
     }
+#else
+    __shared__ uint32_t s_scan[256];
+    for (int base = 0; base < kv_len; base += blockDim.x) {
+        if (s_out >= (uint32_t)topk) break;
+        const int j = base + tid;
+        uint32_t gt = 0, eq = 0;
+        if (j < kv_len) {
+            const uint32_t key = float_to_ordered_u32(s_row[j]);
+            gt = key > thresh;
+            eq = key == thresh;
+        }
+        s_scan[tid] = eq;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            uint32_t v = (tid >= off) ? s_scan[tid - off] : 0u;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+        const uint32_t eq_before = s_ties + s_scan[tid] - eq;
+        const uint32_t chunk_eq  = s_scan[255];
+        const bool take_eq = eq && eq_before < need_ties;
+        const uint32_t sel = gt || take_eq;
+        __syncthreads();
+        s_scan[tid] = sel;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            uint32_t v = (tid >= off) ? s_scan[tid - off] : 0u;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+        const uint32_t pos = s_out + s_scan[tid] - sel;
+        const uint32_t chunk_sel = s_scan[255];
+        if (sel && (int)pos < topk) dst[pos] = j;
+        __syncthreads();
+        if (tid == 0) {
+            s_ties += chunk_eq;
+            s_out += chunk_sel;
+        }
+        __syncthreads();
+    }
+#endif
 }
 
 // Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
@@ -3140,22 +3211,104 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
         __syncthreads();
     }
 
+    __shared__ uint32_t s_eq_cnt;
+    if (tid == 0) s_eq_cnt = 0;
+    __syncthreads();
+
     const uint32_t thresh = s_prefix;
+    const uint32_t need_ties = s_rem;
+    uint32_t local_eq = 0;
     for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
+        const uint32_t j = g_cand[i];
+        const uint32_t key = float_to_ordered_u32(__ldg(scores + j));
+        if (key > thresh) {
             uint32_t pos = atomicAdd(&s_wcnt, 1u);
             if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+        } else if (key == thresh) {
+            ++local_eq;
         }
+    }
+    if (local_eq) atomicAdd(&s_eq_cnt, local_eq);
+    __syncthreads();
+
+    if (need_ties == 0) return;
+
+    if (s_eq_cnt <= need_ties) {
+        for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+            const uint32_t j = g_cand[i];
+            if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
+                uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            }
+        }
+    } else {
+        // Tie-stable selection matching k_dsa_radix_topk: pick the need_ties smallest positions j
+        // with key == thresh via an ascending 4-pass 8-bit radix search over unique candidate positions.
+        __shared__ uint32_t s_jpref;
+        __shared__ uint32_t s_jrem;
+        if (tid == 0) { s_jpref = 0; s_jrem = need_ties; }
+        __syncthreads();
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            hist[tid] = 0;
+            __syncthreads();
+            const uint32_t jpref = s_jpref;
+            const uint32_t jmask = (shift == 24) ? 0u : (~0u << (shift + 8));
+            for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+                const uint32_t j = g_cand[i];
+                if ((j & jmask) == jpref && float_to_ordered_u32(__ldg(scores + j)) == thresh) {
+                    atomicAdd(&hist[(j >> shift) & 0xFFu], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t rem = s_jrem;
+                uint32_t chosen = 0;
+                for (int b = 0; b < 256; ++b) {
+                    uint32_t c = hist[b];
+                    if (c >= rem) { chosen = (uint32_t)b; break; }
+                    rem -= c;
+                }
+                s_jpref = jpref | (chosen << shift);
+                s_jrem = rem;
+            }
+            __syncthreads();
+        }
+        const uint32_t j_thresh = s_jpref;
+        for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+            const uint32_t j = g_cand[i];
+            if (j <= j_thresh && float_to_ordered_u32(__ldg(scores + j)) == thresh) {
+                uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            }
+        }
+    }
+}
+
+// Sort each top-k row ascending (port of b45b1f651 k_sort_topk_rows; invalid -1 entries go last)
+// so multi-block output matches k_dsa_radix_topk bit-for-bit and MQA sums keys in a fixed order.
+__global__ void k_dsa_sort_topk_rows(int32_t* __restrict__ rows, int topk) {
+    __shared__ int32_t s[2048];
+    int32_t* r = rows + (int64_t)blockIdx.x * topk;
+    const int tid = threadIdx.x;  // 1024 threads, two elements each
+    for (int i = tid; i < 2048; i += 1024) {
+        int32_t v = i < topk ? r[i] : 0x7fffffff;
+        s[i] = v < 0 ? 0x7fffffff : v;
     }
     __syncthreads();
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
-            uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+    for (int k = 2; k <= 2048; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < 2048; i += 1024) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool up = (i & k) == 0;
+                    const int32_t a = s[i], b = s[ixj];
+                    if ((a > b) == up) { s[i] = b; s[ixj] = a; }
+                }
+            }
+            __syncthreads();
         }
     }
+    for (int i = tid; i < topk; i += 1024) r[i] = s[i] == 0x7fffffff ? -1 : s[i];
 }
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
@@ -3183,7 +3336,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     // Decode (T == 1) and MTP / lookup verify steps (T <= 6): select one row at a time with the multi-block kernels. The
     // single-block path scans each row on one SM but runs the T rows side by side, so its cost follows the context length
     // and barely moves with T, while this one pays its launches once per row: it wins above ~8K keys per row.
-    if (T <= 6 && max_kv > 8192 * T && pos_start + 1 > topk && topk_scratch != nullptr) {
+    if (T <= 6 && max_kv > 8192 * T && pos_start + 1 > topk && topk <= 2048 && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;
@@ -3198,6 +3351,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             k_dsa_emit11<<<nb, 256, 0, stream>>>(row, kv_len, topk, g_meta, out, g_cand);
             k_dsa_finish11<<<1, 256, 0, stream>>>(row, topk, g_meta, out, g_cand);
         }
+        k_dsa_sort_topk_rows<<<T, 1024, 0, stream>>>(topk_out, topk);
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
