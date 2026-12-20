@@ -1,0 +1,45 @@
+# Strata, Qwen4-35B-A3B GGUF builds (GSQ-RCO, UD) on the Radeon 780M (gfx1103). For Dockhand or `docker compose up -d`.
+#
+# The image is built once on the host (Dockhand cannot build from a host folder), from the repository root:
+#   docker build -t strata-780m-qwen4-gguf:0.2.35 -f tools/docker/gfx1103-qwen4-gguf/Dockerfile .
+# Every setting comes from the stack's environment (.env beside this file): see start.py.
+name: strata-780m-qwen4
+
+services:
+  strata:
+    image: ${STRATA_IMAGE:-strata-780m-qwen4-gguf:0.2.35}
+    container_name: ${CONTAINER_NAME:-strata-780m-qwen4-server}
+    restart: unless-stopped
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8090}:8080"          # host address and port; BIND=0.0.0.0 for other devices (set API_KEY then)
+    environment:
+      MODEL_DIR: ${MODEL_DIR:-/models/gsq}                 # the build's files inside the container
+      BUILD: ${BUILD:-GSQ-RCO-IQ3_XXS}
+      CONTEXT: ${CONTEXT:-256k}
+      KV: ${KV:-int8}
+      EFFORT: ${EFFORT:-high}
+      MTP: ${MTP:-on}                                      # the draft layer packed from the file (mtp-rt-blk40)
+      PLE_IO: ${PLE_IO:-direct}                            # the 20 GiB n-gram table: read from the SSD (direct), not locked in RAM
+      MMAP_EXPERTS: ${MMAP_EXPERTS:-1}                     # experts mapped from the file, no second copy in RAM
+      MODEL_NAME: ${MODEL_NAME:-Qwen4-35B-A3B}
+      API_KEY: ${API_KEY:-}
+      ENGINE_ARGS: ${ENGINE_ARGS:-}
+      SERVER_ARGS: ${SERVER_ARGS:-}
+      STRATA_HC_Q8: ${STRATA_HC_Q8:-0}                     # 1: the hyper-connection projections read as the file's Q8_0, not a BF16 copy (780M, 0.2.29: decode +7% with MTP; near-tie tokens can differ)
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - strata-data:/data
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-39}"                                  # the host's video and render group ids (getent group video render)
+      - "${RENDER_GID:-105}"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    shm_size: 2gb
+    stop_grace_period: 2m
+    oom_score_adj: -500
+
+volumes:
+  strata-data:
