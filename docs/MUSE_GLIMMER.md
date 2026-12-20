@@ -28,8 +28,8 @@ strata-muse --export-tokenizer MODEL.gguf DIR
 | `--max-context N` | KV positions the run allocates (at least 256) |
 | `--kv TYPE` | `fp32`, `fp16` (default), `q8` (int8 + a scale per 32), `q4` |
 | `--tier-hot N` | FFNs of layers `N` and past stream from pinned host memory; negative keeps all resident |
-| `--tier-slots N` | VRAM scratch blobs the tiered copies ring through (default 2, max 4) |
-| `--chunk N` | rows of a batched prefill; also the extra KV ring cells (see below) |
+| `--tier-slots N` | VRAM scratch blobs the tiered copies ring through (default 2, max 8; values below 2 are raised to 2) |
+| `--chunk N` | rows of a batched prefill (1..`--max-context`); also the extra KV ring cells (see below) |
 | `--serve` | the stdio line protocol serve drives |
 | `--export-tokenizer GGUF DIR` | write the pack's tokenizer metadata into `DIR` as serve reads it; a `DIR` that already has `vocab.json` is left untouched |
 
@@ -37,20 +37,25 @@ Environment: `MUSE_IQ4_SPLIT=0` reads IQ4_XS in the GGUF row layout instead of t
 repack (parity check); `MUSE_DUMP=1` dumps per-layer activations; `MUSE_RAW` and `MUSE_GBENCH`
 are the kernel benches.
 
-The serve protocol (serve/muse_kind.py documents the client side):
+The serve protocol (the Terminal serve integration documents the client side):
 
     READY <ctx> stop
     PP <done> <total> <ms> <tok/s>      the prompt, chunk by chunk
     T <id> ...                          the tokens of a request
     DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> 0 0 0
 
+`PP`'s second field is the absolute prompt length, not the fresh tokens in this chunk. `DONE`
+uses the short nine-field form; the Flash-Next/Qwen engine's longer record is not implied. The
+Terminal integration parses these as its Muse dialect.
+
 ## Streaming the cold FFNs
 
 Each cold layer's three tensors are pinned once at load (`cudaHostAlloc`) and laid out back to
 back in a per-layer blob; the copy lands in one of the `--tier-slots` VRAM scratch blobs. At the
-head of layer `l`'s FFN the engine waits that layer's blob and issues the copy for the next cold
-layer on a second, non-blocking stream, so a layer's 213 MiB transfer runs under the previous
-layer's GEMVs. Two events per slot order the copy stream against the compute stream. The bytes
+head of layer `l`'s FFN the engine waits that layer's blob and issues the copy for the cold layer
+`slots - 1` ahead on a second, non-blocking stream, so a layer's 213 MiB transfer runs under the
+previous layer's GEMVs. The default of two slots prefetches one layer; values below two are raised
+to two. Two events per slot order the copy stream against the compute stream. The bytes
 copied are the quantized bytes themselves, so a tiered build is bit-identical to a resident one —
 greedy output is the same at every split tested.
 
@@ -112,7 +117,13 @@ check batching, but agreement between the two Strata programs does not verify th
 `engine/tests/muse_parity.sh` requires strict reference parity at 1000 and 2048 tokens. At 2049
 and 2100 it instead requires identical engine output with chunk 1 and chunk 256: the reference's
 per-token GEMV and the engine's batched GEMM can flip a top-two near-tie there even on the same
-baseline, so exact reference equality is not a valid boundary assertion.
+baseline, so exact reference equality is not a valid boundary assertion. `MUSE_KV="--kv q8"`
+passes a KV type to every engine call when the default FP16 KV does not fit; an engine that dies
+is reported with its stderr, never as an empty result.
+
+The pack's weight types must be among F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
+Any other GGUF type (a mixed UD pack carries IQ3_S `ffn_down` tensors, for example) is refused at
+load with the tensor's name and type instead of stopping the engine on its first reply.
 
 Use the independent tool regression on the Muse-Glimmer-1.5-30B-Uncensored IQ4_XS pack, with
 serve's Python environment and an idle GPU:

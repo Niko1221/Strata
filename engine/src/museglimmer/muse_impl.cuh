@@ -861,7 +861,7 @@ struct Tensor {
 
 size_t row_bytes_of(int type, int64_t n) {
     int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb)) return 0;
+    if (n <= 0 || !strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || n % be != 0) return 0;
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -1233,8 +1233,13 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
         err = "attention.key_length " + std::to_string(m.head_dim) + ": the kernels take a multiple of 32 in 32..128";
         return false;
     }
-    if (m.n_head_kv <= 0 || m.n_rot <= 0 || m.n_rot > m.head_dim) {
+    if (m.n_head_kv <= 0 || m.n_head % m.n_head_kv != 0 || m.n_rot <= 0 || m.n_rot > m.head_dim) {
         err = "attention head / rope metadata is inconsistent";
+        return false;
+    }
+    const strata::MetaValue* value_len = f0.get(p + "attention.value_length");
+    if (value_len && (int64_t) value_len->num() != m.head_dim) {
+        err = "attention.value_length differs from attention.key_length; this engine requires equal Q/K/V head widths";
         return false;
     }
     const strata::MetaValue* tok = f0.get("tokenizer.ggml.tokens");
@@ -1285,6 +1290,18 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             w.row_bytes = row_bytes_of(w.type, w.shape[0]);
             if (w.row_bytes == 0) {
                 err = ti.name + ": no row geometry for type " + ti.type_name();
+                return false;
+            }
+            switch (w.type) {   // the projections' kernels (gemv and gemm) read exactly these types
+            case T_F32: case T_F16: case T_BF16: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
+            case T_IQ4_XS:
+                break;
+            default:
+                err = ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel";
+                return false;
+            }
+            if (ti.name == "token_embd.weight" && w.type == T_F32) {
+                err = std::string("token_embd.weight: type ") + ti.type_name() + " has no row reader";   // embed() reads the quantized rows
                 return false;
             }
             if ((w.type == T_IQ4_XS || w.type == T_Q6_K) && w.shape[0] > m.n_ff) {

@@ -1118,7 +1118,7 @@ if(STRATA_BUILD_MUSE_GLIMMER)
   target_link_libraries(strata-muse PRIVATE strata_museglimmer CUDA::cudart)
   if(TARGET strata)
     target_link_libraries(strata PRIVATE strata_museglimmer)
-    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1 STRATA_MUSE_GLIMMER_RUNS=1)
   endif()
 endif()
 

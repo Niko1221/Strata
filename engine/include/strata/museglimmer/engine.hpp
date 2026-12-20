@@ -5,7 +5,7 @@
 
 namespace strata::museglimmer {
 
-/// strata-muse-ref --model FILE [--tokens IDS] [--n N] [--ctx N] [--dump-logits FILE].  Returns the process exit code.
+/// strata-muse-ref --model FILE [--tokens IDS] [--n N] [--ctx N].  Returns the process exit code.
 int ref_main(int argc, char** argv);
 
 /// strata-muse: the serve engine (and the one-shot runner) this family is served from.

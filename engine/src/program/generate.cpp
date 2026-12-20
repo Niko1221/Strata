@@ -4115,15 +4115,17 @@ int main(int argc, char** argv) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
-#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
-#elif defined(STRATA_HY4_FLASH_RUNS)
-            std::printf("qwen4exp hy_v4_flash\n");
-#elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
-#else
-            std::printf("qwen4exp\n");
+            std::string families = "qwen4exp";
+#if defined(STRATA_HAVE_QWEN35)
+            families += " qwen35moe";
 #endif
+#if defined(STRATA_HY4_FLASH_RUNS)
+            families += " hy_v4_flash";
+#endif
+#if defined(STRATA_MUSE_GLIMMER_RUNS)
+            families += " muse-glimmer";
+#endif
+            std::printf("%s\n", families.c_str());
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
