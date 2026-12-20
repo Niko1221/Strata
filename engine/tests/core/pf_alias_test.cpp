@@ -142,8 +142,6 @@ void test_env_and_default_off() {
     CHECK(pf_alias_group_scratch_opt(false, "1"));
     CHECK(pf_alias_noborrow_ring_override(false) == 0);
     CHECK(pf_alias_noborrow_keep_mib(false) == 3072);
-    CHECK(!pf_alias_verify_lazy_staging(false, true));
-    CHECK(!pf_alias_verify_lazy_staging(false, false));
     CHECK(!pf_alias_verify_head_union(false));
 
     // Opt-in (alias_on=true) enables features while still honoring explicit =0 user overrides.
@@ -159,8 +157,6 @@ void test_env_and_default_off() {
     CHECK(pf_alias_group_scratch_opt(true, "1"));
     CHECK(pf_alias_noborrow_ring_override(true) == 16);
     CHECK(pf_alias_noborrow_keep_mib(true) == 512);
-    CHECK(pf_alias_verify_lazy_staging(true, /*all_resident=*/true));
-    CHECK(!pf_alias_verify_lazy_staging(true, /*all_resident=*/false));   // partial cache: eager staging_!
     CHECK(pf_alias_verify_head_union(true));
 }
 
@@ -508,12 +504,12 @@ void test_auto_noborrow_cliff() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Verifier::arena_ lazy staging_ + non-commit Phase-A <-> head_logits_ union
+// 7. Verifier::arena_ reserved staging_ + non-commit Phase-A <-> head_logits_ union
 //    Full lifetime & commit-safety audit (incl. STRATA_LOGITS_DUMP,
 //    STRATA_BGEN_LOGITS, sample_rows, copy_logits, ensure_head_logits,
 //    commit, capture_deferred, pl_finish)
 // ---------------------------------------------------------------------------
-void test_verifier_arena_union_and_lazy_staging() {
+void test_verifier_arena_union_and_staging() {
     using namespace strata::core;
 
     constexpr uint64_t kStagingBlobs = 20;
@@ -561,11 +557,10 @@ void test_verifier_arena_union_and_lazy_staging() {
                     out.push_back(ls.take<float>("ple_val_", T * gm.N));
                 };
 
-                auto build_arena = [&](bool alias_on, bool all_resident, std::vector<Span>& commit_live,
+                auto build_arena = [&](bool alias_on, std::vector<Span>& commit_live,
                                        std::vector<Span>& head_inputs, std::vector<Span>& phase_a,
                                        Span& head_logits, Span& staging_span) -> uint64_t {
                     MockVerifyBump b;
-                    const bool lazy_stg = pf_alias_verify_lazy_staging(alias_on, all_resident);
                     const bool h_union = pf_alias_verify_head_union(alias_on);
 
                     // Always-outside buffers: commit-live + final-head/sampling/control buffers.
@@ -598,8 +593,8 @@ void test_verifier_arena_union_and_lazy_staging() {
                     commit_live.push_back(b.take<float>("tail_snap_", gm.nQ * gm.ZV));
                     commit_live.push_back(b.take<float>("hist_snap_", T * gm.ZV));
 
-                    staging_span = lazy_stg ? Span{"staging_", 0, 0}
-                                            : b.take<uint8_t>("staging_", kStagingBlobs * gm.max_blob);
+                    staging_span = b.take<uint8_t>("staging_", pf_alias_verify_staging_bytes(kStagingBlobs, gm.max_blob));
+                    commit_live.push_back(staging_span);
 
                     head_inputs.push_back(b.take<float>("head_mixed_", T * gm.N));
                     head_inputs.push_back(b.take<float>("head_inj_", gm.HC));
@@ -627,31 +622,17 @@ void test_verifier_arena_union_and_lazy_staging() {
 
                 std::vector<Span> s_commit, s_head, s_pa;
                 Span s_hl{"", 0, 0}, s_stg{"", 0, 0};
-                const uint64_t stock_bytes = build_arena(false, true, s_commit, s_head, s_pa, s_hl, s_stg);
+                const uint64_t stock_bytes = build_arena(false, s_commit, s_head, s_pa, s_hl, s_stg);
 
-                // All-resident (all_resident=true): BOTH lazy staging_ AND head_logits_ union active.
                 std::vector<Span> a_commit, a_head, a_pa;
                 Span a_hl{"", 0, 0}, a_stg{"", 0, 0};
-                const uint64_t alias_bytes = build_arena(true, true, a_commit, a_head, a_pa, a_hl, a_stg);
+                const uint64_t alias_bytes = build_arena(true, a_commit, a_head, a_pa, a_hl, a_stg);
 
-                // Partial-VRAM (all_resident=false): staging_ allocated EAGERLY in arena_ (no phantom startup drop!),
-                // while head_logits_ union still trims arena_ cleanly!
-                std::vector<Span> p_commit, p_head, p_pa;
-                Span p_hl{"", 0, 0}, p_stg{"", 0, 0};
-                const uint64_t partial_bytes = build_arena(true, false, p_commit, p_head, p_pa, p_hl, p_stg);
-
-                // Negative control: stock allocates staging_ eagerly and keeps head_logits_ separate.
+                // A prompt loan can evict experts after startup. Even with no free VRAM
+                // at first miss, the full staging span must already be in the arena.
                 CHECK(s_stg.hi > s_stg.lo);
-                CHECK(a_stg.hi == a_stg.lo);
-                CHECK(p_stg.hi > p_stg.lo);
-                CHECK(partial_bytes < stock_bytes);
-                CHECK(alias_bytes < partial_bytes);
-                CHECK(partial_bytes - alias_bytes == pf_alias_align256(kStagingBlobs * gm.max_blob));
-
-                // Positive control: strict VRAM reduction on every (model, T, context).
-                const uint64_t saved = stock_bytes - alias_bytes;
+                CHECK(a_stg.hi - a_stg.lo == kStagingBlobs * gm.max_blob);
                 CHECK(alias_bytes < stock_bytes);
-                CHECK(saved >= kStagingBlobs * gm.max_blob);
 
                 // Phase A lifetime proof (layers 0..le_-1): commit_live + head_inputs + phase_a ALL disjoint!
                 {
@@ -676,9 +657,6 @@ void test_verifier_arena_union_and_lazy_staging() {
         }
     }
 
-    // Exact MiB savings check for q4_lite T=16 C=32K:
-    // staging_ = 20 * 1,841,152 = 35.12 MiB; head_logits_ = 16 * 248,320 * 4 = 15.16 MiB;
-    // Phase A at T=16 C=32K >= 13.8 MiB -> total saving >= 48.5 MiB!
     CHECK((kStagingBlobs * kQ4Lite.max_blob) == 36823040ull);
     CHECK((16ull * kQ4Lite.n_vocab * sizeof(float)) == 15892480ull);
     CHECK(pf_alias_verify_union_bytes(0, 0) == 0);
@@ -686,165 +664,6 @@ void test_verifier_arena_union_and_lazy_staging() {
     CHECK(pf_alias_verify_union_bytes(600, 300) == 768);
 }
 
-// ---------------------------------------------------------------------------
-// 8. Lazy staging_ state machine (AR=1 -> AR=0 dynamic transition & OOM rollback)
-// ---------------------------------------------------------------------------
-void test_lazy_staging_state_machine() {
-    struct MockVerifierStaging {
-        bool lazy = true;
-        bool ar_on = true;
-        bool stream_capturing = false;
-        bool fail_alloc = false;
-        bool fail_memset = false;
-        bool capture_oom = false;
-        bool copy_synced = false;
-        uint64_t staging_ptr = 0;
-        uint64_t sink_staging = 0;
-        bool owns_staging = false;
-        int alloc_calls = 0;
-        int memset_async_calls = 0;
-        int cs_sync_calls = 0;
-        int free_calls = 0;
-        bool freed_after_copy_sync = false;
-
-        void init() {
-            if (!lazy) {
-                staging_ptr = 0x100000;   // inside arena_
-                owns_staging = false;
-            } else {
-                staging_ptr = 0;
-                owns_staging = false;
-            }
-            sink_staging = staging_ptr;
-        }
-        bool ensure_staging() {
-            if (staging_ptr != 0) return true;
-            if (stream_capturing) return false;
-            ++alloc_calls;
-            if (fail_alloc) {
-                capture_oom = true;
-                staging_ptr = 0;
-                owns_staging = false;
-                return false;
-            }
-            staging_ptr = 0x200000;
-            ++memset_async_calls;
-            ++cs_sync_calls;
-            if (fail_memset) {
-                ++free_calls;
-                staging_ptr = 0;
-                owns_staging = false;
-                return false;
-            }
-            owns_staging = true;
-            sink_staging = staging_ptr;
-            return true;
-        }
-        bool before_capture() {
-            capture_oom = false;
-            if (!ar_on && !ensure_staging()) return false;
-            return true;
-        }
-        void destroy() {
-            copy_synced = true;   // cudaStreamSynchronize(copy_) runs BEFORE freeing staging_
-            if (owns_staging && staging_ptr != 0) {
-                freed_after_copy_sync = copy_synced;
-                ++free_calls;
-                staging_ptr = 0;
-                owns_staging = false;
-            }
-        }
-    };
-
-    // Case A: AR=1 stays all-resident -> zero staging allocation ever!
-    {
-        MockVerifierStaging v;
-        v.lazy = true; v.ar_on = true;
-        v.init();
-        CHECK(v.before_capture());
-        CHECK(v.staging_ptr == 0);
-        CHECK(v.alloc_calls == 0);
-        v.destroy();
-        CHECK(v.free_calls == 0);
-    }
-
-    // Case B: AR=1 -> dynamic AR=0 transition (loan/shrink/swap) -> allocates ONCE with async memset+sync on cs_.
-    {
-        MockVerifierStaging v;
-        v.lazy = true; v.ar_on = true;
-        v.init();
-        CHECK(v.before_capture());
-        CHECK(v.alloc_calls == 0);
-        v.ar_on = false;   // refresh_ar() flips ar_off_ = true
-        CHECK(v.before_capture());
-        CHECK(v.staging_ptr == 0x200000);
-        CHECK(v.sink_staging == 0x200000);
-        CHECK(v.owns_staging);
-        CHECK(v.alloc_calls == 1);
-        CHECK(v.memset_async_calls == 1);
-        CHECK(v.cs_sync_calls == 1);
-        // Second capture reuses existing staging_ idempotently.
-        CHECK(v.before_capture());
-        CHECK(v.alloc_calls == 1);
-        v.destroy();
-        CHECK(v.free_calls == 1);
-        CHECK(v.freed_after_copy_sync);
-    }
-
-    // Case C: OOM during lazy ensure_staging -> sets capture_oom=true (no_vram contract), retry works when VRAM frees.
-    {
-        MockVerifierStaging v;
-        v.lazy = true; v.ar_on = false; v.fail_alloc = true;
-        v.init();
-        CHECK(!v.before_capture());
-        CHECK(v.capture_oom);
-        CHECK(v.staging_ptr == 0);
-        CHECK(!v.owns_staging);
-        v.fail_alloc = false;
-        CHECK(v.before_capture());
-        CHECK(!v.capture_oom);
-        CHECK(v.staging_ptr == 0x200000);
-        v.destroy();
-        CHECK(v.free_calls == 1);
-        CHECK(v.freed_after_copy_sync);
-    }
-
-    // Case D: Active stream capture guard -> refuses allocation cleanly before cudaMalloc.
-    {
-        MockVerifierStaging v;
-        v.lazy = true; v.ar_on = false; v.stream_capturing = true;
-        v.init();
-        CHECK(!v.before_capture());
-        CHECK(v.alloc_calls == 0);
-        CHECK(v.staging_ptr == 0);
-        CHECK(!v.owns_staging);
-    }
-
-    // Case E: Async memset/sync failure -> frees staging_ immediately, leaves owns_staging=false.
-    {
-        MockVerifierStaging v;
-        v.lazy = true; v.ar_on = false; v.fail_memset = true;
-        v.init();
-        CHECK(!v.before_capture());
-        CHECK(v.staging_ptr == 0);
-        CHECK(!v.owns_staging);
-        CHECK(v.free_calls == 1);
-        v.destroy();
-        CHECK(v.free_calls == 1);   // no double-free!
-    }
-
-    // Case F: Stock (lazy=false) -> arena owns staging_, ~Verifier does NOT cudaFree staging_ separately.
-    {
-        MockVerifierStaging v;
-        v.lazy = false; v.ar_on = false;
-        v.init();
-        CHECK(v.before_capture());
-        CHECK(v.alloc_calls == 0);
-        CHECK(!v.owns_staging);
-        v.destroy();
-        CHECK(v.free_calls == 0);
-    }
-}
 
 }  // namespace
 
@@ -855,8 +674,7 @@ int main() {
     test_prefill_ple_alias();
     test_prefill_gemm_scratch();
     test_auto_noborrow_cliff();
-    test_verifier_arena_union_and_lazy_staging();
-    test_lazy_staging_state_machine();
+    test_verifier_arena_union_and_staging();
 
     std::printf("pf_alias_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

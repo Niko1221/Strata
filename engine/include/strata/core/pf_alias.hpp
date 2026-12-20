@@ -18,8 +18,7 @@
 //   5. STRATA_AUTO_NOBORROW all-resident ring=16 parity: when 100% of experts fit the cache (0 streamed experts),
 //      prices owned prefill with ring_override(16) (matching generate.cpp:26338) and 512 MiB extra keep headroom
 //      on top of vram_reserve_mib (700 MiB), crossing the zero-loan B=8 prefill cliff on 32 GiB GPUs.
-//   6. Verifier::arena_ trim: lazy staging_ allocation via ensure_staging() before stream capture when !ar_on()
-//      (+35.1 MiB on q4_lite / +60.9 MiB on Flash-Next when AR=1), plus unioning non-commit per-layer scratch
+//   6. Verifier::arena_ trim: union non-commit per-layer scratch
 //      against head_logits_ (+13.8..15.2 MiB at T=16) while keeping ALL commit-live buffers (qkv_L_, h_L_,
 //      gate_L_, beta_L_, idx_raw_L_, tail_snap_, hist_snap_, y_dummy_, z_, commit_) and ALL final-head/sampling
 //      buffers strictly OUTSIDE the union.
@@ -182,11 +181,9 @@ inline int64_t pf_alias_noborrow_room_mib(bool alias_on, int64_t base_room_mib, 
 }
 
 /// Verifier::arena_ policies under STRATA_PF_ALIAS=1.
-/// Defer staging_ ONLY when all_resident is true (where staging_ is unused and saves 35.1..60.9 MiB).
-/// On partial-VRAM caches (!all_resident), allocate staging_ eagerly inside Verifier::arena_ to avoid a
-/// phantom startup-to-request-1 VRAM drop and eliminate mid-request OOM risk on the first doorbell capture.
-inline bool pf_alias_verify_lazy_staging(bool alias_on, bool all_resident = true) {
-    return alias_on && all_resident;
+/// Residency can change after startup. Include the full miss buffer in both arena passes.
+inline uint64_t pf_alias_verify_staging_bytes(uint64_t slots, uint64_t max_blob) {
+    return slots * max_blob;
 }
 
 inline bool pf_alias_verify_head_union(bool alias_on) {

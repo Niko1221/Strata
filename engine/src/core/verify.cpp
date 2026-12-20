@@ -1017,12 +1017,6 @@ Verifier::~Verifier() {
 #endif
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
-    if (owns_staging_ && staging_) {
-        const OnDevice on_dev(device_);
-        cudaFree(staging_);
-        staging_ = nullptr;
-        owns_staging_ = false;
-    }
     if (prof_pin_) cudaFreeHost(prof_pin_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
@@ -1572,22 +1566,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     // ---- the device arena: the same sequence counted, then carved
     const bool pf_alias_v = strata::core::pf_alias_enabled();
-    bool all_res_init = false;
-    if (pf_alias_v && hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
-        const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
-        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
-            all_res_init = true;
-            for (int64_t l = lb_; l < le_ && all_res_init; ++l) {
-                for (int64_t e = 0; e < g.n_expert; ++e) {
-                    if (hits.h_res[l * g.n_expert + e] < 0) {
-                        all_res_init = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    const bool lazy_staging = strata::core::pf_alias_verify_lazy_staging(pf_alias_v, all_res_init);
     const bool head_union = strata::core::pf_alias_verify_head_union(pf_alias_v);
     auto carve = [&](Bump& b) {
         auto carve_layer_scratch = [&](Bump& ls) {
@@ -1668,8 +1646,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         }
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = lazy_staging ? nullptr : b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
-        owns_staging_ = false;
+        // refresh_ar() can switch to misses after a prompt loan, shrink or swap.
+        // Reserve their slots before serving, even when every expert starts in VRAM.
+        staging_ = b.take<uint8_t>(pf_alias_verify_staging_bytes(staging_blobs_, strata::kernels::cpu::expert_layout().max_blob));
         if (!head_union) {
             hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
             nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
@@ -1780,8 +1759,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = staging_blobs_;
     if (pf_alias_v) {
-        std::fprintf(stderr, "strata verify: STRATA_PF_ALIAS=1 on (lazy_staging=%d, head_union=%d, arena=%.1f MiB)\n",
-                     (int) lazy_staging, (int) head_union, (double) count.used / 1048576.0);
+        std::fprintf(stderr, "strata verify: STRATA_PF_ALIAS=1 on (head_union=%d, arena=%.1f MiB)\n",
+                     (int) head_union, (double) count.used / 1048576.0);
     }
     (void) TS;
     // STRATA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
@@ -5777,7 +5756,6 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
-    if (!ar_on() && !ensure_staging(err)) return false;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -7764,52 +7742,6 @@ bool Verifier::wait_commit(std::string& err) {
 }
 
 
-bool Verifier::ensure_staging(std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    (void) err;
-    return true;
-#else
-    if (staging_ != nullptr) return true;
-    const uint64_t bytes = (uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob;
-    if (bytes == 0) return true;
-    const OnDevice on_dev(device_);
-    if (cs_ != nullptr) {
-        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cs_, &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
-            (void) cudaGetLastError();
-            err = "verify: lazy staging cannot be allocated during stream capture";
-            return false;
-        }
-    }
-    const cudaError_t me = cudaMalloc((void**) &staging_, (size_t) bytes);
-    if (me != cudaSuccess) {
-        capture_oom_ = (me == cudaErrorMemoryAllocation);
-        (void) cudaGetLastError();
-        staging_ = nullptr;
-        owns_staging_ = false;
-        err = "verify: lazy staging buffer (" + std::to_string(bytes >> 20) + " MiB) does not fit";
-        return false;
-    }
-    const cudaError_t ze = (cs_ != nullptr)
-        ? cudaMemsetAsync(staging_, 0, (size_t) bytes, cs_)
-        : cudaMemset(staging_, 0, (size_t) bytes);
-    const cudaError_t se = (ze == cudaSuccess && cs_ != nullptr)
-        ? cudaStreamSynchronize(cs_)
-        : ze;
-    if (se != cudaSuccess) {
-        (void) cudaGetLastError();
-        cudaFree(staging_);
-        staging_ = nullptr;
-        owns_staging_ = false;
-        err = "verify: lazy staging zero-init failed";
-        return false;
-    }
-    owns_staging_ = true;
-    sink_.staging = (unsigned long long) staging_;
-    return true;
-#endif
-}
-
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
@@ -7950,7 +7882,6 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     PairedScope paired(allow);
 #endif
     graph = nullptr;
-    if (!ar_on() && !ensure_staging(err)) return false;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     cuda_provider::WindowPlan moe_plan;
     if (!prepare_window(S, true, false, moe_plan, err)) return false;

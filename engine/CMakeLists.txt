@@ -900,7 +900,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(rope_table_skip_test PRIVATE include)
   add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
 
-  # STRATA_PF_ALIAS=1: 0-ULP Prefill & Verifier VRAM aliasing contract (GDN/QSA/PLE/GEMM/AUTO_NOBORROW/Verifier union & lazy staging; header-only, no GPU)
+  # STRATA_PF_ALIAS=1: 0-ULP Prefill & Verifier VRAM aliasing contract (GDN/QSA/PLE/GEMM/AUTO_NOBORROW/Verifier union & reserved staging; header-only, no GPU)
   add_executable(pf_alias_test tests/core/pf_alias_test.cpp)
   target_include_directories(pf_alias_test PRIVATE include)
   add_test(NAME pf_alias_test COMMAND pf_alias_test)

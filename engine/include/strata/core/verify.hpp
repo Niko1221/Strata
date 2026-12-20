@@ -872,8 +872,6 @@ private:
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool copy_used_ = false;
-    bool owns_staging_ = false;
-    bool ensure_staging(std::string& err);
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
