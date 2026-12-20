@@ -177,6 +177,21 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         default: { constexpr uint NCC = 8; __VA_ARGS__ } break;  \
     }
 
+#define NC_FOR_EXP_CODE(code, ...)                              \
+    switch (code) {                                             \
+        case 3: { constexpr uint NCC = 3; __VA_ARGS__ } break;   \
+        case 4: { constexpr uint NCC = 4; __VA_ARGS__ } break;   \
+        case 7: { constexpr uint NCC = 7; __VA_ARGS__ } break;   \
+        default: { constexpr uint NCC = 9; __VA_ARGS__ } break;  \
+    }
+
+#define NC_FOR_TRUNK_CODE(code, ...)                            \
+    switch (code) {                                             \
+        case 4: { constexpr uint NCC = 4; __VA_ARGS__ } break;   \
+        case 100: { constexpr uint NCC = 100; __VA_ARGS__ } break; \
+        default: { constexpr uint NCC = 8; __VA_ARGS__ } break;  \
+    }
+
 // Decode the 8 consecutive weights [sb*256 + lane*8, +8) of one matrix row.
 //   rp : row start (superblock codes / bf16 / mxfp4 plane 0)
 //   sp : mxfp4 scale-plane row start (unused otherwise)
@@ -310,6 +325,38 @@ inline void nc_row_dot2_t(device const uchar* W, uint row0, uint rows, uint K, d
     device const uchar* sp0 = W + ulong(rows) * rb + ulong(row0) * sbytes;
     device const uchar* sp1 = sp0 + sbytes;
     const uint nsb = K >> 8;
+    const bool full = (int(t0) + NT <= M);
+    if (code == NC_S4 && full) {
+        const uint su = 2u + (lane >> 3);
+        const uint po = 6u + (lane << 2);
+        const uint xo = lane * 8u;
+#if NC_UCR > 1
+#pragma clang loop unroll_count(NC_UCR)
+#endif
+        for (uint sb = 0; sb < nsb; ++sb) {
+            device const uchar* b0 = rp0 + ulong(sb) * 134ul;
+            device const uchar* b1 = rp1 + ulong(sb) * 134ul;
+            const float s0 = float(as_type<half>(*(device const ushort*)b0)) * (float(b0[su]) * (1.0f / 255.0f));
+            const float s1 = float(as_type<half>(*(device const ushort*)b1)) * (float(b1[su]) * (1.0f / 255.0f));
+            const uint v0 = nc_ld32(b0 + po);
+            const uint v1 = nc_ld32(b1 + po);
+            const float4 q0e = float4(as_type<uchar4>(v0 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q0o = float4(as_type<uchar4>((v0 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1e = float4(as_type<uchar4>(v1 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1o = float4(as_type<uchar4>((v1 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const uint xbase_sb = sb * 256u + xo;
+#pragma clang loop unroll(full)
+            for (int t = 0; t < NT; ++t) {
+                device const float4* xp = (device const float4*)(x + ulong(t0 + uint(t)) * ldx + xbase_sb);
+                const float4 a = xp[0], b = xp[1];
+                const float4 xe = float4(a.x, a.z, b.x, b.z);
+                const float4 xo_v = float4(a.y, a.w, b.y, b.w);
+                acc0[t] = fma(s0, dot(q0e, xe) + dot(q0o, xo_v), acc0[t]);
+                acc1[t] = fma(s1, dot(q1e, xe) + dot(q1o, xo_v), acc1[t]);
+            }
+        }
+        return;
+    }
 #if NC_UCR > 1
 #pragma clang loop unroll_count(NC_UCR)
 #endif
@@ -321,17 +368,18 @@ inline void nc_row_dot2_t(device const uchar* W, uint row0, uint rows, uint K, d
             const float s1 = float(as_type<half>(*(device const ushort*)b1)) * (float(b1[2 + (lane >> 3)]) * (1.0f / 255.0f));
             const uint v0 = nc_ld32(b0 + 6 + (lane << 2));
             const uint v1 = nc_ld32(b1 + 6 + (lane << 2));
-            const float4 q0a = float4(float(v0 & 15u), float((v0 >> 4) & 15u), float((v0 >> 8) & 15u), float((v0 >> 12) & 15u));
-            const float4 q0b = float4(float((v0 >> 16) & 15u), float((v0 >> 20) & 15u), float((v0 >> 24) & 15u), float((v0 >> 28) & 15u));
-            const float4 q1a = float4(float(v1 & 15u), float((v1 >> 4) & 15u), float((v1 >> 8) & 15u), float((v1 >> 12) & 15u));
-            const float4 q1b = float4(float((v1 >> 16) & 15u), float((v1 >> 20) & 15u), float((v1 >> 24) & 15u), float((v1 >> 28) & 15u));
+            const float4 q0e = float4(as_type<uchar4>(v0 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q0o = float4(as_type<uchar4>((v0 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1e = float4(as_type<uchar4>(v1 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1o = float4(as_type<uchar4>((v1 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
             for (int t = 0; t < NT; ++t) {
                 if (int(t0) + t >= M) break;
-                device const float4* xp = (device const float4*)(x + ulong(t0 + t) * ldx + sb * 256u + lane * 8u);
+                device const float4* xp = (device const float4*)(x + ulong(t0 + uint(t)) * ldx + sb * 256u + lane * 8u);
                 const float4 a = xp[0], b = xp[1];
-                const float xsum75 = 7.5f * ((a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w));
-                acc0[t] += s0 * (dot(q0a, a) + dot(q0b, b) - xsum75);
-                acc1[t] += s1 * (dot(q1a, a) + dot(q1b, b) - xsum75);
+                const float4 xe = float4(a.x, a.z, b.x, b.z);
+                const float4 xo_v = float4(a.y, a.w, b.y, b.w);
+                acc0[t] = fma(s0, dot(q0e, xe) + dot(q0o, xo_v), acc0[t]);
+                acc1[t] = fma(s1, dot(q1e, xe) + dot(q1o, xo_v), acc1[t]);
             }
         } else {
             float wa[8], wb[8];
@@ -340,8 +388,8 @@ inline void nc_row_dot2_t(device const uchar* W, uint row0, uint rows, uint K, d
             const float4 w0a = float4(wa[0], wa[1], wa[2], wa[3]), w0b = float4(wa[4], wa[5], wa[6], wa[7]);
             const float4 w1a = float4(wb[0], wb[1], wb[2], wb[3]), w1b = float4(wb[4], wb[5], wb[6], wb[7]);
             for (int t = 0; t < NT; ++t) {
-                if (int(t0) + t >= M) break;
-                device const float4* xp = (device const float4*)(x + ulong(t0 + t) * ldx + sb * 256u + lane * 8u);
+                if (!full && int(t0) + t >= M) break;
+                device const float4* xp = (device const float4*)(x + ulong(t0 + uint(t)) * ldx + sb * 256u + lane * 8u);
                 const float4 a = xp[0], b = xp[1];
                 acc0[t] += s0 * (dot(w0a, a) + dot(w0b, b));
                 acc1[t] += s1 * (dot(w1a, a) + dot(w1b, b));
@@ -407,6 +455,122 @@ template [[host_name("nc_gemv_4")]] kernel void nc_gemv<4>(device const uchar*, 
                                                           constant GemvP&, device const uchar*, uint2, uint, uint);
 template [[host_name("nc_gemv_8")]] kernel void nc_gemv<8>(device const uchar*, device const float*, device float*,
                                                           constant GemvP&, device const uchar*, uint2, uint, uint);
+
+// Dedicated lean S4_K GEMV (zero multi-codec switch bloat, barrier-free vectorized uchar4 unpack + exact FP32 accumulation)
+template <int NT>
+kernel void nc_gemv_s4(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                       device float* y [[buffer(2)]], constant GemvP& p [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    if (row0 >= p.rows) return;
+    const uint t0 = tg.y * NT;
+    const uint nsb = p.K >> 8;
+    const ulong rb = ulong(nsb) * 134ul;
+    device const uchar* rp0 = W + ulong(row0) * rb;
+    device const uchar* rp1 = rp0 + rb;
+    const uint su = 2u + (lane >> 3);
+    const uint po = 6u + (lane << 2);
+    const uint xo = lane * 8u;
+    float acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (uint sb = 0; sb < nsb; ++sb) {
+        device const uchar* b0 = rp0 + ulong(sb) * 134ul;
+        device const uchar* b1 = rp1 + ulong(sb) * 134ul;
+        const float s0 = float(as_type<half>(*(device const ushort*)b0)) * (float(b0[su]) * (1.0f / 255.0f));
+        const float s1 = float(as_type<half>(*(device const ushort*)b1)) * (float(b1[su]) * (1.0f / 255.0f));
+        const uint v0 = nc_ld32(b0 + po);
+        const uint v1 = nc_ld32(b1 + po);
+        const float4 q0e = float4(as_type<uchar4>(v0 & 0x0F0F0F0Fu)) - float4(7.5f);
+        const float4 q0o = float4(as_type<uchar4>((v0 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+        const float4 q1e = float4(as_type<uchar4>(v1 & 0x0F0F0F0Fu)) - float4(7.5f);
+        const float4 q1o = float4(as_type<uchar4>((v1 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+        const uint xbase = sb * 256u + xo;
+#pragma clang loop unroll(full)
+        for (int t = 0; t < NT; ++t) {
+            device const float4* xp = (device const float4*)(x + ulong(t0 + uint(t)) * p.ldx + xbase);
+            const float4 a = xp[0], b = xp[1];
+            const float4 xe = float4(a.x, a.z, b.x, b.z);
+            const float4 xo_v = float4(a.y, a.w, b.y, b.w);
+            acc0[t] = fma(s0, dot(q0e, xe) + dot(q0o, xo_v), acc0[t]);
+            acc1[t] = fma(s1, dot(q1e, xe) + dot(q1o, xo_v), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) { acc0[t] = simd_sum(acc0[t]); acc1[t] = simd_sum(acc1[t]); }
+    if (lane == 0u) {
+        for (int t = 0; t < NT; ++t) {
+            if (t0 + uint(t) < p.M) {
+                device float* o = y + ulong(t0 + uint(t)) * p.ldy + row0;
+                o[0] = p.acc ? (o[0] + acc0[t]) : acc0[t];
+                o[1] = p.acc ? (o[1] + acc1[t]) : acc1[t];
+            }
+        }
+    }
+}
+template [[host_name("nc_gemv_s4_1")]] kernel void nc_gemv_s4<1>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s4_2")]] kernel void nc_gemv_s4<2>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s4_3")]] kernel void nc_gemv_s4<3>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s4_4")]] kernel void nc_gemv_s4<4>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+
+// Dedicated lean S8_K GEMV (zero multi-codec switch bloat, exact FP32 accumulation)
+template <int NT>
+kernel void nc_gemv_s8(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                       device float* y [[buffer(2)]], constant GemvP& p [[buffer(3)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    if (row0 >= p.rows) return;
+    const uint t0 = tg.y * NT;
+    const uint nsb = p.K >> 8;
+    const ulong rb = ulong(nsb) * 262ul;
+    device const uchar* rp0 = W + ulong(row0) * rb;
+    device const uchar* rp1 = rp0 + rb;
+    const uint su = 2u + (lane >> 3);
+    const uint po = 6u + lane * 8u;
+    const uint xo = lane * 8u;
+    float acc0[NT], acc1[NT];
+    for (int t = 0; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (uint sb = 0; sb < nsb; ++sb) {
+        device const uchar* b0 = rp0 + ulong(sb) * 262ul;
+        device const uchar* b1 = rp1 + ulong(sb) * 262ul;
+        const float s0 = float(as_type<half>(*(device const ushort*)b0)) * (float(b0[su]) * (1.0f / 255.0f));
+        const float s1 = float(as_type<half>(*(device const ushort*)b1)) * (float(b1[su]) * (1.0f / 255.0f));
+        device const char2* q0 = (device const char2*)(b0 + po);
+        device const char2* q1 = (device const char2*)(b1 + po);
+        const float4 w0a = float4(float2(q0[0]), float2(q0[1])), w0b = float4(float2(q0[2]), float2(q0[3]));
+        const float4 w1a = float4(float2(q1[0]), float2(q1[1])), w1b = float4(float2(q1[2]), float2(q1[3]));
+        const uint xbase = sb * 256u + xo;
+#pragma clang loop unroll(full)
+        for (int t = 0; t < NT; ++t) {
+            device const float4* xp = (device const float4*)(x + ulong(t0 + uint(t)) * p.ldx + xbase);
+            const float4 a = xp[0], b = xp[1];
+            acc0[t] = fma(s0, dot(w0a, a) + dot(w0b, b), acc0[t]);
+            acc1[t] = fma(s1, dot(w1a, a) + dot(w1b, b), acc1[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) { acc0[t] = simd_sum(acc0[t]); acc1[t] = simd_sum(acc1[t]); }
+    if (lane == 0u) {
+        for (int t = 0; t < NT; ++t) {
+            if (t0 + uint(t) < p.M) {
+                device float* o = y + ulong(t0 + uint(t)) * p.ldy + row0;
+                o[0] = p.acc ? (o[0] + acc0[t]) : acc0[t];
+                o[1] = p.acc ? (o[1] + acc1[t]) : acc1[t];
+            }
+        }
+    }
+}
+template [[host_name("nc_gemv_s8_1")]] kernel void nc_gemv_s8<1>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s8_2")]] kernel void nc_gemv_s8<2>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s8_3")]] kernel void nc_gemv_s8<3>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
+template [[host_name("nc_gemv_s8_4")]] kernel void nc_gemv_s8<4>(device const uchar*, device const float*, device float*,
+    constant GemvP&, uint2, uint, uint);
 
 // ----------------------------------------------------------------------------------------------
 // Small elementwise / reduction kernels
@@ -1270,16 +1434,17 @@ inline void nc_dot2_multi_k(device const uchar* rp, device const uchar* sp, ulon
             const float s1 = float(as_type<half>(*(device const ushort*)b1)) * (float(b1[2 + (lane >> 3)]) * (1.0f / 255.0f));
             const uint v0 = nc_ld32(b0 + 6 + (lane << 2));
             const uint v1 = nc_ld32(b1 + 6 + (lane << 2));
-            const float4 q0a = float4(float(v0 & 15u), float((v0 >> 4) & 15u), float((v0 >> 8) & 15u), float((v0 >> 12) & 15u));
-            const float4 q0b = float4(float((v0 >> 16) & 15u), float((v0 >> 20) & 15u), float((v0 >> 24) & 15u), float((v0 >> 28) & 15u));
-            const float4 q1a = float4(float(v1 & 15u), float((v1 >> 4) & 15u), float((v1 >> 8) & 15u), float((v1 >> 12) & 15u));
-            const float4 q1b = float4(float((v1 >> 16) & 15u), float((v1 >> 20) & 15u), float((v1 >> 24) & 15u), float((v1 >> 28) & 15u));
+            const float4 q0e = float4(as_type<uchar4>(v0 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q0o = float4(as_type<uchar4>((v0 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1e = float4(as_type<uchar4>(v1 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1o = float4(as_type<uchar4>((v1 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
             for (uint c = 0u; c < CNT; ++c) {
                 device const float4* xp = (device const float4*)(xbase + ulong(xidx[c]) * xstride + sb * 256u + lane * 8u);
                 const float4 a = xp[0], b = xp[1];
-                const float xsum75 = 7.5f * ((a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w));
-                acc0[c] += s0 * (dot(q0a, a) + dot(q0b, b) - xsum75);
-                acc1[c] += s1 * (dot(q1a, a) + dot(q1b, b) - xsum75);
+                const float4 xe = float4(a.x, a.z, b.x, b.z);
+                const float4 xo = float4(a.y, a.w, b.y, b.w);
+                acc0[c] = fma(s0, dot(q0e, xe) + dot(q0o, xo), acc0[c]);
+                acc1[c] = fma(s1, dot(q1e, xe) + dot(q1o, xo), acc1[c]);
             }
         } else {
             float w0[8], w1[8];
@@ -1316,22 +1481,23 @@ inline void nc_dot4_multi_k(device const uchar* rp, device const uchar* sp, ulon
             const float s3 = float(as_type<half>(*(device const ushort*)b3)) * (float(b3[su]) * (1.0f / 255.0f));
             const uint po = 6u + (lane << 2);
             const uint v0 = nc_ld32(b0 + po), v1 = nc_ld32(b1 + po), v2 = nc_ld32(b2 + po), v3 = nc_ld32(b3 + po);
-            const float4 q0a = float4(float(v0 & 15u), float((v0 >> 4) & 15u), float((v0 >> 8) & 15u), float((v0 >> 12) & 15u));
-            const float4 q0b = float4(float((v0 >> 16) & 15u), float((v0 >> 20) & 15u), float((v0 >> 24) & 15u), float((v0 >> 28) & 15u));
-            const float4 q1a = float4(float(v1 & 15u), float((v1 >> 4) & 15u), float((v1 >> 8) & 15u), float((v1 >> 12) & 15u));
-            const float4 q1b = float4(float((v1 >> 16) & 15u), float((v1 >> 20) & 15u), float((v1 >> 24) & 15u), float((v1 >> 28) & 15u));
-            const float4 q2a = float4(float(v2 & 15u), float((v2 >> 4) & 15u), float((v2 >> 8) & 15u), float((v2 >> 12) & 15u));
-            const float4 q2b = float4(float((v2 >> 16) & 15u), float((v2 >> 20) & 15u), float((v2 >> 24) & 15u), float((v2 >> 28) & 15u));
-            const float4 q3a = float4(float(v3 & 15u), float((v3 >> 4) & 15u), float((v3 >> 8) & 15u), float((v3 >> 12) & 15u));
-            const float4 q3b = float4(float((v3 >> 16) & 15u), float((v3 >> 20) & 15u), float((v3 >> 24) & 15u), float((v3 >> 28) & 15u));
+            const float4 q0e = float4(as_type<uchar4>(v0 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q0o = float4(as_type<uchar4>((v0 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1e = float4(as_type<uchar4>(v1 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q1o = float4(as_type<uchar4>((v1 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q2e = float4(as_type<uchar4>(v2 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q2o = float4(as_type<uchar4>((v2 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q3e = float4(as_type<uchar4>(v3 & 0x0F0F0F0Fu)) - float4(7.5f);
+            const float4 q3o = float4(as_type<uchar4>((v3 >> 4) & 0x0F0F0F0Fu)) - float4(7.5f);
             for (uint c = 0u; c < CNT; ++c) {
                 device const float4* xp = (device const float4*)(xbase + ulong(xidx[c]) * xstride + sb * 256u + lane * 8u);
                 const float4 a = xp[0], b = xp[1];
-                const float xsum75 = 7.5f * ((a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w));
-                acc0[c] += s0 * (dot(q0a, a) + dot(q0b, b) - xsum75);
-                acc1[c] += s1 * (dot(q1a, a) + dot(q1b, b) - xsum75);
-                acc2[c] += s2 * (dot(q2a, a) + dot(q2b, b) - xsum75);
-                acc3[c] += s3 * (dot(q3a, a) + dot(q3b, b) - xsum75);
+                const float4 xe = float4(a.x, a.z, b.x, b.z);
+                const float4 xo = float4(a.y, a.w, b.y, b.w);
+                acc0[c] = fma(s0, dot(q0e, xe) + dot(q0o, xo), acc0[c]);
+                acc1[c] = fma(s1, dot(q1e, xe) + dot(q1o, xo), acc1[c]);
+                acc2[c] = fma(s2, dot(q2e, xe) + dot(q2o, xo), acc2[c]);
+                acc3[c] = fma(s3, dot(q3e, xe) + dot(q3o, xo), acc3[c]);
             }
         } else {
             float w0[8], w1[8], w2[8], w3[8];
@@ -1429,7 +1595,7 @@ kernel void nc_moe_fused_dedup(device const ExpertEntry* dir [[buffer(1)]],
     };
     if (R == 4u) {
         float acc0[4], acc1[4], acc2[4], acc3[4];
-        NC_FOR_CODE(code, nc_dot4_multi_t<NCC>(rp, sp, rb, K >> 5, K >> 8, xbase, K, grp.count, xidx, lane, e8p, acc0, acc1, acc2, acc3);)
+        NC_FOR_EXP_CODE(code, nc_dot4_multi_t<NCC>(rp, sp, rb, K >> 5, K >> 8, xbase, K, grp.count, xidx, lane, e8p, acc0, acc1, acc2, acc3);)
         for (uint c = 0u; c < grp.count; ++c) {
             const float v0 = simd_sum(acc0[c]), v1 = simd_sum(acc1[c]), v2 = simd_sum(acc2[c]), v3 = simd_sum(acc3[c]);
             if (lane == 0u) {
@@ -1440,7 +1606,7 @@ kernel void nc_moe_fused_dedup(device const ExpertEntry* dir [[buffer(1)]],
         return;
     }
     float acc0[4], acc1[4];
-    NC_FOR_CODE(code, nc_dot2_multi_t<NCC>(rp, sp, rb, K >> 5, K >> 8, xbase, K, grp.count, xidx, lane, e8p, acc0, acc1);)
+    NC_FOR_EXP_CODE(code, nc_dot2_multi_t<NCC>(rp, sp, rb, K >> 5, K >> 8, xbase, K, grp.count, xidx, lane, e8p, acc0, acc1);)
     for (uint c = 0u; c < grp.count; ++c) {
         const float v0 = simd_sum(acc0[c]);
         const float v1 = simd_sum(acc1[c]);
@@ -2033,7 +2199,7 @@ kernel void nc_multi_gemv(device const uchar* W [[buffer(0)]], device const floa
     if (row0 + 1u < jb.rows) {
         float acc0[NT], acc1[NT];
         for (int t = 0; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
-        nc_row_dot2_n<NT>(jb.code, base, row0, jb.rows, jb.K, e8p, lane, int(p.M), x, ldx, t0, acc0, acc1);
+        NC_FOR_TRUNK_CODE(jb.code, nc_row_dot2_t<NCC, NT>(base, row0, jb.rows, jb.K, e8p, lane, int(p.M), x, ldx, t0, acc0, acc1);)
         for (int t = 0; t < NT; ++t) { acc0[t] = simd_sum(acc0[t]); acc1[t] = simd_sum(acc1[t]); }
         if (lane == 0u) {
             for (int t = 0; t < NT; ++t) {
@@ -2047,7 +2213,7 @@ kernel void nc_multi_gemv(device const uchar* W [[buffer(0)]], device const floa
     } else {
         float acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-        nc_row_dot_n<NT>(jb.code, base, row0, jb.rows, jb.K, e8p, lane, int(p.M), x, ldx, t0, acc);
+        NC_FOR_TRUNK_CODE(jb.code, nc_row_dot_t<NCC, NT>(base, row0, jb.rows, jb.K, e8p, lane, int(p.M), x, ldx, t0, acc);)
         for (int t = 0; t < NT; ++t) acc[t] = simd_sum(acc[t]);
         if (lane == 0u)
             for (int t = 0; t < NT; ++t)
