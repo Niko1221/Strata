@@ -857,7 +857,7 @@ class Strata:
         except Exception:                               # noqa: BLE001 - no feed is no answer
             return None
 
-    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True) -> dict | None:
+    def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, ram_available_gib: float | None = None) -> dict | None:
         """Where NemoChonk-Nano-95B-A7B `build`'s experts go on this PC (strata_control/nemochonk_fit.py, the engine's own arithmetic): tier A / B / C (video memory / RAM / SSD), the placement in GiB,
         the words, the warnings, and whether this build is the one recommended here; None when the RAM is not known.  `mode` is "cross_tier_ssd" when part of the experts is read from the SSD (tier C), the
         word the other families use.  No speed figure: the measured speeds are the release notes'."""
@@ -879,7 +879,7 @@ class Strata:
         backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
         vendor0 = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
         metal = vendor0 == "apple" or mac
-        kw = dict(unified=unified, mac=mac, vision=False if metal else vision)
+        kw = dict(unified=unified, mac=mac, vision=False if metal else vision, ram_available_gib=ram_available_gib)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, backend="metal" if metal else "cuda", **kw)
         rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
@@ -1862,6 +1862,15 @@ class Strata:
             hw["ram_gb"] = round(S.ram_gb(), 1) if S else round(own_ram_gb(), 1)
         except Exception:                               # noqa: BLE001
             hw["ram_gb"] = round(own_ram_gb(), 1)
+        try:
+            avail = S.ram_free_gb() if (S and hasattr(S, "ram_free_gb")) else None
+            if avail is None:
+                from strata_control import split_engine
+                _tot, avail = split_engine.ram_gib()
+            if avail and float(avail) > 0:
+                hw["ram_available_gb"] = round(float(avail), 1)
+        except Exception:                               # noqa: BLE001
+            pass
         if S and WIN:
             try:
                 hw["page_file_gb"] = round(S.page_file_gb(), 1)
@@ -2140,7 +2149,7 @@ class Strata:
                     if not d:
                         continue
                     tag = (fd.get("tag", "") + m).lower()
-                    nemo = self.nemochonk_fit_row(m, ram if ram else None, usable)
+                    nemo = self.nemochonk_fit_row(m, ram if ram else None, usable, ram_available_gib=hw.get("ram_available_gb"))
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"offered": False, "offered_note": nemo["backend_words"]} if (nemo and not nemo.get("shipped", True)) else {}),
@@ -2380,7 +2389,7 @@ class Strata:
                 q4 = None
                 if d.get("nemochonk"):                        # Mistral 5 NemoChonk-Nano-95B-A7B: the engine's own placement arithmetic (strata_control/nemochonk_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
-                    nemo = self.nemochonk_fit_row(m, ram, usable)
+                    nemo = self.nemochonk_fit_row(m, ram, usable, ram_available_gib=hw.get("ram_available_gb"))
                     verdict = None if nemo is None else ("may run slower" if nemo["mode"] == "cross_tier_ssd" or not nemo["feasible"] else "fits")
                 elif d.get("qwen4"):                            # Qwen Qwen4-35B-A3B: the build rule and the engine-pick table (strata_control/qwen4_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
@@ -3838,7 +3847,7 @@ class Tools:
                 row = s.ling32_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
             elif md.get("nemochonk"):
-                row = s.nemochonk_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no")
+                row = s.nemochonk_fit_row(model, ram, s.engine_gpus(hw), context, vision != "no", ram_available_gib=hw.get("ram_available_gb"))
                 if row is not None and not row.get("shipped", True):
                     raise ToolError(row["backend_words"])
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" or not row["feasible"] else "fits")

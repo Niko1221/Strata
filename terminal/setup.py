@@ -16024,11 +16024,25 @@ def nemochonk_cards(gpu, multi, hip=False, amd=None) -> tuple[list, bool, bool]:
     return cards, False, False
 
 
-def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None) -> dict:
+def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
+    """Live available RAM in GiB when it belongs to this machine (never leaking host RAM into a synthetic total `ram_gib`)."""
+    free = ram_free_gb()
+    if free is None or free <= 0:
+        return None
+    try:
+        total = float(ram_gb() or 0.0)
+    except Exception:                                  # noqa: BLE001
+        total = 0.0
+    if total > 0 and abs(float(ram_gib or 0.0) - total) > 2.0:
+        return None
+    return min(float(free), float(ram_gib)) if ram_gib else float(free)
+
+
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
     return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
                                      vision_device_choice=getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
-                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None)
+                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
 
 
 def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -16046,6 +16060,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         fail(nemochonk_family.not_shipped_words(backend), "choose another model or another computer; STRATA_NEMOCHONK_BACKENDS lets a developer try it" if backend == "sycl" else "use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
     cards, unified, mac = nemochonk_cards(gpu, multi, hip=hip, amd=amd)
     vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
+    ram_avail = nemochonk_ram_available_gib(ram_gib)
     vision = getattr(a, "vision", None) not in ("no", "none")
     if backend == "metal":                              # the Mac engine reads no pictures: no Vision shard, no picture keys.  It drafts with the DMTP5 shard (on by default: DEFAULT_DMTP5_METAL; --mtp off leaves it out)
         vision = False
@@ -16064,7 +16079,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
     model = (nemochonk_family.build_of_file(local) if local is not None else None) or (a.model if a.model in nemochonk_family.BUILDS else None) or (
-        nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision)
+        nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
     if a.model and a.model not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.BUILDS))
     if own and local is None:
@@ -16086,7 +16101,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the Strata packs)")
-    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu)
+    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
@@ -16174,7 +16189,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
-        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu)
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail)
     else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
         built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off")
         plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}

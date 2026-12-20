@@ -140,9 +140,18 @@ class Profiles(unittest.TestCase):
         self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 1)
 
     def test_recommend_and_contexts(self):
+        self.assertEqual(N.RECOMMEND_SSD_GIB, 0.5)
+        self.assertEqual(N.RECOMMEND_RAM_MARGIN_GIB, 6.0)
         self.assertEqual(N.recommend([96], 128), "Ultra")
-        self.assertEqual(N.recommend([24], 64), "Ultra")           # spills to RAM only
-        self.assertEqual(N.recommend([8], 32), "Compact")          # Ultra would be read from the SSD, Compact less so
+        self.assertEqual(N.recommend([96], 32, ram_available_gib=24.0), "Ultra")      # 100 % VRAM: host RAM unused
+        self.assertEqual(N.recommend([24], 64), "Ultra")                              # spills to RAM only with plenty of headroom
+        self.assertEqual(N.recommend([24], 64, ram_available_gib=48.0), "Ultra")
+        self.assertEqual(N.recommend([24], 64, ram_available_gib=30.0), "Compact")    # live RAM tight -> Compact
+        self.assertEqual(N.recommend([24], 32), "Compact")                            # 32 GB RAM -> would spill to SSD on Ultra
+        self.assertEqual(N.recommend([12], 48), "Compact")                            # 48 GB RAM leaves < 6 GiB headroom on Ultra
+        self.assertEqual(N.recommend([16], 48, ram_available_gib=36.0), "Compact")    # live desktop RAM on 48 GB -> Compact
+        self.assertEqual(N.recommend([24], 48, ram_available_gib=32.0), "Compact")    # live RAM margin < 6 GiB -> Compact
+        self.assertEqual(N.recommend([8], 32), "Compact")                             # Ultra does not fit / spills to SSD
         self.assertEqual(N.supported_context("Ultra", [24], 64)[-1], 1_048_576)
         self.assertEqual(N.supported_context("Ultra", [4], 64), [F.CONTEXTS[0]])
 

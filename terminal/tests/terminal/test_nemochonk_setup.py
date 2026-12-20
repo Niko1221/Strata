@@ -286,6 +286,25 @@ class Install(unittest.TestCase):
                 self.assertEqual("--peer-device" in cfg["args"], want_peer, vram)
                 self.assertEqual(cfg.get("gpu"), want_gpu, vram)
 
+    def test_live_available_ram_selects_compact_on_48gb_desktop(self):
+        nv = {"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": "86"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-ram-") as td:
+            home_dir = Path(td)
+            folder = home_dir / "models" / F.FAMILY
+            (folder / "tokenizer").mkdir(parents=True)
+            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE):
+                with open(folder / n, "wb") as f:
+                    sparse_sized(f, F.FILES[n][0])
+            for n in F.TOKENIZER_NEEDED:
+                (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+            a = ns(models_dir=str(home_dir / "models"), model=None, context=65536)
+            with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "ram_gb", return_value=48.0), \
+                    mock.patch.object(strata_setup, "ram_free_gb", return_value=32.0):
+                self.assertEqual(self.run_install(a, nv, 48.0, home_dir), 0)
+            self.assertTrue((home_dir / "strata-nemochonk-compact.json").is_file())
+            self.assertFalse((home_dir / "strata-nemochonk-ultra.json").exists())
+
 
 class OwnPackFolder(unittest.TestCase):
     """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").

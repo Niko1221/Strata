@@ -269,6 +269,12 @@ class CatalogRows(unittest.TestCase):
         self.assertEqual(sizes2["Ultra"]["on_this_pc"], "fits")
         self.assertEqual(sizes2["Ultra"]["nemochonk"]["tier"], "A")
         self.assertTrue(sizes2["Ultra"]["nemochonk"]["recommended"])
+        # Live ram_available_gb in hw drives Ultra vs Compact recommendation in strata_mcp.model_table
+        tight = S_.model_table({"ram_gb": 48.0, "ram_available_gb": 32.0,
+                                "gpus": [{"vendor": "nvidia", "name": "RTX 3090", "vram_gb": 24.0, "usable": True, "arch": "86"}], "mac": False})
+        sizes3 = {s["model"]: s for f in tight if f["family"] == "nemochonk" for s in f["sizes"]}
+        self.assertTrue(sizes3["Compact"]["nemochonk"]["recommended"])
+        self.assertFalse(sizes3["Ultra"]["nemochonk"]["recommended"])
 
 
 class DraftingDefaultAtLaunch(unittest.TestCase):

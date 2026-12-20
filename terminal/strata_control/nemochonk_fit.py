@@ -65,7 +65,8 @@ SSD_NOTICE_GIB = 0.5                # less than this much read from the SSD is p
 #: RTX 5090 Compact drafting 52 vs 61.9 %, Ultra drafting 39 vs 44.7 %, Compact plain 60 vs 70.5 %, RTX 3090 Compact plain 37 vs 43.5 % (0.84-0.87).  The 40 % gates read the plan through it.
 ENGINE_RESIDENT_FACTOR = 0.85
 MIN_RAM_GIB = 16
-RECOMMEND_SSD_GIB = 4.0              # Ultra is recommended unless more than this much of it would be read from the SSD (a few GiB of cold experts are served by the OS file cache)
+RECOMMEND_SSD_GIB = 0.5              # Ultra is recommended only when essentially no experts spill to SSD (avoiding SSD thrashing on 32-48 GB systems)
+RECOMMEND_RAM_MARGIN_GIB = 6.0       # free RAM headroom left after Ultra's host-RAM footprint (OS, desktop, browser, file cache)
 MAX_GPUS = 2                        # --gpus 1 or 2 (nc_main.cpp)
 
 MODE_OF = {"vram": "A", "hybrid": "B", "nvme": "C"}
@@ -557,11 +558,16 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
-    """The build this PC should get: Ultra (the better one) unless more than RECOMMEND_SSD_GIB of it would be read from the SSD; then Compact (it reads less)."""
+    """The build this PC should get: Ultra (the better one) when it fits with at most RECOMMEND_SSD_GIB read from the SSD and at least RECOMMEND_RAM_MARGIN_GIB of free RAM headroom left
+    whenever Ultra uses host RAM; otherwise Compact."""
     if mac:
         kw.setdefault("backend", "metal")                # a Mac is judged by the Metal rule (the whole pack must fit the pool): a 64 GB Mac is recommended Compact, not an Ultra its row says does not fit
     ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)
-    return "Ultra" if (ultra["fits"] and ultra["ssd_gib"] <= RECOMMEND_SSD_GIB) else "Compact"
+    if not ultra["fits"] or ultra["ssd_gib"] > RECOMMEND_SSD_GIB:
+        return "Compact"
+    if ultra["ram_use_gib"] > 0.0 and (ultra["ram_free_gib"] - ultra["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
+        return "Compact"
+    return "Ultra"
 
 
 def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", ctx: int = F.DEFAULT_CONTEXT, kv: str = F.DEFAULT_KV, tier: str = "auto", unified: bool = False, mac: bool = False,
