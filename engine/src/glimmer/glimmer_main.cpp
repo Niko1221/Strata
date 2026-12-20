@@ -1,20 +1,382 @@
-// engine/src/glimmer/glimmer_main.cpp - CLI & --serve-stdio runner for Muse-Glimmer 1.5 GGUF
+// engine/src/glimmer/glimmer_main.cpp - CLI, --serve-stdio, and #10414 --serve runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
 
 using namespace strata::glimmer;
+
+// ---- #10414 line-protocol helpers (ported from engine/src/museglimmer/muse_engine.cu) ----
+
+class Lines {
+public:
+    static std::shared_ptr<Lines> start() {
+        auto lines = std::make_shared<Lines>();
+        std::thread([lines] { lines->read(); }).detach();
+        return lines;
+    }
+    bool next(std::string& out) {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
+        if (q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+    bool eof() {
+        std::lock_guard<std::mutex> lk(m_);
+        return eof_;
+    }
+    bool poll_control(std::string& out) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (q_.empty()) return false;
+        if (q_.front() != "STOP" && q_.front() != "QUIT") return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+private:
+    void read() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                q_.push_back(line);
+            }
+            cv_.notify_one();
+        }
+        eof_ = true;
+        cv_.notify_all();
+    }
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    std::atomic<bool> eof_{false};
+};
+
+std::string json_str(const std::string& s) {
+    std::string o = "\"";
+    for (const unsigned char c : s) {
+        switch (c) {
+        case '"': o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break;
+        case '\r': o += "\\r"; break;
+        case '\t': o += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof b, "\\u%04x", c);
+                o += b;
+            } else {
+                o += static_cast<char>(c);
+            }
+        }
+    }
+    return o + "\"";
+}
+
+bool write_text_file(const std::string& path, const std::string& body, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { err = "cannot write " + path; return false; }
+    const bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
+    std::fclose(f);
+    if (!ok) err = "short write to " + path;
+    return ok;
+}
+
+struct TokMeta {
+    std::string pre, tmpl;
+    std::vector<std::string> tokens, merges;
+    std::vector<int64_t> types;
+    int64_t bos = -1, eos = -1;
+};
+
+struct Cur {
+    FILE* f;
+    bool bad = false;
+    template <class T> T rd() {
+        T v{};
+        if (std::fread(&v, 1, sizeof v, f) != sizeof v) bad = true;
+        return v;
+    }
+    std::string str() {
+        const uint64_t n = rd<uint64_t>();
+        if (bad || n > (1u << 26)) { bad = true; return {}; }
+        std::string s(static_cast<size_t>(n), '\0');
+        if (n && std::fread(&s[0], 1, static_cast<size_t>(n), f) != n) bad = true;
+        return s;
+    }
+    void skip(uint64_t n) {
+#ifdef _WIN32
+        if (_fseeki64(f, static_cast<long long>(n), SEEK_CUR) != 0) bad = true;
+#else
+        if (::fseeko(f, static_cast<off_t>(n), SEEK_CUR) != 0) bad = true;
+#endif
+    }
+};
+
+bool read_tokenizer_meta(const std::string& path, TokMeta& t, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    Cur c{f};
+    char magic[4];
+    if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
+        std::fclose(f);
+        err = path + " is not a GGUF file";
+        return false;
+    }
+    (void) c.rd<uint32_t>();
+    (void) c.rd<uint64_t>();
+    const uint64_t nkv = c.rd<uint64_t>();
+    auto value_size = [](uint32_t ty) -> uint64_t {
+        switch (ty) {
+        case 0: case 1: case 7: return 1;
+        case 2: case 3: return 2;
+        case 4: case 5: case 6: return 4;
+        case 10: case 11: case 12: return 8;
+        default: return 0;
+        }
+    };
+    for (uint64_t i = 0; i < nkv && !c.bad; ++i) {
+        const std::string k = c.str();
+        const uint32_t ty = c.rd<uint32_t>();
+        if (ty == 9) {
+            const uint32_t et = c.rd<uint32_t>();
+            const uint64_t n = c.rd<uint64_t>();
+            const bool want_tok = k == "tokenizer.ggml.tokens";
+            const bool want_mrg = k == "tokenizer.ggml.merges";
+            const bool want_ty  = k == "tokenizer.ggml.token_type";
+            if (want_tok || want_mrg) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) {
+                    std::string s = c.str();
+                    if (want_tok) t.tokens.push_back(std::move(s));
+                    else t.merges.push_back(std::move(s));
+                }
+            } else if (want_ty) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) t.types.push_back(static_cast<int64_t>(c.rd<uint32_t>()));
+            } else if (et == 8) {
+                for (uint64_t j = 0; j < n && !c.bad; ++j) (void) c.str();
+            } else {
+                c.skip(n * value_size(et));
+            }
+        } else if (ty == 8) {
+            std::string s = c.str();
+            if (k == "tokenizer.ggml.pre") t.pre = std::move(s);
+            else if (k == "tokenizer.chat_template") t.tmpl = std::move(s);
+        } else if (ty == 4 || ty == 5 || ty == 10 || ty == 11) {
+            const int64_t v = (ty == 4) ? static_cast<int64_t>(c.rd<uint32_t>())
+                            : (ty == 5) ? static_cast<int64_t>(c.rd<int32_t>())
+                            : (ty == 10) ? static_cast<int64_t>(c.rd<uint64_t>())
+                                         : c.rd<int64_t>();
+            if (k == "tokenizer.ggml.bos_token_id") t.bos = v;
+            else if (k == "tokenizer.ggml.eos_token_id") t.eos = v;
+        } else if (value_size(ty)) {
+            c.skip(value_size(ty));
+        } else {
+            err = "unsupported metadata value type for " + k;
+            std::fclose(f);
+            return false;
+        }
+    }
+    std::fclose(f);
+    if (c.bad) { err = "truncated metadata in " + path; return false; }
+    return true;
+}
+
+int export_tokenizer(const std::string& path, const std::string& dir) {
+    std::string err;
+    TokMeta t;
+    if (!read_tokenizer_meta(path, t, err) || t.tokens.empty()) {
+        std::fprintf(stderr, "strata-glimmer: %s\n", (err.empty() ? "no tokenizer.ggml.tokens" : err).c_str());
+        return 1;
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(dir + "/vocab.json", ec)) {
+        std::printf("%s already has a tokenizer; nothing written\n", dir.c_str());
+        return 0;
+    }
+    std::string vocab = "{", types = "[";
+    for (size_t i = 0; i < t.tokens.size(); ++i) {
+        if (i) vocab += ',';
+        vocab += json_str(t.tokens[i]) + ":" + std::to_string(i);
+    }
+    vocab += "}";
+    for (size_t i = 0; i < t.types.size(); ++i) types += (i ? "," : "") + std::to_string(t.types[i]);
+    types += "]";
+    std::string merges;
+    for (const std::string& m : t.merges) merges += m + "\n";
+    const std::string cfg = "{\n \"model\": \"gpt2\",\n \"pre\": " + json_str(t.pre.empty() ? "gpt2" : t.pre) +
+                            ",\n \"vocab_size\": " + std::to_string(t.tokens.size()) +
+                            ",\n \"n_merges\": " + std::to_string(t.merges.size()) +
+                            ",\n \"special_ids\": {" +
+                            (t.bos >= 0 ? "\"bos\":" + std::to_string(t.bos) : "") +
+                            (t.bos >= 0 && t.eos >= 0 ? "," : "") +
+                            (t.eos >= 0 ? "\"eos\":" + std::to_string(t.eos) : "") +
+                            "},\n \"add_bos_token\": false,\n \"source\": " +
+                            json_str("Muse Glimmer GGUF metadata") + "\n}\n";
+    std::filesystem::create_directories(dir, ec);
+    if (!write_text_file(dir + "/vocab.json", vocab, err) ||
+        !write_text_file(dir + "/merges.txt", merges, err) ||
+        !write_text_file(dir + "/token_type.json", types, err) ||
+        !write_text_file(dir + "/tokenizer.json", cfg, err) ||
+        (!t.tmpl.empty() && !write_text_file(dir + "/chat_template.jinja", t.tmpl, err))) {
+        std::fprintf(stderr, "strata-glimmer: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("wrote %s: vocab %zu, merges %zu, token types %zu, template %zu bytes\n",
+                dir.c_str(), t.tokens.size(), t.merges.size(), t.types.size(), t.tmpl.size());
+    return 0;
+}
+
+struct ServeRequest {
+    int max_new = 1;
+    SampleOptions smp;
+    bool ignore_eos = false;
+    bool cache_prompt = true;
+    std::vector<int32_t> ids;
+};
+
+bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
+    std::vector<std::string> f;
+    for (std::size_t i = 0; i < line.size();) {
+        while (i < line.size() && line[i] == ' ') ++i;
+        const std::size_t s = i;
+        while (i < line.size() && line[i] != ' ') ++i;
+        if (i > s) f.emplace_back(line.substr(s, i - s));
+    }
+    if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
+    r.max_new = std::atoi(f[1].c_str());
+    if (r.max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
+    for (std::size_t i = 2; i + 1 < f.size(); ++i) {
+        const std::size_t eq = f[i].find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
+        if (k == "temperature") r.smp.temperature = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "top_p") r.smp.top_p = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "top_k") r.smp.top_k = std::atoi(v.c_str());
+        else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
+        else if (k == "ignore_eos") r.ignore_eos = (v == "1");
+        else if (k == "cache_prompt") r.cache_prompt = (v != "0");
+        else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
+    }
+    r.ids.clear();
+    const std::string& last = f.back();
+    for (std::size_t i = 0; i < last.size();) {
+        const std::size_t c = last.find(',', i);
+        const std::string t = last.substr(i, c == std::string::npos ? std::string::npos : c - i);
+        if (!t.empty()) {
+            const long v = std::strtol(t.c_str(), nullptr, 10);
+            if (v < 0 || v > 0x7fffffff) { err = "GEN has a token id outside the int32 range"; return false; }
+            r.ids.push_back(static_cast<int32_t>(v));
+        }
+        if (c == std::string::npos) break;
+        i = c + 1;
+    }
+    if (r.ids.empty()) { err = "GEN had no ids"; return false; }
+    if (r.smp.top_p <= 0.0f) r.smp.top_p = 1.0f;
+    return true;
+}
+
+int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
+    const auto& cfg = engine.config();
+    std::printf("READY %d stop\n", capacity);
+    std::fflush(stdout);
+    auto in = Lines::start();
+    std::string line;
+    while (in->next(line)) {
+        if (line.empty()) continue;
+        if (line == "QUIT") return 0;
+        if (line == "STOP") continue;
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR this engine serves GEN, STOP and QUIT only (got: %.64s)\n", line.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        ServeRequest r;
+        std::string err;
+        if (!parse_gen(line, r, err)) {
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        bool bad = false;
+        for (int32_t id : r.ids) bad = bad || id < 0 || id >= cfg.vocab_size;
+        if (bad) {
+            std::printf("ERR token outside vocabulary\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (static_cast<int64_t>(r.ids.size()) + r.max_new > capacity) {
+            std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n",
+                        r.max_new, static_cast<int>(r.ids.size()) + r.max_new, capacity);
+            std::fflush(stdout);
+            continue;
+        }
+
+        bool cancelled = false;
+        bool quit = false;
+        long long produced = 0;
+        bool hit_eos = false;
+        auto control = [&]() -> bool {
+            std::string ctl;
+            bool stop = false;
+            while (in->poll_control(ctl)) {
+                stop = true;
+                if (ctl == "QUIT") quit = true;
+            }
+            if (in->eof()) { stop = true; quit = true; }
+            if (stop) cancelled = true;
+            return stop;
+        };
+
+        RunStats stats;
+        engine.generate(r.ids, r.max_new, r.smp, r.cache_prompt, stats,
+            [&](const std::vector<int32_t>& delta) -> bool {
+                if (control()) return false;
+                for (int32_t id : delta) {
+                    std::printf("T %d\n", static_cast<int>(id));
+                    ++produced;
+                    if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
+                        hit_eos = true;
+                    }
+                }
+                std::fflush(stdout);
+                return !control();
+            });
+
+        const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
+        const double prompt_ms = stats.pp_s * 1000.0;
+        const double decode_ms = stats.decode_s * 1000.0;
+        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n",
+                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish);
+        std::fflush(stdout);
+        if (quit) return 0;
+    }
+    return 0;
+}
+
+// ---- Legacy JSON --serve-stdio helpers ----
 
 bool parse_int_array(const std::string& json, const std::string& key, std::vector<int32_t>& out) {
     out.clear();
@@ -65,7 +427,9 @@ bool get_json_bool(const std::string& json, const std::string& key, bool def) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
-              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve-stdio]\n";
+              << "                 [--kv fp16|q8_0|q5_0|q4_0] [--ids 200000,1,...] [--max-tokens N]\n"
+              << "                 [--temp T] [--serve] [--serve-stdio]\n"
+              << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
 
 } // namespace
@@ -77,6 +441,7 @@ int main(int argc, char** argv) {
         int gpus = 1;
         int capacity = 4096;
         int max_tokens = 128;
+        bool serve_line_proto = false;
         bool serve_stdio = false;
         std::string kv_arg = "fp16";
         std::vector<int32_t> cli_ids;
@@ -84,13 +449,15 @@ int main(int argc, char** argv) {
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
-            if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+            if (a == "--export-tokenizer" && i + 2 < argc) return export_tokenizer(argv[i + 1], argv[i + 2]);
+            else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
             else if (a == "--gpus" && i + 1 < argc) gpus = std::stoi(argv[++i]);
             else if ((a == "--capacity" || a == "--max-context") && i + 1 < argc) capacity = std::stoi(argv[++i]);
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (a == "--kv" && i + 1 < argc) kv_arg = argv[++i];
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
+            else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
             else if (a == "--ids" && i + 1 < argc) {
                 std::stringstream ss(argv[++i]);
@@ -126,6 +493,10 @@ int main(int argc, char** argv) {
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
+        }
+
+        if (serve_line_proto) {
+            return run_serve_line_proto(engine, capacity);
         }
 
         if (serve_stdio) {
