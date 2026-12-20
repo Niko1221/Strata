@@ -339,8 +339,8 @@ inline void gemv_s8r(sycl::queue& q, const uint8_t* W, int N, int K, const float
     int m0 = 0;
     while (m0 < M) {
         const int rem = M - m0;
-        if (rem >= 8) { gemv_s8r_mb_launch<8, 1>(q, W, N, K, X, Y, m0, 8); m0 += 8; }
-        else if (rem >= 4) {
+        if (rem >= 5) { const int mc = std::min(8, rem); gemv_s8r_mb_launch<8, 1>(q, W, N, K, X, Y, m0, mc); m0 += mc; }
+        else if (rem == 4) {
             if (N % 4 == 0) gemv_s8r_mb_launch<4, 4>(q, W, N, K, X, Y, m0, 4);
             else gemv_s8r_mb_launch<4, 1>(q, W, N, K, X, Y, m0, 4);
             m0 += 4;
@@ -504,7 +504,8 @@ inline void gemv_bf16(sycl::queue& q, const uint8_t* W, int N, int K, const floa
     int m0 = 0;
     while (m0 < M) {
         const int rem = M - m0;
-        if (rem >= 4) {
+        if (rem >= 5) { const int mc = std::min(8, rem); gemv_bf16_mb_launch<8, 1>(q, W, N, K, X, Y, m0, mc); m0 += mc; }
+        else if (rem == 4) {
             if (N % 4 == 0) gemv_bf16_mb_launch<4, 4>(q, W, N, K, X, Y, m0, 4);
             else gemv_bf16_mb_launch<4, 1>(q, W, N, K, X, Y, m0, 4);
             m0 += 4;
@@ -700,8 +701,8 @@ inline void gemv_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const float
     int m0 = 0;
     while (m0 < M) {
         const int rem = M - m0;
-        if (rem >= 8) { gemv_s4r_mb_launch<8, 1>(q, W, N, K, X, Y, m0, 8); m0 += 8; }
-        else if (rem >= 4) {
+        if (rem >= 5) { const int mc = std::min(8, rem); gemv_s4r_mb_launch<8, 1>(q, W, N, K, X, Y, m0, mc); m0 += mc; }
+        else if (rem == 4) {
             if (N % 4 == 0) gemv_s4r_mb_launch<4, 4>(q, W, N, K, X, Y, m0, 4);
             else gemv_s4r_mb_launch<4, 1>(q, W, N, K, X, Y, m0, 4);
             m0 += 4;

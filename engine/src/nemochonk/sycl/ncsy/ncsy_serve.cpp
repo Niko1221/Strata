@@ -16,18 +16,39 @@ namespace {
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
     std::vector<float> blob;    // per GDP layer: ssm state, conv tails
+    bool has_mtp = false;       // true when MTP h_prev + 8K INT8 KV ring snapshot is valid at toks.size()
+    int mtp_mpos = 0, mtp_mpos_lo = 0;
+    std::vector<float> mtp_h_prev;
+    std::vector<int8_t> mtp_kc, mtp_vc;
+    std::vector<float> mtp_ks, mtp_vs;
     uint64_t used = 0;
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
 
-void ckpt_save(Engine& e, Ckpt& c) {
+void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
     const size_t n = e.gdp_S.size();
     c.blob.resize(n * (kSsm + kPrev));
     for (size_t i = 0; i < n; ++i) {
         float* b = c.blob.data() + i * (kSsm + kPrev);
         e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
         e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
+    }
+    c.has_mtp = save_mtp && e.mtp.loaded;
+    if (c.has_mtp) {
+        c.mtp_mpos = e.mtp.mpos;
+        c.mtp_mpos_lo = e.mtp.mpos_lo;
+        const size_t W = static_cast<size_t>(e.mtp.W_mtp);
+        c.mtp_h_prev.resize(static_cast<size_t>(e.D));
+        c.mtp_kc.resize(W * 256);
+        c.mtp_vc.resize(W * 256);
+        c.mtp_ks.resize(W);
+        c.mtp_vs.resize(W);
+        e.q.memcpy(c.mtp_h_prev.data(), e.mtp.h_prev, static_cast<size_t>(e.D) * 4);
+        e.q.memcpy(c.mtp_kc.data(), e.mtp.kc_i8, W * 256);
+        e.q.memcpy(c.mtp_vc.data(), e.mtp.vc_i8, W * 256);
+        e.q.memcpy(c.mtp_ks.data(), e.mtp.ks_f32, W * 4);
+        e.q.memcpy(c.mtp_vs.data(), e.mtp.vs_f32, W * 4);
     }
     e.q.wait();
 }
@@ -38,6 +59,16 @@ void ckpt_restore(Engine& e, const Ckpt& c) {
         const float* b = c.blob.data() + i * (kSsm + kPrev);
         e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
         e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
+    }
+    if (c.has_mtp && e.mtp.loaded) {
+        const size_t W = static_cast<size_t>(e.mtp.W_mtp);
+        e.mtp.mpos = c.mtp_mpos;
+        e.mtp.mpos_lo = c.mtp_mpos_lo;
+        e.q.memcpy(e.mtp.h_prev, c.mtp_h_prev.data(), static_cast<size_t>(e.D) * 4);
+        e.q.memcpy(e.mtp.kc_i8, c.mtp_kc.data(), W * 256);
+        e.q.memcpy(e.mtp.vc_i8, c.mtp_vc.data(), W * 256);
+        e.q.memcpy(e.mtp.ks_f32, c.mtp_ks.data(), W * 4);
+        e.q.memcpy(e.mtp.vs_f32, c.mtp_vs.data(), W * 4);
     }
     e.q.wait();
     e.past = static_cast<int>(c.toks.size());
@@ -125,9 +156,15 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
         }
     };
-    auto add_ckpt = [&]() {
+    auto add_ckpt = [&](bool save_mtp) {
         if (!so.prefix_cache || e.past < 16) return;
-        for (auto& c : cks) if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+        for (auto& c : cks) {
+            if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+                if (save_mtp && !c.has_mtp) ckpt_save(e, c, true);
+                c.used = ++clock;
+                return;
+            }
+        }
         if (static_cast<int>(cks.size()) >= so.max_ckpts) {
             size_t v = 0;
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
@@ -135,7 +172,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         }
         Ckpt c;
         c.toks.assign(live.begin(), live.begin() + e.past);
-        ckpt_save(e, c);
+        ckpt_save(e, c, save_mtp);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -229,14 +266,21 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
-            const bool use_spec_req = serve_mtp && (temp <= 0.f) && (reused == 0);
-            if (use_spec_req) { e.mtp.reset_ring(0); e.mtp.reset_stats(); }
+            const bool use_spec_req = serve_mtp && (temp <= 0.f);
+            bool mtp_have_prev = false;
+            if (use_spec_req) {
+                e.mtp.reset_stats();
+                if (best && best->has_mtp) {
+                    mtp_have_prev = true;  // h_prev + 8K MTP KV ring restored seamlessly at `reused`!
+                } else {
+                    e.mtp.reset_ring(reused);
+                }
+            }
             const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
             float ro_a[3];
             if (use_spec_req) {
                 for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
             }
-            bool mtp_have_prev = false;
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
@@ -251,7 +295,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     mtp_prefill_tail(e, ids.data(), n, e.hfin_raw, o, T, mtp_have_prev);
                 }
                 o += T;
-                if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize(static_cast<size_t>(o)); add_ckpt(); live = std::move(save); }
+                if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize(static_cast<size_t>(o)); add_ckpt(use_spec_req && mtp_have_prev); live = std::move(save); }
                 const double nw = now_s();
                 if (nw - last_pp > 0.25 || o == n) {
                     std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -269,7 +313,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 std::fflush(stdout);
                 continue;
             }
-            add_ckpt();  // end of prompt
+            add_ckpt(use_spec_req && mtp_have_prev);  // end of prompt
             e.fold_counters();
             const unsigned long long hits_pp = static_cast<unsigned long long>(e.n_hit - h0), look_pp = static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0);
             if (max_new == 0) {
@@ -296,7 +340,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (next == 2) finish = "stop";
                 std::vector<int32_t> em;
                 bool stop = (next == 2);
-                while (!stop && gen_cnt < max_new && e.past + 4 < e.o.max_ctx) {
+                while (!stop && gen_cnt < max_new && e.past + MtpState::HIST_SLOTS < e.o.max_ctx) {
                     if (stop_req()) { finish = "stopped"; break; }
                     const int budget = max_new - gen_cnt;
                     mtp_spec_cycle(e, next, budget, em, stop);
@@ -323,7 +367,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
-            add_ckpt();  // end of generation (covers the prompt and every token fed back)
+            add_ckpt(use_spec_req);  // end of generation (covers the prompt and every token fed back)
             e.fold_counters();
             std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish,
                         use_spec_req ? static_cast<unsigned long long>(e.mtp.accepted) : 0ull,

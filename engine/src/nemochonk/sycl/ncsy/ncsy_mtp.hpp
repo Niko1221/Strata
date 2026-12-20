@@ -31,15 +31,18 @@ struct MtpState {
     static constexpr int PROXY_PROMPT = 384;
     static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 16896
     static constexpr int PROXY_TILES = PROXY_ROWS / 32;        // 528
-    static constexpr int HIST_SLOTS = 4;  // supports verify T <= 4 (chained depth 1..3)
+    static constexpr int HIST_SLOTS = 8;  // supports verify T <= 8 (LOOK up to 7, DMTP-5 chained depth 1..4)
+    static constexpr uint32_t LOOK_MASK = 65535u;  // 64K-entry cleanroom 3-gram history table
 
     bool loaded = false;
     bool graph_on = true;
+    bool look_on = true;
     int hot_experts = 64;
     int topk = 6;
     int W_mtp = 8192;
     int max_depth = 3;
     float dcut = 0.45f;
+    float dcut_hi = 0.70f;  // only extend to depth 4 when explicitly requested via NCSY_MTP_DEPTH=4!
     int scratch_rows = 128;
 
     // Ring state
@@ -114,10 +117,24 @@ struct MtpState {
     struct Graphs;
     std::unique_ptr<Graphs> graphs;
 
-    // Stats
+    // Cleanroom 3-gram history LOOK drafter + adaptive cost gate
+    std::vector<int32_t> look_toks;
+    std::vector<int32_t> look_htab;
+    double ewma_ver[HIST_SLOTS + 1]{};
+    double ewma_draft = 0.0012;
+    double ewma_acc = 0.50;
+
+    // Stats (total + per-source LOOK vs DMTP-5)
     uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
+    uint64_t look_cycles = 0, look_drafted = 0, look_accepted = 0;
+    uint64_t mtp_cycles = 0, mtp_drafted = 0, mtp_accepted = 0;
     double t_draft = 0.0, t_verify = 0.0, t_post = 0.0;
-    void reset_stats() { cycles = drafted = accepted = emitted = 0; t_draft = t_verify = t_post = 0.0; }
+    void reset_stats() {
+        cycles = drafted = accepted = emitted = 0;
+        look_cycles = look_drafted = look_accepted = 0;
+        mtp_cycles = mtp_drafted = mtp_accepted = 0;
+        t_draft = t_verify = t_post = 0.0;
+    }
 
     MtpState();
     ~MtpState();

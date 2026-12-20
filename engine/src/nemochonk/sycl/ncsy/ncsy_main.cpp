@@ -678,9 +678,11 @@ int main(int argc, char** argv) {
                     for (auto g : gens) std::printf(" %d", g);
                     const double ar = E.mtp.drafted ? (100.0 * E.mtp.accepted / E.mtp.drafted) : 0.0;
                     const double tpc = E.mtp.cycles ? (static_cast<double>(E.mtp.emitted) / E.mtp.cycles) : 1.0;
-                    std::printf("  | prefill %.2fs (%.1f tok/s) spec-decode %.1f tok/s (acc %.1f%% %llu/%llu, %.2f tok/cyc, draft %.1fms ver %.1fms)\n",
+                    std::printf("  | prefill %.2fs (%.1f tok/s) spec-decode %.1f tok/s (acc %.1f%% %llu/%llu [look %llu/%llu, mtp %llu/%llu], %.2f tok/cyc, draft %.1fms ver %.1fms)\n",
                                 t1 - t0, ids.size() / (t1 - t0), (gens.size() > 1) ? (gens.size() - 1) / (t3 - t2) : 0.0,
                                 ar, static_cast<unsigned long long>(E.mtp.accepted), static_cast<unsigned long long>(E.mtp.drafted),
+                                static_cast<unsigned long long>(E.mtp.look_accepted), static_cast<unsigned long long>(E.mtp.look_drafted),
+                                static_cast<unsigned long long>(E.mtp.mtp_accepted), static_cast<unsigned long long>(E.mtp.mtp_drafted),
                                 tpc, E.mtp.t_draft * 1e3, E.mtp.t_verify * 1e3);
                     std::fflush(stdout);
                     continue;
@@ -768,7 +770,7 @@ int main(int argc, char** argv) {
                         if (!em.empty()) tok = em.back();
                         else break;
                         // In speed benchmark, if EOS is reached keep decoding with a non-EOS token so full count is timed
-                        if (stop && produced < speed_decode) { tok = pool_ids[produced % pool_ids.size()]; stop = false; }
+                        if (stop && produced < speed_decode) { tok = pool_ids[produced % pool_ids.size()]; mtp_note_tokens(E, &tok, 1); stop = false; }
                     }
                 } else {
                     for (int g = 0; g < speed_decode; ++g) {
@@ -782,10 +784,11 @@ int main(int argc, char** argv) {
                 if (use_spec) {
                     const double tpc = E.mtp.cycles ? static_cast<double>(E.mtp.emitted) / E.mtp.cycles : 1.0;
                     std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
-                                "\"mtp_cycles\": %llu, \"mtp_drafted\": %llu, \"mtp_accepted\": %llu, \"mtp_tok_per_cyc\": %.2f, \"mtp_draft_ms\": %.1f, \"mtp_verify_ms\": %.1f, \"mtp_post_ms\": %.1f, "
+                                "\"mtp_cycles\": %llu, \"mtp_drafted\": %llu, \"mtp_accepted\": %llu, \"look_cycles\": %llu, \"look_accepted\": %llu, \"mtp_tok_per_cyc\": %.2f, \"mtp_draft_ms\": %.1f, \"mtp_verify_ms\": %.1f, \"mtp_post_ms\": %.1f, "
                                 "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",
                                 P, t1 - t0, P / (t1 - t0), produced, d1 - d0, produced / (d1 - d0),
                                 static_cast<unsigned long long>(E.mtp.cycles), static_cast<unsigned long long>(E.mtp.drafted), static_cast<unsigned long long>(E.mtp.accepted),
+                                static_cast<unsigned long long>(E.mtp.look_cycles), static_cast<unsigned long long>(E.mtp.look_accepted),
                                 tpc, E.mtp.t_draft * 1e3, E.mtp.t_verify * 1e3, E.mtp.t_post * 1e3,
                                 h1, m1, E.n_hit, E.n_miss, rr1, dd1, E.free_gib());
                 } else {

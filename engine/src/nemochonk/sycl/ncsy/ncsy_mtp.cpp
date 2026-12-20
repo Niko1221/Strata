@@ -404,19 +404,76 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     m.d_rb = E.dalloc<GdpRollbackDesc>(desc.size());
     E.q.memcpy(m.d_rb, desc.data(), desc.size() * sizeof(GdpRollbackDesc)).wait();
 
+    m.look_on = std::getenv("NCSY_NO_LOOK") == nullptr;
+    m.look_htab.assign(MtpState::LOOK_MASK + 1, -1);
     m.loaded = true;
     const double mtp_tot_mib = static_cast<double>(E.tracked_bytes - tracked0) / 1048576.0;
     std::fprintf(stderr, "[ncsy] Fast Partial-MTP (DMTP-5) loaded: %d/512 MXFP4 experts (%.1f MiB, top-%d), 2b proxy 16K+512 (15.5 MiB), "
-                         "INT8 KV ring W=%d (4.1 MiB), MTP %.1f MiB (%.3f GiB) + GDP rollback %.1f MiB, depth=%d dcut=%.2f graph=%s in %.1fs\n",
+                         "INT8 KV ring W=%d (4.1 MiB), MTP %.1f MiB (%.3f GiB) + GDP rollback %.1f MiB (%d slots), depth=%d dcut=%.2f look=%s graph=%s in %.1fs\n",
                  n_loaded_exp, mtp_exp_bytes / 1048576.0, m.topk, m.W_mtp,
-                 mtp_core_mib, mtp_core_mib / 1024.0, mtp_tot_mib - mtp_core_mib,
-                 m.max_depth, m.dcut, m.graph_on ? "on" : "off", now_s() - t0);
+                 mtp_core_mib, mtp_core_mib / 1024.0, mtp_tot_mib - mtp_core_mib, MtpState::HIST_SLOTS,
+                 m.max_depth, m.dcut, m.look_on ? "on" : "off", m.graph_on ? "on" : "off", now_s() - t0);
     return true;
+}
+
+static inline uint32_t look_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    const uint32_t h = (static_cast<uint32_t>(a) * 2654435761u) ^
+                       (static_cast<uint32_t>(b) * 2246822519u) ^
+                       (static_cast<uint32_t>(c) * 3266489917u) ^
+                       (static_cast<uint32_t>(d) * 668265263u);
+    return (h ^ (h >> 16)) & MtpState::LOOK_MASK;
+}
+
+static void look_reset(MtpState& m, const int32_t* prompt, int n) {
+    if (m.look_htab.size() != MtpState::LOOK_MASK + 1) m.look_htab.assign(MtpState::LOOK_MASK + 1, -1);
+    else std::fill(m.look_htab.begin(), m.look_htab.end(), -1);
+    m.look_toks.assign(prompt, prompt + std::max(0, n));
+    for (int i = 3; i + 1 < n; ++i) {
+        m.look_htab[look_hash4(prompt[i - 3], prompt[i - 2], prompt[i - 1], prompt[i])] = i;
+    }
+}
+
+static void look_append(MtpState& m, const int32_t* toks, int n) {
+    for (int i = 0; i < n; ++i) {
+        const size_t sz = m.look_toks.size();
+        if (sz >= 4) {
+            const int p = static_cast<int>(sz - 1);
+            m.look_htab[look_hash4(m.look_toks[sz - 4], m.look_toks[sz - 3], m.look_toks[sz - 2], m.look_toks[sz - 1])] = p;
+        }
+        m.look_toks.push_back(toks[i]);
+    }
+}
+
+// 4-gram exact history match: proposes up to 4 tokens on 4-gram match, or up to 6-7 on 5+ gram match (zero false-positive 3-gram bloat!)
+static int look_propose(const MtpState& m, int32_t y_cur, int max_k, int32_t* out) {
+    if (!m.look_on || max_k <= 0) return 0;
+    const size_t sz = m.look_toks.size();
+    if (sz < 5 || m.look_toks[sz - 1] != y_cur) return 0;
+    const int32_t a = m.look_toks[sz - 4], b = m.look_toks[sz - 3], c = m.look_toks[sz - 2], d = y_cur;
+    const int p = m.look_htab[look_hash4(a, b, c, d)];
+    if (p < 3 || static_cast<size_t>(p + 1) >= sz) return 0;
+    if (m.look_toks[static_cast<size_t>(p - 3)] != a ||
+        m.look_toks[static_cast<size_t>(p - 2)] != b ||
+        m.look_toks[static_cast<size_t>(p - 1)] != c ||
+        m.look_toks[static_cast<size_t>(p)] != d) return 0;
+    // Check if 5-gram also matches -> allow wider window (up to 7); on 4-gram only cap at 3 (T=4 single-pass R=4 GEMV!)
+    const bool match5 = (p >= 4 && sz >= 6 && m.look_toks[static_cast<size_t>(p - 4)] == m.look_toks[sz - 5]);
+    const int cap_k = std::min(max_k, match5 ? 7 : 3);
+    int k = 0;
+    const size_t avail = sz - 1 - static_cast<size_t>(p);
+    const int lim = std::min<int>(cap_k, static_cast<int>(avail));
+    for (int i = 0; i < lim; ++i) {
+        const int32_t tk = m.look_toks[static_cast<size_t>(p + 1 + i)];
+        if (tk == 2) break;  // stop before EOS
+        out[k++] = tk;
+    }
+    return k;
 }
 
 void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
+    look_reset(m, prompt, n);
     for (int i = 0; i < MtpState::PROXY_CTX; ++i) {
         if (m.ctx_ids[static_cast<size_t>(i)] >= 0) {
             m.in_sub[static_cast<size_t>(m.ctx_ids[static_cast<size_t>(i)])] = 0;
@@ -443,6 +500,7 @@ void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
 void mtp_note_tokens(Engine& E, const int32_t* toks, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
+    look_append(m, toks, n);
     for (int i = 0; i < n; ++i) {
         const int32_t tok = toks[i];
         if (tok < 0 || tok >= E.V || m.in_sub[static_cast<size_t>(tok)] != 0) continue;
@@ -544,9 +602,10 @@ void mtp_prefill_tail(Engine& E, const int32_t* prompt, int Pn, const float* h_c
 MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kind) {
     MtpState& m = E.mtp;
     mtp_flush_ctx(E);
-    const float* h_in = (step_kind == 0) ? m.h_prev : ((step_kind == 2) ? m.out : m.out_b);
-    float* h_out = (step_kind == 2) ? m.out_b : m.out;
-    auto& gslot = (step_kind == 0) ? m.graphs->g_step0 : ((step_kind == 2) ? m.graphs->g_chain_ab : m.graphs->g_chain_ba);
+    const bool even_chain = (step_kind >= 2 && (step_kind & 1) == 0);
+    const float* h_in = (step_kind == 0) ? m.h_prev : (even_chain ? m.out : m.out_b);
+    float* h_out = even_chain ? m.out_b : m.out;
+    auto& gslot = (step_kind == 0) ? m.graphs->g_step0 : (even_chain ? m.graphs->g_chain_ab : m.graphs->g_chain_ba);
 
     m.mpos_lo = std::max(m.mpos_lo, cell_pos + 1 - m.W_mtp);
     m.tok_h[0] = tok;
@@ -590,8 +649,9 @@ MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kin
     return *m.h_proxy_out;
 }
 
-// One lossless speculative decode cycle: drafts depth 1..max_depth, runs ONE batched trunk verify with GDP rollback,
-// emits exact greedy tokens (accepted drafts + bonus token), and syncs MTP KV ring + dynamic context arena!
+// One lossless speculative decode cycle: tries zero-cost 3-gram LOOK first (up to 7 drafts), else chains DMTP-5
+// depth 1..max_depth with adaptive cost gating, runs ONE batched trunk verify with skipped full-accept GDP rollback,
+// emits exact greedy tokens (accepted drafts + bonus token), and keeps MTP 8K KV ring + LOOK + context arena synced!
 int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop) {
     MtpState& m = E.mtp;
     constexpr int32_t EOS = 2;
@@ -600,29 +660,49 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     ++m.cycles;
 
     const double td0 = now_s();
-    const int max_d = std::max(1, std::min({m.max_depth, MtpState::HIST_SLOTS - 1, std::max(1, budget - 1)}));
-    int32_t chain[4];
+    const int max_win = std::min(MtpState::HIST_SLOTS - 1, std::max(0, budget - 1));
+    int eff_max_d = std::max(1, std::min(m.max_depth, std::max(1, max_win)));
+    // Adaptive cost gate: on heavy cold-miss workloads where T=4 verify costs > 1.45x T=2 and acceptance is low,
+    // cap DMTP-5 chain to 2 so extra unaccepted drafts don't inflate PCIe expert traffic!
+    if (m.ewma_ver[4] > 0.0 && m.ewma_ver[2] > 0.0 && m.ewma_ver[4] > 1.45 * m.ewma_ver[2] && m.ewma_acc < 0.42) {
+        eff_max_d = std::min(eff_max_d, 2);
+    }
+
+    int32_t chain[MtpState::HIST_SLOTS];
     int K = 0;
-    if (budget > 1) {
-        const int p0 = m.mpos;
-        const MtpProxyResult pr1 = mtp_draft_step(E, y_cur, p0, 0);
-        m.mpos = p0 + 1;
-        chain[K++] = pr1.tok;
-        if (max_d >= 2 && pr1.tok != EOS && pr1.prob >= m.dcut) {
-            const MtpProxyResult pr2 = mtp_draft_step(E, pr1.tok, p0 + 1, 2);
-            chain[K++] = pr2.tok;
-            if (max_d >= 3 && pr2.tok != EOS && pr2.prob >= m.dcut) {
-                const MtpProxyResult pr3 = mtp_draft_step(E, pr2.tok, p0 + 2, 3);
-                chain[K++] = pr3.tok;
+    bool used_look = false;
+    if (budget > 1 && max_win > 0) {
+        const int k_look = look_propose(m, y_cur, max_win, chain);
+        if (k_look >= 2 || (k_look == 1 && eff_max_d == 1)) {
+            K = k_look;
+            used_look = true;
+            ++m.look_cycles;
+            m.look_drafted += static_cast<uint64_t>(K);
+        } else {
+            ++m.mtp_cycles;
+            const int p0 = m.mpos;
+            const MtpProxyResult pr1 = mtp_draft_step(E, y_cur, p0, 0);
+            m.mpos = p0 + 1;
+            chain[K++] = pr1.tok;
+            MtpProxyResult prev = pr1;
+            for (int d = 2; d <= eff_max_d; ++d) {
+                const float cut = (d >= 4) ? m.dcut_hi : m.dcut;
+                if (prev.tok == EOS || prev.prob < cut) break;
+                const MtpProxyResult pr = mtp_draft_step(E, prev.tok, p0 + d - 1, d);
+                chain[K++] = pr.tok;
+                prev = pr;
             }
+            m.mtp_drafted += static_cast<uint64_t>(K);
         }
     }
     m.drafted += static_cast<uint64_t>(K);
     const double tv0 = now_s();
-    m.t_draft += tv0 - td0;
+    const double dt_draft = tv0 - td0;
+    m.t_draft += dt_draft;
+    if (!used_look && K > 0) m.ewma_draft = 0.85 * m.ewma_draft + 0.15 * (dt_draft / static_cast<double>(K));
 
     // Batched lossless trunk verification: [y_cur, chain[0..K-1]]
-    int32_t vt[8];
+    int32_t vt[MtpState::HIST_SLOTS];
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[i + 1] = chain[i];
     const int T = K + 1;
@@ -641,7 +721,15 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
 
     const double tp0 = now_s();
-    m.t_verify += tp0 - tv0;
+    const double dt_ver = tp0 - tv0;
+    m.t_verify += dt_ver;
+    if (T >= 1 && T <= MtpState::HIST_SLOTS) {
+        m.ewma_ver[T] = (m.ewma_ver[T] > 0.0) ? (0.85 * m.ewma_ver[T] + 0.15 * dt_ver) : dt_ver;
+    }
+    if (K > 0) {
+        const double rate = static_cast<double>(n_acc) / static_cast<double>(K);
+        m.ewma_acc = 0.85 * m.ewma_acc + 0.15 * rate;
+    }
 
     // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
     if (K > 0 && n_acc < K) gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
@@ -659,12 +747,18 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
         if (bonus == EOS) stop = true;
     }
     m.accepted += static_cast<uint64_t>(n_acc);
+    if (used_look) m.look_accepted += static_cast<uint64_t>(n_acc);
+    else m.mtp_accepted += static_cast<uint64_t>(n_acc);
     m.emitted += static_cast<uint64_t>(emitted.size());
 
-    // Update dynamic context arena + sync MTP KV ring for accepted drafts + save h_prev
+    // Update LOOK history + dynamic context arena + sync MTP 8K KV ring + save h_prev
     if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
     mtp_note_tokens(E, &bonus, 1);
-    if (n_acc > 0 && !stop) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
+    if (used_look) {
+        // LOOK skipped mtp_draft_step(y_cur, p0, 0), so append (y_cur, h_prev) first to keep m.mpos 100% synced!
+        mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
+    }
+    if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
     E.q.memcpy(m.h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
     m.t_post += now_s() - tp0;
     return static_cast<int>(emitted.size());
