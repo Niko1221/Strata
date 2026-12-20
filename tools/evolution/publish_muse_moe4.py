@@ -5,6 +5,7 @@ import json
 import re
 from muse_practical import QSA_SHA, assess, prompt_parity
 from pathlib import Path
+from muse_weight_io import model_io
 import struct
 
 from dense_to_moe_gguf import GgufHeader
@@ -18,6 +19,7 @@ NAME = "Muse-Glimmer-1.5-30B-MoE4-FFN-F16.gguf"
 COMPACT_NAME = "Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf"
 
 
+@model_io()
 def validate(path):
     h = GgufHeader(path)
     width = h.values.get("muse-glimmer.expert_feed_forward_length")
@@ -46,6 +48,7 @@ def validate(path):
     return dtype, filename
 
 
+@model_io()
 def publish(api, path, filename, sha):
     info = api.model_info(REPO, files_metadata=True)
     if not any(f.rfilename == filename for f in info.siblings):
@@ -159,6 +162,7 @@ The SVG and HTML checks examine structure. Visual quality requires a separate re
             "verification.json": json.dumps(summary, indent=2, allow_nan=False).encode()}
 
 
+@model_io()
 def publish_compact(api, path, receipt, result):
     from huggingface_hub import CommitOperationAdd, hf_hub_download
     if api.whoami()["name"] != REPO.split("/")[0]:

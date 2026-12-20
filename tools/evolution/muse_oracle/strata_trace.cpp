@@ -13,6 +13,10 @@ int main(int argc, char **argv) {
   if (argc < 4)
     return 1;
   using namespace strata::muse_glimmer;
+#ifdef _WIN32
+  MuseIoGuard io_guard;
+  if (!io_guard) return 75;
+#endif
   const auto model = strata::GgufModel::open(argv[1]);
   Config cfg;
   std::string err;

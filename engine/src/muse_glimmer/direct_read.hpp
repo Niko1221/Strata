@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <mutex>
+#include <cstdio>
 #include <string>
 
 namespace strata::muse_glimmer {
@@ -15,7 +17,9 @@ namespace strata::muse_glimmer {
 // The consumer must finish using each range before returning.
 class DirectRead {
     static constexpr DWORD alignment = 65536;
-    static constexpr DWORD capacity = 8u << 20;
+    static constexpr DWORD capacity = 4u << 20;
+    std::mutex guard_;
+    uint64_t transferred_ = 0;
     uint8_t* buffer_ = nullptr;
     struct File {
         HANDLE handle;
@@ -28,10 +32,15 @@ public:
     }
     DirectRead(const DirectRead&) = delete;
     DirectRead& operator=(const DirectRead&) = delete;
-    ~DirectRead() { VirtualFree(buffer_, 0, MEM_RELEASE); }
+    ~DirectRead() {
+        VirtualFree(buffer_, 0, MEM_RELEASE);
+        if (transferred_) std::fprintf(stderr, "Muse direct GGUF read: %llu bytes, 4 MiB staging\n",
+                                       static_cast<unsigned long long>(transferred_));
+    }
 
     template<class Consumer>
     void visit(const std::string& path, uint64_t offset, uint64_t bytes, Consumer&& consume) {
+        std::lock_guard<std::mutex> lock(guard_);
         File file{CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                               OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr)};
         if (file.handle == INVALID_HANDLE_VALUE)
@@ -53,6 +62,7 @@ public:
                 throw std::runtime_error("GGUF direct read failed, Win32 " + std::to_string(GetLastError()));
             if (got < skip + take) throw std::runtime_error("Short GGUF direct read");
             consume(buffer_ + skip, take);
+            transferred_ += take;
             bytes -= take;
             skip = 0;
         }

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from muse_weight_io import model_io
 import statistics
 import subprocess
 
@@ -18,6 +19,7 @@ BENCH = (15, 198) * 256
 DENSE_SHA = "24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7"
 
 
+@model_io()
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

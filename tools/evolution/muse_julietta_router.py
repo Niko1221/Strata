@@ -3,6 +3,7 @@ import argparse
 import os
 import json
 from pathlib import Path
+from muse_weight_io import model_io
 
 import julietta as jt
 import numpy as np
@@ -58,6 +59,7 @@ def metrics(label, ids, masked, weight, y, gates):
                           usage=(gates[ids] > 0).sum(axis=0).tolist()), allow_nan=False), flush=True)
 
 
+@model_io()
 def run(root, checkpoint, active, steps, check, refine=None):
     print(jt.__version__, jt.cuda_device_name(0), flush=True)
     if checkpoint.exists() and not check:

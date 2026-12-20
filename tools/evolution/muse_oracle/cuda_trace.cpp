@@ -6,6 +6,10 @@ Runner* probe_slice(const Config&, const WeightSource&, int, int, int);
 int main(int argc, char** argv) {
     using namespace strata::muse_glimmer;
     if (argc < 8) return 1;
+#ifdef _WIN32
+    MuseIoGuard io_guard;
+    if (!io_guard) return 75;
+#endif
     const auto model = strata::GgufModel::open(argv[1]);
     Config cfg;
     std::string err;

@@ -190,16 +190,31 @@ python terminal/strata.py launch --family deepseek41 --model IQ2_XXS-1214 --plan
 
 Check that `--families` includes both `muse-glimmer` and `deepseek41`. Use this same executable for `STRATA_MUSE_ENGINE` and `STRATA_DSV41_EXE`. DeepSeek-V4.1-Flash-1214 uses local files. Check the metadata with `strata.exe --dsv41 --pack <directory> --pack-info`. Existing Control calls that supply a pack containing `ds4.txt` select the same built-in runner. The optional `strata-dsv41` target remains available for older packages.
 
-## Windows weight upload experiment
+## Windows model reads
 
-Set STRATA_MUSE_DIRECT_LOAD=1 to load resident compressed CUDA matrices
-through one reusable 8 MiB unbuffered file window. This option changes how
-the loader supplies the GPU. Weight placement and the KV cache are separate.
-The header, small vectors, CPU path and matrix spill path still use their
-existing readers. Direct I/O needs local Windows filesystem support.
-A short or out-of-range read aborts the load.
+Windows CUDA now stages Q4_K matrix data in one reusable 4 MiB
+unbuffered window per loader. Other types, metadata and CPU inference
+retain their existing readers. The loader rejects short reads and invalid
+ranges. Set STRATA_MUSE_DIRECT_LOAD=0 before startup for the old mapped
+reader on filesystems without unbuffered access. The KV cache and the
+chosen VRAM, RAM and NVMe placement remain separate.
 
-The synthetic Q4_K MoE test on RTX 3080 and RTX 5060 Ti produced the same
-three token IDs and identical logit bytes with either reader. The 30B run
-is unverified. The Windows test muse_direct_read_test covers misaligned
-starts, multiple windows, the final partial sector and out-of-bounds reads.
+The desktop and Terminal launchers hold the Windows mutex
+`Global\Strata.Muse.Launch.v1` while reading the tokenizer and running
+the engine. The native Muse runner holds `Global\Strata.Muse.GgufIO.v1`
+through teardown. Conversion, splitting, verification, training and
+publication tools acquire both in that order. A busy native runner exits
+with status 75. Python weight tools raise MuseBusyError. Close the active
+session before retrying. A launcher must release both locks before
+starting a benchmark that needs its own native process, or hold only
+the launch lock. Unmodified tools and direct calls to older executables
+may bypass these checks. The mutex cannot prevent memory faults.
+
+On a small eight-layer Q4_K test, an RTX 3080 and an RTX 5060 Ti ran
+three and five layers respectively. Switching readers preserved the three
+output IDs and every final logit byte within each model. The synthetic
+Dense and generic MoE variants had the same IDs and a maximum absolute
+logit difference of 1.20e-7. This fixture has four equal-width experts.
+It does not establish KL parity on the 30B model. The Windows test
+muse_direct_read_test checks misaligned starts, multiple windows, a
+partial final sector and out-of-range reads.

@@ -1,5 +1,6 @@
 """Check the compact expert layout by reversing the block reordering exactly."""
 from pathlib import Path
+from muse_weight_io import model_io
 import argparse
 import hashlib
 import numpy as np
@@ -46,6 +47,7 @@ def unpack_rows(stream, base, channels):
             raise ValueError("nonzero gate/up padding")
 
 
+@model_io()
 def verify(dense, packed, expected_sha256):
     src, dst = GgufHeader(dense), GgufHeader(packed)
     target = {t.name: t for t in dst.tensors}

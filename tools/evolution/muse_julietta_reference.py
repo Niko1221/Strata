@@ -3,6 +3,7 @@ import argparse
 import os
 import hashlib
 from pathlib import Path
+from muse_weight_io import model_io
 import gguf
 import julietta as jt
 import numpy as np
@@ -26,6 +27,7 @@ def project(f, x, n, k, quantized):
     return jt.concat(parts, 1)
 
 
+@model_io()
 def run(layer, sidecar, output):
     with layer.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != "e74cc6a84754330353863bea483a0dd749fd7789aaa9192f648a3423e5c4da4f":

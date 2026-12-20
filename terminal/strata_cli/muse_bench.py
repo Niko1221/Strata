@@ -66,6 +66,19 @@ def gpu_flags(args):
 
 
 def run(args):
+    if __package__:
+        from .muse_io_guard import guarded_run
+    else:
+        # The installed GUI invokes this script with isolated Python (-I).
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            from muse_io_guard import guarded_run
+        finally:
+            sys.path.pop(0)
+    return guarded_run(_run, args)
+
+
+def _run(args):
     try:
         cmd = [str(args.engine.resolve(strict=True)), "--model",
                str(args.model_path.resolve(strict=True)), "--serve", "--ctx", "8224"]

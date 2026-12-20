@@ -20,7 +20,7 @@ int main() {
     auto verify = [&](size_t offset, size_t length) {
         size_t pos = offset;
         reader.visit(path, offset, length, [&](const uint8_t* src, size_t size) {
-            if (size == 0 || size > (8u << 20) || size > offset + length - pos ||
+            if (size == 0 || size > (4u << 20) || size > offset + length - pos ||
                 !std::equal(src, src + size, data.data() + pos))
                 throw std::runtime_error("Direct read byte mismatch");
             pos += size;

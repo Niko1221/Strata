@@ -156,6 +156,19 @@ def engine_command(args, engine, model, selected):
 
 
 def run(args):
+    if __package__:
+        from .muse_io_guard import guarded_run
+    else:
+        # The installed GUI invokes this script with isolated Python (-I).
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            from muse_io_guard import guarded_run
+        finally:
+            sys.path.pop(0)
+    return guarded_run(_run, args)
+
+
+def _run(args):
     if not args.engine or not args.model_path or not 1 <= args.max_tokens <= 1024:
         raise ValueError("Provide --engine, --model-path and 1–1024 output tokens")
     machine = args.mode == "serve"

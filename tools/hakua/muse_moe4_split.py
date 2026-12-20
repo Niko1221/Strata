@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evolution"))
 from dense_to_moe_gguf import GgufHeader, _align_up, _encode_string
 from muse_practical import COMPACT_SHA
+from muse_weight_io import model_io
 from nemochonk_split_gguf import classify_tensor
 
 CHUNK = 1 << 20
@@ -44,6 +45,7 @@ def stream(f, count):
         yield data
 
 
+@model_io()
 def split(source, output, *, expected=COMPACT_SHA, reserve=4 << 30):
     model = GgufHeader(source)
     if (model.version != 3 or model.alignment != 32 or
@@ -124,6 +126,7 @@ def split(source, output, *, expected=COMPACT_SHA, reserve=4 << 30):
     return manifest
 
 
+@model_io()
 def restore(receipt, output, *, expected=COMPACT_SHA, reserve=4 << 30):
     """Reassemble the GGUF without reading the source or trusting manifest paths."""
     receipt = Path(receipt)

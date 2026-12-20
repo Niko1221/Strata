@@ -1065,8 +1065,9 @@ private:
         if (!requantized.empty()) {
             spill_out_.write((const char*) requantized.data(), (std::streamsize) requantized.size());
         } else if (m.raw != nullptr && m.raw_type != 0) {
-            for (int64_t r = 0; r < rows; ++r)
-                spill_out_.write((const char*) m.raw + (size_t) r * m.raw_row_bytes, (std::streamsize) m.raw_row_bytes);
+            m.chunks(0, (size_t) rows * m.raw_row_bytes, [&](const uint8_t* src, size_t n) {
+                spill_out_.write(reinterpret_cast<const char*>(src), std::streamsize(n));
+            });
         } else {
             std::vector<float> row((size_t) cols);
             for (int64_t r = 0; r < rows; ++r) {
@@ -1233,7 +1234,10 @@ private:
             return;
         }
         if (m.raw != nullptr && m.raw_type != 0) {
-            std::memcpy(d, m.raw, (size_t) rows * m.raw_row_bytes);
+            m.chunks(0, (size_t) rows * m.raw_row_bytes, [&](const uint8_t* src, size_t n) {
+                std::memcpy(d, src, n);
+                d += n;
+            });
         } else {
             for (int64_t r = 0; r < rows; ++r)
                 std::memcpy(d + (size_t) r * (size_t) cols * sizeof(float), m.row(r), (size_t) cols * sizeof(float));
@@ -1311,8 +1315,7 @@ private:
             cuda_check(cudaMemcpy(static_cast<uint8_t*>(dst) + written, p, n, cudaMemcpyHostToDevice), what);
             written += n;
         };
-        if (m.read_range) m.read_range(offset, bytes, copy);
-        else copy(m.raw + offset, bytes);
+        m.chunks(offset, bytes, copy);
         if (written != bytes) throw std::runtime_error("Short Muse upload");
     }
     const void* upload_bytes(const void* src, size_t bytes, const std::string& what) {

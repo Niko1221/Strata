@@ -783,6 +783,29 @@ int main(int argc, char** argv) {
               !strata::core::is_qsa_layer(g, 50) && strata::core::is_qsa_layer(g, 51),
           "the split is [sliding, sliding, sliding, full] x 13: 13 full layers, the last layer full");
 
+    {
+        const uint8_t sample[] = {0, 1, 2, 3, 4, 5};
+        strata::muse_glimmer::Mat m;
+        m.raw = sample;
+        m.raw_row_bytes = 3;
+        m.rows = 2;
+        std::vector<uint8_t> copied;
+        auto append = [&](const uint8_t* src, size_t n) { copied.insert(copied.end(), src, src + n); };
+        m.chunks(1, 4, append);
+        m.stream_raw = [&](size_t off, size_t len, const strata::muse_glimmer::Mat::Consume& sink) {
+            for (size_t j = 0; j < len; ++j) sink(sample + off + j, 1);
+        };
+        m.chunks(1, 4, append);
+        bool refused = false;
+        try { m.chunks(5, 2, append); } catch (const std::runtime_error&) { refused = true; }
+        check(refused && copied == std::vector<uint8_t>({1,2,3,4,1,2,3,4}),
+              "mapped and streamed subranges agree and refuse overrun");
+        m.stream_raw = [](size_t, size_t, const strata::muse_glimmer::Mat::Consume&) {};
+        refused = false;
+        try { m.chunks(0, 1, append); } catch (const std::runtime_error&) { refused = true; }
+        check(refused, "truncated streamed tensor is rejected");
+    }
+
     // ---- the tensor inventory: the published 731 tensors ------------------------------------------
     {
         static const char* const kLayer[] = {

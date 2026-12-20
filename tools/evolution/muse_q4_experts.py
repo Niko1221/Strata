@@ -1,6 +1,7 @@
 """Convert the Muse 30B Q4_K FFN to four block-aligned, all-active experts."""
 import argparse
 from pathlib import Path
+from muse_weight_io import model_io
 
 import numpy as np
 
@@ -46,6 +47,7 @@ def write_stack(src, dst, data_start, t, chunk):
     dst.seek(first + len(BLOCKS) * t.n_embd * stride)
 
 
+@model_io()
 def convert(source, output, dry_run=False):
     if not dry_run:
         from muse_compare import DENSE_SHA, digest
@@ -57,6 +59,7 @@ def convert(source, output, dry_run=False):
         verify(source, output, DENSE_SHA)
 
 
+@model_io()
 def _convert(source, output, dry_run, *, layers, embedding):
     src = GgufHeader(source)
     if src.values.get("general.architecture") != "muse-glimmer":

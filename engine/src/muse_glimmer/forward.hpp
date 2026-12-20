@@ -83,7 +83,21 @@ struct Mat {
     size_t raw_row_bytes = 0;
     // Optional synchronous range reader for compressed GPU weight uploads.
     using Consume = std::function<void(const uint8_t*, size_t)>;
-    std::function<void(size_t, size_t, const Consume&)> read_range;
+    std::function<void(size_t, size_t, const Consume&)> stream_raw;
+    void chunks(size_t offset, size_t bytes, const Consume& sink) const {
+        if (!raw || rows <= 0 || !raw_row_bytes || size_t(rows) > SIZE_MAX / raw_row_bytes)
+            throw std::runtime_error("Invalid Muse matrix");
+        const size_t total = size_t(rows) * raw_row_bytes;
+        if (offset > total || bytes > total - offset) throw std::runtime_error("Invalid Muse matrix range");
+        if (!stream_raw) { sink(raw + offset, bytes); return; }
+        size_t remaining = bytes;
+        stream_raw(offset, bytes, [&](const uint8_t* data, size_t n) {
+            if (n > remaining || (!data && n)) throw std::runtime_error("Invalid Muse read chunk");
+            sink(data, n);
+            remaining -= n;
+        });
+        if (remaining) throw std::runtime_error("Incomplete Muse read");
+    }
 
     explicit operator bool() const { return rows > 0 && cols > 0 && static_cast<bool>(row); }
 };

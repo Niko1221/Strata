@@ -3,12 +3,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from muse_weight_io import model_io
 
 import gguf
 import julietta as jt
 import numpy as np
 
 
+@model_io()
 def fetch(root):
     import requests
     url = ("https://huggingface.co/joaoalvarenga/Muse-Glimmer-1.5-30B-GGUF-uncensored/"
@@ -52,6 +54,7 @@ def gpu(x, grad=False):
     return jt.from_numpy(np.ascontiguousarray(x), 'cuda', grad)
 
 
+@model_io()
 def features(root, test=False, with_input=False):
     # Independent length-one inputs. The sole value has attention probability one.
     if test:
@@ -85,6 +88,7 @@ def features(root, test=False, with_input=False):
     return f, down, teacher
 
 
+@model_io()
 def check(root, out):
     print(jt.__version__, jt.cuda_device_name(0), flush=True)
     w = np.load(out, allow_pickle=False, mmap_mode='r')
@@ -98,6 +102,7 @@ def check(root, out):
         print(json.dumps(dict(stage=name, relative_l2=rel), allow_nan=False))
 
 
+@model_io()
 def train(root, out, steps):
     if out.exists():
         raise FileExistsError(out)

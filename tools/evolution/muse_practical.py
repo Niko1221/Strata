@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 
 from muse_compare import DENSE_SHA, digest, execute
 from muse_kl import compare
+from muse_weight_io import model_io
 
 COMPACT_SHA = "1b0eab75402a573023e402fba294f933d89f4032950377987d74ab2260816dd2"
 QSA_SHA = "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba"
@@ -34,6 +35,7 @@ def tasks(path):
     return {"arithmetic_ja": ARITHMETIC, "python": PYTHON, "pelican": PELICAN, "pagoda": text.decode()}
 
 
+@model_io()
 def prompts(model, cases):
     from jinja2.sandbox import ImmutableSandboxedEnvironment
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "terminal" / "tools"))
