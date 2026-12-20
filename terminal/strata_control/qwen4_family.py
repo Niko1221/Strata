@@ -3442,22 +3442,23 @@ def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cf
     return bool(folder is not None and any(n in local_files(folder) for n in MODEL_FILES.values()))
 
 
-def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
-    """A file of the family next to the model (or in one of `extra_dirs`), taken only at its pinned size."""
+def find_file(name: str, model: str | os.PathLike | None, extra_dirs=(), *, aliases: tuple[str, ...] = ()) -> Path | None:
+    """Find a file beside the model or in extra_dirs. Try the managed name first and check its pinned size."""
     dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
     pin = size_of(name)
-    for d in dirs:
-        p = d / name
-        try:
-            if p.is_file() and (pin is None or size_matches(name, p.stat().st_size)):        # the earlier v2 file of a tier is a valid install too
-                return p
-        except OSError:
-            continue
+    for filename in (name, *aliases):
+        for d in dirs:
+            p = d / filename
+            try:
+                if p.is_file() and (pin is None or size_matches(name, p.stat().st_size)):
+                    return p
+            except OSError:
+                continue
     return None
 
 
 def find_mtp(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
-    return find_file(MTP_FILE, model, extra_dirs)
+    return find_file(MTP_FILE, model, extra_dirs, aliases=(REMOTE_NAMES[MTP_FILE],))
 
 
 def find_vision(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:

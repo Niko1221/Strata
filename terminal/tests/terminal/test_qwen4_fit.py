@@ -74,6 +74,20 @@ class Files(unittest.TestCase):
             self.assertEqual(F.find_mtp(Path(td) / "Qwen4-35B-A3B-Compact.strata"), Path(td) / F.MTP_FILE)
             self.assertIsNone(F.find_vision(Path(td) / "Qwen4-35B-A3B-Compact.strata"))
 
+    def test_find_mtp_accepts_the_published_name_at_the_pinned_size(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(F.FILES, {F.MTP_FILE: (5, F.FILES[F.MTP_FILE][1])}):
+            folder = Path(td)
+            model = folder / F.MODEL_FILES["Balanced"]
+            published = folder / F.REMOTE_NAMES[F.MTP_FILE]
+            published.write_bytes(b"cut")
+            self.assertIsNone(F.find_mtp(model))
+            published.write_bytes(b"12345")
+            self.assertEqual(F.find_mtp(model), published)
+
+            managed = folder / "managed"
+            managed.mkdir()
+            (managed / F.MTP_FILE).write_bytes(b"12345")
+            self.assertEqual(F.find_mtp(model, [managed]), managed / F.MTP_FILE)
 
 class Sources(unittest.TestCase):
     def test_the_shipped_list_is_the_public_hugging_face_repo_and_its_modelscope_copies_and_released(self):
