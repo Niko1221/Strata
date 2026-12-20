@@ -7330,7 +7330,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 impl_->stage_token_embeddings(blk_ids, T, H, cfg_.vocab_size, emb_ptr);
                 NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_x, emb_ptr, (size_t)T * H * 2,
                                               cudaMemcpyHostToDevice, gl.stream));
-                impl_->dflash2.draft_hidden(saved_pos, gl.stream);
+                impl_->dflash2.set_pos(saved_pos, gl.stream);
+                // The drafter forward has a fixed shape, so with --cuda-graph it is one graph launch instead of
+                // about a hundred kernel launches (the position went to device memory just above).
+                if (impl_->seg_graphs_on) {
+                    if (!impl_->run_segment(gl, 0xDF2ull << 40, [&] { impl_->dflash2.draft_body(gl.stream); }, err)) return false;
+                } else {
+                    impl_->dflash2.draft_body(gl.stream);
+                }
                 if (df2_prof) cudaEventRecord(df2_ev[1], gl.stream);
 
                 // Score slots 1..req_depth through target lm_head (exact full vocab or 32k shortlist)
