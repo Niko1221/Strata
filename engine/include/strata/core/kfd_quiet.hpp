@@ -1,4 +1,5 @@
-// Keeping the KFD quiet while our GPU queues are busy, on an integrated gfx11 GPU under Linux (gfx1103, gfx1150, gfx1151).
+// Keeping the KFD quiet while our GPU queues are busy, on an integrated gfx11 GPU under Linux (gfx1103, gfx1150, gfx1151)
+// and on discrete RDNA2 cards (gfx103x) for the XFER fix.
 //
 // Radeon 780M (gfx1103), Linux, p2006: the GPU resets when the kernel evicts the process's queues while a dispatch is in flight.
 // The eviction comes from page moves inside memory the GPU reaches as a userptr (the registered expert arena; pageable copies the
@@ -9,7 +10,8 @@
 //   EXIT  SIGTERM / SIGINT / SIGHUP: stop the request, release the GPU waits, drain the GPU for at most 3 s, unregister the arena
 //         only when drained, then end by the same signal as before;
 //   XFER  GPU_PINNED_MIN_XFER_SIZE set before HIP starts (pageable copies go through the runtime's staging buffers instead of
-//         pinning our pages in place); a value the caller set wins.
+//         pinning our pages in place); a value the caller set wins.  On the integrated class and on discrete gfx103x (#9873:
+//         tens of GB of expert complement through KFD SVM exhausts the IOMMU in Translated mode; see AMD_HIP.md).
 //   NOREG the expert arena is not registered with the driver (the unregistered "UMA" path of pinned.cu), and not mlock'ed; a value
 //         the user set for STRATA_ARENA_PIN_GIB (or STRATA_UMA_REGISTER=1) wins.  Only on the Radeon 780M class (gfx1103, also the
 //         760M / 740M of the same chip family: nodes_in_noreg_class); gfx1150 and gfx1151 keep the registered arena.
@@ -225,6 +227,23 @@ inline bool nodes_in_noreg_class(const std::vector<Node>& nodes) {
     return gpus > 0;
 }
 
+/// XFER's discrete RDNA2 class (#9873): discrete gfx103x cards (gfx1030 = 103000, gfx1031 = 103001, gfx1032 = 103002) under Linux.
+/// Every GPU node must be one of these.  A machine with an integrated class card beside them is not this class (nodes_in_class
+/// covers that card); a machine with any other GPU is neither.  Only XFER takes this class: LOAD/EXIT/NOREG/LEND stay on the
+/// integrated class, because their problem (queue eviction resetting the iGPU) does not occur on a discrete card, while XFER's
+/// (tens of GB of expert complement exhausting the IOMMU through KFD SVM userptr mappings in Translated mode) does.  The integrated
+/// parts of the family (gfx1035 / gfx1036, the 680M / 660M) are not in it: they share memory with the CPU and have no PCIe DMA path.
+inline bool gfx_in_rdna2_class(int64_t gfx) { return gfx >= 103000 && gfx <= 103002; }
+inline bool nodes_in_rdna2_class(const std::vector<Node>& nodes) {
+    int gpus = 0;
+    for (const Node& n : nodes) {
+        if (n.simds <= 0) continue;
+        ++gpus;
+        if (!gfx_in_rdna2_class(n.gfx)) return false;
+    }
+    return gpus > 0;
+}
+
 #if defined(__linux__)
 /// The nodes under `topo` (normally /sys/class/kfd/kfd/topology/nodes); empty when the folder is not there.
 inline std::vector<Node> read_topology(const std::string& topo) {
@@ -248,9 +267,10 @@ inline std::vector<Node> read_topology(const std::string& topo) {
 }
 #endif
 
-/// XFER: the value the engine sets, or nullptr when nothing is to be set.  `in_class`: the topology rule; `already`:
-/// GPU_PINNED_MIN_XFER_SIZE as the caller set it (a value the caller set wins).  1000000 is what STRATA_ARENA_MMAP=1 sets already
-/// (generate.cpp): the runtime reads it in MiB, so no pageable copy of ours reaches the pin-in-place path.
+/// XFER: the value the engine sets, or nullptr when nothing is to be set.  `in_class`: the topology rule (nodes_in_class for the
+/// integrated class, nodes_in_rdna2_class for discrete gfx103x, #9873); `already`: GPU_PINNED_MIN_XFER_SIZE as the caller set it
+/// (a value the caller set wins).  1000000 is what STRATA_ARENA_MMAP=1 sets already (generate.cpp): the runtime reads it in MiB,
+/// so no pageable copy of ours reaches the pin-in-place path.
 inline const char* xfer_value(bool in_class, const char* all, const char* one, const char* already) {
     if (!in_class || !switch_on(all, one) || already != nullptr) return nullptr;
     return "1000000";
