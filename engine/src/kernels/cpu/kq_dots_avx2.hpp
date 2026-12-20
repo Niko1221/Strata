@@ -16,6 +16,9 @@ namespace strata::kernels::cpu::kqd {
 /// x = one weight row of nb Q4_K blocks; act[t] (t < nt, 1 <= nt <= 8) = a row of nb Q8_K blocks; res[t] = dot of the row with token t.
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res);
 
+/// x = one weight row of nb Q6_K blocks; act[t] (t < nt, 1 <= nt <= 8) = a row of nb Q8_K blocks; res[t] = dot of the row with token t.
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res);
+
 /// x = one row of nb Q5_1 blocks (32 elements each); act[t] = a row of nb Q8_1 blocks; nt >= 1 (processed in groups of up to 4); res[0..nt).
 void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res);
 

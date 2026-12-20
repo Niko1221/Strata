@@ -30,6 +30,7 @@ inline float bf16_hsum8(const __m256 x) {
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: kqd::q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case 14: kqd::q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 7: kqd::q5_1_dot_nt((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: kqd::q8_0_dot_nt((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;
