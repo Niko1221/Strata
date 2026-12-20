@@ -153,6 +153,10 @@ The four benchmark IDs and 32 completion IDs must match between interfaces and a
 
 ## Practical generation tasks
 
+The first task asks for the single digit answer to 1+1 in Japanese. Dense and MoE can agree on an incorrect answer, so the script checks correctness separately. It also evaluates a Python parking fee function on 22 cases, parses the pelican SVG and checks the Pagoda HTML structure. Inspect the rendered graphics separately.
+
+For compact publication, pass the practical results directory to `publish_muse_moe4.py` with `--practical-evidence results`. Use the same two GPUs, index, engine and model files as the matched speed run. The tool checks both output files per task and compares the first-token logits. A failure prevents upload.
+
 Use the UTF-8 user prompt from [Pagoda Bench](https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907). Save the exact plain text as pagoda.txt without a trailing newline. The script checks its SHA-256 against the repository protocol. Install Jinja2 and the Terminal dependencies. Use verified local files and a fresh output directory.
 
 ```powershell

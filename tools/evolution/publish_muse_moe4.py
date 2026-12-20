@@ -3,7 +3,7 @@ import argparse
 import hashlib
 import json
 import re
-from muse_practical import QSA_SHA
+from muse_practical import QSA_SHA, assess, prompt_parity
 from pathlib import Path
 import struct
 
@@ -91,6 +91,34 @@ def placement_evidence(folder, qsa):
             for _, model, start, end in layers]
 
 
+def practical_evidence(folder, receipt):
+    if not folder:
+        raise ValueError("supply --practical-evidence from muse_practical.py")
+    hashes = json.loads((folder / "sha256.json").read_text(encoding="utf8"))
+    expected = {"dense": receipt["dense"], "moe": receipt["candidate"],
+                "engine": receipt["engine"], "qsa": receipt["qsa_sha256"]}
+    if any(hashes.get(k, "") != v for k, v in expected.items()):
+        raise ValueError("practical evidence belongs to another run configuration")
+    cases = ("arithmetic_ja", "python", "pelican", "pagoda")
+    comparison = prompt_parity(folder, "moe", cases, 202048)
+    if not comparison["passed"] or comparison["max_kl"] != 0:
+        raise ValueError("practical prompt logits differ")
+    scores = {}
+    for name in cases:
+        dense = (folder / f"dense-{name}.txt").read_text(encoding="utf8")
+        output = (folder / f"moe-{name}.txt").read_text(encoding="utf8")
+        if not output.strip() or output != dense:
+            raise ValueError("empty or different practical output for " + name)
+        scores[name] = assess(name, output)
+    code = scores["python"]
+    if not scores["arithmetic_ja"]["correct"] or code.get("tests_passed") != 22 or code.get("tests") != 22:
+        raise ValueError("Japanese arithmetic or Python task failed")
+    if not (scores["pelican"].get("svg_root") and scores["pagoda"].get("closed_html")
+            and scores["pagoda"].get("script")):
+        raise ValueError("invalid SVG or HTML output")
+    return scores
+
+
 def release_files(receipt, result, license_bytes):
     if hashlib.sha256(license_bytes).hexdigest() != LICENSE_SHA:
         raise ValueError("source license mismatch")
@@ -123,6 +151,7 @@ This comparison covers only the tested inputs and build. See [verification.json]
 for the engine and model hashes, GPU layer ranges, QSA status and rates in tokens per second.
 The timing prompt repeats token IDs 15 and 198 to 512 tokens with 32 output tokens.
 Rates are medians of three runs following one warmup.
+The SVG and HTML checks examine structure. Visual quality requires a separate review.
 
 [Historical build and measurements](https://huggingface.co/{REPO}/blob/{REVIEWED_HEAD}/README.md)
 """
@@ -192,6 +221,7 @@ def qualify(path, args):
         if index and digest(index) != QSA_SHA:
             raise ValueError("QSA index changed during benchmark")
         receipt["qsa_sha256"] = QSA_SHA if index else None
+        receipt["practical"] = practical_evidence(args.practical_evidence, receipt)
     (args.evidence / "verified.json").write_text(json.dumps(receipt, indent=2))
     if args.publish_sha256:
         from huggingface_hub import HfApi
@@ -208,6 +238,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--dense", type=Path, help="pinned Dense GGUF for verification")
     parser.add_argument("--publish-sha256", help="upload only the reviewed digest to " + REPO)
+    parser.add_argument("--practical-evidence", type=Path, help="Dense/MoE results from muse_practical.py")
     add_runner(parser)
     args = parser.parse_args()
     qualify(args.model, args)

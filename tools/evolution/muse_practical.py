@@ -23,14 +23,15 @@ Negative minutes return -1. Each complete 24 hours costs 1500 yen. For the remai
 minutes, the first 15 minutes are free, then each started 30 minutes costs 200 yen,
 capped at 1500 yen per day. Return just the Python function. Use integer arithmetic,
 if statements and local variables. No imports, loops or calls."""
-LIMITS = {"python": 512, "pelican": 3072, "pagoda": 8192}
+ARITHMETIC = "1+1は何ですか？答えは半角の数字1文字だけで返してください。"
+LIMITS = {"arithmetic_ja": 8, "python": 512, "pelican": 3072, "pagoda": 8192}
 
 
 def tasks(path):
     text = path.read_bytes()
     if hashlib.sha256(text).hexdigest() != PAGODA_SHA:
         raise ValueError("Pagoda prompt differs from the pinned public text")
-    return {"python": PYTHON, "pelican": PELICAN, "pagoda": text.decode()}
+    return {"arithmetic_ja": ARITHMETIC, "python": PYTHON, "pelican": PELICAN, "pagoda": text.decode()}
 
 
 def prompts(model, cases):
@@ -144,6 +145,8 @@ def python_checks(source):
 
 
 def assess(name, text):
+    if name == "arithmetic_ja":
+        return {"correct": text.strip() == "2"}
     match = re.fullmatch(r"\s*`{3}\w*\s*\n(.*?)\n\s*`{3}\s*", text, re.S)
     source = match[1] if match else text.strip()
     try:
