@@ -710,6 +710,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._chunks: list[str] = []                 # buffered text deltas for the open item (O(N) flush)
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -752,7 +753,21 @@ class Assembler:
             cloned["arguments"] = copy.deepcopy(cloned["arguments"])
         return cloned
 
+    def _flush_text(self) -> None:
+        """Materialize buffered deltas into the open item before reading or closing it."""
+        if not self._chunks or self.item is None:
+            return
+        chunk = "".join(self._chunks)
+        self._chunks.clear()
+        kind = self.item["type"]
+        if kind in ("message", "reasoning"):
+            part = self.item["content"][0]
+            part["text"] = part["text"] + chunk if part["text"] else chunk
+        elif kind == "function_call":
+            self.item["arguments"] = self.item["arguments"] + chunk if self.item["arguments"] else chunk
+
     def snapshot(self) -> dict:
+        self._flush_text()
         # Static request-echo fields (`tools`, `text`, `metadata`, `tool_choice`) are never mutated by Assembler;
         # clone only the mutable response fields so each snapshot avoids deep-copying large tool schema lists.
         snap = dict(self.response)
@@ -777,6 +792,7 @@ class Assembler:
     def _open(self, item) -> list[dict]:
         self.response["output"].append(item)
         self.item = item
+        self._chunks.clear()
         out = [self.event("response.output_item.added", output_index=self.index, item=self._clone_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
@@ -790,10 +806,11 @@ class Assembler:
         return len(self.response["output"]) - 1
 
     def close(self, status=None) -> list[dict]:
-        item, self.item = self.item, None
-        if item is None:
+        if self.item is None:
             return []
-        at, out = self.response["output"].index(item), []
+        self._flush_text()
+        item, self.item = self.item, None
+        at, out = self.index, []
         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
             part = item["content"][0]
@@ -827,7 +844,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
                                    "content": [{"type": "reasoning_text", "text": ""}]})
-            self.item["content"][0]["text"] += ev.text
+            self._chunks.append(ev.text)
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))
         elif kind == "content":
@@ -841,7 +858,7 @@ class Assembler:
                 out += self.close()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
-            self.item["content"][0]["text"] += ev.text
+            self._chunks.append(ev.text)
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=[]))
         elif kind == "tool_start":
@@ -853,7 +870,8 @@ class Assembler:
             if item is None or item.get("call_id") != ev.call.id:
                 return out
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += ev.text
+                if ev.text:
+                    self._chunks.append(ev.text)
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text))
         elif kind == "tool_call":
@@ -959,6 +977,7 @@ class Assembler:
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
         if self.item is not None:
+            self._flush_text()
             self.item["status"] = "incomplete"
             self.item = None
         self.response["status"] = "failed"
