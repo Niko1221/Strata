@@ -203,6 +203,66 @@ class RenamedAndMissing(Base):
         self.assertEqual(len(list(self.folder.iterdir())), 1)
 
 
+class RepositorySplitSets(Base):
+    swift_repo = "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+    swift_prefix = "Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S"
+    unsloth_repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
+    unsloth_prefix = "Qwen3.8-Flash-Next-UD-IQ4_XS"
+
+    def pins(self, prefix, count, modified=(), absent=()):
+        pins = {}
+        for i in range(count):
+            name = f"{prefix}-{i + 1:05d}-of-{count:05d}.gguf"
+            contents = gguf_bytes(split=(i, count), extra=b"a" * (i + 1))
+            pins[name] = len(contents), hashlib.sha256(contents).hexdigest()
+            if i not in absent:
+                self.put(name, contents[:-1] + b"b" if i in modified else contents)
+        return pins
+
+    def test_published_swift_set_uses_catalog_install_choice(self):
+        setup = model_scan._load_setup()
+        pins = self.pins(self.swift_prefix, 2)
+        with mock.patch.object(setup, "REPO_PINS", {self.swift_repo: pins}):
+            for mode in ("size", "sha"):
+                with self.subTest(mode=mode):
+                    result = model_scan.scan(self.folder, verify=mode, setup=setup)
+                    self.assertTrue(result["builds"][0]["can_start"])
+                    self.assertEqual((result["use"]["family"], result["use"]["model"]), ("swift", "IQ3_S"))
+
+    def test_mismatch_in_later_shards_is_a_custom_set(self):
+        setup = model_scan._load_setup()
+        pins = self.pins(self.unsloth_prefix, 3, modified=(1, 2))
+        before = self.snapshot()
+        with mock.patch.object(setup, "REPO_PINS", {self.unsloth_repo: pins}):
+            for mode in ("sha", "size"):
+                with self.subTest(mode=mode):
+                    result = model_scan.scan(self.folder, verify=mode, setup=setup)
+                    self.assertCountEqual([row["verified"] for row in result["files"]], ["yes", "mismatch", "mismatch"])
+                    self.assertTrue(result["builds"][0]["custom"])
+                    self.assertFalse(result["builds"][0]["can_start"])
+                    self.assertIsNone(result["use"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_partial_set_with_verified_mismatch_does_not_offer_catalog_download(self):
+        setup = model_scan._load_setup()
+        pins = self.pins(self.unsloth_prefix, 3, modified=(1,), absent=(2,))
+        with mock.patch.object(setup, "REPO_PINS", {self.unsloth_repo: pins}):
+            result = model_scan.scan(self.folder, verify="sha", setup=setup)
+        build = result["builds"][0]
+        self.assertEqual(build["state"], "partial")
+        self.assertEqual(build["download_gb"], 0)
+        self.assertFalse(build["missing"][0]["source"])
+        self.assertIsNone(result["use"])
+
+    def test_known_names_from_an_unrelated_pin_repository_are_custom(self):
+        setup = model_scan._load_setup()
+        pins = self.pins(self.swift_prefix, 2)
+        with mock.patch.object(setup, "REPO_PINS", {"other/repository": pins}):
+            result = model_scan.scan(self.folder, verify="sha", setup=setup)
+        self.assertTrue(result["builds"][0]["custom"])
+        self.assertIsNone(result["use"])
+
+
 class OwnSplitSets(Base):
     """#8670, #8272, #8364, #8672: a two-shard set of the person's own whose shard 2 is only the per-layer table is complete, not "shard 2 missing"."""
 
