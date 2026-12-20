@@ -1002,14 +1002,14 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
-KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool with_indexer = true) {
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
     const QsaKvPlan q = resolve_qsa_kv_plan(max_cells, s.page_size, s.idx_block, g_kv_resident,
                                             qsa_kv_resident_min(), ring_cells, ring_off, main_off,
                                             mtp_slim_enabled());
-    return KvPlan{q.mode, q.pages, q.slots, q.pooled_rows};
+    return KvPlan{q.mode, q.pages, q.slots, with_indexer ? q.pooled_rows : int64_t{2}};
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
@@ -1218,9 +1218,9 @@ bool qsa_kv_rot_configured() {
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
-                         bool external_kv_pool, bool with_page_table, bool external_idx_pool) {
+                         bool external_kv_pool, bool with_page_table, bool external_idx_pool, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const bool slot_vmm = !external_kv_pool && g_slot_kv_elastic && !g_kv_elastic && p.mode == 0 &&
                           ring_cells <= 0 && ring_cells != strata::core::kQsaRingNoIndexer;
     const bool idx_vmm = slot_vmm && strata::core::slot_kv_idx_uses_vmm(p.pooled_rows, s.idx_dim, strata::core::vmm_granularity());
@@ -1266,9 +1266,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope, int64_t ring_cells,
                         const std::shared_ptr<SharedKvArena>& shared_arena,
                         std::shared_ptr<SharedKvBinding>* shared_binding,
-                        int32_t shared_layer_idx) {
+                        int32_t shared_layer_idx, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.storage=qsa_storage_format();

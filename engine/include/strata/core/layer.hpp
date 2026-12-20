@@ -253,7 +253,7 @@ struct QsaState {
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
-    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (states without an indexer, e.g. MTP drafter, keep 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -295,7 +295,8 @@ struct QsaState {
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
-                         bool external_kv_pool = false, bool with_page_table = true, bool external_idx_pool = false);
+                         bool external_kv_pool = false, bool with_page_table = true, bool external_idx_pool = false,
+                         bool with_indexer = true);
 int qsa_kv_format_configured();
 bool qsa_kv_rot_configured();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
@@ -394,7 +395,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
-                        int32_t shared_layer_idx = -1);
+                        int32_t shared_layer_idx = -1, bool with_indexer = true);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
