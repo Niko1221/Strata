@@ -3,6 +3,11 @@
 This page is for people with two or more graphics cards of the same make in one PC. A layer split puts one model on
 several cards. NVIDIA is described here; AMD limits and measurements are in [AMD_HIP.md](AMD_HIP.md).
 
+On NVIDIA, use the indices from `nvidia-smi` for `strata launch --gpu`. Strata matches CUDA devices to
+monitor readings by PCI bus ID when both inventories are available. The standalone Muse-Glimmer engine
+uses CUDA ordinals for numeric arguments. Run it with `--list-devices` and pass the displayed PCI addresses
+to `--gpus` (for example, `--gpus 0000:04:00.0,0000:01:00.0`) to select cards in a specific order.
+
 > **On this page:** [Using it](#using-it) · [Main, Helper, Off](#main-helper-off) · [How the split works](#how-the-split-works) ·
 > [Tuning options](#tuning-options) · [Pipeline windows](#pipeline-windows) · [Two models on two cards](#two-models-on-two-cards) ·
 > [Limits](#limits) · [History](#history--older-measurements)

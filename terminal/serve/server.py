@@ -191,7 +191,7 @@ from strata_control import vram_fit  # noqa: E402
 from strata_control import ram_fit  # noqa: E402
 from strata_control import control_vector  # noqa: E402
 from strata_control import user_args  # noqa: E402
-from strata_control import gpu_roles  # noqa: E402
+from strata_control import gpu_roles, nvidia_pci  # noqa: E402
 from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
@@ -5769,31 +5769,7 @@ def hip_visible(cfg: dict) -> list[int]:
 def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
     """Multiprocessors x max clock for each NVIDIA card, numbered as nvidia-smi numbers them (the CUDA driver API,
     which every driver ships: no toolkit needed); None when it cannot say for every one of them."""
-    code = (
-        "import ctypes,sys,os\n"
-        "os.environ['CUDA_DEVICE_ORDER']='PCI_BUS_ID'\n"
-        "lib=ctypes.CDLL('nvcuda.dll' if os.name=='nt' else 'libcuda.so.1')\n"
-        "assert lib.cuInit(0)==0\n"
-        "n=ctypes.c_int()\n"
-        "assert lib.cuDeviceGetCount(ctypes.byref(n))==0\n"
-        "for i in range(n.value):\n"
-        "    d=ctypes.c_int()\n"
-        "    assert lib.cuDeviceGet(ctypes.byref(d),i)==0\n"
-        "    sm=ctypes.c_int(); mhz=ctypes.c_int()\n"
-        "    lib.cuDeviceGetAttribute(ctypes.byref(sm),16,d)\n"
-        "    lib.cuDeviceGetAttribute(ctypes.byref(mhz),13,d)\n"
-        "    print(i,sm.value,mhz.value)\n")
-    try:
-        env = dict(os.environ)
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env.pop("CUDA_VISIBLE_DEVICES", None)
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
-        got = {}
-        for line in r.stdout.splitlines():
-            i, sm, khz = (int(x) for x in line.split())
-            got[i] = float(sm) * float(khz)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+    got = gpu_roles.nvidia_speeds(timeout=30)
     return got if all(i in got and got[i] > 0 for i in indices) else None
 
 
@@ -6124,7 +6100,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = nvidia_pci.mask(ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
     # Older Hakua components need an explicit opt-in. Keep both saved and OS opt-outs.
@@ -6344,7 +6320,7 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
             env["HIP_VISIBLE_DEVICES"] = str(dev)
         else:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-            env["CUDA_VISIBLE_DEVICES"] = str(dev)
+            env["CUDA_VISIBLE_DEVICES"] = nvidia_pci.mask([int(dev)]) if str(dev).isdigit() else str(dev)
     env.update({str(k): str(v) for k, v in own.items()})
     return env
 
@@ -10790,7 +10766,9 @@ def make_handler(svc: Service):
                                           if child.alive() else [])
                         spawn = getattr(child, "spawn", None)
                         child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
+                        child_visibility = getattr(child, "terminal_pci_order", None)
+                        if child_visibility is None:
+                            child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
                         configured_cards = (set(replica_devices[replica])
                                             if replica < len(replica_devices) else set())
                         child_stages = []
@@ -12486,10 +12464,15 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
+            replica_env = child_env(rc, offline=offline)
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
+                                      env=replica_env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
                                       inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc))
+            # Resolve once at launch. The status endpoint must never start a CUDA probe.
+            if rc.get("backend") in (None, "cuda"):
+                projected = nvidia_pci.monitor_env(replica_env)
+                engines[i].terminal_pci_order = visible_device_order(projected, "cuda")
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -13735,8 +13718,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.reasoning_loop_recovery = recovery
     monitor_env = env if a.engine == "strata" else None
     telemetry_backend = monitor_backend(cfg, monitor_env)
-    svc.gpu_index = monitored_gpu(gpu_list(cfg), monitor_env, telemetry_backend)   # the card the engine runs on (#51, #4640)
-    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+    cards = gpu_list(cfg)
+    if monitor_env is not None and telemetry_backend in (None, "cuda") and not groups and not split:
+        monitor_env = nvidia_pci.monitor_env(monitor_env)
+        if monitor_env is not env and cards:
+            cards = visible_device_order(monitor_env, telemetry_backend)[:len(cards)]
+    svc.gpu_index = monitored_gpu(cards, monitor_env, telemetry_backend)
+    svc.gpu_indices = cards
     if a.engine == "strata" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
@@ -13747,7 +13735,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata" and not groups and not split:    # helper / peer cards too, so the Monitor samples them
         roles = {}
         base = list(svc.gpu_indices or [svc.gpu_index])
-        for card, role in helper_gpus(cfg, env):
+        for card, role in helper_gpus(cfg, monitor_env):
             if card not in base:
                 base.append(card)
                 roles[card] = role

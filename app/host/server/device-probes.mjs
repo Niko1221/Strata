@@ -47,13 +47,20 @@ export function parseNvidiaDevices(raw) {
 }
 /** A percentage reading; "[N/A]" and out-of-range values are no reading. */
 const percentOf = v => { const n=number(v); return n!==null&&n>=0&&n<=100?n:null; };
+function pciKey(bus) {
+  return /^(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7])$/i.exec(bus ?? '')?.[1].toLowerCase();
+}
 export function parseNvidiaReadings(raw) {
   return raw.split('\n').flatMap(line=>{
-    const [id,temp,load,memory,power,limit,gen,maxGen,width,fan,clock]=line.split(',').map(s=>s.trim());
+    const fields=line.split(',').map(s=>s.trim());
+    // The last two columns are also present on the basic (older driver) query.
+    const live = fields.length===13 || fields.length===6;
+    const [bus,index] = live ? fields.splice(-2) : [];
+    const [id,temp,load,memory,power,limit,gen,maxGen,width,fan,clock]=fields;
     if (!id?.startsWith('GPU-')) return [];
     const t=number(temp),u=number(load),m=number(memory);
     const positive = v => { const n=number(v); return n!==null&&n>=0?n:null; };
-    return [{id,temperatureC:t!==null&&t>=0&&t<=150?t:null,utilizationPct:u!==null&&u>=0&&u<=100?u:null,memoryUsedGb:m!==null&&m>=0?round(m/1024,2):null,powerW:positive(power),powerLimitW:positive(limit),pcieGen:positive(gen),pcieGenMax:positive(maxGen),pcieWidth:positive(width),pcieRxMbs:null,fanPct:percentOf(fan),clockMhz:positive(clock)}];
+    return [{id,...(live?{busId:pciKey(bus),sensorIndex:/^\d+$/.test(index)?Number(index):null}:{}),temperatureC:t!==null&&t>=0&&t<=150?t:null,utilizationPct:u!==null&&u>=0&&u<=100?u:null,memoryUsedGb:m!==null&&m>=0?round(m/1024,2):null,powerW:positive(power),powerLimitW:positive(limit),pcieGen:positive(gen),pcieGenMax:positive(maxGen),pcieWidth:positive(width),pcieRxMbs:null,fanPct:percentOf(fan),clockMhz:positive(clock)}];
   });
 }
 /** A GP100 reports just under 200 GiB/s now and then, even idle (see serve/telemetry.py). No PCIe link carries that: 6.0 x16 is under 120 GiB/s. */
@@ -101,17 +108,23 @@ export async function detectDrmGpus() {
 export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, windowsPoll = true, run = probe, windowsRead = windowsGpuReading } = {}) {
   const now=new Date().toISOString();
   const hasNvidia=gpus.some(g=>g.vendor==='nvidia');
-  let raw=hasNvidia?await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics','--format=csv,noheader,nounits'],2000):'';
+  let raw=hasNvidia?await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics,pci.bus_id,index','--format=csv,noheader,nounits'],2000):'';
   // Older drivers can reject a field; retain their basic sensors in that case.
-  if(hasNvidia&&!raw)raw=await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used','--format=csv,noheader,nounits'],2000);
+  if(hasNvidia&&!raw)raw=await run('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,pci.bus_id,index','--format=csv,noheader,nounits'],2000);
   const nvidia=new Map(parseNvidiaReadings(raw).map(r=>[r.id,r]));
   const transfer=hasNvidia&&wantTransfer?parsePcieThroughput(await run('nvidia-smi',['dmon','-s','t','-c','1'],1500)):new Map();
   const primaryLuids = new Set(gpus.map(gpu => gpu.luid));
   const sampledLuids = new Set();
   return Promise.all(gpus.map(async gpu=>{
-    let reading=nvidia.get(gpu.id)??{id:gpu.id??`${gpu.vendor}:${gpu.index}`,temperatureC:null,utilizationPct:null,memoryUsedGb:null,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null};
-    if(gpu.vendor==='nvidia')reading={...reading,pcieRxMbs:transfer.get(gpu.sensorIndex??gpu.index)??null};
-    if(gpu.luid&&!nvidia.has(gpu.id)&&windowsPoll) {
+    const sample=nvidia.get(gpu.id);
+    const match=sample && (!gpu.busId || !('busId' in sample) || (sample.busId && sample.busId===pciKey(gpu.busId)));
+    const sensorIndex=match && 'sensorIndex' in sample ? sample.sensorIndex : gpu.sensorIndex??gpu.index;
+    let reading=(match ? sample : null)??{id:gpu.id??`${gpu.vendor}:${gpu.index}`,temperatureC:null,utilizationPct:null,memoryUsedGb:null,powerW:null,powerLimitW:null,pcieGen:null,pcieGenMax:null,pcieWidth:null,pcieRxMbs:null};
+    if(gpu.vendor==='nvidia') {
+      const {busId, sensorIndex: liveIndex, ...metrics}=reading;
+      reading={...metrics,pcieRxMbs:match ? transfer.get(sensorIndex)??null : null};
+    }
+    if(gpu.luid&&!match&&windowsPoll) {
       for (const luid of [gpu.luid, ...(gpu.alternateLuids ?? [])]) {
         if (sampledLuids.has(luid) || (luid !== gpu.luid && primaryLuids.has(luid))) continue;
         const counters = windowsRead(luid);

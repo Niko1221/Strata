@@ -115,7 +115,9 @@ class CardSpeedChild(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             seen.update(kw)
-            return mock.Mock(stdout="0 48 2512000\n1 84 1980000\n", returncode=0)
+            if cmd[0] == "nvidia-smi":
+                return mock.Mock(stdout="0, 00000000:01:00.0\n1, 00000000:04:00.0\n", returncode=0)
+            return mock.Mock(stdout="0000:04:00.0 84 1980000\n0000:01:00.0 48 2512000\n", returncode=0)
 
         with mock.patch("subprocess.run", fake_run):
             speeds = gpu_roles.nvidia_speeds()

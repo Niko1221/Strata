@@ -433,6 +433,7 @@ void usage() {
                 "                          [--nvme-dir DIR] [--print-placement]\n"
                 "  the Muse-Glimmer (muse-glimmer) reference path: the prompt's ids run through the model one at a\n"
                 "  time, then N tokens (default 0, greedy).  --model may name any shard of a split model.\n"
+                "  GPU selectors accept CUDA ordinals or PCI IDs, e.g. --gpus 0000:04:00.0,0000:01:00.0\n"
                 "  --device/--gpus N runs on CUDA device N (0 first; a CUDA build only); the default is the CPU\n"
                 "  reference.  --list-devices shows the CUDA devices this build sees.\n"
                 "  The placement flags (opt-in) spread the weights over VRAM, host RAM and an NVMe spill file:\n"
@@ -494,6 +495,23 @@ int run(int argc, char** argv) {
             const std::string ids = next("--device");
             const auto comma = ids.find(',');
             auto index = [](const std::string& id) -> int {
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+                if (id.find(':') != std::string::npos) {
+                    auto canonical = [](std::string bus) {
+                        if (bus.size() == 16 && bus.compare(0, 4, "0000") == 0) bus.erase(0, 4);
+                        for (char& c : bus) if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+                        return bus;
+                    };
+                    const std::string wanted = canonical(id);
+                    int match = -1;
+                    for (const auto& card : cuda_devices()) {
+                        if (canonical(card.pci_bus_id) != wanted) continue;
+                        if (match >= 0) return -1;  // shared BDF, e.g. MIG
+                        match = card.index;
+                    }
+                    return match;
+                }
+#endif
                 if (id.empty() || id.size() > 6 || id.find_first_not_of("0123456789") != std::string::npos)
                     return -1;
                 return std::stoi(id);
@@ -501,7 +519,7 @@ int run(int argc, char** argv) {
             device = index(ids.substr(0, comma));
             second = comma == std::string::npos ? -1 : index(ids.substr(comma + 1));
             if (device < 0 || (comma != std::string::npos && (a != "--gpus" || second < 0 || second == device))) {
-                std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices\n");
+                std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices or PCI bus IDs\n");
                 return 2;
             }
         } else if (a == "--julietta-layer0") {
@@ -532,7 +550,7 @@ int run(int argc, char** argv) {
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
             const std::vector<CudaDevice> devices = cuda_devices();
             for (const CudaDevice& d : devices)
-                std::printf("device %d: %s (sm_%d%d)\n", d.index, d.name.c_str(), d.compute_major, d.compute_minor);
+                std::printf("device %d: %s (sm_%d%d) PCI %s\n", d.index, d.name.c_str(), d.compute_major, d.compute_minor, d.pci_bus_id.c_str());
             if (devices.empty()) std::printf("no CUDA device is visible\n");
 #else
             std::printf("this build has no CUDA path (the CPU reference only)\n");

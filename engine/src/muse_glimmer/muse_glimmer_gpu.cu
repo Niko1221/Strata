@@ -48,6 +48,12 @@ namespace strata::muse_glimmer {
 namespace {
 
 constexpr int kThreads = 256;
+
+std::string pci_address(int device) {
+    char bus[32]{};
+    if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess) return {};
+    return bus;
+}
 constexpr int kWarp = 32;
 constexpr int64_t kInitialContext = 16;
 
@@ -1378,6 +1384,8 @@ public:
             else cuda_check(status, "enable direct peer access");
             a_->connect_peer(*b_);
         }
+        std::fprintf(stderr, "CUDA %d PCI %s, CUDA %d PCI %s\n",
+                     a, pci_address(a).c_str(), b, pci_address(b).c_str());
         std::fprintf(stderr, "CUDA %d %s layers [0,%lld), CUDA %d %s layers [%lld,%lld)\n",
                      a, pa.name, (long long) cut, b, pb.name, (long long) cut, (long long) layers);
     }
@@ -1412,6 +1420,7 @@ std::vector<CudaDevice> cuda_devices() {
         CudaDevice d;
         d.index = i;
         d.name = prop.name;
+        d.pci_bus_id = pci_address(i);
         d.compute_major = prop.major;
         d.compute_minor = prop.minor;
         out.push_back(std::move(d));

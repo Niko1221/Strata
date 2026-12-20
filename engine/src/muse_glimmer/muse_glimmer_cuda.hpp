@@ -42,6 +42,7 @@ struct CudaDevice {
     std::string name;
     int compute_major = 0;
     int compute_minor = 0;
+    std::string pci_bus_id;
 };
 
 /// The CUDA devices this build can see (empty when none is usable).
