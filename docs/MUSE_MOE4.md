@@ -1,5 +1,7 @@
 # Muse-Glimmer 1.5 30B on Windows
 
+See [CUDA 13.5 measurements](CUDA_MUSE_135.md) for the two-card prefill, decode, graph and QSA tests.
+
 > Local GGUF verification failed on a repeat read. Do not use or publish the affected files. [Diagnostic results](MUSE_RESEARCH.ja.md)
 
 This source build supports a resident text chat in the desktop app and Terminal. Each turn reuses the loaded weights and reprocesses the supplied history. The short benchmark loads the model separately. The installed build produced an incorrect answer to a simple Japanese arithmetic prompt. The revised CUDA candidate still needs a real-model check.

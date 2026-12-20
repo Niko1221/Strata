@@ -1,6 +1,8 @@
 // Standalone CUDA parity test against the CPU reference.
 #include "muse_index.hpp"
 #include "muse_index.cuh"
+#include "muse_graph.cuh"
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -27,6 +29,54 @@ int main(int argc, char** argv) {
     for (auto& x : ref.knorm) x = dist(rng);
     CHECK(cudaMemcpy(norms,ref.qnorm.data(),512,cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(norms+128,ref.knorm.data(),512,cudaMemcpyHostToDevice));
+    // Generate the same early keys with scalar, grouped and graph calls.
+    // Poison all pages between requests to catch partial-page reuse.
+    {
+        constexpr int pages = 513, steps = 4 * pages, cols = 128;
+        std::vector<float> input(steps * cols), expected(pages * cols), got(pages * cols);
+        std::mt19937 gen(411);
+        for (float& x : input) x = dist(gen);
+        float* group;
+        int *cursor, device;
+        CHECK(cudaGetDevice(&device));
+        CHECK(cudaMalloc(&cursor, sizeof(int)));
+        CHECK(cudaMalloc(&group, 8 * cols * sizeof(float)));
+        CHECK(cudaMemset(q, 0, 640 * sizeof(float)));
+        for (int at = 0; at < steps; ++at) {
+            CHECK(cudaMemcpy(q+512, input.data()+at*cols, cols*sizeof(float), cudaMemcpyHostToDevice));
+            muse_index_update<<<1, 5>>>(q, keys, norms, at, 1e-6f);
+        }
+        CHECK(cudaMemcpy(expected.data(), keys, expected.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        MuseGraphs graphs;
+        for (int first = 1; first <= 8; ++first) {
+            CHECK(cudaMemset(keys, 0xff, pages * cols * sizeof(float)));
+            for (int start = 0; start < steps - 1;) {
+                const int rows = std::min(steps - 1 - start, start ? 8 : first);
+                CHECK(cudaMemcpy(group, input.data()+start*cols, rows*cols*sizeof(float), cudaMemcpyHostToDevice));
+                if (rows == 8) {
+                    muse_graph_position<<<1, 1>>>(cursor, start);
+                    if (!graphs.submit(device, 0, [&](cudaStream_t stream) {
+                        muse_index_append_keys<<<3, 128, 0, stream>>>(group, keys, norms, 0, 8, 1e-6f, cursor);
+                    })) return 6;
+                } else {
+                    muse_index_append_keys<<<(rows + 6)/4, 128>>>(group, keys, norms, start, rows, 1e-6f, nullptr);
+                }
+                start += rows;
+            }
+            // Close the partial page at the first position where QSA prunes.
+            CHECK(cudaMemcpy(q+512, input.data()+(steps-1)*cols, cols*sizeof(float), cudaMemcpyHostToDevice));
+            muse_index_update<<<1, 5>>>(q, keys, norms, steps-1, 1e-6f);
+            CHECK(cudaMemcpy(got.data(), keys, got.size()*sizeof(float), cudaMemcpyDeviceToHost));
+            if (std::memcmp(expected.data(), got.data(), got.size()*sizeof(float))) {
+                std::fprintf(stderr, "QSA keys differ at initial batch %d\n", first);
+                return 7;
+            }
+        }
+        graphs.clear();
+        CHECK(cudaFree(group));
+        CHECK(cudaFree(cursor));
+        std::printf("QSA graph keys byte-identical for widths 1-8 including position 2051\n");
+    }
     MuseCone* cone;
     float* scores;
     CHECK(cudaMalloc(&cone,sizeof(MuseCone)));

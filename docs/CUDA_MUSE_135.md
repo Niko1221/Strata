@@ -1,0 +1,159 @@
+# Muse CUDA 13.5 on two Windows GPUs
+
+These are development measurements from 21 December 2026 (Japan time).
+The end-to-end test used a **four-layer synthetic model**. It cannot establish
+the speed, answer quality or stability of the 52-layer 30B model.
+
+## Measured on this machine
+
+Windows WDDM, driver 610.88. The RTX 3080 (10 GiB, SM 86) was CUDA 0 at
+PCI 0000:04:00.0. The RTX 5060 Ti (16 GiB, SM 120) was CUDA 1 at
+0000:01:00.0. The order in nvidia-smi was reversed. Use PCI identifiers
+when selecting the cards. The build used MSVC, C++20 and nvcc 13.5.37
+with native SM 86 and SM 120 code. The compile-time runtime header was
+13050. Both runtime and driver API queries returned 13030. On Windows,
+CUDA 13 uses the runtime provided by the driver. See the
+[CUDA runtime version API](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-runtime-api/cuda_runtime_api/group__CUDART____VERSION.html).
+
+### What the two GPUs do
+
+The Windows Pseudo-SI layer planner preserves the selected order and
+uses each card's own budget. There are two separate allocations and two
+separate KV caches. Pseudo-P2P passes FP32 hidden states through two
+reusable slots in page-locked host RAM. Cross-device events order the
+copies and prevent premature slot reuse. The largest relay slot for
+eight 6656-wide rows is 212,992 bytes. We measured both directions in the
+[small transfer test](MUSE_MOE4.md).
+
+The machine reported no CUDA peer access or native peer atomics in
+either direction. Strict `--vram-only` therefore rejects this pairing.
+There was no native SLI, NVLink or driver change. CUDA peer access must
+be tested per direction. SLI graphics interop does not pool device memory.
+See NVIDIA's [multi-GPU guide](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/03-advanced/multi-gpu-systems.html),
+[SLI interop](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/04-special-topics/graphics-interop.html)
+and specifications for the [3080](https://www.nvidia.com/en-us/geforce/graphics-cards/30-series/rtx-3080-3080ti/)
+and [5060 Ti](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5060-family/).
+
+### Prefill and decode
+
+A request used 97 input tokens and 16 output tokens. Each process
+discarded the first request from timing and took the median of nine warm
+requests. The table gives the median of two runs in opposite test order.
+The server reported time to 0.1 ms. Prefill includes the final prompt
+head. Decode counts the 15 subsequent steps. The test saved the final
+prompt logits, then selected generated tokens on the GPU.
+No QSA sidecar was loaded. All rows below used the pinned relay.
+The two placements were 1 + 3 layers and 3 + 1 layers.
+
+| First GPU | Model | Serial prefill | Batch 8 | Batch 8 + IMMA | Batch 8 + IMMA + graphs | Serial decode | Decode with graphs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3080 | Dense | 1309 | 8661 | 9219 | 19400 | 966 | 2055 |
+| 3080 | MoE-4 | 1424 | 8158 | 9390 | 20478 | 1039 | 2070 |
+| 5060 Ti | Dense | 1394 | 6178 | 8220 | 14478 | 941 | 2041 |
+| 5060 Ti | MoE-4 | 1515 | 6140 | 8800 | 14268 | 1002 | 2014 |
+
+All speeds are tokens per second on the **small fixture** (width 256,
+vocabulary 256, FFN width 19968). They include neither loading nor
+the first graph capture. The test ran 31 requests per configuration,
+12 configurations per GPU order, twice, for 1,488 requests. It compared
+the 256 prompt logits byte for byte and every generated token ID with
+the serial Dense reference for that same GPU order. All comparisons
+passed. Equal finite logits imply KL = 0 for those measured prompts.
+The benchmark does not test a trained top-3 router or compare whole
+engines. See also the separate [greedy sampler comparison](GREEDY_READBACK.md).
+
+### Tensor Core arithmetic
+
+The input remains Q4_K by Q8_1. For eight tokens the CUDA kernel maps
+each pair of 8-byte integer dot products to the disjoint halves of a
+16 by 8 by 16 integer MMA tile. Each half retains its own scale and
+minimum correction. Accumulation and reduction use the scalar kernel's
+FP32 order. Dense gate and up share one launch. MoE-4 still evaluates
+all four compact experts. No weights are duplicated for these operations.
+
+The [PTX ISA](https://docs.nvidia.com/cuda/archive/13.5.0/parallel-thread-execution/index.html)
+section 9.7.16.5.9 specifies the integer operand layout. cuobjdump
+confirmed `IMMA.16816.S8.S8` in both kernel variants for both SMs.
+SM 120 uses this supported instruction directly. No datacenter-only
+instruction or FP4 conversion is assumed. See the
+[Blackwell tuning guide](https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html).
+
+The microbenchmark used 8 activation rows, 2 warmup rounds and 9
+measured rounds of 24 launches per path in alternating order.
+Numbers are median CUDA event times in microseconds. The inputs
+were seeded synthetic blocks using actual Muse matrix widths.
+Activation quantization and file I/O are outside these timings.
+
+| GPU | Output rows × input width | MMVQ | Split MMVQ | IMMA vs split run | Speedup over split |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3080 | 2048 × 6656 | 75.435 | 53.333 | 29.227 | 1.82× |
+| 3080 | 1024 × 19968 | 170.155 | 131.243 | 41.728 | 3.15× |
+| 5060 Ti | 2048 × 6656 | 70.415 | 67.147 | 36.652 | 1.83× |
+| 5060 Ti | 1024 × 19968 | 123.052 | 121.007 | 51.812 | 2.34× |
+
+The split run used `STRATA_KQ_SPLIT=1`. All outputs matched bitwise
+in each run, including odd block counts and the 39936 × 256 and
+256 × 19968 synthetic matrices. Other shapes, partial batches and
+unaligned pointers can fall back to the existing matvec kernels.
+
+### Graphs, QSA and compatibility
+
+The C++20 runner uses a non-owning [span](https://learn.microsoft.com/en-us/cpp/standard-library/span-class?view=msvc-170)
+of non-final input IDs. A batch never consumes the last prompt token.
+See [nvcc's C++ options](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-compiler-driver-nvcc/index.html)
+and [CUDA C++ language support](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/05-appendices/cpp-language-support.html).
+Causal attention uses each row's own position and sliding-window start.
+The KV cache interleaves K and V by token. A private nonblocking stream
+records the layer work. Replay uses the original stream. A device cursor
+changes the position without rewriting every graph node. Cache growth
+discards graphs before moving buffers. Model reads, P2P handoff and
+host readback stay outside capture. See NVIDIA's
+[graph capture restrictions](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/04-special-topics/cuda-graphs.html).
+
+QSA first prunes at zero-based position 2051. Before then only the 128
+key projection rows are needed. The first 512 query projection rows
+are skipped. A batch that reaches pruning consumes each query mask
+before constructing the next one. The standalone CUDA test matched
+all 513 early page keys across eight starting widths, with 2,043
+replays per GPU. Each GPU also matched 40 CPU masks including ties,
+open pages and resets. The cone skipped 4,028 scores on the random
+fixture and zero on ties. These were simulated projections. A 30B
+QSA generation has not been validated with this build.
+
+| Variable | Effect |
+| --- | --- |
+| `STRATA_MUSE_PREFILL_BATCH=1` | Scalar prefill, including scalar cache updates |
+| `STRATA_MUSE_PREFILL_BATCH=2` through `8` | Limit a resident prompt batch. Eight is the default where eligible |
+| `STRATA_MUSE_IMMA=0` | Use MMVQ for every quantized projection |
+| `STRATA_MUSE_GRAPH=0` | Launch each layer directly |
+| `STRATA_PSEUDO_P2P=0` | Use the pageable relay for ordinary Windows splits |
+| `STRATA_PSEUDO_SI=0` | Use the previous layer split |
+| `STRATA_HAKUA_EVOLVE=0` | Disable automatic batching and both Muse software multi-GPU choices |
+
+Graphs and the new IMMA dispatch are limited to SM 86 and SM 120.
+Host-streamed weights, general dynamic experts, the Julietta probe,
+layer dumps and diagnostic scoring stay on the scalar path.
+
+### Reproduce without model weights
+
+Build the CUDA targets `muse_glimmer_test`, `strata-muse-glimmer`,
+`muse_q4_batch_test`, `muse_index_test` and `muse_transfer_test`.
+Use the current guarded engine. The Python commands assume the repository
+root and a new output directory. Replace the paths with local build paths.
+
+```powershell
+& "$bin/muse_glimmer_test.exe"
+& "$bin/muse_transfer_test.exe"
+& "$bin/muse_index_test.exe" 0
+& "$bin/muse_index_test.exe" 1
+& "$bin/muse_q4_batch_test.exe"
+$env:STRATA_KQ_SPLIT = '1'
+& "$bin/muse_q4_batch_test.exe"
+Remove-Item Env:STRATA_KQ_SPLIT
+python tools/evolution/muse_compact_fixture.py "$bin/muse_glimmer_test.exe" "$bin/strata-muse-glimmer.exe" fixture --host-fixture --layers 4
+python tools/evolution/muse_small_compare.py "$bin/strata-muse-glimmer.exe" fixture compare --graphs --rounds 2
+```
+
+The scripts retain protocol transcripts and raw scores. Use a fresh
+PowerShell process for the environment changes. Check placements in the
+logs before comparing a different system.

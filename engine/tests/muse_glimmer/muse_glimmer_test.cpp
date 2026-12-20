@@ -596,6 +596,41 @@ bool run_tokens(strata::muse_glimmer::Runner& m, const std::vector<int64_t>& tok
     return true;
 }
 
+#ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
+// Include partial batches, a window edge, and growth beyond the initial KV cache.
+void check_prompt_batches(strata::muse_glimmer::Runner& model, const std::string& label) {
+    std::string err;
+    bool ok = true;
+    const auto width = model.prefill_width();
+    std::vector<float> reference, grouped;
+    for (const size_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 34}) {
+        std::vector<int64_t> ids(n);
+        for (size_t i = 0; i < n; ++i) ids[i] = (i * i + 3 * i + 1) % model.config().g.n_vocab;
+        model.reset();
+        ok = ok && run_tokens(model, ids, reference, err) && model.step(2, reference, err);
+        model.reset();
+        for (size_t i = 0; ok && i < n; i += width) {
+            const auto count = std::min(width, n - i);
+            ok = model.prefill_many({ids.data() + i, count}, grouped, err) &&
+                 model.position() == (int64_t) (i + count);
+        }
+        if (!(ok && model.step(2, grouped, err) && model.position() == (int64_t) n + 1 &&
+              grouped.size() == reference.size() && !reference.empty() &&
+              std::memcmp(reference.data(), grouped.data(), reference.size() * sizeof(float)) == 0)) {
+            ok = false;
+            err += " n=" + std::to_string(n);
+            break;
+        }
+    }
+    model.reset();
+    if (width > 1) {
+        const int64_t bad[] = {1, model.config().g.n_vocab};
+        std::string invalid;
+        ok = ok && !model.prefill_many(bad, grouped, invalid) && !invalid.empty() && model.position() == 0;
+    }
+    check(ok, label + " causal prompt width " + std::to_string(width) + " and reset, bit-exact " + err);
+}
+#endif
 }  // namespace
 
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
@@ -1081,6 +1116,7 @@ int main(int argc, char** argv) {
                     ok &= run_tokens(*split, {3,1,4,2}, again, err) && again == got;
                 }
                 check(ok, std::string(c == &dense_cfg ? "Dense" : "MoE-4") + " two-card split and reset " + err);
+                if (ok && c == &dense_cfg) check_prompt_batches(*split, "two-card Dense");
             }
         }
 #endif
@@ -1266,6 +1302,7 @@ int main(int argc, char** argv) {
                 strata::muse_glimmer::make_cuda_model(cfg, W, dev.index, err);
             std::vector<float> again;
             check(gpu2 && run_tokens(*gpu2, toks, again, err) && again == got, label + ": deterministic");
+            check_prompt_batches(*gpu, label + " F32");
         }
     }
     {
@@ -1315,6 +1352,7 @@ int main(int argc, char** argv) {
             char num[32];
             std::snprintf(num, sizeof num, "%.3g", worst);
             // the q8_1 activation is 8-bit, so the tolerance is looser than the F32 path's 5e-4
+            check_prompt_batches(*gpu, label + " Q8_0/Q5_K");
             check(same_size && worst < 5e-2,
                   label + " quantized (Q8_0 / Q5_K): worst relative logit difference against the CPU reference " + num +
                       " (tolerance 5e-2: the q8_1 activation)" + (same_size ? std::string() : ": " + err));

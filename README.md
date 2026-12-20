@@ -2,6 +2,11 @@
 
 ## Local Windows CUDA build
 
+[CUDA 13.5 and the two-GPU measurements](docs/CUDA_MUSE_135.md) cover
+Muse prefill, Tensor Core arithmetic, CUDA Graphs, QSA and the FP32 relay.
+The timing tests used a four-layer fixture. The full 30B speed and
+practical quality targets are still open.
+
 [Reproduce the layer comparison with llama.cpp](docs/MUSE_ORACLE.md). The two small CPU fixtures pass. A 30B prompt matched between Dense and MoE-4 at every layer. Two positions missed the independent reference tolerance. Full chat and speed tests remain open.
 
 [Build one engine](docs/MUSE_MOE4.md#build-one-windows-cuda-engine) for Muse-Glimmer and DeepSeek-V4.1-Flash-1214. Check `strata.exe --families` for `muse-glimmer` and `deepseek41`. For a local DeepSeek pack, use `strata.exe --dsv41 --pack <directory> --pack-info`. This reads the pack description without loading weights.

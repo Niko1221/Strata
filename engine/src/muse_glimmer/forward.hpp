@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -177,6 +178,15 @@ public:
     // Consume a non-final prompt token. Only the KV/index state is needed.
     virtual bool prefill_step(int64_t token, std::vector<float>& scratch, std::string& err) {
         return step(token, scratch, err);
+    }
+    // Only non-final prompt tokens may be grouped. Keep the last token on
+    // step/step_top1 so the LM head and the chosen sampler run exactly once.
+    static constexpr size_t kMaxPrefillRows = 8;
+    virtual size_t prefill_width() const { return 1; }
+    virtual bool prefill_many(std::span<const int64_t> ids, std::vector<float>& scratch, std::string& err) {
+        for (const auto id : ids)
+            if (!prefill_step(id, scratch, err)) return false;
+        return true;
     }
     virtual int64_t position() const = 0;
 };

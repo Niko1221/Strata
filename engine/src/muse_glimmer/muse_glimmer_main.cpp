@@ -293,6 +293,19 @@ std::vector<int32_t> parse_ids(const char* p) {
     return ids;
 }
 
+// Advance i to the last consumed prompt token. The caller owns the final token.
+template<class Id>
+bool prefill_chunk(Runner& m, const std::vector<Id>& ids, size_t& i, std::vector<float>& scratch,
+                   std::string& err) {
+    const auto n = std::min({Runner::kMaxPrefillRows, m.prefill_width(), ids.size() - i - 1});
+    if (n <= 1) return m.prefill_step(ids[i], scratch, err);
+    int64_t tokens[Runner::kMaxPrefillRows];
+    std::copy_n(ids.data() + i, n, tokens);
+    if (!m.prefill_many({tokens, n}, scratch, err)) return false;
+    i += n - 1;
+    return true;
+}
+
 /// The serve loop: the line protocol of engine/src/nemochonk/nemochonk_main.cpp (and what
 /// terminal/serve/nemochonk_kind.py documents).  One request at a time on the one backend.
 struct Serve {
@@ -370,7 +383,7 @@ struct Serve {
         };
         for (size_t i = 0; i < ids.size(); ++i) {
             if (!(i + 1 == ids.size() ? (prompt_logits ? m.step(ids[i], logits, err) : next(ids[i]))
-                                      : m.prefill_step(ids[i], logits, err))) {
+                                      : prefill_chunk(m, ids, i, logits, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 return;
@@ -734,7 +747,7 @@ int run(int argc, char** argv) {
         std::vector<float> logits;
         for (size_t i = 0; i < tokens.size(); ++i)
             if (!(i + 1 == tokens.size() ? m.step(tokens[i], logits, err)
-                                         : m.prefill_step(tokens[i], logits, err))) {
+                                         : prefill_chunk(m, tokens, i, logits, err))) {
                 std::fprintf(stderr, "strata-muse-glimmer: %s\n", err.c_str());
                 return 2;
             }

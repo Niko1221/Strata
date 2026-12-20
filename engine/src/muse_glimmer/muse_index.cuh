@@ -67,6 +67,46 @@ static __global__ void muse_index_update(float* qk, float* keys, const float* no
     }
 }
 
+// Before the 513th complete page, attention reads every available key.
+// Only the last 128 projection outputs contribute to the future index.
+// Each CTA owns one page. Keep both the quarter-sum order and the serial
+// FP32 square sum of muse_index_update, including across batch boundaries.
+static __global__ void muse_index_append_keys(const float* projected, float* keys, const float* norms,
+                                               int start, int rows, float eps, const int* cursor) {
+    if (cursor) start = *cursor;
+    const int page = start / 4 + (int) blockIdx.x;
+    const int first = 4 * page, stop = min(start + rows, first + 4);
+    if (first >= stop) return;
+    const int d = threadIdx.x;
+    float* out = keys + 128 * page;
+    float v = start > first ? out[d] : 0.f;
+    for (int p = max(start, first); p < stop; ++p)
+        v = __fadd_rn(v, __fmul_rn(projected[(p - start) * 128 + d], .25f));
+    if (stop != first + 4) {
+        out[d] = v;
+        return;
+    }
+
+    __shared__ float tmp[128], scale;
+    tmp[d] = __fmul_rn(v, v);
+    __syncthreads();
+    if (d == 0) {
+        float sq = 0.f;
+        for (int i = 0; i < 128; ++i) sq = __fadd_rn(sq, tmp[i]);
+        scale = 1.f / sqrtf(sq / 128.f + eps);
+    }
+    __syncthreads();
+    v *= scale * (1.f + norms[128 + d]);
+    tmp[d] = v;
+    __syncthreads();
+    if (d < 32) {
+        const double angle = first * pow(1e7, -d / 32.);
+        const float c = (float)cos(angle), s = (float)sin(angle);
+        out[d] = __fsub_rn(__fmul_rn(v, c), __fmul_rn(tmp[d+32], s));
+        out[d+32] = __fadd_rn(__fmul_rn(v, s), __fmul_rn(tmp[d+32], c));
+    } else if (d >= 64) out[d] = v;
+}
+
 static __global__ void muse_index_scores(const float* q, const float* keys, uint64_t* ranks, int pages, MuseCone* c=nullptr, float* last=nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pages) return;

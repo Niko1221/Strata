@@ -34,6 +34,8 @@
 #include "muse_index.hpp"
 #include "muse_index.cuh"
 #include "muse_compact.cuh"
+#include "muse_q4_batch.cuh"
+#include "muse_graph.cuh"
 #include "muse_julietta.cuh"
 
 #include "strata/kernels/iq_kernels.hpp"
@@ -144,6 +146,8 @@ __global__ void k_rms_norm(const float* x, const float* w, float* out, int n, fl
 /// y[r] = dot(W row r, x), one block a row.
 __global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
     extern __shared__ float sh[];
+    x += (size_t) blockIdx.y * cols;
+    y += (size_t) blockIdx.y * gridDim.x;
     const float* row = W + (size_t) blockIdx.x * cols;
     float s = 0.0f;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) s += row[i] * x[i];
@@ -153,8 +157,10 @@ __global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
 
 /// The interleaved rotation, the CPU reference's formula: pair (2i, 2i + 1) turns by pos * base^(-2i/D);
 /// one block a head, the angle in double as on the host.
-__global__ void k_rope(float* x, int D, int pos, float base) {
-    float* v = x + (size_t) blockIdx.x * D;
+__global__ void k_rope(float* x, int D, int pos, float base, const int* cursor) {
+    if (cursor) pos = *cursor;
+    pos += (int) blockIdx.y;
+    float* v = x + ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * D;
     const int half = D / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         const double theta = (double) pos * pow((double) base, -2.0 * (double) i / (double) D);
@@ -174,7 +180,14 @@ __device__ float warp_all_sum(float v) {
 /// One warp a query head: GQA (KV head = head / (H / KVH)), causal over [lo, pos] (lo is the window's first
 /// position on a sliding layer, 0 on a full one), an online softmax with no score buffer, D <= 256.
 __global__ void k_attention(const float* q, const float* cache, float* out, int H, int KVH, int D, int pos, int lo,
-                            int kvw, const uint8_t* page_mask, const float* gate) {
+                            int kvw, const uint8_t* page_mask, const float* gate, int window, const int* cursor = nullptr) {
+    if (cursor) pos = *cursor;
+    const size_t offset = (size_t) blockIdx.y * H * D;
+    q += offset;
+    gate += offset;
+    out += offset;
+    pos += (int) blockIdx.y;
+    if (window > 0) lo = max(0, pos - window + 1);
     const int h = blockIdx.x, lane = threadIdx.x;
     const int kvh = h / (H / KVH);
     const float* qh = q + (size_t) h * D;
@@ -214,6 +227,27 @@ __global__ void k_attention(const float* q, const float* cache, float* out, int 
             const float z = gate[(size_t) h * D + d];
             o[d] = (acc[j] / s) * (1.0f / (1.0f + expf(-z)));
         }
+    }
+}
+
+// Matvec output is token-major. Store K and V interleaved by token
+// before attention, which still ends at the individual query position.
+__global__ void k_cache_rows(float* cache, const float* keys, const float* values, int width, const int* cursor) {
+    if (cursor) cache += 2 * (size_t) *cursor * width;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (i < width) {
+        cache[2 * r * width + i] = keys[r * width + i];
+        cache[(2 * r + 1) * width + i] = values[r * width + i];
+    }
+}
+
+__global__ void k_paired_swiglu(const float* gu, float* out, int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (i < width) {
+        const float g = gu[2 * r * width + i];
+        out[r * width + i] = (g / (1.0f + expf(-g))) * gu[(2 * r + 1) * width + i];
     }
 }
 
@@ -429,7 +463,6 @@ public:
             const auto compact = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.compact; });
             if (compact) {
                 std::fprintf(stderr, "CUDA %d Muse compact Q4_K reduction for %lld layers\n", dev_, (long long) compact);
-                compact_fg_ = alloc(2 * 19968);
                 const auto paired = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.paired; });
                 std::fprintf(stderr, "CUDA %d Muse paired gate/up for %lld layers\n", dev_, (long long) paired);
             }
@@ -443,15 +476,55 @@ public:
             kv_[(size_t) l] = (float*) kv_own_[(size_t) l].get();
         }
         cap_ = kInitialContext;
-        x_ = alloc(N); h_ = alloc(N); q_ = alloc(QW); z_ = alloc(QW);
-        o_ = alloc(QW); aout_ = alloc(N); fg_ = alloc(FF); fu_ = alloc(FF); fd_ = alloc(N); logits_ = alloc(V);
+        // A batch shares weights but never activations, positions or masks.
+        // Leave streamed tensors, arbitrary routers and the probes on the
+        // scalar reference until they have their own batch parity coverage.
+        const char* evolve = std::getenv("STRATA_HAKUA_EVOLVE");
+        if ((!evolve || std::strcmp(evolve, "0") != 0) &&
+            !std::getenv("STRATA_MUSE_SERIAL_PREFILL") && !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
+            !std::getenv("STRATA_MUSE_GLIMMER_DUMP") && !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
+            std::all_of(stream_order_.begin(), stream_order_.end(), [](const auto* m) { return m->tier == Tier::kVram; }) &&
+            std::none_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.julietta || (l.moe && !l.paired); })) {
+            const char* width = std::getenv("STRATA_MUSE_PREFILL_BATCH");
+            if (!width) batch_ = (int) kMaxPrefillRows;
+            else if (*width >= '2' && *width <= '8' && !width[1]) batch_ = *width - '0';
+            size_t free_bytes, total_bytes;
+            cuda_check(cudaMemGetInfo(&free_bytes, &total_bytes), "batch capacity");
+            const size_t per_row = sizeof(float) * (4*N + 3*QW + 2*KVW + 2*FF +
+                                                    (fused ? 3*19968 : 0) + xq_cols_ / 32 * 9);
+            if (free_bytes < per_row * batch_ + V * sizeof(float) + (64u << 20)) batch_ = 1;
+        }
+        const int B = batch_;
+        const char* tensor = std::getenv("STRATA_MUSE_IMMA");
+        allow_imma_ = B == 8 && (!tensor || std::strcmp(tensor, "0") != 0);
+        if (B > 1) {
+            const auto* graph = std::getenv("STRATA_MUSE_GRAPH");
+            if ((!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
+                cursor_ = static_cast<int*>(alloc_bytes(sizeof(int)));
+            for (auto& [layer, ix] : index_) {
+                // Positions 0..2050 touch pages 0..512. Reserve the partial
+                // page too so its first three keys survive the graph boundary.
+                ix.capacity = 513;
+                ix.keys.reset(alloc_raw(ix.capacity * 128));
+                if (ix.cone) ix.scores.reset(alloc_raw(ix.capacity));
+            }
+            key_batch_ = alloc(B * KVW);
+            value_batch_ = alloc(B * KVW);
+            std::fprintf(stderr, "CUDA %d Muse prefill batch %d, causal KV\n", dev_, B);
+        }
+        if (fused && std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.compact; }))
+            compact_fg_ = alloc(B * 2 * 19968);
+        x_ = alloc(B * N); h_ = alloc(B * N); q_ = alloc(B * QW); z_ = alloc(B * QW);
+        o_ = alloc(B * QW); aout_ = alloc(B * N);
+        fg_ = alloc(B * (B > 1 && fused ? std::max<int64_t>(FF, 19968) : FF));
+        fu_ = alloc(B * FF); fd_ = alloc(B * N); logits_ = alloc(V);
         if (std::getenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY") != nullptr) {
             // the test hook: both slots look occupied by not-yet-used tensors, so every streamed use
             // must take the cancel path (the state the real MoE-4 run once hit)
             stage_dummy_.order = std::numeric_limits<int64_t>::max();
             occupant_[0] = occupant_[1] = &stage_dummy_;
         }
-        if (xq_cols_ > 0) xq_ = alloc((size_t) (xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
+        if (xq_cols_ > 0) xq_ = alloc((size_t) (B * xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
         if (g.n_expert > 1) {
             rl_ = alloc((size_t) g.n_expert);
             moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff));
@@ -462,6 +535,7 @@ public:
 
     ~CudaModel() override {
         cudaSetDevice(dev_);
+        graphs_.clear();
         for (TieredMat* m : stream_order_)
             if (m->ready != nullptr) cudaEventDestroy(m->ready);
         if (copy_stream_ != nullptr) cudaStreamDestroy(copy_stream_);
@@ -514,16 +588,30 @@ public:
     bool step_top1(int64_t token, std::vector<float>& scratch, int64_t& best, std::string& err) override {
         return forward_step(token, scratch, err, false, &best);
     }
+    size_t prefill_width() const override { return (size_t) batch_; }
+    bool prefill_many(std::span<const int64_t> ids, std::vector<float>& scratch, std::string& err) override {
+        if (ids.empty()) return true;
+        if (ids.size() > prefill_width() || ids.size() == 1)
+            return Runner::prefill_many(ids, scratch, err);
+        return forward_step(ids.front(), scratch, err, last_ == cfg_.g.n_layers, nullptr, ids);
+    }
     bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only,
-                      int64_t* best = nullptr) {
+                      int64_t* best = nullptr, std::span<const int64_t> batch = {}) {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab)
                 throw std::runtime_error("Muse-Glimmer CUDA: token " + std::to_string(token) + " is outside the vocabulary");
             cuda_check(cudaSetDevice(dev_), "cudaSetDevice");
-            reserve(pos_ + 1);
-            const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
-            const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
+            const int rows = batch.empty() ? 1 : (int) batch.size();
+            int32_t ids[kMaxPrefillRows];
+            ids[0] = (int32_t) token;
+            for (size_t i = 0; i < batch.size(); ++i) {
+                if (batch[i] < 0 || batch[i] >= g.n_vocab)
+                    throw std::runtime_error("Muse-Glimmer CUDA: prompt id is outside the vocabulary");
+                ids[i] = (int32_t) batch[i];
+            }
+            reserve(pos_ + rows);
+            const int64_t N = g.n_embd, V = g.n_vocab;
             use_seen_ = -1;
             prefetch_cursor_ = 0;
             // Do not leave speculative copies of unused final-layer tensors in the slots.
@@ -531,169 +619,61 @@ public:
             prefetch_end_ = kv_only ? size_t(layers_.back().wv.order + 1) : stream_order_.size();
             prefetch_next();
             if (first_ && !peer_input_) {
-                if (logits.size() != (size_t) N) throw std::runtime_error("invalid layer handoff");
-                cuda_check(cudaMemcpy(x_, logits.data(), N * sizeof(float), cudaMemcpyHostToDevice), "receive hidden state");
+                if (logits.size() != (size_t) (rows * N)) throw std::runtime_error("invalid layer handoff");
+                cuda_check(cudaMemcpy(x_, logits.data(), rows * N * sizeof(float), cudaMemcpyHostToDevice), "receive hidden state");
             } else if (!first_) {   // the embedding: a quantized table through iq_embed_rows, else its row copied
                 const GpuMat& E = use(emb_);
                 if (emb_.type >= 0 && E.raw != nullptr) {
-                    const int32_t t32 = (int32_t) token;
-                    cuda_check(cudaMemcpy(tok_dev_, &t32, sizeof t32, cudaMemcpyHostToDevice), "the token id");
-                    kernels::iq_embed_rows(E.type, E.raw, emb_row_bytes_, tok_dev_, 1, N, x_, nullptr);
+                    cuda_check(cudaMemcpy(tok_dev_, ids, rows * sizeof(*ids), cudaMemcpyHostToDevice), "the token ids");
+                    kernels::iq_embed_rows(E.type, E.raw, emb_row_bytes_, tok_dev_, rows, N, x_, nullptr);
                 } else {
-                    cuda_check(cudaMemcpy(x_, E.f32 + token * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the embedding row");
+                    for (int j = 0; j < rows; ++j)
+                        cuda_check(cudaMemcpyAsync(x_ + j * N, E.f32 + ids[j] * N, (size_t) N * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice), "the embedding row");
                 }
-                launch_rms_norm(x_, nullptr, N, 1);
+                launch_rms_norm(x_, nullptr, N, rows);
                 done(emb_);
                 prefetch_next();
             }
-            // a gemv whose weight may be streamed: prefetch the next one while this runs
-            auto gemv_t = [&](TieredMat& W, const float* x, float* y, int64_t* shared_cols = nullptr) {
-                const GpuMat& M = use(W);
-                gemv_rows(M, x, y, 0, M.rows, shared_cols);
-                done(W);
-                prefetch_next();
-            };
-            for (int64_t l = first_; l < last_; ++l) {
-                Layer& L = layers_[(size_t) l];
-                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
-                const auto it = index_.find(l);
-                const auto* mask = it == index_.end() ? nullptr : select_pages(it->second);
-                const bool final_kv = kv_only && l + 1 == g.n_layers;
-                // All four projections consume the same normalized hidden state.
-                // Keep the activation local to this group so stale Q8 data cannot cross a layer.
-                int64_t attn_cols = 0;
-                if (!final_kv) gemv_t(L.wq, h_, q_, &attn_cols);
-                float* cache = kv_[(size_t) l];
-                float* key_row = cache + 2 * pos_ * KVW;
-                gemv_t(L.wk, h_, key_row, &attn_cols);
-                gemv_t(L.wv, h_, key_row + KVW, &attn_cols);
-                if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
-                if (!final_kv) launch_rms_norm(q_, L.qn, D, H);
-                launch_rms_norm(key_row, L.kn, D, KVH);
-                // Match Muse iRoPE even when the final prefill step only computes K/V.
-                if (!full_attention_layer(g, l)) {
-                    if (!final_kv) k_rope<<<H, 64>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base);
-                    k_rope<<<KVH, 64>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base);
-                }
-                if (final_kv) {
-                    cuda_check(cudaGetLastError(), "prefill cache update");
-                    // The pinned ring orders the next read/write with events.
-                    // The final prompt step still waits for the actual output.
-                    if (!relay_prefill_) cuda_check(cudaDeviceSynchronize(), "prefill completion");
-                    logits.clear();
-                    ++pos_;
-                    ++step_no_;
-                    return true;
-                }
-                const int lo = full_attention_layer(g, l) ? 0 : (int) std::max<int64_t>(0, pos_ - cfg_.sliding_window + 1);
-                k_attention<<<H, kWarp>>>(q_, cache, o_, (int) H, (int) KVH, (int) D, (int) pos_, lo, (int) KVW, mask, z_);
-                gemv_t(L.wo, o_, aout_);
-                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(aout_, L.pa, x_, (int) N, 1e-8f, true);
-                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(x_, L.fn, h_, (int) N, cfg_.rms_eps);
-                if (L.julietta) {
-                    jt_forward(h_, jt_weights_, jt_route_, L.gate_exps.resident.raw, L.up_exps.resident.raw,
-                               jt_weights_ + 4 * N, moe_fg_, fd_, true);
-                    cuda_check(cudaGetLastError(), "Julietta top-3 dispatch");
-                } else if (L.paired) {
-                    gemv_t(L.gate_exps, h_, compact_fg_);
-                    k_swiglu<<<blocks_of(19968), kThreads>>>(compact_fg_, compact_fg_ + 19968, 19968);
-                    gemv_t(L.down_exps, compact_fg_, fd_);
-                } else if (L.compact) {
-                    gemv_t(L.gate_exps, h_, moe_fg_);
-                    gemv_t(L.up_exps, h_, moe_up_);
-                    k_compact_swiglu<<<blocks_of(19968), kThreads>>>(moe_fg_, moe_up_, compact_fg_);
-                    gemv_t(L.down_exps, compact_fg_, fd_);
-                } else if (L.moe) {
-                    Routing dynamic;
-                    const bool fixed = !L.fixed_route.experts.empty();
-                    if (fixed) {
-                        // Concatenated rows share the same input. Keep the four separate
-                        // down projections and their original double-precision reduction.
-                        gemv_t(L.gate_exps, h_, moe_fg_);
-                        gemv_t(L.up_exps, h_, moe_up_);
-                        k_swiglu<<<blocks_of(4 * FF), kThreads>>>(moe_fg_, moe_up_, (int) (4 * FF));
-                    } else {
-                        gemv_t(L.router, h_, rl_);
-                        std::vector<float> host_rl((size_t) NE);
-                        cuda_check(cudaMemcpy(host_rl.data(), rl_, (size_t) NE * sizeof(float), cudaMemcpyDeviceToHost), "the router");
-                        dynamic = route_token(host_rl.data(), L.router_bias, NE, K);
-                        const GpuMat& G = use(L.gate_exps);
-                        const GpuMat& U = use(L.up_exps);
-                        for (size_t i = 0; i < dynamic.experts.size(); ++i) {
-                            const int64_t e = dynamic.experts[i];
-                            gemv_rows(G, h_, fg_, e * FF, FF);
-                            gemv_rows(U, h_, fu_, e * FF, FF);
-                            k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
-                            cuda_check(cudaMemcpy(moe_fg_ + i * FF, fg_, (size_t) FF * sizeof(float), cudaMemcpyDeviceToDevice), "the expert output");
-                        }
-                        done(L.gate_exps);
-                        done(L.up_exps);
-                    }
-                    const Routing& rt = fixed ? L.fixed_route : dynamic;
-                    cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
-                    const GpuMat& Dn = use(L.down_exps);
-                    // Diagnostics only, limited to the first two steps of the process.
-                    const bool probe = step_no_ < 2 && NE == 4 && K == 4 &&
-                                       std::getenv("STRATA_MUSE_EXPERT_PROBE") != nullptr;
-                    std::vector<float> contribution(probe ? (size_t)(4 * N) : 0);
-                    for (size_t i = 0; i < rt.experts.size(); ++i) {
-                        gemv_rows(Dn, moe_fg_ + i * FF, fd_, rt.experts[i] * N, N);
-                        if (probe)
-                            cuda_check(cudaMemcpy(contribution.data() + i * N, fd_, N * sizeof(float),
-                                                  cudaMemcpyDeviceToHost), "expert probe");
-                        k_moe_combine<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (float) rt.weights[i], (int) N);
-                    }
-                    if (probe) {
-                        // Gram matrix recovers the squared error of every omitted subset
-                        // without saving hidden states or changing the forward pass.
-                        std::fprintf(stderr, "MUSE_GRAM %lld %lld", (long long)step_no_, (long long)l);
-                        for (int j = 0; j < 4; ++j) {
-                            for (int k = 0; k < 4; ++k) {
-                                double dot = 0;
-                                for (int64_t d = 0; d < N; ++d)
-                                    dot += (double)contribution[j*N+d] * contribution[k*N+d];
-                                std::fprintf(stderr, " %.12g", dot * rt.weights[j] * rt.weights[k]);
-                            }
-                        }
-                        std::fprintf(stderr, "\n");
-                    }
-                    done(L.down_exps);
-                    k_moe_finalize<<<blocks_of(N), kThreads>>>(moe_acc_, fd_, (int) N);
-                } else {
-                    int64_t ffn_cols = 0;
-                    gemv_t(L.fg, h_, fg_, &ffn_cols);
-                    gemv_t(L.fu, h_, fu_, &ffn_cols);
-                    k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
-                    gemv_t(L.fd, fg_, fd_);
-                }
-                k_rms_norm<<<1, kThreads, kThreads * sizeof(float)>>>(fd_, L.pf, x_, (int) N, 1e-8f, true);
-                dump_hidden(l, N);
+            // Keep file I/O, embedding, the two-GPU handoff and host
+            // readback outside capture. Each slot has one invariant shape.
+            bool submitted = false;
+            if (cursor_ && (rows == 1 || rows == 8) && (index_.empty() || pos_ + rows <= 2051)) {
+                muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
+                const int slot = rows == 8 ? 0 : kv_only ? 1 : best ? 2 : 3;
+                submitted = graphs_.submit(dev_, slot, [&](cudaStream_t stream) {
+                    enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_);
+                });
+            }
+            if (!submitted) enqueue_layers(rows, kv_only, best != nullptr, nullptr, nullptr);
+            if (kv_only) {
+                cuda_check(cudaGetLastError(), "prefill cache update");
+                if (!relay_prefill_) cuda_check(cudaDeviceSynchronize(), "prefill completion");
+                logits.clear();
+                pos_ += rows;
+                step_no_ += rows;
+                return true;
             }
             if (last_ < g.n_layers) {
                 cuda_check(cudaGetLastError(), "first GPU kernels");
 #ifdef STRATA_MUSE_WIN_RELAY
                 if (relay_) {
-                    cuda_check(relay_->relay_async(peer_out_, x_, N * sizeof(float), nullptr, nullptr),
+                    cuda_check(relay_->relay_async(peer_out_, x_, rows * N * sizeof(float), nullptr, nullptr),
                                "Muse pseudo-P2P relay");
                 } else
 #endif
                 if (peer_out_) {
-                    cuda_check(cudaMemcpyPeer(peer_out_, peer_device_, x_, dev_, N * sizeof(float)), "peer hidden state");
+                    cuda_check(cudaMemcpyPeer(peer_out_, peer_device_, x_, dev_, rows * N * sizeof(float)), "peer hidden state");
                 } else {
-                    logits.resize((size_t) N);
-                    cuda_check(cudaMemcpy(logits.data(), x_, N * sizeof(float), cudaMemcpyDeviceToHost), "send hidden state");
+                    logits.resize((size_t) (rows * N));
+                    cuda_check(cudaMemcpy(logits.data(), x_, rows * N * sizeof(float), cudaMemcpyDeviceToHost), "send hidden state");
                 }
-                ++pos_;
-                ++step_no_;
+                pos_ += rows;
+                step_no_ += rows;
                 return true;
             }
-            launch_rms_norm(x_, out_norm_, N, 1);
-            gemv_t(out_, x_, logits_);
-            k_head_finalize<<<blocks_of(V), kThreads>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
             if (best) {
                 int id = -1;
-                ::strata::greedy::launch_top1(logits_, (int) V, reinterpret_cast<int*>(x_),
-                                              strata_greedy_blocks(sm_, (int) V, (int) N));
                 cuda_check(cudaGetLastError(), "greedy selection");
                 cuda_check(cudaMemcpy(&id, x_, sizeof(id), cudaMemcpyDeviceToHost), "greedy token");
                 if (id < 0 || id >= V) throw std::runtime_error("invalid GPU token");
@@ -713,6 +693,184 @@ public:
     }
 
 private:
+    void enqueue_layers(int rows, bool kv_only, bool greedy, cudaStream_t stream, const int* cursor) {
+        const auto& g = cfg_.g;
+        const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
+        const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
+        // a gemv whose weight may be streamed: prefetch the next one while this runs
+        auto gemv_t = [&](TieredMat& W, const float* x, float* y, int64_t* shared_cols = nullptr) {
+            const GpuMat& M = use(W);
+            gemv_rows(M, x, y, 0, M.rows, shared_cols, rows, stream);
+            done(W);
+            prefetch_next();
+        };
+        for (int64_t l = first_; l < last_; ++l) {
+            Layer& L = layers_[(size_t) l];
+            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
+            const auto it = index_.find(l);
+            // Each index owns a single mutable mask. When pruning is
+            // active, consume each row's mask before producing the next.
+            const bool indexed = it != index_.end();
+            const bool per_row = indexed && (pos_ + rows) / 4 > 512;
+            if (indexed && !per_row && batch_ > 1) {
+                // Every page is still visible. Project only keys. Graphs can
+                // reuse these fixed addresses until page selection begins.
+                auto& ix = it->second;
+                k_gemv<<<dim3(128, rows), kThreads, kThreads * sizeof(float), stream>>>(
+                    ix.projection + 512 * 6656, h_, projected_, 6656);
+                muse_index_append_keys<<<(rows + 6) / 4, 128, 0, stream>>>(
+                    projected_, static_cast<float*>(ix.keys.get()), ix.norms, (int) pos_, rows, cfg_.rms_eps, cursor);
+            } else if (indexed && (!per_row || (kv_only && l + 1 == g.n_layers))) {
+                for (int j = 0; j < rows; ++j) select_pages(it->second, h_ + j * N, pos_ + j);
+            }
+            const bool final_kv = kv_only && l + 1 == g.n_layers;
+            // All four projections consume the same normalized hidden state.
+            // Keep the activation local to this group so stale Q8 data cannot cross a layer.
+            int64_t attn_cols = 0;
+            if (!final_kv) gemv_t(L.wq, h_, q_, &attn_cols);
+            float* cache = kv_[(size_t) l];
+            float* dst = cursor ? cache : cache + 2 * pos_ * KVW;
+            float* key_row = rows == 1 && !cursor ? dst : key_batch_;
+            float* value_row = rows == 1 && !cursor ? dst + KVW : value_batch_;
+            gemv_t(L.wk, h_, key_row, &attn_cols);
+            gemv_t(L.wv, h_, value_row, &attn_cols);
+            if (!final_kv) gemv_t(L.wg, h_, z_, &attn_cols);
+            if (!final_kv) launch_rms_norm(q_, L.qn, D, rows * H, 0.0f, stream);
+            launch_rms_norm(key_row, L.kn, D, rows * KVH, 0.0f, stream);
+            // Match Muse iRoPE even when the final prefill step only computes K/V.
+            if (!full_attention_layer(g, l)) {
+                if (!final_kv) k_rope<<<dim3(H, rows), 64, 0, stream>>>(q_, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
+                k_rope<<<dim3(KVH, rows), 64, 0, stream>>>(key_row, (int) D, (int) pos_, (float) cfg_.rope_base, cursor);
+            }
+            if (rows > 1 || cursor)
+                k_cache_rows<<<dim3(blocks_of(KVW), rows), kThreads, 0, stream>>>(dst, key_row, value_row, (int) KVW, cursor);
+            if (final_kv) return;
+            const int window = full_attention_layer(g, l) ? 0 : (int) cfg_.sliding_window;
+            if (per_row) {
+                for (int j = 0; j < rows; ++j) {
+                    const auto* mask = select_pages(it->second, h_ + j * N, pos_ + j);
+                    k_attention<<<H, kWarp, 0, stream>>>(q_ + j * QW, cache, o_ + j * QW, (int) H, (int) KVH, (int) D,
+                                             (int) pos_ + j, 0, (int) KVW, mask, z_ + j * QW, window);
+                }
+            } else {
+                k_attention<<<dim3(H, rows), kWarp, 0, stream>>>(q_, cache, o_, (int) H, (int) KVH, (int) D,
+                                                     (int) pos_, 0, (int) KVW, nullptr, z_, window, cursor);
+            }
+            gemv_t(L.wo, o_, aout_);
+            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(aout_, L.pa, x_, (int) N, 1e-8f, true);
+            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(x_, L.fn, h_, (int) N, cfg_.rms_eps);
+            if (L.julietta) {
+                jt_forward(h_, jt_weights_, jt_route_, L.gate_exps.resident.raw, L.up_exps.resident.raw,
+                           jt_weights_ + 4 * N, moe_fg_, fd_, true);
+                cuda_check(cudaGetLastError(), "Julietta top-3 dispatch");
+            } else if (L.paired) {
+                gemv_t(L.gate_exps, h_, compact_fg_);
+                if (rows == 1) {
+                    k_swiglu<<<blocks_of(19968), kThreads, 0, stream>>>(compact_fg_, compact_fg_ + 19968, 19968);
+                    gemv_t(L.down_exps, compact_fg_, fd_);
+                } else {
+                    k_paired_swiglu<<<dim3(blocks_of(19968), rows), kThreads, 0, stream>>>(compact_fg_, fg_, 19968);
+                    gemv_t(L.down_exps, fg_, fd_);
+                }
+            } else if (L.compact) {
+                gemv_t(L.gate_exps, h_, moe_fg_);
+                gemv_t(L.up_exps, h_, moe_up_);
+                k_compact_swiglu<<<blocks_of(19968), kThreads, 0, stream>>>(moe_fg_, moe_up_, compact_fg_);
+                gemv_t(L.down_exps, compact_fg_, fd_);
+            } else if (L.moe) {
+                Routing dynamic;
+                const bool fixed = !L.fixed_route.experts.empty();
+                if (fixed) {
+                    // Concatenated rows share the same input. Keep the four separate
+                    // down projections and their original double-precision reduction.
+                    gemv_t(L.gate_exps, h_, moe_fg_);
+                    gemv_t(L.up_exps, h_, moe_up_);
+                    k_swiglu<<<blocks_of(4 * FF), kThreads, 0, stream>>>(moe_fg_, moe_up_, (int) (4 * FF));
+                } else {
+                    gemv_t(L.router, h_, rl_);
+                    std::vector<float> host_rl((size_t) NE);
+                    cuda_check(cudaMemcpy(host_rl.data(), rl_, (size_t) NE * sizeof(float), cudaMemcpyDeviceToHost), "the router");
+                    dynamic = route_token(host_rl.data(), L.router_bias, NE, K);
+                    const GpuMat& G = use(L.gate_exps);
+                    const GpuMat& U = use(L.up_exps);
+                    for (size_t i = 0; i < dynamic.experts.size(); ++i) {
+                        const int64_t e = dynamic.experts[i];
+                        gemv_rows(G, h_, fg_, e * FF, FF);
+                        gemv_rows(U, h_, fu_, e * FF, FF);
+                        k_swiglu<<<blocks_of(FF), kThreads, 0, stream>>>(fg_, fu_, (int) FF);
+                        cuda_check(cudaMemcpy(moe_fg_ + i * FF, fg_, (size_t) FF * sizeof(float), cudaMemcpyDeviceToDevice), "the expert output");
+                    }
+                    done(L.gate_exps);
+                    done(L.up_exps);
+                }
+                const Routing& rt = fixed ? L.fixed_route : dynamic;
+                cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
+                const GpuMat& Dn = use(L.down_exps);
+                // Diagnostics only, limited to the first two steps of the process.
+                const bool probe = step_no_ < 2 && NE == 4 && K == 4 &&
+                                   std::getenv("STRATA_MUSE_EXPERT_PROBE") != nullptr;
+                std::vector<float> contribution(probe ? (size_t)(4 * N) : 0);
+                for (size_t i = 0; i < rt.experts.size(); ++i) {
+                    gemv_rows(Dn, moe_fg_ + i * FF, fd_, rt.experts[i] * N, N);
+                    if (probe)
+                        cuda_check(cudaMemcpy(contribution.data() + i * N, fd_, N * sizeof(float),
+                                              cudaMemcpyDeviceToHost), "expert probe");
+                    k_moe_combine<<<blocks_of(N), kThreads, 0, stream>>>(moe_acc_, fd_, (float) rt.weights[i], (int) N);
+                }
+                if (probe) {
+                    // Gram matrix recovers the squared error of every omitted subset
+                    // without saving hidden states or changing the forward pass.
+                    std::fprintf(stderr, "MUSE_GRAM %lld %lld", (long long)step_no_, (long long)l);
+                    for (int j = 0; j < 4; ++j) {
+                        for (int k = 0; k < 4; ++k) {
+                            double dot = 0;
+                            for (int64_t d = 0; d < N; ++d)
+                                dot += (double)contribution[j*N+d] * contribution[k*N+d];
+                            std::fprintf(stderr, " %.12g", dot * rt.weights[j] * rt.weights[k]);
+                        }
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+                done(L.down_exps);
+                k_moe_finalize<<<blocks_of(N), kThreads, 0, stream>>>(moe_acc_, fd_, (int) N);
+            } else {
+                // The paired Dense projection reads the two original matrices
+                // in a single grid. No repacking or duplicate weight allocation.
+                const auto& gate = L.fg.resident;
+                const auto& up = L.fu.resident;
+                int64_t ffn_cols = 0;
+                bool paired = false;
+                if (rows == 8 && allow_imma_ && gate.type == 12 && up.type == 12 &&
+                    gate.raw && up.raw && gate.rows == up.rows && gate.cols == up.cols && FF * N >= (1 << 20)) {
+                    kernels::quantize_q8_1_rows(h_, rows, N, xq_, stream);
+                    ffn_cols = N;
+                    paired = q4_batch::tensor8(gate.raw, xq_, fg_, (int) N, (int) FF, sm_, stream, up.raw, fu_);
+                    if (paired && !logged_pair_) {
+                        cuda_check(cudaGetLastError(), "paired Dense Q4_K launch");
+                        std::fprintf(stderr, "CUDA %d Muse Dense Q4_K IMMA 16x8x16 paired gate/up\n", dev_);
+                        logged_pair_ = true;
+                    }
+                }
+                if (!paired) {
+                    gemv_t(L.fg, h_, fg_, &ffn_cols);
+                    gemv_t(L.fu, h_, fu_, &ffn_cols);
+                }
+                k_swiglu<<<blocks_of(rows * FF), kThreads, 0, stream>>>(fg_, fu_, (int) (rows * FF));
+                gemv_t(L.fd, fg_, fd_);
+            }
+            k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(fd_, L.pf, x_, (int) N, 1e-8f, true);
+            dump_hidden(l, N);
+        }
+        if (last_ != g.n_layers) return;
+        launch_rms_norm(x_, out_norm_, N, 1, 0.0f, stream);
+        gemv_t(out_, x_, logits_);
+        k_head_finalize<<<blocks_of(V), kThreads, 0, stream>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
+        if (greedy) {
+            ::strata::greedy::launch_top1(logits_, (int) V, reinterpret_cast<int*>(x_),
+                                          strata_greedy_blocks(sm_, (int) V, (int) N), stream);
+        }
+    }
+
     struct DeviceIndex {
         const float* projection = nullptr;
         const float* norms = nullptr;
@@ -775,14 +933,15 @@ private:
             if (!gate || *gate != '0') ix.cone = static_cast<MuseCone*>(alloc_bytes(sizeof(MuseCone)));
             ix.norms = (const float*) upload_bytes(decoded.data() + weights, 256 * sizeof(float), "QSA norms");
         }
-        projected_ = alloc(640);
+        projected_ = alloc(128 * kMaxPrefillRows); // also fits a single 640-element query/key projection
         std::fprintf(stderr, "CUDA %d Muse QSA loaded %zu layers, 512 pages of 4 tokens\n", dev_, index_.size());
     }
 
-    const uint8_t* select_pages(DeviceIndex& ix) {
-        const int pages = int((pos_ + 1) / 4);
-        const size_t want = size_t(pos_ / 4) + 1;
+    const uint8_t* select_pages(DeviceIndex& ix, const float* hidden, int64_t position) {
+        const int pages = int((position + 1) / 4);
+        const size_t want = size_t(position / 4) + 1;
         if (want > ix.capacity) {
+            graphs_.clear();  // a later request may replay the prefix
             DevPtr next(alloc_raw(want * 2 * 128));
             if (ix.capacity)
                 cuda_check(cudaMemcpy(next.get(), ix.keys.get(), ix.capacity * 128 * sizeof(float),
@@ -798,10 +957,10 @@ private:
             ix.capacity = want * 2;
         }
         auto* keys = static_cast<float*>(ix.keys.get());
-        k_gemv<<<640, kThreads, kThreads * sizeof(float)>>>(ix.projection, h_, projected_, 6656);
-        muse_index_update<<<1, 5>>>(projected_, keys, ix.norms, (int)pos_, cfg_.rms_eps);
+        k_gemv<<<640, kThreads, kThreads * sizeof(float)>>>(ix.projection, hidden, projected_, 6656);
+        muse_index_update<<<1, 5>>>(projected_, keys, ix.norms, (int)position, cfg_.rms_eps);
         if (pages <= 512) return nullptr;
-        if (pos_ == 2051 && &ix == &index_.begin()->second)
+        if (position == 2051 && &ix == &index_.begin()->second)
             std::fprintf(stderr, "CUDA %d Muse QSA active at position 2051, 512 of 513 full pages selected\n", dev_);
         if (size_t(pages + 1) > mask_capacity_) {
             const size_t capacity = size_t(pages + 1) * 2;
@@ -812,7 +971,7 @@ private:
         auto* ranks = static_cast<uint64_t*>(ranks_.get());
         auto* mask = static_cast<uint8_t*>(page_mask_.get());
         if (ix.cone) {
-            if (pos_ == 2051) cuda_check(cudaMemset(ix.cone, 0, sizeof(MuseCone)), "reset cone");
+            if (position == 2051) cuda_check(cudaMemset(ix.cone, 0, sizeof(MuseCone)), "reset cone");
             muse_cone_prepare<<<1,1>>>(ix.cone, projected_, keys, pages);
         }
         muse_index_scores<<<(pages + 127) / 128, 128>>>(projected_, keys, ranks, pages, ix.cone,
@@ -1061,6 +1220,7 @@ private:
     }
     void reserve(int64_t cap) {
         if (cap <= cap_) return;
+        graphs_.clear();   // recorded attention nodes hold the old cache pointers
         const int64_t want = std::max<int64_t>(cap, cap_ * 2);
         const int64_t kvw = cfg_.g.n_head_kv * cfg_.g.head_dim;
         for (size_t l = (size_t) first_; l < (size_t) last_; ++l) {
@@ -1215,7 +1375,7 @@ private:
                                          ", which iq_embed_rows does not take");
             emb_row_bytes_ = m.raw_row_bytes;
             void* tok = nullptr;
-            cuda_check(cudaMalloc(&tok, sizeof(int32_t)), "cudaMalloc for the token id");
+            cuda_check(cudaMalloc(&tok, kMaxPrefillRows * sizeof(int32_t)), "cudaMalloc for the token id");
             owned_.emplace_back(tok);
             tok_dev_ = (int32_t*) tok;
         }
@@ -1282,23 +1442,35 @@ private:
     }
 
     // ---- launches ----------------------------------------------------------------------------------
-    void launch_rms_norm(float* x, const float* w, int n, int rows, float eps = 0.0f) {
-        k_rms_norm<<<rows, kThreads, (size_t) kThreads * sizeof(float)>>>(x, w, x, n, eps > 0 ? eps : cfg_.rms_eps);
+    void launch_rms_norm(float* x, const float* w, int n, int rows, float eps = 0.0f, cudaStream_t stream = nullptr) {
+        k_rms_norm<<<rows, kThreads, (size_t) kThreads * sizeof(float), stream>>>(x, w, x, n, eps > 0 ? eps : cfg_.rms_eps);
     }
     /// y = W x: the F32 reference kernel for F32 weights, the engine's quantized matvec (iq_mmvq) for the
     /// GGUF blocks, its activation quantized to q8_1 on the device first.
     /// y[r] = W row (row0 + r) . x, r < nrows (the MoE's experts are row ranges of one tensor).
-    void gemv_rows(const GpuMat& W, const float* x, float* y, int64_t row0, int64_t nrows, int64_t* shared_cols = nullptr) {
+    void gemv_rows(const GpuMat& W, const float* x, float* y, int64_t row0, int64_t nrows,
+                   int64_t* shared_cols = nullptr, int batch = 1, cudaStream_t stream = nullptr) {
         if (W.f32 != nullptr) {
-            k_gemv<<<(int) nrows, kThreads, (size_t) kThreads * sizeof(float)>>>(W.f32 + row0 * W.cols, x, y, (int) W.cols);
+            k_gemv<<<dim3((unsigned) nrows, batch), kThreads, (size_t) kThreads * sizeof(float), stream>>>(W.f32 + row0 * W.cols, x, y, (int) W.cols);
             return;
         }
         if (!shared_cols || *shared_cols != W.cols) {
-            kernels::quantize_q8_1_rows(x, 1, W.cols, xq_, nullptr);
+            kernels::quantize_q8_1_rows(x, batch, W.cols, xq_, stream);
             if (shared_cols) *shared_cols = W.cols;
         }
-        kernels::iq_mmvq(W.type, (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols), xq_,
-                         y, (int) W.cols, (int) nrows, 1, nullptr);
+        const auto* ptr = (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols);
+        // Only use the measured Q4_K shapes. A partial prompt, an unaligned
+        // matrix, another GGML type or another device uses the normal kernel.
+        if (allow_imma_ && batch == 8 && W.type == 12 && W.cols * nrows >= (1 << 20) &&
+            q4_batch::tensor8(ptr, xq_, y, (int) W.cols, (int) nrows, sm_, stream)) {
+            if (!logged_imma_) {
+                cuda_check(cudaGetLastError(), "Q4_K Tensor Core launch");
+                std::fprintf(stderr, "CUDA %d Muse Q4_K IMMA 16x8x16 prefill, 8 rows\n", dev_);
+                logged_imma_ = true;
+            }
+            return;
+        }
+        kernels::iq_mmvq(W.type, ptr, xq_, y, (int) W.cols, (int) nrows, batch, stream);
     }
     void gemv(const GpuMat& W, const float* x, float* y) { gemv_rows(W, x, y, 0, W.rows); }
 
@@ -1356,6 +1528,12 @@ private:
 
     float* moe_up_ = nullptr;
     float* compact_fg_ = nullptr;
+    float* key_batch_ = nullptr;
+    float* value_batch_ = nullptr;
+    int batch_ = 1;
+    MuseGraphs graphs_;
+    int* cursor_ = nullptr;
+    bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;
     float* peer_out_ = nullptr;
     int peer_device_ = -1;
     bool peer_input_ = false;
@@ -1534,6 +1712,18 @@ public:
                      a, pa.name, (long long) cut, b, pb.name, (long long) cut, (long long) layers);
     }
     const Config& config() const override { return a_->config(); }
+    size_t prefill_width() const override {
+        return std::min(a_->prefill_width(), b_->prefill_width());
+    }
+    bool prefill_many(std::span<const int64_t> ids, std::vector<float>& x, std::string& err) override {
+        if (ids.size() <= 1 || ids.size() > prefill_width()) return Runner::prefill_many(ids, x, err);
+        if (!drain(err)) return false;
+        if (a_->position() != b_->position()) {
+            err = "reset required after incomplete CUDA batch";
+            return false;
+        }
+        return a_->prefill_many(ids, x, err) && b_->prefill_many(ids, x, err);
+    }
     int64_t position() const override { return a_->position(); }
     void reset() override {
         if (pending_.valid()) { pending_.wait(); pending_ = {}; }
