@@ -657,6 +657,191 @@ __global__ void k_gqa_attention_q8_w(
     }
 }
 
+// Split-KV + GQA-16 Q8_0 attention (Stage 1).
+// Grid:  (n_kv, (T + 3) / 4, num_splits)   Block: 256 (8 warps)
+// Each warp owns 2 query heads x 4 rows = 8 query vectors; all 8 warps share K/V via SMEM.
+__global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, bool causal, float scale, int num_splits) {
+    constexpr int kWarps = 8, kWidth = 128, kRowTile = 4, kHeadsPerWarp = 2, kTileP = 16;
+    const int pos0 = *d_pos;
+    const int kvh  = blockIdx.x;
+    const int row0 = blockIdx.y * kRowTile;
+    const int sp   = blockIdx.z;
+    const int tile_r = min(kRowTile, T - row0);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int nv = n_kv * head_dim; // 256
+    const int stride = kv8_stride(n_kv, head_dim); // 272 (16-B aligned)
+    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
+    const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
+    const int n_pos_tile = max(0, max_end_p - min_p0);
+    const int chunk_sz = (n_pos_tile + num_splits - 1) / num_splits;
+    const int sp_start = sp * chunk_sz;
+    const int sp_end   = min(sp_start + chunk_sz, n_pos_tile);
+
+    // Empty split fast-exit (CUDA Graph safe): publish -INF / 0 for Stage 2.
+    if (sp_start >= sp_end) {
+        if (lane == 0) {
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+                for (int r = 0; r < kRowTile; ++r) {
+                    if (r < tile_r) {
+                        const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * num_splits + sp;
+                        part_m[ml_off] = -INFINITY;
+                        part_l[ml_off] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    float qv[kHeadsPerWarp][kRowTile][4];
+    float acc[kHeadsPerWarp][kRowTile][4];
+    float m[kHeadsPerWarp][kRowTile];
+    float ls[kHeadsPerWarp][kRowTile];
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            m[hq][r] = -INFINITY;
+            ls[hq][r] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qv[hq][r][j] = (r < tile_r)
+                    ? q[(static_cast<size_t>(row0 + r) * n_head + h) * kWidth + 4 * lane + j]
+                    : 0.0f;
+                acc[hq][r][j] = 0.0f;
+            }
+        }
+    }
+
+    // 16 KiB total SMEM (no bank conflicts on float4 loads across lanes).
+    __shared__ __align__(16) float s_k[kTileP][kWidth];
+    __shared__ __align__(16) float s_v[kTileP][kWidth];
+
+    const int ld_warp = tid >> 5;
+    const int ld_lane = tid & 31;
+    const int ld_grp  = (kvh * kWidth + 4 * ld_lane) >> 5;
+    const int k_base  = kvh * kWidth + 4 * ld_lane;
+
+    for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
+        const int tile_n = min(kTileP, sp_end - p_base);
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int tp = sub * kWarps + ld_warp;
+            if (tp < tile_n) {
+                const int abs_k = min_p0 + p_base + tp;
+                const int c = (sw_win > 0) ? (abs_k % sw_win) : abs_k;
+                const int8_t* kcell = cache_k8 + static_cast<size_t>(c) * stride;
+                const int8_t* vcell = cache_v8 + static_cast<size_t>(c) * stride;
+                const char4 kq = *reinterpret_cast<const char4*>(kcell + k_base);
+                const char4 vq = *reinterpret_cast<const char4*>(vcell + k_base);
+                const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[ld_grp]);
+                const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[ld_grp]);
+                float4 kf, vf;
+                kf.x = static_cast<float>(kq.x) * ks; kf.y = static_cast<float>(kq.y) * ks;
+                kf.z = static_cast<float>(kq.z) * ks; kf.w = static_cast<float>(kq.w) * ks;
+                vf.x = static_cast<float>(vq.x) * vs; vf.y = static_cast<float>(vq.y) * vs;
+                vf.z = static_cast<float>(vq.z) * vs; vf.w = static_cast<float>(vq.w) * vs;
+                *reinterpret_cast<float4*>(&s_k[tp][4 * ld_lane]) = kf;
+                *reinterpret_cast<float4*>(&s_v[tp][4 * ld_lane]) = vf;
+            }
+        }
+        __syncthreads();
+
+        for (int tp = 0; tp < tile_n; ++tp) {
+            const int abs_k = min_p0 + p_base + tp;
+            const float4 kf = *reinterpret_cast<const float4*>(&s_k[tp][4 * lane]);
+            const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
+#pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
+                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+#pragma unroll
+                for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                    const float d = qv[hq][r][0] * kf.x + qv[hq][r][1] * kf.y +
+                                    qv[hq][r][2] * kf.z + qv[hq][r][3] * kf.w;
+                    const float s = lane_sum(d) * scale;
+                    const float nm = fmaxf(m[hq][r], s);
+                    const float corr = (m[hq][r] > -INFINITY) ? expf(m[hq][r] - nm) : 0.0f;
+                    const float e = expf(s - nm);
+                    ls[hq][r] = ls[hq][r] * corr + e;
+                    m[hq][r]  = nm;
+                    acc[hq][r][0] = acc[hq][r][0] * corr + e * vf.x;
+                    acc[hq][r][1] = acc[hq][r][1] * corr + e * vf.y;
+                    acc[hq][r][2] = acc[hq][r][2] * corr + e * vf.z;
+                    acc[hq][r][3] = acc[hq][r][3] * corr + e * vf.w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            if (r >= tile_r) continue;
+            const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * num_splits + sp;
+            if (lane == 0) {
+                part_m[ml_off] = m[hq][r];
+                part_l[ml_off] = ls[hq][r];
+            }
+            float4 ov = {acc[hq][r][0], acc[hq][r][1], acc[hq][r][2], acc[hq][r][3]};
+            *reinterpret_cast<float4*>(part_o + ml_off * kWidth + 4 * lane) = ov;
+        }
+    }
+}
+
+// Split-KV online-softmax merge (Stage 2).
+// Grid: (n_head, T)   Block: 128 (1 thread per output dim d). Supports num_splits <= 64.
+__global__ void k_gqa_attention_q8_split_s2(
+    const float* __restrict__ part_o, const float* __restrict__ part_m,
+    const float* __restrict__ part_l, float* __restrict__ out,
+    int n_head, int head_dim, int num_splits) {
+    const int h   = blockIdx.x;
+    const int row = blockIdx.y;
+    const int d   = threadIdx.x;
+    const size_t base = (static_cast<size_t>(row) * n_head + h) * num_splits;
+
+    __shared__ float sm[64], sl[64], sw[64], inv_denom;
+    if (d < num_splits) {
+        sm[d] = part_m[base + d];
+        sl[d] = part_l[base + d];
+    }
+    __syncthreads();
+    if (d == 0) {
+        float mx = -INFINITY;
+        for (int s = 0; s < num_splits; ++s) mx = fmaxf(mx, sm[s]);
+        float denom = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            const float ws = (mx > -INFINITY && sm[s] > -INFINITY) ? expf(sm[s] - mx) : 0.0f;
+            sw[s] = ws;
+            denom += sl[s] * ws;
+        }
+        inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+    float v = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        if (sw[s] != 0.0f) v += part_o[(base + s) * head_dim + d] * sw[s];
+    }
+    out[(static_cast<size_t>(row) * n_head + h) * head_dim + d] = v * inv_denom;
+}
+
 // Tensor Core (mma.m16n8k16) GQA-16:1 FlashAttention-2 prefill for head_dim=128, n_head=32, n_kv=2.
 // Q8 variant loads int8 KV + fp16 per-32 scale and dequantizes into SMEM halfs.
 __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_q8(

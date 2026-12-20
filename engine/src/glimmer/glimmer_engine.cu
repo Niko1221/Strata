@@ -160,6 +160,11 @@ struct DeviceWorkspace {
     std::vector<__half*> cache_v;
     std::vector<int8_t*> cache_k8;
     std::vector<int8_t*> cache_v8;
+    // Split-KV + GQA-16 Q8_0 scratch (allocated only when kv_mode == Q8_0 && use_kv_split)
+    static constexpr int kMaxKvSplits = 64;
+    float* kv_part_o = nullptr; // [kMaxDraft, n_head, kMaxKvSplits, head_dim] (16.0 MiB)
+    float* kv_part_m = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
+    float* kv_part_l = nullptr; // [kMaxDraft, n_head, kMaxKvSplits]           (128 KiB)
     std::vector<VmmBuffer> vmm_k;
     std::vector<VmmBuffer> vmm_v;
     std::vector<__half*> df_cache_k;
@@ -276,6 +281,7 @@ struct GlimmerEngine::Impl {
     int max_ctx = 4096;
     KvMode kv_mode = KvMode::Fp16;
     bool elastic = false;
+    bool use_kv_split = true;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
@@ -308,6 +314,8 @@ struct GlimmerEngine::Impl {
          int image_cache_mib, const std::string& image_cache_dir,
          int image_cache_disk_mib, int image_cache_disk_days, int split_override)
         : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
+          use_kv_split(std::getenv("GLIMMER_KV_SPLIT") == nullptr ||
+                       std::atoi(std::getenv("GLIMMER_KV_SPLIT")) != 0),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
         if (image_cache_mib > 0) {
@@ -452,6 +460,13 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (elastic) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
+            if (kv_mode == KvMode::Q8_0 && use_kv_split &&
+                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                const size_t n_ml = static_cast<size_t>(kMaxDraft) * cfg.n_head * DeviceWorkspace::kMaxKvSplits;
+                w.kv_part_o = w.alloc<float>(n_ml * cfg.head_dim);
+                w.kv_part_m = w.alloc<float>(n_ml);
+                w.kv_part_l = w.alloc<float>(n_ml);
+            }
 
             if (d == model.num_gpus - 1) {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
@@ -794,6 +809,18 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else if (use_kv_split && w.kv_part_o != nullptr &&
+                           T >= 1 && T <= kMaxDraft &&
+                           cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    const int splits = (T == 1) ? 64 : 32; // fixed per CUDA Graph (T=1, T=16)
+                    const dim3 g1(cfg.n_kv, (T + 3) / 4, splits);
+                    kernels::k_gqa_attention_q8_split_s1<<<g1, 256, 0, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l],
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale, splits);
+                    kernels::k_gqa_attention_q8_split_s2<<<dim3(cfg.n_head, T), 128, 0, w.stream>>>(
+                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                        cfg.n_head, cfg.head_dim, splits);
                 } else {
                     kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
