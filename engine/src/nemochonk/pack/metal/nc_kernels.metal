@@ -779,6 +779,19 @@ inline uint nc_f2key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+inline uint nc_tg_scan_inc_1024(uint val, threadgroup uint* sg_tot, uint tid) {
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint s = simd_prefix_inclusive_sum(val);
+    if (lane == 31u) sg_tot[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        sg_tot[lane] = simd_prefix_inclusive_sum(sg_tot[lane]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s + (sg > 0u ? sg_tot[sg - 1u] : 0u);
+}
+
 // top-2048 of scores[q, 0:n) by radix select; writes indices to sel[q0+q, 0:2048). one TG (1024 threads) per query
 kernel void nc_dsa_topk(device const float* scores [[buffer(0)]], device int* sel [[buffer(1)]],
                         constant uint& pos0 [[buffer(2)]], constant uint& q0 [[buffer(3)]],
@@ -786,11 +799,11 @@ kernel void nc_dsa_topk(device const float* scores [[buffer(0)]], device int* se
                         uint tid [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint hist[256];
     threadgroup uint shared_thr[4];
-    threadgroup atomic_uint cnt_gt, cnt_eq;
+    threadgroup uint sg_tot[32];
     const uint gq = q0 + q;
     const uint n = pos0 + gq + 1u;
     device const float* sc = scores + ulong(q) * nstride;
-    const uint K = 2048u;
+    const uint K = min(2048u, n);
     uint prefix = 0u;      // selected high bits of the k-th key
     uint prefix_mask = 0u;
     uint remaining = K;    // how many of the top-K are still to be found among keys matching the prefix
@@ -824,24 +837,30 @@ kernel void nc_dsa_topk(device const float* scores [[buffer(0)]], device int* se
         prefix_mask |= 255u << shift;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // keys > threshold go in unconditionally, keys == threshold fill the rest (first come)
-    if (tid == 0u) {
-        atomic_store_explicit(&cnt_gt, 0u, memory_order_relaxed);
-        atomic_store_explicit(&cnt_eq, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // number of strictly greater = K - remaining_final ... eq slots: remaining
+    // Position-stable compaction: contiguous chunks make membership and output order independent of atomic arrival.
     const uint eq_slots = remaining;
-    const uint gt_total = K - eq_slots;
-    device int* o = sel + ulong(gq) * K;
-    for (uint j = tid; j < n; j += 1024u) {
+    const uint chunk = (n + 1023u) / 1024u;
+    const uint begin = tid * chunk;
+    const uint end = min(n, begin + chunk);
+    uint gt_count = 0u, eq_count = 0u;
+    for (uint j = begin; j < end; ++j) {
         const uint key = nc_f2key(sc[j]);
-        if (key > prefix) {
-            const uint p = atomic_fetch_add_explicit(&cnt_gt, 1u, memory_order_relaxed);
-            if (p < gt_total) o[p] = int(j);
-        } else if (key == prefix) {
-            const uint p = atomic_fetch_add_explicit(&cnt_eq, 1u, memory_order_relaxed);
-            if (p < eq_slots) o[gt_total + p] = int(j);
+        gt_count += key > prefix;
+        eq_count += key == prefix;
+    }
+    const uint eq_inc = nc_tg_scan_inc_1024(eq_count, sg_tot, tid);
+    uint eq_before = eq_inc - eq_count;
+    const uint eq_take = min(eq_count, eq_before < eq_slots ? eq_slots - eq_before : 0u);
+    const uint take_count = gt_count + eq_take;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint take_inc = nc_tg_scan_inc_1024(take_count, sg_tot, tid);
+    uint out_pos = take_inc - take_count;
+    device int* o = sel + ulong(gq) * 2048u;
+    for (uint j = begin; j < end; ++j) {
+        const uint key = nc_f2key(sc[j]);
+        if (key > prefix || (key == prefix && eq_before < eq_slots)) {
+            o[out_pos++] = int(j);
+            eq_before += key == prefix;
         }
     }
 }
@@ -956,17 +975,13 @@ kernel void nc_route(device const float* rl [[buffer(0)]], device const float* b
     }
 }
 
-struct ExpertEntry {  // StrataExpertEntryV11, 32 bytes
-    ushort expert_id;
-    uchar w1_code;
-    uchar w2_code;
-    ushort cluster;
-    ushort flags;
-    ulong body_offset;
-    uint body_bytes;
-    uint w2_offset;
-    uint aux0;
-    uint aux1;
+struct ExpertEntry {  // GPU runtime descriptor (32 bytes): direct chunked pointers for multi-buffer Section 4
+    device const uchar* w1_ptr;
+    device const uchar* w2_ptr;
+    uint w1_code;
+    uint w2_code;
+    uint flags;       // bit 0: w1 fwht (cleared for MXFP4), bit 1: w2 fwht (cleared for MXFP4)
+    uint pad;
 };
 
 struct ExpertP {
@@ -1028,7 +1043,7 @@ inline float nc_dot1(uint code, device const uchar* rp, device const uchar* sp, 
 // Batched expert GEMV. Work item q = t*10 + j reads expert idx[q]; grid (rowtiles, nwork), 128 threads.
 //  stage 1: x = zin(q/10) (rotated copy chosen by the w1 flag), y = h[q, 4096]
 //  stage 2: x = a(q) (rotated copy chosen by the w2 flag), y = yq[q, 768]
-kernel void nc_expert_gemv(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
+kernel void nc_expert_gemv(device const ExpertEntry* dir [[buffer(1)]],
                            device const int* idx [[buffer(2)]], device const float* x_raw [[buffer(3)]],
                            device const float* x_rot [[buffer(4)]], device float* y [[buffer(5)]],
                            constant ExpertP& p [[buffer(6)]], device const uchar* e8p [[buffer(7)]],
@@ -1040,10 +1055,9 @@ kernel void nc_expert_gemv(device const uchar* sec4 [[buffer(0)]], device const 
     const uint row = tg.x * 4u + sg;
     if (row >= rows) return;
     const ExpertEntry e = dir[p.moe_slot * 512u + uint(idx[q])];
-    // the FWHT flag is set on every slab, but native MXFP4 slabs are stored unrotated (only the S2_E8P/S3_K/S4_K slabs are rotated)
-    const bool rot = (p.stage == 1u) ? ((e.flags & 1u) != 0u && e.w1_code != 9) : ((e.flags & 2u) != 0u && e.w2_code != 9);
-    const uint code = (p.stage == 1u) ? uint(e.w1_code) : uint(e.w2_code);
-    device const uchar* W = sec4 + e.body_offset + ((p.stage == 1u) ? 0u : e.w2_offset);
+    const bool rot = (p.stage == 1u) ? ((e.flags & 1u) != 0u) : ((e.flags & 2u) != 0u);
+    const uint code = (p.stage == 1u) ? e.w1_code : e.w2_code;
+    device const uchar* W = (p.stage == 1u) ? e.w1_ptr : e.w2_ptr;
     device const float* xs = (p.stage == 1u) ? ((rot ? x_rot : x_raw) + ulong(q / 10u) * 768)
                                               : ((rot ? x_rot : x_raw) + ulong(q) * 4096);
     device const uchar* rp = W + ulong(row) * nc_row_bytes(code, K);
@@ -1067,7 +1081,7 @@ struct FusedP {
     uint sh_code;
     uint R;          // routed rows per simdgroup (1 or 2)
 };
-kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
+kernel void nc_moe_fused(device const ExpertEntry* dir [[buffer(1)]],
                          device const int* idx [[buffer(2)]], device const float* x_raw [[buffer(3)]],
                          device const float* x_rot [[buffer(4)]], device float* y [[buffer(5)]],
                          constant FusedP& p [[buffer(6)]], device const uchar* e8p [[buffer(7)]],
@@ -1077,8 +1091,6 @@ kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const Ex
     if (tgid >= p.nrouted) {
         const uint row = (tgid - p.nrouted) * 4u + sg;
         if (row >= p.sh_rows) return;
-        device const uchar* rp = shw + ulong(row) * nc_row_bytes(p.sh_code, p.sh_K);
-        device const uchar* sp = shw + ulong(p.sh_rows) * nc_row_bytes(p.sh_code, p.sh_K) + ulong(row) * (p.sh_K >> 5);
         float acc[2] = {0.0f, 0.0f};
         if (p.T == 1u) nc_row_dot_n<1>(p.sh_code, shw, row, p.sh_rows, p.sh_K, e8p, lane, 1, shx, p.sh_K, 0u, acc);
         else nc_row_dot_n<2>(p.sh_code, shw, row, p.sh_rows, p.sh_K, e8p, lane, 2, shx, p.sh_K, 0u, acc);
@@ -1096,9 +1108,9 @@ kernel void nc_moe_fused(device const uchar* sec4 [[buffer(0)]], device const Ex
     const uint q = tgid / per_q;
     const uint row0 = ((tgid - q * per_q) * 4u + sg) * R;
     const ExpertEntry e = dir[p.moe_slot * 512u + uint(idx[q])];
-    const bool rot = (p.stage == 1u) ? ((e.flags & 1u) != 0u && e.w1_code != 9) : ((e.flags & 2u) != 0u && e.w2_code != 9);
-    const uint code = (p.stage == 1u) ? uint(e.w1_code) : uint(e.w2_code);
-    device const uchar* W = sec4 + e.body_offset + ((p.stage == 1u) ? 0u : e.w2_offset);
+    const bool rot = (p.stage == 1u) ? ((e.flags & 1u) != 0u) : ((e.flags & 2u) != 0u);
+    const uint code = (p.stage == 1u) ? e.w1_code : e.w2_code;
+    device const uchar* W = (p.stage == 1u) ? e.w1_ptr : e.w2_ptr;
     device const float* xs = (p.stage == 1u) ? ((rot ? x_rot : x_raw) + ulong(q / 10u) * 768)
                                               : ((rot ? x_rot : x_raw) + ulong(q) * 4096);
     const ulong rb = nc_row_bytes(code, K);
@@ -1359,7 +1371,7 @@ kernel void nc_moe_scatter(device const int* idx [[buffer(0)]], device const uin
 }
 
 template <int BM>
-kernel void nc_expert_gemm(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
+kernel void nc_expert_gemm(device const ExpertEntry* dir [[buffer(1)]],
                            device const MoeTile* tiles [[buffer(2)]], device const uint* meta [[buffer(3)]],
                            device const uint* order [[buffer(4)]], device const float* x_raw [[buffer(5)]],
                            device const float* x_rot [[buffer(6)]], device float* y [[buffer(7)]],
@@ -1376,18 +1388,18 @@ kernel void nc_expert_gemm(device const uchar* sec4 [[buffer(0)]], device const 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const ExpertEntry e = dir[p.moe_slot * 512u + t.expert];
     const bool s1 = (p.stage == 1u);
-    const bool rot = s1 ? ((e.flags & 1u) != 0u && e.w1_code != 9) : ((e.flags & 2u) != 0u && e.w2_code != 9);
-    const uint code = s1 ? uint(e.w1_code) : uint(e.w2_code);
-    device const uchar* W = sec4 + e.body_offset + (s1 ? 0u : e.w2_offset);
+    const bool rot = s1 ? ((e.flags & 1u) != 0u) : ((e.flags & 2u) != 0u);
+    const uint code = s1 ? e.w1_code : e.w2_code;
+    device const uchar* W = s1 ? e.w1_ptr : e.w2_ptr;
     const uint rows = s1 ? 4096u : 768u;
     const uint K = s1 ? 768u : 4096u;
     nc_gemm_core<BM>(code, W, rows, K, tg.x * 64u, e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, As, Bs, y, rows, 0u,
                      tid, sg, lane);
 }
-template [[host_name("nc_expert_gemm_32")]] kernel void nc_expert_gemm<32>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_32")]] kernel void nc_expert_gemm<32>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_64")]] kernel void nc_expert_gemm<64>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_64")]] kernel void nc_expert_gemm<64>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
 
@@ -1813,7 +1825,7 @@ kernel void nc_route2(device const float* rl [[buffer(0)]], device const float* 
 }
 
 // ---- routed expert stage 1 fused with relu2 + FWHT: 128 rows per threadgroup (1024 threads), one (token, slot) item ----
-kernel void nc_expert_s1(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
+kernel void nc_expert_s1(device const ExpertEntry* dir [[buffer(1)]],
                          device const int* idx [[buffer(2)]], device const float* z_raw [[buffer(3)]],
                          device const float* z_rot [[buffer(4)]], device float* a_out [[buffer(5)]],
                          device float* ah_out [[buffer(6)]], constant ExpertP& p [[buffer(7)]],
@@ -1824,9 +1836,9 @@ kernel void nc_expert_s1(device const uchar* sec4 [[buffer(0)]], device const Ex
     threadgroup float* hs = (threadgroup float*)hs4;
     const uint q = tg.y;
     const ExpertEntry e = dir[p.moe_slot * 512u + uint(idx[q])];
-    const bool rot = ((e.flags & 1u) != 0u) && e.w1_code != 9;
-    const uint code = uint(e.w1_code);
-    device const uchar* W = sec4 + e.body_offset;
+    const bool rot = ((e.flags & 1u) != 0u);
+    const uint code = e.w1_code;
+    device const uchar* W = e.w1_ptr;
     device const float* xs = (rot ? z_rot : z_raw) + ulong(q / 10u) * 768;
     const ulong rb = nc_row_bytes(code, 768);
     float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2098,7 +2110,7 @@ inline void nc_gemm_core_mpp(uint code, device const uchar* W, uint rows, uint K
 }
 
 template <int BM, typename AT>
-kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device const ExpertEntry* dir [[buffer(1)]],
+kernel void nc_expert_gemm_mpp(device const ExpertEntry* dir [[buffer(1)]],
                                device const MoeTile* tiles [[buffer(2)]], device const uint* meta [[buffer(3)]],
                                device const uint* order [[buffer(4)]], device const AT* x_raw [[buffer(5)]],
                                device const AT* x_rot [[buffer(6)]], device float* y [[buffer(7)]],
@@ -2114,25 +2126,27 @@ kernel void nc_expert_gemm_mpp(device const uchar* sec4 [[buffer(0)]], device co
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const ExpertEntry e = dir[p.moe_slot * 512u + t.expert];
     const bool s1 = (p.stage == 1u);
-    const bool rot = s1 ? ((e.flags & 1u) != 0u && e.w1_code != 9) : ((e.flags & 2u) != 0u && e.w2_code != 9);
-    const uint code = s1 ? uint(e.w1_code) : uint(e.w2_code);
-    device const uchar* W = sec4 + e.body_offset + (s1 ? 0u : e.w2_offset);
+    const bool rot = s1 ? ((e.flags & 1u) != 0u) : ((e.flags & 2u) != 0u);
+    const uint code = s1 ? e.w1_code : e.w2_code;
+    device const uchar* W = s1 ? e.w1_ptr : e.w2_ptr;
     const uint rows = s1 ? 4096u : 768u;
     const uint K = s1 ? 768u : 4096u;
     nc_gemm_core_mpp<BM, AT>(code, W, rows, K, tg.x * uint(NC_RB), e8p, rot ? x_rot : x_raw, K, ql, t.count, s1 ? 10u : 1u, smem, y, rows, 0u,
                          tid, sg, lane);
 }
-template [[host_name("nc_expert_gemm_mpp_32")]] kernel void nc_expert_gemm_mpp<32, float>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_32")]] kernel void nc_expert_gemm_mpp<32, float>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_128")]] kernel void nc_expert_gemm_mpp<128, float>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_128")]] kernel void nc_expert_gemm_mpp<128, float>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_32h")]] kernel void nc_expert_gemm_mpp<32, half>(device const uchar*, device const ExpertEntry*,    device const MoeTile*, device const uint*, device const uint*, device const half*, device const half*, device float*,    constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_16")]] kernel void nc_expert_gemm_mpp<16, float>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_32h")]] kernel void nc_expert_gemm_mpp<32, half>(device const ExpertEntry*,
+    device const MoeTile*, device const uint*, device const uint*, device const half*, device const half*, device float*,
+    constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
+template [[host_name("nc_expert_gemm_mpp_16")]] kernel void nc_expert_gemm_mpp<16, float>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
-template [[host_name("nc_expert_gemm_mpp_64")]] kernel void nc_expert_gemm_mpp<64, float>(device const uchar*, device const ExpertEntry*,
+template [[host_name("nc_expert_gemm_mpp_64")]] kernel void nc_expert_gemm_mpp<64, float>(device const ExpertEntry*,
     device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device float*,
     constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
 

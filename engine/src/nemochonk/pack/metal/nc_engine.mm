@@ -57,6 +57,15 @@ struct GemvP {
 struct ExpertP {
     uint32_t stage, moe_slot, nwork, pad;
 };
+struct ExpertGpuDesc {
+    uint64_t w1_addr;
+    uint64_t w2_addr;
+    uint32_t w1_code;
+    uint32_t w2_code;
+    uint32_t flags;
+    uint32_t pad;
+};
+static_assert(sizeof(ExpertGpuDesc) == 32, "ExpertGpuDesc layout");
 
 static uint32_t kernel_code(uint8_t id) {
     switch (id) {
@@ -81,7 +90,8 @@ struct Engine {
     NemoChonkPackReader reader;
     uint8_t* map = nullptr;
     size_t map_len = 0;
-    id<MTLBuffer> sec1 = nil, sec3 = nil, sec4 = nil;
+    id<MTLBuffer> sec1 = nil, sec3 = nil;
+    std::vector<id<MTLBuffer>> sec4_chunks;
     uint64_t sec1_off = 0;
     std::map<std::string, Tensor> tens;
     std::vector<int> lids;
@@ -144,8 +154,20 @@ struct Engine {
             if (!out) { err = "newBufferWithBytesNoCopy failed for section " + std::to_string(sid); return false; }
             return true;
         };
-        if (!wrap(1, sec1) || !wrap(3, sec3) || !wrap(4, sec4)) return false;
+        if (!wrap(1, sec1)) return false;
         if (!wrap(2, sec2)) return false;
+        // residency (create early so build_chunked_sec4 and nb() register all allocations)
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+            rd.initialCapacity = 128;
+            NSError* e2 = nil;
+            resset = [dev newResidencySetWithDescriptor:rd error:&e2];
+            if (resset) {
+                [resset addAllocation:sec1];
+                if (sec2) [resset addAllocation:sec2];
+            }
+        }
+        if (!build_chunked_sec4(map, h, reader.experts(), sec3, sec4_chunks, "main", err)) return false;
         if (const auto* b1 = reader.find_section2_blob("draft32k_mxfp4_slab")) dh_slab_off = b1->offset;
         if (const auto* b2 = reader.find_section2_blob("draft32k_ids_i32")) dh_ids_off = b2->offset;
         sec1_off = h.sections[1].file_offset;
@@ -169,19 +191,6 @@ struct Engine {
                 36, 38, 39, 41, 43, 45, 47, 48, 50, 52, 54, 56, 57, 59, 61, 63, 64, 66, 68, 69, 70, 71};
         const int ml[28] = {5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66};
         for (int i = 0; i < 28; ++i) moe_slot[ml[i]] = i;
-        // residency
-        if (@available(macOS 15.0, *)) {
-            MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
-            rd.initialCapacity = 64;
-            NSError* e2 = nil;
-            resset = [dev newResidencySetWithDescriptor:rd error:&e2];
-            if (resset) {
-                [resset addAllocation:sec1];
-                [resset addAllocation:sec3];
-                [resset addAllocation:sec4];
-                if (sec2) [resset addAllocation:sec2];
-            }
-        }
         if (!alloc_scratch(err)) return false;
         alloc_fast();
         if (resset) {
@@ -189,6 +198,98 @@ struct Engine {
             [resset requestResidency];
             [q addResidencySet:resset];
         }
+        return true;
+    }
+
+    // Split Section 4 across multiple page-aligned MTLBuffers (each <= min(maxBufferLength, 16 GiB)) so
+    // Compact (30.72 GiB) and Ultra (42.21 GiB) load cleanly on 48 GB Macs (maxBufferLength 28.08 GiB, #10360)
+    // as well as 128 GB Macs, with zero-overhead direct GPU pointers in the runtime expert directory.
+    bool build_chunked_sec4(uint8_t* fbase, const StrataFileHeaderV12& h,
+                            const std::vector<StrataExpertEntryV11>& exps,
+                            id<MTLBuffer> __strong& out_dir, std::vector<id<MTLBuffer>>& out_chunks,
+                            const char* tag, std::string& err) {
+        const auto& s4 = h.sections[4];
+        out_chunks.clear();
+        if (exps.empty() || s4.byte_length == 0) { out_dir = nil; return true; }
+        const uint64_t page = uint64_t(getpagesize());
+        const uint64_t dev_max = uint64_t([dev maxBufferLength]);
+        uint64_t chunk_cap = std::min<uint64_t>(dev_max, 16ull << 30);
+        if (const char* env_mb = getenv("NC_SEC4_CHUNK_MB")) {
+            const uint64_t req = uint64_t(std::max(64, atoi(env_mb))) << 20;
+            chunk_cap = std::min<uint64_t>(chunk_cap, req);
+        }
+        chunk_cap = (chunk_cap / page) * page;
+        if (chunk_cap < page) { err = "device maxBufferLength too small"; return false; }
+
+        std::vector<size_t> order(exps.size());
+        for (size_t i = 0; i < exps.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return exps[a].body_offset < exps[b].body_offset; });
+
+        struct ChunkSpan { uint64_t start, end; };
+        std::vector<ChunkSpan> spans;
+        std::vector<uint32_t> exp_chunk(exps.size(), 0u);
+        auto align_up_page = [&](uint64_t v) -> uint64_t { return ((v + page - 1) / page) * page; };
+
+        size_t pos = 0;
+        while (pos < order.size()) {
+            const uint64_t c_start = (exps[order[pos]].body_offset / page) * page;
+            uint64_t c_end = std::min<uint64_t>(s4.byte_length, align_up_page(exps[order[pos]].body_offset + exps[order[pos]].body_bytes));
+            if (c_end - c_start > chunk_cap) {
+                err = std::string("single expert slab exceeds chunk limit (") + tag + ")";
+                return false;
+            }
+            const uint32_t cid = uint32_t(spans.size());
+            exp_chunk[order[pos]] = cid;
+            ++pos;
+            while (pos < order.size()) {
+                const auto& e = exps[order[pos]];
+                const uint64_t need_end = std::min<uint64_t>(s4.byte_length, align_up_page(e.body_offset + e.body_bytes));
+                const uint64_t cand_end = std::max(c_end, need_end);
+                if (cand_end - c_start > chunk_cap) break;
+                c_end = cand_end;
+                exp_chunk[order[pos]] = cid;
+                ++pos;
+            }
+            spans.push_back({c_start, c_end});
+        }
+
+        out_chunks.reserve(spans.size());
+        for (size_t c = 0; c < spans.size(); ++c) {
+            const uint64_t len = spans[c].end - spans[c].start;
+            id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:fbase + s4.file_offset + spans[c].start
+                                                       length:size_t(len)
+                                                      options:MTLResourceStorageModeShared
+                                                  deallocator:nil];
+            if (!buf) {
+                err = "newBufferWithBytesNoCopy failed for section 4 chunk " + std::to_string(c) +
+                      " (" + std::to_string(len >> 20) + " MiB, maxBufferLength=" + std::to_string(dev_max >> 20) + " MiB)";
+                return false;
+            }
+            out_chunks.push_back(buf);
+            if (@available(macOS 15.0, *)) { if (resset) [resset addAllocation:buf]; }
+        }
+
+        out_dir = nb(exps.size() * sizeof(ExpertGpuDesc));
+        if (!out_dir) { err = "failed to allocate GPU expert directory"; return false; }
+        ExpertGpuDesc* dst = (ExpertGpuDesc*)[out_dir contents];
+        for (size_t i = 0; i < exps.size(); ++i) {
+            const auto& e = exps[i];
+            const uint32_t cid = exp_chunk[i];
+            const uint64_t base_addr = [out_chunks[cid] gpuAddress];
+            const uint64_t rel = e.body_offset - spans[cid].start;
+            dst[i].w1_addr = base_addr + rel;
+            dst[i].w2_addr = base_addr + rel + uint64_t(e.w2_offset);
+            dst[i].w1_code = uint32_t(e.w1_code_id);
+            dst[i].w2_code = uint32_t(e.w2_code_id);
+            uint32_t fl = uint32_t(e.flags);
+            if (e.w1_code_id == CODEC_MXFP4) fl &= ~1u;
+            if (e.w2_code_id == CODEC_MXFP4) fl &= ~2u;
+            dst[i].flags = fl;
+            dst[i].pad = 0u;
+        }
+        fprintf(stderr, "[metal] sec4 (%s): %.2f GiB across %zu chunk(s) (cap %.2f GiB, dev max %.2f GiB)\n",
+                tag, double(s4.byte_length) / double(1ull << 30), out_chunks.size(),
+                double(chunk_cap) / double(1ull << 30), double(dev_max) / double(1ull << 30));
         return true;
     }
 
@@ -208,7 +309,7 @@ struct Engine {
         OG = nb(T * 1536 * 4); U = nb(T * 1536 * 4); UH = nb(T * 1536 * 4); UPD = nb(T * 3072 * 4);
         QB = nb(T * 4096 * 4); KB = nb(T * 256 * 4); VB = nb(T * 256 * 4); IKR = nb(T * 128 * 4);
         QIN = nb(T * 3072 * 4); QI = nb(T * 512 * 4); WI = nb(T * 4 * 4);
-        SEL = nb(T * 2048 * 4); SCORES = nb(size_t(T) * maxctx * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
+        SEL = nb(T * 2048 * 4); SCORES = nb(size_t(std::min<uint32_t>(TMAX, 256u)) * maxctx * 4); ATT = nb(T * 4096 * 4); ATTH = nb(T * 4096 * 4);
         RL = nb(T * 512 * 4); IDX = nb(T * 10 * 4); WGT = nb(T * 10 * 4);
         ZIN = nb(T * 768 * 4); ZINH = nb(T * 768 * 4);
         HQ = nb((T * 10 + 8) * 4096 * 4); AQ = nb((T * 10 + 8) * 4096 * 4); AHQ = nb((T * 10 + 8) * 4096 * 4); YQ = nb(T * 10 * 768 * 4);
@@ -262,8 +363,15 @@ struct Engine {
     // ---- encode helpers ----
     id<MTLComputeCommandEncoder> E = nil;
     bool conc = false;  // concurrent dispatch (explicit barriers; measured slower than the serial encoder, off by default) (independent kernels may overlap; hazards on tracked buffers are still ordered)
+    void mark_sec4_used(id<MTLComputeCommandEncoder> enc) {
+        if (!enc) return;
+        for (id<MTLBuffer> b : sec4_chunks) [enc useResource:b usage:MTLResourceUsageRead];
+        for (id<MTLBuffer> b : mtp.sec4_chunks) [enc useResource:b usage:MTLResourceUsageRead];
+    }
     id<MTLComputeCommandEncoder> new_encoder() {
-        return conc ? [cur_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cur_cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = conc ? [cur_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cur_cb computeCommandEncoder];
+        mark_sec4_used(enc);
+        return enc;
     }
 
     // per-kernel profiling (NC_PROF=1): one encoder per dispatch with stage-boundary timestamps
@@ -302,6 +410,7 @@ struct Engine {
             d.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pnames.size() + 1;
             pnames.push_back(nm);
             E = [cur_cb computeCommandEncoderWithDescriptor:d];
+            mark_sec4_used(E);
         }
         if (conc && cur_cb && !prof) {
             if (!nobar) [E memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -722,7 +831,6 @@ struct Engine {
         fwht(ZIN, ZINH, 768, T, false);
         auto expert_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y) {
             PSO_SET("nc_expert_gemv");
-            [E setBuffer:sec4 offset:0 atIndex:0];
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:xr offset:0 atIndex:3];
@@ -741,7 +849,6 @@ struct Engine {
         if (force_ts) ts = force_ts;
         auto grouped_stage = [&](uint32_t stage, id<MTLBuffer> xr, id<MTLBuffer> xh, id<MTLBuffer> y, bool half_in = false) {
             PSO_SET(use_mpp ? (half_in ? "nc_expert_gemm_mpp_32h" : ts == 128 ? "nc_expert_gemm_mpp_128" : ts == 64 ? "nc_expert_gemm_mpp_64" : ts == 16 ? "nc_expert_gemm_mpp_16" : "nc_expert_gemm_mpp_32") : (ts == 64 ? "nc_expert_gemm_64" : "nc_expert_gemm_32"));
-            [E setBuffer:sec4 offset:0 atIndex:0];
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:MTILES offset:0 atIndex:2];
             [E setBuffer:MMETA offset:0 atIndex:3];
@@ -1073,7 +1180,6 @@ struct Engine {
             for (uint32_t st = 1; st <= 2; ++st) {
                 const Tensor& sw = (st == 1) ? sw1 : sw2;
                 PSO_SET("nc_moe_fused");
-                [E setBuffer:sec4 offset:0 atIndex:0];
                 [E setBuffer:sec3 offset:0 atIndex:1];
                 [E setBuffer:IDX offset:0 atIndex:2];
                 [E setBuffer:(st == 1 ? LG : AQ) offset:(st == 1 ? lgoff + size_t(T) * 512 * 4 : 0) atIndex:3];
@@ -1102,7 +1208,6 @@ struct Engine {
         // routed stage 1 overlaps the shared expert's first matrix (independent buffers)
         if (!(skm & 2) && s1gen) {
             PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
-            [E setBuffer:sec4 offset:0 atIndex:0];
             [E setBuffer:sec3 offset:0 atIndex:1];
             [E setBuffer:IDX offset:0 atIndex:2];
             [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -1120,7 +1225,6 @@ struct Engine {
             nobar = true;
         } else if (!(skm & 2)) {
         PSO_SET("nc_expert_s1");
-        [E setBuffer:sec4 offset:0 atIndex:0];
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:MOEF offset:size_t(T) * 512 * 4 atIndex:3];
@@ -1137,7 +1241,6 @@ struct Engine {
         // stage 2 overlaps the shared expert's second matrix (own output buffer UPD2)
         if (!(skm & 4)) {
         PSO_SET(er == 2 ? "nc_expert_gemv_r2" : er == 4 ? "nc_expert_gemv_r4" : "nc_expert_gemv");
-        [E setBuffer:sec4 offset:0 atIndex:0];
         [E setBuffer:sec3 offset:0 atIndex:1];
         [E setBuffer:IDX offset:0 atIndex:2];
         [E setBuffer:AQ offset:0 atIndex:3];
@@ -1282,7 +1385,8 @@ struct Engine {
 
     // ================= DMTP-5 / MTP drafter (speculative decoding) =================
     struct PackSlot {
-        id<MTLBuffer> sec1 = nil, sec3 = nil, sec4 = nil;
+        id<MTLBuffer> sec1 = nil, sec3 = nil;
+        std::vector<id<MTLBuffer>> sec4_chunks;
         std::map<std::string, Tensor> tens;
         uint64_t e8p_off = 0;
     };
@@ -1301,7 +1405,7 @@ struct Engine {
     void swap_pack() {
         std::swap(sec1, mtp.sec1);
         std::swap(sec3, mtp.sec3);
-        std::swap(sec4, mtp.sec4);
+        std::swap(sec4_chunks, mtp.sec4_chunks);
         std::swap(tens, mtp.tens);
         std::swap(e8p_off, mtp.e8p_off);
     }
@@ -1327,7 +1431,8 @@ struct Engine {
             if (resset) [resset addAllocation:out];
             return true;
         };
-        if (!wrap(1, mtp.sec1) || !wrap(3, mtp.sec3) || !wrap(4, mtp.sec4)) return false;
+        if (!wrap(1, mtp.sec1)) return false;
+        if (!build_chunked_sec4(mtp_map, h, mtp_reader.experts(), mtp.sec3, mtp.sec4_chunks, "mtp", err)) return false;
         for (const auto& t : mtp_reader.trunk_tensors()) {
             Tensor x;
             x.off = t.offset; x.rows = t.rows; x.cols = t.cols; x.code = kernel_code(t.code_id);
