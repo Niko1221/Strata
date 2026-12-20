@@ -557,6 +557,8 @@ public:
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
+    void set_fetch_admit_active(bool on) { fetch_admit_active_ = on; }
+    void init_res_check();
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -802,6 +804,7 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool device_pcie_fill_ = false;       ///< STRATA_DEVICE_PCIE_FILL=1 (default off): on-device lookup+fill for pinned PCIe-only misses
+    bool fetch_admit_active_ = false;     ///< STRATA_ADAPT_FETCH active: repeated loop passes cannot trust hits_.d_res
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool pcie_only_share_ = false;        ///< fixed-placement --pcie-frac 1.0 without adaptive fetch/eviction
     unsigned long long* d_host_alias_ = nullptr;   ///< device [n_layers * n_expert] pinned host UVA aliases (0 if unpinned)

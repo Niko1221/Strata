@@ -15,6 +15,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/pcie_fetch_overlap.hpp"
+#include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
@@ -2164,6 +2165,19 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 }
 
 #endif
+
+void Verifier::init_res_check() {
+    const int32_t* res = remote_opt_ || always_publish_ ? nullptr : hits_.d_res;
+#if defined(STRATA_USE_HIP)
+    if (g_doorbell_store) res = nullptr;
+#endif
+    sink_.conditional_x[0] = res != nullptr;
+    sink_.conditional_x[1] = sink_.conditional_x[0];
+#ifdef STRATA_WITH_LOOP
+    sink_.conditional_x[1] = doorbell_res_ptr(res, strata::kernels::loop_adapter().loaded(), 1, fetch_admit_active_) != nullptr;
+#endif
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -4705,6 +4719,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 : (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
+            const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+#ifdef STRATA_WITH_LOOP
+            layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
+#endif
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -4715,8 +4733,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                    d_host_alias_ + (size_t) l * (size_t) g.n_expert, dev_pcie_max_m,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, dst2_off_,
                                    skip_ + grp, ring, m_dev_skip_ + (ring - 1), cs);
-            } else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
-                resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+            } else if (device_plan_ && layer_res != nullptr)   // E-6: every routed expert resident: this group's plan without the host
+                resident_plan(ids_ + tb * K, n * (int) K, (int) K, layer_res, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               ring, cs, nullptr, peer_autonomous_);
@@ -4735,7 +4753,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
-                const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }

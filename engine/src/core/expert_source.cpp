@@ -5882,7 +5882,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
-            // of the layer that the window does not route (its slot is read by nothing until the next window)
+            // of the layer that this pass does not route
             const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
             if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
             for (int64_t i = 0; i < n; ++i)
@@ -5993,8 +5993,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
-        bool published = false;
+    if (d.dres_check != nullptr) {   // STRATA_ADAPT_CHECKRES
+        // generate.cpp disables fetch_admit on --spec-split, --batch, --pipeline-windows, and layer splits;
+        // only repeated loop core passes revisit a layer within a checked window.
+        const bool repeat = d.fetch_admit > 0 && d.layers <= d.checked_through;
+        d.checked_through = std::max(d.checked_through, d.layers);
+        bool published = !any_cpu || (d.plan && !d.plan->conditional_x[repeat]);
         for (int64_t i = 0; i < n && !published; ++i)
             published = ids[i] < 0 || ids[i] >= d.n_expert ||
                         d.dres_check[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] < 0;
