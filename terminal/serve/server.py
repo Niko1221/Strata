@@ -1228,7 +1228,7 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
-            if line.startswith("INFO expert_slots="):
+            if line.startswith(("INFO expert_slots=", "INFO pcie_frac=")):
                 if self.proc is proc:
                     self._update_info(line)
                 continue
