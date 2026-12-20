@@ -176,6 +176,8 @@ so every row has the same token count. These are engine timings, not a compariso
 
 **The pre-optimization engine is not usable for this model.** A live serving run on the unoptimized binary spent 21 minutes prefilling a 49k-token prompt and had not produced its first token when it was cancelled; measured decode is 8.2 t/s at 32k and 5.1 t/s at 65k. The Q8 work below is required to make long-context Muse Glimmer usable, not optional tuning.
 
+On the optimized engine a live serving run completed the same 49k-token prompt's prefill in 407 s (120.6 t/s) and decoded its 354-token reply at 12.0 t/s, matching the table below.
+
 | prompt tokens | baseline cold prompt t/s | baseline decode t/s | decode-only candidate t/s | decode delta |
 |---:|---:|---:|---:|---:|
 | 16 | 85.65 | 28.98 | 29.35 | +1.3% |
