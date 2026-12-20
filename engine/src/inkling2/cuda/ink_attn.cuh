@@ -632,6 +632,200 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     }
 }
 
+// ============================================================================
+// STRATA_INK_ATTN_PIPE=1 (opt-in, default off): decode attention for the GLOBAL visits with FP8 K/V and no host tail, bit-identical to k_ink_flash_gqa_splitk above.
+// Same grid, same split count (32), same 4 warps, same key map, same shuffle order, same merge; what changes is (1) the K/V words of the next block of 4 keys are loaded
+// before the current block is computed, (2) the integer address work that is constant per visit is done once, and (3) the float expressions of attend3 are written with
+// explicit rounding intrinsics in the fusion nvcc 12.4.99 gave the original loop: nvcc contracts every inlined copy of an expression on its own, and the unrolled copies of the
+// plain expression got the other fusion of q.x*k.x + q.y*k.y (1 ULP in the score).  The original kernel is untouched and stays the path for every other launch.
+// ============================================================================
+inline bool ink_attn_pipe_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_INK_ATTN_PIPE"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+__global__ void __launch_bounds__(128, 4) k_ink_flash_gqa_splitk_pipe(
+    const float* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_table,  // [M, 24, 1025]
+    const float* __restrict__ sinks,      // [M, 24]
+    InkKvVisitDesc kv,
+    const int32_t* __restrict__ slots,    // [M] (null -> slot0)
+    int slot0,
+    const int32_t* __restrict__ q_pos,    // [M]
+    const float* __restrict__ tree_k,     // [M, 8, 128] optional
+    const float* __restrict__ tree_v,     // [M, 8, 128] optional
+    const uint8_t* __restrict__ tree_anc, // [M, 16]
+    const uint8_t* __restrict__ tree_dep, // [M]
+    int tree_p0,
+    float* __restrict__ part_m,           // [M, 24, n_splits]
+    float* __restrict__ part_l,           // [M, 24, n_splits]
+    float* __restrict__ part_o,           // [M, 24, n_splits, 128]
+    int M,
+    int n_splits = kInkAttnSplits) {
+    INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
+    const int kh = blockIdx.x;  // 0..7
+    const int sp = blockIdx.y;  // 0..n_splits-1
+    const int m  = blockIdx.z;  // 0..M-1
+    if (kh >= kInkKVHeads || sp >= n_splits || m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;  // 0..3
+    const int lane = tid & 31;  // 0..31 -> dims 4*lane .. 4*lane+3
+    const int sl   = slots ? slots[m] : slot0;
+    const int qp   = q_pos[m];
+    const float scale = 0.08838834764831845f;
+
+    const int h0 = 3 * kh;
+    const float4 qv0 = *(const float4*)(q + ((size_t)m * kInkHeads + h0 + 0) * kInkHeadDim + lane * 4);
+    const float4 qv1 = *(const float4*)(q + ((size_t)m * kInkHeads + h0 + 1) * kInkHeadDim + lane * 4);
+    const float4 qv2 = *(const float4*)(q + ((size_t)m * kInkHeads + h0 + 2) * kInkHeadDim + lane * 4);
+    const float* rt0 = rel_table + ((size_t)m * kInkHeads + h0 + 0) * (kInkRelExtent + 1);
+    const float* rt1 = rel_table + ((size_t)m * kInkHeads + h0 + 1) * (kInkRelExtent + 1);
+    const float* rt2 = rel_table + ((size_t)m * kInkHeads + h0 + 2) * (kInkRelExtent + 1);
+
+    const int tp0 = tree_k ? q_pos[0] : tree_p0;
+    const int k_start = kv.is_swa ? max(0, qp - kInkSwaWin + 1) : 0;
+    const int k_end   = qp + 1;
+    const int k_len   = max(0, k_end - k_start);
+    const int per_sp  = (k_len + n_splits - 1) / n_splits;
+    const int s_beg   = k_start + sp * per_sp;
+    const int s_end   = min(k_end, s_beg + per_sp);
+
+    // Split 0 / warp 0 folds the per-query sink!
+    float mw[3] = {
+        (sp == 0 && warp == 0) ? sinks[(size_t)m * kInkHeads + h0 + 0] : -1e30f,
+        (sp == 0 && warp == 0) ? sinks[(size_t)m * kInkHeads + h0 + 1] : -1e30f,
+        (sp == 0 && warp == 0) ? sinks[(size_t)m * kInkHeads + h0 + 2] : -1e30f
+    };
+    float lw[3] = {
+        (sp == 0 && warp == 0) ? 1.0f : 0.0f,
+        (sp == 0 && warp == 0) ? 1.0f : 0.0f,
+        (sp == 0 && warp == 0) ? 1.0f : 0.0f
+    };
+    float a[3][4] = {};
+
+    // attend3 with every contraction written out.  Fusion taken from the SASS of the original loop above (nvcc 12.4.99, sm_86):
+    //   dot      t = q.x*k.x (FMUL); t = fma(q.y, k.y, t); t = fma(q.z, k.z, t); t = fma(q.w, k.w, t)
+    //   score    fma(warp_sum(t), scale, rel_bias)
+    //   softmax  lw = fma(lw, al, p); a = fma(p, v, a*al)   (the product a*al is rounded first)
+    // Explicit rounding intrinsics cannot be re-contracted, so the copies cannot drift from this order whatever the unrolling.
+    auto attend3p = [&](float4 kv4, float4 vv4, int k_pos) {
+        const int dist = min(max(qp - k_pos, 0), kInkRelExtent);
+        float t0 = __fmul_rn(qv0.x, kv4.x); t0 = __fmaf_rn(qv0.y, kv4.y, t0); t0 = __fmaf_rn(qv0.z, kv4.z, t0); t0 = __fmaf_rn(qv0.w, kv4.w, t0);
+        float t1 = __fmul_rn(qv1.x, kv4.x); t1 = __fmaf_rn(qv1.y, kv4.y, t1); t1 = __fmaf_rn(qv1.z, kv4.z, t1); t1 = __fmaf_rn(qv1.w, kv4.w, t1);
+        float t2 = __fmul_rn(qv2.x, kv4.x); t2 = __fmaf_rn(qv2.y, kv4.y, t2); t2 = __fmaf_rn(qv2.z, kv4.z, t2); t2 = __fmaf_rn(qv2.w, kv4.w, t2);
+        const float d0 = __fmaf_rn(warp_sum(t0), scale, rt0[dist]);
+        const float d1 = __fmaf_rn(warp_sum(t1), scale, rt1[dist]);
+        const float d2 = __fmaf_rn(warp_sum(t2), scale, rt2[dist]);
+        const float sc[3] = {d0, d1, d2};
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float mn = fmaxf(mw[r], sc[r]);
+            const float al = __expf(mw[r] - mn);
+            const float p = __expf(sc[r] - mn);
+            lw[r] = __fmaf_rn(lw[r], al, p);
+            a[r][0] = __fmaf_rn(p, vv4.x, __fmul_rn(a[r][0], al));
+            a[r][1] = __fmaf_rn(p, vv4.y, __fmul_rn(a[r][1], al));
+            a[r][2] = __fmaf_rn(p, vv4.z, __fmul_rn(a[r][2], al));
+            a[r][3] = __fmaf_rn(p, vv4.w, __fmul_rn(a[r][3], al));
+            mw[r] = mn;
+        }
+    };
+
+    int kp = s_beg + warp;
+    // Fast path (global visit, FP8 K/V, no host tail): the same loads and the same attend3 calls in the same order as the loop below, but the loads of the next
+    // block of U keys are issued before the current block is computed.  A key is prefetched only if the loop below would read it too (kp < lim), so no new
+    // address is ever touched.  Keys from lim on (tree ancestors, keys at or past cap_pos, the last < U keys of the warp) stay in the original loop.
+    if (!kv.is_swa && kv.kv_fmt == 1 && kv.host_cap == 0) {
+        constexpr int U = 4;   // keys per warp in flight
+        constexpr int kStepW = 4 * kInkKVHeads * kInkHeadDim / 4;  // 32-bit words between a warp's consecutive keys (4 positions apart)
+        constexpr int kStepS = 4 * kInkKVHeads;                    // scale floats between a warp's consecutive keys
+        const int lim = min(min(s_end, kv.cap_pos), tree_k ? tp0 : s_end);
+        const int n_blk = (lim > kp ? ((lim - kp + 3) >> 2) : 0) / U;
+        if (n_blk > 0) {
+            // ink_kv_load4 for kv_fmt 1 without host tail: cell (sl, pos, kh) is ((sl * cap_pos + pos) * 8 + kh); K/V bytes at * 128 + lane * 4, scales at the cell
+            const size_t hb0 = ((size_t)sl * kv.cap_pos + kp) * kInkKVHeads + kh;
+            const uint32_t* lk = (const uint32_t*)(kv.k_f8 + hb0 * kInkHeadDim + (size_t)lane * 4);
+            const uint32_t* lv = (const uint32_t*)(kv.v_f8 + hb0 * kInkHeadDim + (size_t)lane * 4);
+            const float* lsk = kv.k_sc + hb0;
+            const float* lsv = kv.v_sc + hb0;
+            uint32_t ck[U], cv[U], nk[U], nv[U];
+            float csk[U], csv[U], nsk[U], nsv[U];
+#pragma unroll
+            for (int j = 0; j < U; ++j) {
+                ck[j] = lk[j * kStepW]; cv[j] = lv[j * kStepW]; csk[j] = lsk[j * kStepS]; csv[j] = lsv[j * kStepS];
+                nk[j] = 0u; nv[j] = 0u; nsk[j] = 0.0f; nsv[j] = 0.0f;
+            }
+            lk += U * kStepW; lv += U * kStepW; lsk += U * kStepS; lsv += U * kStepS;
+            for (int b = 0; b < n_blk; ++b) {
+                if (b + 1 < n_blk) {
+#pragma unroll
+                    for (int j = 0; j < U; ++j) {
+                        nk[j] = lk[j * kStepW]; nv[j] = lv[j * kStepW]; nsk[j] = lsk[j * kStepS]; nsv[j] = lsv[j * kStepS];
+                    }
+                    lk += U * kStepW; lv += U * kStepW; lsk += U * kStepS; lsv += U * kStepS;
+                }
+#pragma unroll
+                for (int j = 0; j < U; ++j) {
+                    const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(ck[j] & 0xFFFFu));
+                    const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(ck[j] >> 16));
+                    const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(cv[j] & 0xFFFFu));
+                    const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(cv[j] >> 16));
+                    const float4 kv4 = make_float4(__fmul_rn(kf0.x, csk[j]), __fmul_rn(kf0.y, csk[j]), __fmul_rn(kf1.x, csk[j]), __fmul_rn(kf1.y, csk[j]));
+                    const float4 vv4 = make_float4(__fmul_rn(vf0.x, csv[j]), __fmul_rn(vf0.y, csv[j]), __fmul_rn(vf1.x, csv[j]), __fmul_rn(vf1.y, csv[j]));
+                    attend3p(kv4, vv4, kp + 4 * j);
+                }
+                kp += 4 * U;
+#pragma unroll
+                for (int j = 0; j < U; ++j) { ck[j] = nk[j]; cv[j] = nv[j]; csk[j] = nsk[j]; csv[j] = nsv[j]; }
+            }
+        }
+    }
+    // Unified bit-exact loop: every key kp (committed OR tree ancestor!) lands in the EXACT same (split, warp) as M=1!
+    for (; kp < s_end; kp += 4) {
+        float4 kv4, vv4;
+        if (tree_k && kp >= tp0) {
+            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+            const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+            kv4 = *(const float4*)(tree_k + tbase);
+            vv4 = *(const float4*)(tree_v + tbase);
+        } else {
+            if (!kv.is_swa && (kp < 0 || kp >= kv.cap_pos)) continue;
+            const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : kp;
+            ink_kv_load4(kv, sl, p_idx, kh, lane, kv4, vv4);
+        }
+        attend3p(kv4, vv4, kp);
+    }
+
+    // Merge 4 warps inside this split for each of the 3 Q heads -> write to part_m / part_l / part_o!
+    __shared__ float sm_m[4], sm_l[4], sm_a[4][kInkHeadDim];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        if (lane == 0) { sm_m[warp] = mw[r]; sm_l[warp] = lw[r]; }
+        sm_a[warp][lane * 4 + 0] = a[r][0];
+        sm_a[warp][lane * 4 + 1] = a[r][1];
+        sm_a[warp][lane * 4 + 2] = a[r][2];
+        sm_a[warp][lane * 4 + 3] = a[r][3];
+        __syncthreads();
+        if (warp == 0) {
+            float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+            float w0 = sm_l[0] > 0.0f ? __expf(sm_m[0] - mg) : 0.0f;
+            float w1 = sm_l[1] > 0.0f ? __expf(sm_m[1] - mg) : 0.0f;
+            float w2 = sm_l[2] > 0.0f ? __expf(sm_m[2] - mg) : 0.0f;
+            float w3 = sm_l[3] > 0.0f ? __expf(sm_m[3] - mg) : 0.0f;
+            const float lt = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+            const size_t idx_sp = ((size_t)m * kInkHeads + h0 + r) * n_splits + sp;
+            if (lane == 0) { part_m[idx_sp] = mg; part_l[idx_sp] = lt; }
+            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(
+                sm_a[0][lane * 4 + 0] * w0 + sm_a[1][lane * 4 + 0] * w1 + sm_a[2][lane * 4 + 0] * w2 + sm_a[3][lane * 4 + 0] * w3,
+                sm_a[0][lane * 4 + 1] * w0 + sm_a[1][lane * 4 + 1] * w1 + sm_a[2][lane * 4 + 1] * w2 + sm_a[3][lane * 4 + 1] * w3,
+                sm_a[0][lane * 4 + 2] * w0 + sm_a[1][lane * 4 + 2] * w1 + sm_a[2][lane * 4 + 2] * w2 + sm_a[3][lane * 4 + 2] * w3,
+                sm_a[0][lane * 4 + 3] * w0 + sm_a[1][lane * 4 + 3] * w1 + sm_a[2][lane * 4 + 3] * w2 + sm_a[3][lane * 4 + 3] * w3);
+        }
+        __syncthreads();
+    }
+}
+
 // Merge n_splits (8..32) + fused * sigmoid(gate_attn)! Grid: (24 heads, M), Block: 128 (1 dim/thread!)
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_merge(
     const float* __restrict__ part_m,     // [M, 24, n_splits]
