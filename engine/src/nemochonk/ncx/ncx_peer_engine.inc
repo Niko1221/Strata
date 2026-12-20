@@ -14,7 +14,8 @@ void Engine::setup_experts_peer() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)(vision_gib_plan * 1073741824.0) + (96ull << 20);
+    const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
+    const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + hist_reserve_bytes() + (96ull << 20);
     uint64_t cap[2];
     cap[0] = budget_total > used_now + reserve0 ? budget_total - used_now - reserve0 : 0;
     {
