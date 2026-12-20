@@ -367,7 +367,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk")):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -545,6 +545,24 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
         s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
                                     s.vision not in ("off", "no"))["build"]
+    if s.family == "nemochonk" and not s.model and not s.model_path:
+        from strata_control import nemochonk_fit
+        cards = comp.usable_gpus
+        mac = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
+        unified = bool(mac or any(card.get("uma") for card in cards))
+        vrams = [] if unified else [float(card.get("vram_gb") or 0.0) for card in cards if card.get("vram_gb")]
+        ram_avail = hw.get("ram_available_gb")
+        if ram_avail is None and hw.get("os"):
+            try:
+                from strata_control import split_engine
+                tot, avail = split_engine.ram_gib()
+                if avail > 0 and (not comp.ram_gb or abs(float(comp.ram_gb) - tot) <= 2.0):
+                    ram_avail = avail
+            except Exception:                                    # noqa: BLE001
+                ram_avail = None
+        s.model = nemochonk_fit.recommend(vrams, comp.ram_gb or 0, unified=unified, mac=mac,
+                                          vision=s.vision not in ("off", "no"),
+                                          ram_available_gib=ram_avail)
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):

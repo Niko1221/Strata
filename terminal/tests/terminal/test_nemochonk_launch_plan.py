@@ -445,5 +445,42 @@ class OwnFolderTokenizer(unittest.TestCase):
             self.assertGreater(s["prepared"][0]["bytes"], 50_000_000)
 
 
+class FamilyWithoutModel(unittest.TestCase):
+    """`strata launch --family nemochonk` with no `--model` keeps the family and picks Compact or Ultra from nemochonk_fit.recommend (never falling through to Qwen)."""
+
+    def _run(self, hw: dict):
+        import argparse
+        from strata_cli.launch import cmd as C
+        gpus = list(hw.get("gpus") or [])
+        comp = mock.Mock(raw=hw, ram_gb=hw.get("ram_gb"), gpus=gpus,
+                         usable_gpus=[g for g in gpus if g.get("usable", True)],
+                         main_vram_gb=max((float(g.get("vram_gb") or 0) for g in gpus), default=0.0),
+                         engine_vendor="nvidia", other_vendor_note=None, new_card_note=None)
+        cat = mock.Mock()
+        cat.computer.return_value = comp
+        cat.max_context.return_value = F.DEFAULT_CONTEXT
+        cat.rows.return_value = []
+        cat.recommendation.side_effect = AssertionError("must not fall back to generic recommendation (Qwen)")
+        ap = argparse.ArgumentParser()
+        C.add_parsers(ap.add_subparsers())
+        args = ap.parse_args(["launch", "--family", "nemochonk"])
+        s, _ = C.settings_from_args(args, cat)
+        self.assertEqual((s.family, s.model), ("nemochonk", None))
+        s, _ = C.apply_defaults(s, cat)
+        return s
+
+    def test_picks_compact_on_small_pc_and_ultra_on_big_pc(self):
+        small = self._run({"ram_gb": 32.0, "gpus": [{"vendor": "nvidia", "vram_gb": 8.0, "usable": True}], "mac": False})
+        self.assertEqual((small.family, small.model), ("nemochonk", "Compact"))
+        big = self._run({"ram_gb": 128.0, "gpus": [{"vendor": "nvidia", "vram_gb": 96.0, "usable": True}], "mac": False})
+        self.assertEqual((big.family, big.model), ("nemochonk", "Ultra"))
+
+    def test_uses_live_available_ram_when_present(self):
+        # 64 GB total + 24 GB GPU would pick Ultra when idle, but with only 20 GiB free RAM it picks Compact
+        tight = self._run({"ram_gb": 64.0, "ram_available_gb": 20.0,
+                           "gpus": [{"vendor": "nvidia", "vram_gb": 24.0, "usable": True}], "mac": False})
+        self.assertEqual((tight.family, tight.model), ("nemochonk", "Compact"))
+
+
 if __name__ == "__main__":
     unittest.main()
