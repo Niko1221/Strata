@@ -14002,6 +14002,7 @@ def qwen4_main_prepare_if_needed(
     components=None,
     rebuild: bool = False,
     vram_gib: float | None = None,
+    data_dir: Path | None = None,
 ) -> dict:
     """Lazy preparation of an already-downloaded `.strata` tier config for the main `strata` engine, when the route says so (STRATA_QWEN4_ON_MAIN=1, or the default rule: the engine declares
     `strata_on_main`, and on every backend but AMD that is always: qwen4_family.uses_main_converter; `vram_gib` is kept for the callers): converts dense GGUF + Q4S v6 pack + calibrated profile + MTP rt +
@@ -14093,7 +14094,7 @@ def qwen4_main_prepare_if_needed(
             reader = cfg["vision"].get("exe")
     if reader is None and vision_strata is not None and be == "sycl" and qwen4_family.main_route_reads_pictures(be, components):
         reader = qwen4_family.engine_reader_path(components)     # Intel Arc: a q4-lite config with pictures (`--vision <file>`) moves to the main route WITH its picture reader, the CPU `strata-vision` of the engine package
-    mp = qwen4_family.main_paths(folder, build)
+    mp = qwen4_family.main_paths_for(folder, build, data_dir=data_dir, source_path=strata)
     # An explicit draft is the exception to fallback: cfg may still name a previous runtime.
     requested = mtp_strata if explicit else None
     if requested is not None:
@@ -14163,9 +14164,11 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         _, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=False, metal=False)
         if sidecar_err:
             fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
-    free_val = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    data, _ = data_folder_for(a)
+    mp = qwen4_family.main_paths_for(folder, model, data_dir=data if own else None, source_path=local_native or (folder / model_name))
+    disk_probe = mp["dir"].parent
+    free_val = free_gb(disk_probe) if disk_probe.exists() or disk_probe.parent.exists() else (free_gb(folder) if folder.exists() or folder.parent.exists() else None)
     free_bytes = int(free_val * 1e9) if free_val is not None else None
-    mp = qwen4_family.main_paths(folder, model)
     if not (mp["gguf"].is_file() and mp["gguf"].stat().st_size > 0):
         dl_left_bytes = 0
         for n in files:
@@ -14174,7 +14177,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
                 part = p.with_name(p.name + ".part")
                 dl_left_bytes += max(0, qwen4_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0))
         eff_free = (free_bytes - dl_left_bytes) if free_bytes is not None else None
-        disk_ok, disk_msg = qwen4_family.main_disk_check(folder, model, mtp=mtp_mode != "off", vision=vision, free_bytes=eff_free, backend=backend)
+        disk_ok, disk_msg = qwen4_family.main_disk_check(disk_probe, model, mtp=mtp_mode != "off", vision=vision, free_bytes=eff_free, backend=backend)
         if not disk_ok:
             warn(disk_msg)
             return None
@@ -14201,7 +14204,6 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     strata = local_native if local_native is not None else paths_dl[model_name]
     ple_path = paths_dl[qwen4_family.ple_file(ple)]
     ok(f"model file: {strata}")
-    data, _ = data_folder_for(a)
     extra = [data / "models" / qwen4_family.FAMILY]
     if sidecar_path is not None:
         mtp_strata = sidecar_path
