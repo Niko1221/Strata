@@ -236,6 +236,15 @@ struct GroupedScratch {
 static GroupedScratch g_gs;
 static bool g_grouped_attr = false;
 
+#if defined(STRATA_USE_HIP)
+// gfx103x has no WMMA: there k_expert_w1_w / k_expert_w2_w run their sdot4 bodies (ncx_expert_grouped_hip.inc)
+static const char* ncx_hip_grouped_name() {
+    int dev = 0;
+    hipDeviceProp_t pr{};
+    if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&pr, dev) == hipSuccess && std::strncmp(pr.gcnArchName, "gfx10", 5) == 0) return "AMD int8 sdot4";
+    return "AMD f16 WMMA";
+}
+#endif
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                         ExpertScratch& sc, cudaStream_t st) {
@@ -267,7 +276,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
 #endif
     { static bool said = false; if (!said) { said = true; std::fprintf(stderr, "[ncx] grouped prefill experts active (%s)\n",
 #if defined(STRATA_USE_HIP)
-        "AMD f16 WMMA"
+        ncx_hip_grouped_name()
 #else
         "TF32 mma"
 #endif
