@@ -1,5 +1,5 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
-import { modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
+import { contextOfRow, modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
 import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
@@ -188,7 +188,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: contextOfRow(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {

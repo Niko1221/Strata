@@ -176,11 +176,11 @@ Q4S_TIER_BACKENDS = ("cuda",)
 #: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
 SPEC_LONG_FEATURE = "strata_spec_long_ctx"
 SPEC_LONG_BACKENDS = ("cuda",)
-#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32): only these backends' q4_lite packages may carry the program `strata-q4-lite`.  cuda, sycl and metal packages hold `strata` alone
-#: (every Qwen4 .strata tier runs on it, qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package of another backend that contains it, and the CUDA and SYCL build scripts do not build it.
-#: terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
+#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): the backends whose q4_lite packages may carry the program `strata-q4-lite`: NONE.
+#: Every package holds `strata` alone and every Qwen4 .strata tier runs on it (qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package that contains it, and no build script builds it
+#: (0.2.32 dropped it from cuda, sycl and metal; 0.2.33 still packed it for hip).  terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
 Q4LITE_PROGRAM = "strata-q4-lite"
-Q4LITE_PACKAGE_BACKENDS = ("hip",)
+Q4LITE_PACKAGE_BACKENDS: tuple = ()
 
 
 #: the capability word of a q4_lite SYCL package that carries the picture reader `strata-vision`: its main `strata` route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]).  A package without the reader
@@ -246,8 +246,8 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         files = []
         chosen = select(src, entrypoint, tree=tree, include=include or [])
         if shape == Q4_LITE_SHAPE and backend not in Q4LITE_PACKAGE_BACKENDS and any(Path(rel).name.lower() in (Q4LITE_PROGRAM, Q4LITE_PROGRAM + ".exe") for rel in chosen):
-            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14), only {', '.join(Q4LITE_PACKAGE_BACKENDS)} packages carry it; "
-                             "every Qwen4 .strata tier runs on `strata` there")
+            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14, AMD 2026-12-16), no package carries it "
+                             f"({', '.join(Q4LITE_PACKAGE_BACKENDS) or 'none'}); every Qwen4 .strata tier runs on `strata`")
         for rel in chosen:
             destination = staging / rel
             destination.parent.mkdir(parents=True, exist_ok=True)

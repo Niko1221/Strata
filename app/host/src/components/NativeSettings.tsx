@@ -9,13 +9,15 @@ import { Btn, ErrorNotice, Icon, Select } from './ui';
 import { draftingChoices } from '../lib/drafting';
 import { NativeMcpEditor } from './NativeMcpEditor';
 import { choiceOptions, choiceValue, isNumberChoice, withChoice } from '../lib/speed-choice';
-import { HY4_FAMILY, INKLING_FAMILY, LING_FAMILY, nativeCatalogModels } from '../lib/native-catalog';
+import { HY4_FAMILY, INKLING_FAMILY, LING_FAMILY, NEMOCHONK_FAMILY, nativeCatalogModels } from '../lib/native-catalog';
 import { QWEN4_FAMILY, QWEN4_EFFORT_CHOICES, QWEN4_PARALLEL_CHOICES, qwen4LoopReady, qwen4MtpReady, qwen4ParallelOffered, nativeFieldShown } from '../lib/qwen4';
 /** Native engine fields that apply only to the Qwen Flash-Next engine (strata-hy4 ignores them). */
 const HY4_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'vram_reserve_mib', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'parallel', 'effort_position', 'anthropic_thinking']);
 /** Native engine fields that Inkling-2-Mini (strata-inkling) ignores — no thinking mode, and `parallel` (1..64) IS shown! */
 const INKLING_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'vram_reserve_mib', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'reasoning_budget_tokens', 'effort_position', 'anthropic_thinking']);
 /** Native engine fields that Ling-3.2-Air (strata-ling32) ignores: the Flash-Next memory options, the drafting choice (its draft layer is the MTP switch), a thinking budget; `thinking` (the default of a request that says nothing) belongs to it alone. */
+/** NemoChonk-Nano-95B-A7B (strata-nemochonk): the Flash-Next memory options, the drafting choice (its draft layer is the DMTP5 switch) and a thinking budget are not its; Concurrent requests (1 to 8) and the effort by default are. */
+const NEMO_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'drafting', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'reasoning_budget_tokens', 'effort_position', 'anthropic_thinking', 'thinking', 'parallel']);
 const LING_HIDDEN_FIELDS = new Set(['mtp', 'batchMtp', 'drafting', 'layer_split', 'gpu_order', 'split_skip_if_fits', 'vram_elastic', 'vram_reserve_mib', 'prompt_cache_spread', 'vision_tokens', 'vision_min_tokens', 'parallel', 'reasoning_budget_tokens', 'effort_position', 'anthropic_thinking']);
 /** One of the speed features: what it is called, what it does, whether it is on by default, and the engine environment it writes outside its default (server/native-settings.mjs). */
 interface SpeedSwitch {
@@ -136,6 +138,7 @@ export function NativeSettings({ model }: {
     const isInkling = family === INKLING_FAMILY || /^inkling-2-mini/i.test(model);
     const isLing = family === LING_FAMILY || /^ling-3\.2-air/i.test(model);
     const isQwen4 = family === QWEN4_FAMILY || /^qwen4-35b-a3b/i.test(model);
+    const isNemo = family === NEMOCHONK_FAMILY || /^nemochonk/i.test(model);
     const withCustom = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);        // the person's own builds are versions here too (#8588): the raw catalog does not know them
     const ownQuant4 = isQwen4 && !withCustom.some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = withCustom.flatMap(f => f.sizes).find(s => s.id === model);
@@ -144,10 +147,10 @@ export function NativeSettings({ model }: {
     const q4ParallelOffered = ownQuant4 && qwen4ParallelOffered(q4Size?.model, q4Size?.qwen4?.backend);        // Concurrent requests: a .strata build on the standalone host, (the engine takes --parallel since 0.2.27)
     const q4ParallelLocked = q4ParallelOffered && values.q4_loop === 'on';        // Loop (2 steps) runs one request at a time
     // Fields that belong to one family only: Ling's (thinking default, draft layer, expert skip) and Qwen4's (effort, draft layer, loop)
-    const ownField = (id: string) => nativeFieldShown(id, { isLing, isQwen4, ownQuant4 });
+    const ownField = (id: string) => nativeFieldShown(id, { isLing, isQwen4, ownQuant4, isNemo });
     const draftingOpts = isHy4 ? ['dfly2', 'off'] : isInkling ? ['dflash2', 'off'] : draftingChoices(family, native?.capabilities?.dflash2);
     const draftingOffered = !!draftingOpts;
-    const rows = (native?.fields ?? []).filter(f => (f.id !== 'drafting' || draftingOffered) && (!isHy4 || !HY4_HIDDEN_FIELDS.has(f.id)) && (!isInkling || !INKLING_HIDDEN_FIELDS.has(f.id)) && (!isLing || !LING_HIDDEN_FIELDS.has(f.id)) && (!isQwen4 || !LING_HIDDEN_FIELDS.has(f.id) || (f.id === 'parallel' && q4ParallelOffered)) && ownField(f.id) && `${tr(f.label)} ${f.id} ${tr(f.group)}`.toLowerCase().includes(query.toLowerCase())).map(f => f.id === 'drafting' && draftingOpts ? { ...f, choices: draftingOpts } : f);
+    const rows = (native?.fields ?? []).filter(f => (f.id !== 'drafting' || draftingOffered) && (!isHy4 || !HY4_HIDDEN_FIELDS.has(f.id)) && (!isInkling || !INKLING_HIDDEN_FIELDS.has(f.id)) && (!isLing || !LING_HIDDEN_FIELDS.has(f.id)) && (!isNemo || !NEMO_HIDDEN_FIELDS.has(f.id)) && (!isQwen4 || !LING_HIDDEN_FIELDS.has(f.id) || (f.id === 'parallel' && q4ParallelOffered)) && ownField(f.id) && `${tr(f.label)} ${f.id} ${tr(f.group)}`.toLowerCase().includes(query.toLowerCase())).map(f => f.id === 'drafting' && draftingOpts ? { ...f, choices: draftingOpts } : f);
     const switchRows = switches.filter(sw => `${tr(sw.label)} ${sw.id} ${tr(switchGroup(sw))}`.toLowerCase().includes(query.toLowerCase()));
     // A choice switch (owner, 0.2.16: STRATA_ROUTE_TAIL_SKIP): the default writes no entry, every other choice writes its value (src/lib/speed-choice.ts). 0.2.17: the default is Off, On is 7.
     const choiceRow = (sw: SpeedSwitch) => { const known = choiceValue(sw, values.env), numbered = isNumberChoice(sw, known);

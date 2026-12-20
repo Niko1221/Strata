@@ -35,3 +35,26 @@ test('a request reading of 0 stays 0; a missing, null or not-a-number reading st
  assert.equal(data.requests[0].finishReason,'length','the OpenAI spelling wins when a row carries both');
  assert.equal(data.requests[2].finishReason,undefined);
 });
+
+test('native conversation parking belongs to the selected model',()=>{
+ const raw={enabled:true,parked:4,slots:4,bytes:4601441048,budget_mib:24320,parks:7,restores:3,evictions:0,
+  last_event:'restored',last_at:96,last_tokens:2048,requests:41,requests_reused:32,last_prompt:168908,last_reused:150000,
+  disk_on:true,disk_files:2,disk_mib:512,disk_writes:4,disk_reads:0};
+ const active={...instance,metrics:{...instance.metrics,conversation_cache:raw}};
+ const old={...instance,id:'old',metrics:{...instance.metrics,time:101}};
+ const off={...instance,id:'off',metrics:{...instance.metrics,conversation_cache:{enabled:false,parked:0,slots:0,bytes:0,budget_mib:0}}};
+ const state={instances:[active],hardware:{gpus:[{index:0}]}};
+ const expected={source:'engine',enabled:true,parked:4,slots:4,memoryGb:4601441048/1024**3,budgetGb:23.75,parks:7,restores:3,evictions:0,
+  lastEvent:'restored',lastAt:96,lastTokens:2048,requests:41,requestsReused:32,lastPrompt:168908,lastReused:150000,
+  diskOn:true,diskFiles:2,diskMemoryGb:.5,diskWrites:4,diskReads:0};
+ assert.deepEqual(nativeMonitorData(state,inventory).conversationCache,expected);
+ const multi={...state,instances:[active,old,off]};
+ assert.equal(nativeMonitorData(multi,inventory).conversationCache,undefined);
+ assert.equal(nativeMonitorData(multi,inventory,'old').conversationCache,undefined);
+ assert.deepEqual(nativeMonitorData(multi,inventory,'one').conversationCache,expected);
+ const disabled=nativeMonitorData(multi,inventory,'off').conversationCache;
+ assert.equal(disabled.enabled,false);
+ assert.equal(disabled.parked,0);
+ assert.equal(disabled.memoryGb,0);
+ assert.equal(disabled.budgetGb,0);
+});

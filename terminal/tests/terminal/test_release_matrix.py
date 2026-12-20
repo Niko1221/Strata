@@ -33,6 +33,7 @@ RELEASE = [
     pkg("windows-x86_64", "hip", "rx9070", ("gfx1200", "gfx1201")),
     pkg("windows-x86_64", "hip", "rdna3", ("gfx1100", "gfx1101", "gfx1102", "gfx1151")),
     pkg("windows-x86_64", "hip", "rdna2", ("gfx1030", "gfx1031", "gfx1032")),
+    pkg("windows-x86_64", "hip", "strixpoint", ("gfx1150",)),         # 0.2.34: Strix Point (Radeon 890M / 880M)
     pkg("linux-x86_64", "cuda", "cuda13", SM_NEW, "580.65"),
     pkg("linux-x86_64", "cuda", "cuda12", SM_OLD, "575.51"),
     pkg("linux-x86_64", "hip", "rx9070", ("gfx1200", "gfx1201")),
@@ -61,6 +62,7 @@ class ReleaseSelection(unittest.TestCase):
             self.pick(pc("windows-x86_64", "hip", gfx=["gfx1201"]))[0],           # RX 9070
             self.pick(pc("windows-x86_64", "hip", gfx=["gfx1100"]))[0],           # RX 7900 XTX
             self.pick(pc("windows-x86_64", "hip", gfx=["gfx1030"]))[0],           # RX 6800 XT
+            self.pick(pc("windows-x86_64", "hip", gfx=["gfx1150"]))[0],           # Radeon 890M (Strix Point)
             self.pick(pc("linux-x86_64", "cuda", "615.71", ["sm_86"]))[0],        # RTX 3060
             self.pick(pc("linux-x86_64", "cuda", "575.51", ["sm_60"]))[0],        # Tesla P100
             self.pick(pc("linux-x86_64", "hip", gfx=["gfx1201"]))[0],             # Radeon AI PRO R9700
@@ -114,6 +116,12 @@ class ReleaseSelection(unittest.TestCase):
         self.assertEqual(self.pick(pc("windows-x86_64", "hip", gfx=["gfx1201"]))[0][2], "rx9070")
         self.assertEqual(self.pick(pc("windows-x86_64", "hip", gfx=["gfx1200"]))[0][2], "rx9070")
 
+    def test_strix_point_on_windows_gets_the_strixpoint_build(self):
+        """0.2.34: the Radeon 890M / 880M (gfx1150) has its own Windows package; no other card gets it."""
+        self.assertEqual(self.pick(pc("windows-x86_64", "hip", gfx=["gfx1150"]))[0], ("windows-x86_64", "hip", "strixpoint"))
+        for gfx in ("gfx1100", "gfx1151", "gfx1201", "gfx1031"):
+            self.assertNotEqual(self.pick(pc("windows-x86_64", "hip", gfx=[gfx]))[0][2], "strixpoint", gfx)
+
     def test_strix_halo_on_linux_gets_the_halo_build_and_rx7000_keeps_rx7900(self):
         self.assertEqual(self.pick(pc("linux-x86_64", "hip", gfx=["gfx1151"]))[0], ("linux-x86_64", "hip", "halo"))
         for gfx in ("gfx1100", "gfx1101", "gfx1102"):
@@ -132,7 +140,7 @@ class ReleaseSelection(unittest.TestCase):
     def test_other_unified_memory_radeons_get_no_engine_and_the_plain_family_line(self):
         from strata_control import engine_component as ec
         for platform in ("windows-x86_64", "linux-x86_64"):
-            for gfx in ("gfx1103", "gfx1150", "gfx1152", "gfx1034"):   # (gfx1032 has the RX 6000 package from 0.2.16, #5174)
+            for gfx in ("gfx1103", "gfx1152", "gfx1034") + (("gfx1150",) if platform == "linux-x86_64" else ()):   # (gfx1032 has the RX 6000 package from 0.2.16, #5174; gfx1150 the Windows strixpoint one from 0.2.34)
                 got, why = self.pick(pc(platform, "hip", gfx=[gfx]))
                 self.assertIsNone(got, f"{gfx} on {platform}")
                 self.assertTrue(any(gfx in r for r in why))

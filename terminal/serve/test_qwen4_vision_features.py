@@ -28,52 +28,10 @@ def done(rc, out=""):
     return subprocess.CompletedProcess(["exe", "--features"], rc, stdout=out, stderr="")
 
 
-class Features(unittest.TestCase):
-    def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.exe = str(Path(self.dir.name) / "strata-q4-lite")
-        Path(self.exe).write_bytes(b"x")
-
-    def test_the_line_is_parsed(self):
-        self.assertEqual(K.parse_features("model x\nfeatures vision=1 mtp=1 version=0.2.28\n"), {"vision": "1", "mtp": "1", "version": "0.2.28"})
-        self.assertEqual(K.parse_features(""), {})
-        self.assertEqual(K.parse_features("usage: strata-q4-lite --model"), {})
-
-    def test_a_new_engine_reads_pictures(self):
-        with mock.patch("subprocess.run", return_value=done(0, "features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=0.2.28\n")) as run:
-            self.assertTrue(K.engine_reads_pictures(self.exe))
-            self.assertTrue(K.engine_reads_pictures(self.exe))                 # asked once per program file
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args[0][0], [self.exe, "--features"])
-
-    def test_an_old_engine_exits_2_and_reads_none(self):
-        with mock.patch("subprocess.run", return_value=done(2, "")):
-            self.assertFalse(K.engine_reads_pictures(self.exe))
-            self.assertIsNone(K.features(self.exe))
-
-    def test_an_engine_that_cannot_be_asked_reads_none(self):
-        self.assertFalse(K.engine_reads_pictures(None))
-        self.assertFalse(K.engine_reads_pictures(str(Path(self.dir.name) / "missing")))
-        K._FEATURES.clear()
-        with mock.patch("subprocess.run", side_effect=OSError("boom")):
-            self.assertFalse(K.engine_reads_pictures(self.exe))
-        K._FEATURES.clear()
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("exe", 15)):
-            self.assertFalse(K.engine_reads_pictures(self.exe))
-        K._FEATURES.clear()
-        with mock.patch("subprocess.run", return_value=done(0, "features vision=0\n")):
-            self.assertFalse(K.engine_reads_pictures(self.exe))
-
-
 class StartArguments(unittest.TestCase):
     """New Control + old engine and new Control + new engine: both load; the picture flag goes only to an engine that says it reads pictures."""
 
     def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
         patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})       # a picture-ready engine (the Control's version gate, ENGINE_FEATURE_MIN["vision"], says yes): the start's own probe is under test here
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -91,46 +49,12 @@ class StartArguments(unittest.TestCase):
         self.assertTrue(F.vision_ready("Compact", "cuda"))
         self.assertTrue(F.vision_ready("Ultra", "hip"))
 
-    def test_a_new_engine_gets_the_picture_flag(self):
-        got, said = self.args(0, "features vision=1 mtp=1\n")
-        self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
-        self.assertNotIn(K.NO_IMAGES_NOTE, said)
-
-    def test_an_old_engine_starts_without_it_and_says_so(self):
-        got, said = self.args(2)
-        self.assertNotIn("--vision", got)
-        self.assertEqual(got[:2], ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata"])        # the rest of the start is unchanged
-        self.assertIn(K.NO_IMAGES_NOTE, said)
-
-    def test_the_picture_options_follow_the_flag(self):
-        cfg = {**CFG, "args": [*CFG["args"], "--vision-device", "cpu", "--vision-max-pixels", "1000000"]}
-        got, _ = self.args(0, "features vision=1\n", cfg)
-        self.assertEqual(got[got.index("--vision-device") + 1], "cpu")
-        self.assertEqual(got[got.index("--vision-max-pixels") + 1], "1000000")
-        K._FEATURES.clear()
-        got, _ = self.args(2, "", cfg)
-        for flag in ("--vision", "--vision-device", "--vision-max-pixels"):
-            self.assertNotIn(flag, got)                                                      # never an unknown flag for an old engine (it would exit 2)
-
-    def test_pictures_off_in_the_config_sends_nothing(self):
-        cfg = {**CFG, "args": [a for a in CFG["args"] if a not in ("--vision", "C:/m/Qwen4-35B-A3B-Vision.strata")]}
-        got, said = self.args(0, "features vision=1\n", cfg)
-        self.assertNotIn("--vision", got)
-        self.assertNotIn(K.NO_IMAGES_NOTE, said)
-
-    def test_the_table_can_still_hold_the_flag_back(self):
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": False}):
-            got, _ = self.args(0, "features vision=1\n")
-        self.assertNotIn("--vision", got)
-
 
 class ComponentReference(unittest.TestCase):
     """#8834: a run config names its engine as "component:strata-q4-lite/strata-q4-lite". _resolve_exe_path called engine_component.resolve_reference, which does not exist; the
     AttributeError was swallowed, the reference came back None, `--features` was never asked and the start went without `--vision`."""
 
     def setUp(self):
-        K._FEATURES.clear()
-        self.addCleanup(K._FEATURES.clear)
         patcher = mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": True})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -153,26 +77,6 @@ class ComponentReference(unittest.TestCase):
         with mock.patch.object(ec, "expand", side_effect=ec.EngineMissing("no engine", Path(self.dir.name))):
             self.assertIsNone(K._resolve_exe_path("component:strata-q4-lite/strata-q4-lite", CFG))
 
-    def test_a_referenced_engine_that_reads_pictures_gets_the_flag(self):
-        from strata_control import engine_component as ec
-        with mock.patch.object(ec, "expand", return_value=self.exe), \
-                mock.patch("subprocess.run", return_value=done(0, "features vision=1 mtp=1 dflash2=1\n")), mock.patch("builtins.print"):
-            self.assertTrue(K.engine_reads_pictures("component:strata-q4-lite/strata-q4-lite", CFG))
-            got = server.engine_args(CFG, "component:strata-q4-lite/strata-q4-lite", announce=False)       # (the server passes the resolved file; the unresolved name used to lose the flag)
-            self.assertEqual(got[got.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
-            K._FEATURES.clear()
-            got = server.engine_args({**CFG, "exe": "component:strata-q4-lite/strata-q4-lite"}, None, announce=False)       # (no exe given: the config's reference)
-            self.assertIn("--vision", got)
-
-
-class RequestKeys(unittest.TestCase):
-    def test_one_image_key_per_picture_in_order(self):
-        keys = server.StrataEngine.sampling_keys({"temperature": 0.7, "strata_hy4_images": ["/tmp/a b.png", "/tmp/c%d.jpg"]}, q4s=True)
-        self.assertEqual(keys, " temperature=0.7 image=/tmp/a%20b.png image=/tmp/c%25d.jpg")
-
-    def test_no_pictures_no_key(self):
-        self.assertNotIn("image=", server.StrataEngine.sampling_keys({"temperature": 0.7}, q4s=True))
-
 
 class HasVision(unittest.TestCase):
     @staticmethod
@@ -186,8 +90,6 @@ class HasVision(unittest.TestCase):
         svc.engine = mock.Mock(info=info)
         return svc
 
-    def test_q4s_with_images_1_reports_vision(self):
-        self.assertTrue(self._service(q4s=True, info={"images": 1}).has_vision())
 
     def test_q4s_without_images_1_reports_no_vision(self):
         self.assertFalse(self._service(q4s=True, info={"images": 0}).has_vision())

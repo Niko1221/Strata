@@ -17,13 +17,13 @@ export interface FirstRunCard {
 /**
  * Graphics built into the processor, by the name Windows and the drivers report: AMD's "Radeon(TM) Graphics", "Radeon 780M / 890M /
  * 8060S Graphics" and Intel's "UHD / Iris Xe / Arc(TM) Graphics" carry no model number of a card. A discrete card names one: "Radeon
- * RX 9070", "Radeon PRO W7900", "Radeon AI PRO R9700", "Arc(TM) A750 Graphics", "Arc B580". NVIDIA names are always discrete here.
+ * RX 9070", "Radeon PRO W7900", "Radeon AI PRO R9700", "Arc(TM) A750 Graphics", "Arc B580", "Arc(TM) Pro B70". NVIDIA names are always discrete here.
  */
 export function builtIntoProcessor(name: string): boolean {
     const n = String(name ?? '');
     if (/nvidia|geforce|quadro|tesla/i.test(n)) return false;
     if (/amd|radeon/i.test(n)) return /graphics\s*$/i.test(n) && !/\b(RX|PRO|FirePro|Instinct)\b/i.test(n);
-    if (/intel/i.test(n)) return !/\bArc\b[^A-Za-z0-9]*(\(TM\)\s*)?[AB]\d{3}/i.test(n);
+    if (/intel/i.test(n)) return !/\bArc\b[^A-Za-z0-9]*(\(TM\)\s*)?(Pro\s+)?[AB]\d{2,3}\b/i.test(n);      // "Arc(TM) A750", "Arc B580", "Arc(TM) Pro B70" / "Pro B65" (0.2.34: the Pro cards have two digits and a "Pro")
     return false;
 }
 
@@ -39,6 +39,24 @@ export function isBigUma(card: Pick<FirstRunCard, 'name' | 'vramGb' | 'arch' | '
     if (!shared) return false;
     if (mem >= 48) return true;
     return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${name} ${arch}`) && (mem === 0 || mem >= 32);
+}
+
+/**
+ * ", 12 GB" after the card's name, or nothing when the memory is under 1 GB: a processor's graphics reports 128 MiB of memory of its own, and "0 GB" said
+ * the card has none (QA0234 GHV-N-10030).
+ */
+export function memoryWords(vramGb: number | null | undefined): string {
+    const gb = Number(vramGb) || 0;
+    return gb >= 1 ? `, ${Math.round(gb)} GB` : '';
+}
+
+/**
+ * The card the engine would be for is Intel graphics built into the processor (UHD / Iris Xe / "Arc(TM) Graphics"): the Windows Intel engine is built for Arc Pro B70 / B65 only, so
+ * no package of the update list fits it. One sentence says so; the raw package-by-package reasons stay out of the card (QA0234 GHV-N-10030).
+ */
+export function intelProcessorGraphics(gpus: FirstRunCard[]): boolean {
+    const first = firstRunCard(gpus);
+    return !!first && /intel/i.test(first.name) && builtIntoProcessor(first.name);
 }
 
 export function firstRunCard(gpus: FirstRunCard[]): FirstRunCard | undefined {
