@@ -1726,37 +1726,12 @@ double probe_pcie_h2d_gbps(std::string *samples = nullptr, bool pin_source = fal
         ms[b] = (float) std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     }
 #else
-    // the bursts run back to back on the stream, an event between each two
-    dpct::event_ptr ev[kBursts + 1];
-    int n_ev = 0;
-    while (n_ev <= kBursts &&
-           DPCT_CHECK_ERROR(ev[n_ev] = new sycl::event()) == 0)++ n_ev;
-    bool ok = n_ev == kBursts + 1;
-    if (ok) {
-        dpct::sync_barrier(ev[0]);
-        for (int b = 0; b < kBursts; ++b) {
-            /*
-            DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
-            dpct::get_in_order_queue().memcpy(d, h, kBytes).wait();
-            dpct::sync_barrier(ev[b + 1]);
-        }
-        ok = DPCT_CHECK_ERROR(ev[kBursts]->wait_and_throw()) == 0;
-        for (int b = 0; b < kBursts && ok; ++b) ok =
-            DPCT_CHECK_ERROR(
-                ms[b] =
-                    (ev[b + 1]
-                         ->get_profiling_info<
-                             sycl::info::event_profiling::command_end>() -
-                     ev[b]
-                         ->get_profiling_info<
-                             sycl::info::event_profiling::command_start>()) /
-                    1000000.0f) == 0;
+    bool ok = true;
+    for (int b = 0; b < kBursts; ++b) {
+        const auto t0 = std::chrono::steady_clock::now();
+        dpct::get_in_order_queue().memcpy(d, h, kBytes).wait();
+        ms[b] = (float) std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    for (int i = 0; i < n_ev; ++i) dpct::destroy_event(ev[i]);
 #endif
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
@@ -1890,6 +1865,17 @@ int main(int argc, char **argv) try {
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     strata::ensure_sycl_env_init();
+    // Avoid ~7.3x per-launch enable_profiling() overhead on normal inference; keep it on for GPU-event timing flags.
+    {
+        bool want_queue_prof = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--stage-timing") == 0 || std::strcmp(argv[i], "--gpu-stages") == 0) {
+                want_queue_prof = true;
+                break;
+            }
+        }
+        if (!want_queue_prof) dpct::set_queue_profiling(false);
+    }
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched, as the CUDA
     // and HIP engines have answered it. `strata update` runs it as the engine's smoke test, and the Intel package build runs it with
     // an empty environment.

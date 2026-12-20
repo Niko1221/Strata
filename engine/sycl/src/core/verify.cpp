@@ -268,6 +268,7 @@ int pipe_helper_cpu() {
     return -1;
 #endif
 }
+static thread_local std::function<void()>* g_stepped_on_publish = nullptr;
 const bool g_no_multi_gr = env_on("STRATA_NO_MULTI_GR");   // #783 PR-g: per-token GR reads/writes and generic-T kernels again
 const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: per-token K/V and indexer appends again
 
@@ -1231,7 +1232,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on() && !(batch_rec_ && b70_indirect_batch_)) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
+                // #6357: a device-planned window must also wait for this window's PLE rows
+                if ((ar_on() || device_plan_) && !(batch_rec_ && b70_indirect_batch_)) wait_flag_ge(m_flag_, 1, cs, m_wrec_, kWaitFirst);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             if (batch_rec_ && b70_indirect_batch_ && ple_native_bf16_enabled() && ple_native_postops_enabled() &&
@@ -2074,7 +2076,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ &&
+        if (sh_stream_on() && !prof_on_ && !g_stepped &&
             sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
             ev_join_ != nullptr) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
@@ -2883,7 +2885,8 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // rows are in place) before launch.
     const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
-    if (stepped_ar) {
+    static const bool nh_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
+    if (stepped_ar || (nh_pre && device_plan_ && !stepped_run && !ar_on())) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
@@ -2931,36 +2934,34 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
             const bool split = nxt < seg_kind_[T].size() && seg_kind_[T][nxt] == 0;
             static const bool pipe = [] { const char* e = std::getenv("STRATA_VERIFY_PIPE"); return !(e && e[0] == '0'); }();
             if (pipe && split) {
-                std::atomic<bool> done{false};
-                std::string herr;
                 try {
-                    const int helper_cpu = pipe_helper_cpu();
-                    std::thread th([&, helper_cpu]() {
-#if defined(__linux__)
-                        if (helper_cpu >= 0) {
-                            cpu_set_t s;
-                            CPU_ZERO(&s);
-                            CPU_SET(helper_cpu, &s);
-                            (void) pthread_setaffinity_np(pthread_self(), sizeof s, &s);
-                        }
-#endif
-                        try { run_pool(); } catch (const std::exception& e) { herr = e.what(); }
-                        done.store(true, std::memory_order_release);
-                    });
-                    while (!done.load(std::memory_order_acquire) && *(volatile uint32_t*) h_flagA_ != want)
-                        std::this_thread::yield();
-                    if (done.load(std::memory_order_acquire) && *(volatile uint32_t*) h_flagA_ != want) empty_plan();
-                    cs_->ext_oneapi_graph(*seg_[T][nxt]);   // flag A is up: its waits pass
-                    submitted[nxt] = 1;
-                    th.join();
+                    bool seg_submitted = false;
+                    std::function<void()> on_pub = [&]() {
+                        cs_->ext_oneapi_graph(*seg_[T][nxt]);   // flag A is up: GPU starts VRAM hits while CPU pool runs misses
+                        submitted[nxt] = 1;
+                        seg_submitted = true;
+                    };
+                    g_stepped_on_publish = &on_pub;
+                    try {
+                        run_pool();
+                    } catch (...) {
+                        g_stepped_on_publish = nullptr;
+                        throw;
+                    }
+                    g_stepped_on_publish = nullptr;
+                    if (!seg_submitted) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        if (*(volatile uint32_t*) h_flagA_ != want) empty_plan();
+                        cs_->ext_oneapi_graph(*seg_[T][nxt]);
+                        submitted[nxt] = 1;
+                    }
                 } catch (const std::exception& e) { err = std::string("verify: pipelined serve: ") + e.what(); return false; }
-                if (!herr.empty()) { err = "verify: pool: " + herr; return false; }
             } else {
                 run_pool();
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (*(volatile uint32_t*) h_flagA_ != want) empty_plan();
             }
-            copy_->wait();   // fetch_dma's copies and its flag-B host task
+            if (sink_.counts[2] != 0) copy_->wait();   // fetch_dma's copies and its flag-B host task
             std::atomic_thread_fence(std::memory_order_seq_cst);
             raise_flag(h_flagB_, want);
             if (want == 1 && do_ple) {   // layer 1's pre copies h_ple_ after layer 0's wait on the M flag
@@ -3508,6 +3509,10 @@ void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     _mm_sfence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+    if (auto* cb = g_stepped_on_publish) {
+        g_stepped_on_publish = nullptr;
+        (*cb)();
+    }
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -5131,7 +5136,8 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
         ms_host += ms_since(tp);
         return true;
     };
-    if (all_resident_) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows)
+    static const bool nh_svc = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
+    if (all_resident_ || (nh_svc && device_plan_)) {   // zero-doorbell or NO_HOST device-plan: gather PLE and raise flag 1
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;
