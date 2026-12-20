@@ -190,6 +190,27 @@ foreach(_f IN LISTS _src_files)
   if(_rel MATCHES "^src/bridge/")
     continue()
   endif()
+  # src/nemochonk is the same standalone-engine class, found by the moko hybrid
+  # flavor gate at 0.2.35 — the first pin carrying nemochonk, 0.2.35's headline
+  # model. STRATA_BUILD_NEMOCHONK and _PACK are OFF in the root build and the
+  # package turns neither on: the runtime that wants them (strata-nemochonk, the
+  # Mistral 5 NemoChonk-Nano-95B/Flash-422B native engine) opens its own
+  # project(), builds its own device lanes (NEMOCHONK_CUDA/HIP/SYCL), and never
+  # rides the hybrid mirror — no engine-tree backend names any of its sources
+  # (cuda.cmake/hip.cmake), and the strata binary's compile set knew nothing of
+  # it before 0.2.35. The glob mirrored its .cu files anyway and the flavor gate
+  # stopped twice on them: the HIP mirror of nc_engine.cu died on nc_mmproj.hpp's
+  # "third_party/stb/stb_image.h" (the engine-root include the mirror carries no
+  # path for), and ncx/ncx_bw_mma_probe.cu — a standalone sm_120a fragment
+  # layout check, "not part of any target" by its own header line — died on
+  # NVIDIA-only '+f' asm constraints. The family also carries the mains the glob
+  # must never collect twice (ncx_main.cu, the pack engines' mains, the probes'
+  # — q36ref.cu's is the one hipdual_main the archive tolerates). The whole
+  # family joins the dsv41/split/image/inkling2/hy4flash_gguf/ling32/q4lite/
+  # bridge exclusions: mere presence in src/ is not a consumer.
+  if(_rel MATCHES "^src/nemochonk/")
+    continue()
+  endif()
   if(_rel MATCHES "\\.cu$")
     # Keep the .cu name so a sibling #include "foo.cu" still resolves, and
     # compile a .hip link of the same file. Tests, benches, and the NVFP4
