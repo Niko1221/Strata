@@ -107,6 +107,9 @@ struct Spec2 {
         double t_draft = 0, t_verify = 0;
     } st;
 
+    // NCX_SPEC_SAMPLED=1 at temperature > 0: the token drawn from row i of the verify window (rows are asked in order, never past the first rejected draft)
+    std::function<int(int)> sample;
+    float sample_cut = 20.f;
     explicit Spec2(Engine& eng) : e(eng) {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;
@@ -424,6 +427,13 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.record_hist = false;
         e.logits(0, K + 1);
         e.argmax_rows(K + 1, am);
+    }
+    if (S.sample) {  // each row's token is drawn from the model's own distribution, in order; a draft is kept when the draw is that token (exactly plain sampling)
+        e.row_cands(K + 1, S.sample_cut, true);
+        for (int j = 0; j <= K; ++j) {
+            am[j] = S.sample(j);
+            if (j < K && am[j] != chain[(size_t)j]) break;
+        }
     }
     int n_acc = 0;
     while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
