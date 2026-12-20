@@ -14,6 +14,7 @@ def configure(parser):
     device.add_argument("--device", type=int)
     device.add_argument("--gpus", help="two CUDA indices, e.g. 0,1 (auto-detect by default)")
     parser.add_argument("--qsa-index", help="custom packed index or off (default: adjacent muse.qsa)")
+    parser.add_argument("--vram-only", action="store_true", help="no weight streaming or CPU hidden-state relay after load")
     parser.add_argument("--vram-budget-mib", type=int)
     parser.add_argument("--ram-budget-mib", type=int)
     parser.add_argument("--nvme-dir", type=Path)
@@ -69,7 +70,9 @@ def run(args):
                str(args.model_path.resolve(strict=True)), "--serve", "--ctx", "8224"]
         flags = gpu_flags(args)
         cmd.extend(flags)
-        if flags and args.ram_budget_mib is None:
+        if getattr(args, "vram_only", False) or os.environ.get("STRATA_MUSE_VRAM_ONLY") == "1":
+            cmd.append("--vram-only")
+        elif flags and args.ram_budget_mib is None:
             cmd.extend(["--ram-budget-mib", "12288"])
         for key in ("qsa_index", "vram_budget_mib", "ram_budget_mib", "nvme_dir"):
             value = getattr(args, key)

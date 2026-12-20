@@ -20,7 +20,7 @@ def write_stack(src, dst, data_start, t, chunk):
         return
     # In Q4_K only d and dmin need scaling. Keep the packed scales and codes.
     src.seek(base)
-    raw = np.fromfile(src, dtype=np.uint8, count=t.dense.nbytes()).reshape(t.n_embd, sum(BLOCKS), 144)
+    raw = np.frombuffer(bytearray(src.read(t.dense.nbytes())), dtype=np.uint8).reshape(t.n_embd, sum(BLOCKS), 144)
     scales = raw[:, :, :4].view("<f2")
     with np.errstate(over="raise", invalid="raise"):
         scales *= 4

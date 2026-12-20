@@ -438,6 +438,7 @@ void usage() {
                 "  keeps N MiB free beside them (default 1024), --ram-budget-mib N is the host RAM for the\n"
                 "  streamed weights (a quarter pinned, the rest pageable) and --nvme-dir DIR holds the overflow\n"
                 "  spill file.  --print-placement prints the decision table and exits without serving.\n"
+                "  --vram-only keeps weights and hidden states on GPU after loading, requires P2P for two GPUs\n"
                 "  --serve speaks the engine line protocol (READY, then GEN requests answered with PP / T / DONE;\n"
                 "  STOP cancels), the same one the NemoChonk runner speaks; --ctx caps its context.\n");
 }
@@ -451,7 +452,9 @@ int run(int argc, char** argv) {
     int second = -1;
     bool serve_mode = false;
     PlacementOptions placement;
-    bool placement_flags = false;
+    const char* local_vram_only = std::getenv("STRATA_MUSE_VRAM_ONLY");
+    placement.vram_only = local_vram_only && std::string(local_vram_only) == "1";
+    bool placement_flags = placement.vram_only;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -512,6 +515,9 @@ int run(int argc, char** argv) {
         } else if (a == "--nvme-dir") {
             placement.nvme_dir = next("--nvme-dir");
             placement_flags = true;
+        } else if (a == "--vram-only") {
+            placement.vram_only = true;
+            placement_flags = true;
         } else if (a == "--print-placement") {
             placement.print_placement = true;
             placement_flags = true;
@@ -548,6 +554,15 @@ int run(int argc, char** argv) {
         if (device < 0 && !placement.qsa_path.empty() && placement.qsa_path != "off") {
             std::fprintf(stderr, "--qsa-index needs a CUDA device\n");
             return 2;
+        }
+        if (placement.vram_only) {
+            if (device < 0 || placement.ram_budget_mib > 0 || !placement.nvme_dir.empty() ||
+                (!placement.qsa_path.empty() && placement.qsa_path != "off")) {
+                std::fprintf(stderr, "--vram-only requires CUDA without host staging, NVMe spill or CPU QSA\n");
+                return 2;
+            }
+            placement.qsa_path = "off";
+            placement.ram_budget_mib = 0;
         }
         const GgufModel model = GgufModel::open(model_path);
         Config cfg;

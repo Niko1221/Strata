@@ -95,3 +95,11 @@ Only the first read matched [joaoalvarenga's INT4 Q4_K GGUF](https://huggingface
 | Dense | `24ae7b3e9eee2b13932d996ede469c20011618a8e29ca7e631757fc34ea0c3e7` |
 | MoE-4 | `4ecc0619ef71805ed3185b7e7a791327b0591a5863cc5555189eeb4aaf794c11` |
 | Packed QSA | `6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba` |
+
+## Host memory policy
+
+On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budget when CUDA is selected without an explicit RAM budget. Two GPUs can relay hidden states through host memory. The desktop preset uses the same Terminal code.
+
+Set STRATA_MUSE_VRAM_ONLY=1 for a local user or pass --vram-only to the Terminal or native runner to disallow host weight streaming and hidden-state relay after loading. Restart the launching app or shell after changing its environment. Leave the variable unset on other machines. This switch only applies to Muse inference. It does not change the OS, other models or Julietta training.
+
+This mode requires CUDA and enough VRAM. Two cards need direct peer access. Unsupported pairs fail before the layers load. An adjacent QSA index is skipped because scoring currently runs on the CPU. Explicit CPU QSA, positive RAM budgets, NVMe spill and dynamic CPU routing are incompatible with this mode. File mapping, initial weight upload, token input and final logits still involve host memory. This is not direct storage-to-GPU I/O.

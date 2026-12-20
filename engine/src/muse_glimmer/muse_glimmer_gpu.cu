@@ -24,6 +24,7 @@
 
 #include "placement.hpp"
 #include "muse_index.hpp"
+#include "muse_compact.cuh"
 
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -313,6 +314,10 @@ public:
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
+        const bool strict = placement && placement->vram_only;
+        if (strict && (!placement->qsa_path.empty() || std::getenv("STRATA_MUSE_EXPERT_PROBE") ||
+                       std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
+            throw std::runtime_error("VRAM-only inference excludes CPU QSA and diagnostic readback");
         if (placement && !placement->qsa_path.empty()) load_index(placement->qsa_path);
         if (placement != nullptr) plan(*placement, w);
         if (!first_) emb_ = make_tiered(w, "token_embd.weight", V, N);
@@ -335,11 +340,30 @@ public:
             L.pf = upload_vec(w, t("post_ffw_norm.weight"), N);
             if (g.n_expert > 1) {
                 L.moe = true;
-                L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
+                L.router_bias = w.vec(t("exp_probs_b.bias"), g.n_expert);
+                // A constant all-active router always selects 0,1,2,3 in that order.
+                // Check every entry, since trained routers can have the same shape.
+                if (g.n_expert == 4 && g.n_expert_used == 4 && !L.router_bias &&
+                    !std::getenv("STRATA_MUSE_DISABLE_FUSION")) {
+                    Mat router = w.mat(t("ffn_gate_inp.weight"));
+                    bool uniform = router && router.rows == 4 && router.cols == N && router.raw_type == 0;
+                    for (int e = 0; uniform && e < 4; ++e) {
+                        const float* row = router.row(e);
+                        uniform = std::all_of(row, row + N, [](float v) { return v == 0.25f; });
+                    }
+                    if (uniform) L.fixed_route = Routing{{0, 1, 2, 3}, {0.25, 0.25, 0.25, 0.25}};
+                }
+                if (strict && L.fixed_route.experts.empty())
+                    throw std::runtime_error("VRAM-only inference requires a fixed GPU expert route");
+                if (L.fixed_route.experts.empty())
+                    L.router = make_tiered(w, t("ffn_gate_inp.weight"), g.n_expert, N);
                 L.gate_exps = make_tiered(w, t("ffn_gate_exps.weight"), FF * g.n_expert, N);
                 L.up_exps = make_tiered(w, t("ffn_up_exps.weight"), FF * g.n_expert, N);
-                L.down_exps = make_tiered(w, t("ffn_down_exps.weight"), N * g.n_expert, FF);
-                L.router_bias = w.vec(t("exp_probs_b.bias"), g.n_expert);   // nullptr when the file has none
+                const auto dn = t("ffn_down_exps.weight");
+                if (!L.fixed_route.experts.empty() && N == 6656 && FF == 5120 &&
+                    !std::getenv("STRATA_MUSE_EXPERT_PROBE") && !std::getenv("STRATA_MUSE_SEPARATE_DOWN"))
+                    L.compact = compact_down(w, dn, L.down_exps);
+                if (!L.compact) L.down_exps = make_tiered(w, dn, N * g.n_expert, FF);
             } else {
                 L.fg = make_tiered(w, t("ffn_gate.weight"), FF, N);
                 L.fu = make_tiered(w, t("ffn_up.weight"), FF, N);
@@ -351,10 +375,22 @@ public:
         for (int64_t l = first_; l < last_; ++l) {
             Layer& L = layers_[(size_t) l];
             for (TieredMat* m : {&L.wq, &L.wk, &L.wv, &L.wg, &L.wo}) stream_order_.push_back(m);
-            if (L.moe)
-                for (TieredMat* m : {&L.router, &L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
-            else
+            if (L.moe) {
+                if (L.fixed_route.experts.empty()) stream_order_.push_back(&L.router);
+                for (TieredMat* m : {&L.gate_exps, &L.up_exps, &L.down_exps}) stream_order_.push_back(m);
+            } else
                 for (TieredMat* m : {&L.fg, &L.fu, &L.fd}) stream_order_.push_back(m);
+        }
+        const auto fused = std::count_if(layers_.begin(), layers_.end(),
+            [](const Layer& l) { return !l.fixed_route.experts.empty(); });
+        if (fused) {
+            std::fprintf(stderr, "CUDA %d Muse fused gate/up for %lld all-active layers\n", dev_, (long long) fused);
+            moe_up_ = alloc((size_t) (4 * FF));
+            const auto compact = std::count_if(layers_.begin(), layers_.end(), [](const Layer& l) { return l.compact; });
+            if (compact) {
+                std::fprintf(stderr, "CUDA %d Muse compact Q4_K reduction for %lld layers\n", dev_, (long long) compact);
+                compact_fg_ = alloc(19968);
+            }
         }
         if (last_ == g.n_layers) stream_order_.push_back(&out_);
         for (size_t i = 0; i < stream_order_.size(); ++i) stream_order_[i]->order = (int64_t) i;
@@ -401,6 +437,11 @@ public:
         }
     }
 
+    void connect_peer(CudaModel& next) {
+        peer_out_ = next.x_;
+        peer_device_ = next.dev_;
+        next.peer_input_ = true;
+    }
     const Config& config() const override { return cfg_; }
     int64_t position() const override { return pos_; }
 
@@ -425,10 +466,10 @@ public:
             use_seen_ = -1;
             prefetch_cursor_ = 0;
             prefetch_next();
-            if (first_) {
+            if (first_ && !peer_input_) {
                 if (logits.size() != (size_t) N) throw std::runtime_error("invalid layer handoff");
                 cuda_check(cudaMemcpy(x_, logits.data(), N * sizeof(float), cudaMemcpyHostToDevice), "receive hidden state");
-            } else {   // the embedding: a quantized table through iq_embed_rows, else its row copied
+            } else if (!first_) {   // the embedding: a quantized table through iq_embed_rows, else its row copied
                 const GpuMat& E = use(emb_);
                 if (emb_.type >= 0 && E.raw != nullptr) {
                     const int32_t t32 = (int32_t) token;
@@ -472,26 +513,38 @@ public:
                 k_add<<<blocks_of(N), kThreads>>>(x_, aout_, (int) N);
                 cuda_check(cudaMemcpy(h_, x_, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice), "the residual copy");
                 launch_rms_norm(h_, L.fn, N, 1);
-                if (L.moe) {
-                    // The expertified FFN. The router's logits come from the card; the selection is the
-                    // CPU's route_token. gate and up stay staged while every selected expert runs (each
-                    // tensor is used once a token, which is what the prefetch order assumes), and the
-                    // combine accumulates in double.
-                    gemv_t(L.router, h_, rl_);
-                    std::vector<float> host_rl((size_t) NE);
-                    cuda_check(cudaMemcpy(host_rl.data(), rl_, (size_t) NE * sizeof(float), cudaMemcpyDeviceToHost), "the router");
-                    const Routing rt = route_token(host_rl.data(), L.router_bias, NE, K);
-                    const GpuMat& G = use(L.gate_exps);
-                    const GpuMat& U = use(L.up_exps);
-                    for (size_t i = 0; i < rt.experts.size(); ++i) {
-                        const int64_t e = rt.experts[i];
-                        gemv_rows(G, h_, fg_, e * FF, FF);
-                        gemv_rows(U, h_, fu_, e * FF, FF);
-                        k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
-                        cuda_check(cudaMemcpy(moe_fg_ + i * FF, fg_, (size_t) FF * sizeof(float), cudaMemcpyDeviceToDevice), "the expert output");
+                if (L.compact) {
+                    gemv_t(L.gate_exps, h_, moe_fg_);
+                    gemv_t(L.up_exps, h_, moe_up_);
+                    k_compact_swiglu<<<blocks_of(19968), kThreads>>>(moe_fg_, moe_up_, compact_fg_);
+                    gemv_t(L.down_exps, compact_fg_, fd_);
+                } else if (L.moe) {
+                    Routing dynamic;
+                    const bool fixed = !L.fixed_route.experts.empty();
+                    if (fixed) {
+                        // Concatenated rows share the same input. Keep the four separate
+                        // down projections and their original double-precision reduction.
+                        gemv_t(L.gate_exps, h_, moe_fg_);
+                        gemv_t(L.up_exps, h_, moe_up_);
+                        k_swiglu<<<blocks_of(4 * FF), kThreads>>>(moe_fg_, moe_up_, (int) (4 * FF));
+                    } else {
+                        gemv_t(L.router, h_, rl_);
+                        std::vector<float> host_rl((size_t) NE);
+                        cuda_check(cudaMemcpy(host_rl.data(), rl_, (size_t) NE * sizeof(float), cudaMemcpyDeviceToHost), "the router");
+                        dynamic = route_token(host_rl.data(), L.router_bias, NE, K);
+                        const GpuMat& G = use(L.gate_exps);
+                        const GpuMat& U = use(L.up_exps);
+                        for (size_t i = 0; i < dynamic.experts.size(); ++i) {
+                            const int64_t e = dynamic.experts[i];
+                            gemv_rows(G, h_, fg_, e * FF, FF);
+                            gemv_rows(U, h_, fu_, e * FF, FF);
+                            k_swiglu<<<blocks_of(FF), kThreads>>>(fg_, fu_, (int) FF);
+                            cuda_check(cudaMemcpy(moe_fg_ + i * FF, fg_, (size_t) FF * sizeof(float), cudaMemcpyDeviceToDevice), "the expert output");
+                        }
+                        done(L.gate_exps);
+                        done(L.up_exps);
                     }
-                    done(L.gate_exps);
-                    done(L.up_exps);
+                    const Routing& rt = fixed ? L.fixed_route : dynamic;
                     cuda_check(cudaMemset(moe_acc_, 0, (size_t) N * sizeof(double)), "the combine");
                     const GpuMat& Dn = use(L.down_exps);
                     // Diagnostics only, limited to the first two steps of the process.
@@ -532,9 +585,13 @@ public:
                 dump_hidden(l, N);
             }
             if (last_ < g.n_layers) {
-                logits.resize((size_t) N);
                 cuda_check(cudaGetLastError(), "first GPU kernels");
-                cuda_check(cudaMemcpy(logits.data(), x_, N * sizeof(float), cudaMemcpyDeviceToHost), "send hidden state");
+                if (peer_out_) {
+                    cuda_check(cudaMemcpyPeer(peer_out_, peer_device_, x_, dev_, N * sizeof(float)), "peer hidden state");
+                } else {
+                    logits.resize((size_t) N);
+                    cuda_check(cudaMemcpy(logits.data(), x_, N * sizeof(float), cudaMemcpyDeviceToHost), "send hidden state");
+                }
                 ++pos_;
                 ++step_no_;
                 return true;
@@ -612,6 +669,8 @@ private:
         float* pa = nullptr;
         float* fn = nullptr;
         bool moe = false;
+        bool compact = false;
+        Routing fixed_route;   // mechanical four-way split only
         TieredMat fg, fu, fd;            // the dense FFN
         TieredMat router, gate_exps, up_exps, down_exps;   // the expertified FFN
         const float* router_bias = nullptr;                // exp_probs_b.bias, when the file has one
@@ -642,6 +701,8 @@ private:
             if (want == stage) break;
             stage = want;
         }
+        if (o.vram_only && stage > 0)
+            throw std::runtime_error("VRAM-only inference excludes host weight staging");
         if (!best.fits)
             throw std::runtime_error("Muse-Glimmer CUDA: the model does not fit VRAM + RAM + the NVMe spill; "
                                      "raise a budget or free space");
@@ -887,6 +948,43 @@ private:
     // ---- the tensors -------------------------------------------------------------------------------
     /// A forward matrix: resident when the plan says VRAM (the default path: everything), else a host
     /// copy (pinned or pageable) or a spill-file range, with an event for its staging.
+    // Merge the four equal coefficients into the Q4_K d and dmin fields.
+    // Preserve each expert's codes and the original 78-block reduction order.
+    bool compact_down(const WeightSource& w, const std::string& name, TieredMat& out) {
+        const auto it = plan_index_.find(name);
+        if (it != plan_index_.end() && plan_.mats[it->second].tier != Tier::kVram) return false;
+        const Mat m = w.mat(name);
+        constexpr size_t n = 6656, block = 144, row = 78 * block;
+        if (!m || !m.raw || m.raw_type != 12 || m.rows != 4 * n ||
+            m.cols != 5120 || m.raw_row_bytes != 20 * block) return false;
+        size_t free_bytes = 0, total = 0;
+        cuda_check(cudaMemGetInfo(&free_bytes, &total), "compact VRAM availability");
+        const size_t bytes = 4 * n * m.raw_row_bytes;
+        if (free_bytes < bytes + n * row + (32ULL << 20)) return false;
+        auto temp = [](size_t bytes) {
+            void* p = nullptr;
+            cuda_check(cudaMalloc(&p, bytes), "compact device allocation");
+            return DevPtr(p);
+        };
+        auto src = temp(bytes), dst = temp(n * row), bad = temp(sizeof(unsigned));
+        cuda_check(cudaMemcpy(src.get(), m.raw, bytes, cudaMemcpyHostToDevice), "upload expert blocks");
+        cuda_check(cudaMemset(bad.get(), 0, sizeof(unsigned)), "clear compact status");
+        k_pack_down<<<n, kThreads>>>((const unsigned*) src.get(), (unsigned*) dst.get(), (unsigned*) bad.get());
+        cuda_check(cudaGetLastError(), "compact Q4_K launch");
+        unsigned invalid = 0;
+        cuda_check(cudaMemcpy(&invalid, bad.get(), sizeof(invalid), cudaMemcpyDeviceToHost), "compact status");
+        if (invalid) return false;
+        out.name = name;
+        out.rows = out.resident.rows = n;
+        out.cols = out.resident.cols = 19968;
+        out.type = out.resident.type = 12;
+        out.bytes = n * row;
+        out.resident.raw = dst.get();
+        owned_.push_back(std::move(dst));
+        xq_cols_ = std::max<int64_t>(xq_cols_, out.cols);
+        return true;
+    }
+
     TieredMat make_tiered(const WeightSource& w, const std::string& name, int64_t rows, int64_t cols) {
         Mat m = w.mat(name);
         if (!m) throw std::runtime_error("Muse-Glimmer CUDA: the model has no tensor " + name);
@@ -1038,6 +1136,11 @@ private:
         return (float*) p;
     }
 
+    float* moe_up_ = nullptr;
+    float* compact_fg_ = nullptr;
+    float* peer_out_ = nullptr;
+    int peer_device_ = -1;
+    bool peer_input_ = false;
     Config cfg_;
     int dev_ = 0;
     int64_t first_, last_;
@@ -1107,9 +1210,21 @@ public:
         if (a == b || layers < 2) throw std::runtime_error("need two devices and at least two layers");
         const int64_t cut = std::clamp<int64_t>(layers * pa.totalGlobalMem / (pa.totalGlobalMem + pb.totalGlobalMem), 1, layers - 1);
         PlacementOptions local = options ? *options : PlacementOptions{};
+        int peer = 0;
+        if (local.vram_only) {
+            cuda_check(cudaDeviceCanAccessPeer(&peer, a, b), "peer access check");
+            if (!peer) throw std::runtime_error("VRAM-only inference needs CUDA P2P, host relay refused");
+        }
         if (local.ram_budget_mib > 0) local.ram_budget_mib /= 2;
         a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
         b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
+        if (peer) {
+            cuda_check(cudaSetDevice(a), "enable peer device");
+            const auto status = cudaDeviceEnablePeerAccess(b, 0);
+            if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            else cuda_check(status, "enable direct peer access");
+            a_->connect_peer(*b_);
+        }
         std::fprintf(stderr, "CUDA %d %s layers [0,%lld), CUDA %d %s layers [%lld,%lld)\n",
                      a, pa.name, (long long) cut, b, pb.name, (long long) cut, (long long) layers);
     }

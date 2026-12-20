@@ -1001,7 +1001,7 @@ int main(int argc, char** argv) {
                 W.mats[dense.name] = std::move(dense);
             }
             std::vector<float>& router = W.mats.at(tn(l, "ffn_gate_inp.weight")).values;
-            std::fill(router.begin(), router.end(), 0.0f);       // a uniform router
+            std::fill(router.begin(), router.end(), 0.25f);      // mechanical all-active router
         }
         Config dense_cfg = moe_cfg;
         dense_cfg.g.n_expert = 1;

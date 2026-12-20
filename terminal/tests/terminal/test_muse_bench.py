@@ -40,3 +40,19 @@ class MuseBenchTests(unittest.TestCase):
             self.assertEqual(gpu_flags(parser.parse_args(base)), ["--gpus", "0,1"])
             self.assertEqual(gpu_flags(parser.parse_args(base + ["--device", "1"])), ["--device", "1"])
             run.assert_called_once()
+
+    def test_vram_only_scope(self):
+        import argparse
+        import os
+        from unittest.mock import patch
+        from strata_cli.muse_bench import configure, run
+        parser = configure(argparse.ArgumentParser())
+        args = parser.parse_args(["--engine", __file__, "--model-path", __file__, "--device", "1"])
+        for setting, strict in (("1", True), ("0", False), ("", False)):
+            with patch.dict(os.environ, {"STRATA_MUSE_VRAM_ONLY": setting}), \
+                    patch("strata_cli.muse_bench.subprocess.run") as proc:
+                proc.return_value.stdout = self.sample
+                self.assertEqual(run(args), 0)
+                command = proc.call_args.args[0]
+                self.assertEqual("--vram-only" in command, strict)
+                self.assertEqual("--ram-budget-mib" in command, not strict)

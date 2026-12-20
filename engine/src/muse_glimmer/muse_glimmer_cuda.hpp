@@ -10,6 +10,23 @@
 
 #include "forward.hpp"
 
+namespace strata::muse_glimmer {
+
+/// The tiered placement's budgets (opt-in: without it every weight stays resident, the default path).
+/// A matrix that does not fit VRAM is streamed to the card per use from pinned RAM, pageable RAM, or an
+/// NVMe spill file with a 64-bit seek index; the plan is ms/GiB-priced (placement.hpp).
+struct PlacementOptions {
+    std::string qsa_path;
+    int64_t vram_budget_mib = -1;   ///< the weights' VRAM; < 0: the card's free memory
+    int64_t reserve_mib = -1;       ///< kept free beside the weights; < 0: 1024 when a budget is given
+    int64_t ram_budget_mib = -1;    ///< host RAM for streamed weights (a quarter pinned, the rest pageable); < 0: none
+    std::string nvme_dir;          ///< where the overflow spill file goes; empty: no spill
+    bool print_placement = false;
+    bool vram_only = false;  ///< prohibit host weight staging and hidden-state relay
+};
+
+}  // namespace strata::muse_glimmer
+
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
 
 #include <memory>
@@ -28,18 +45,6 @@ struct CudaDevice {
 
 /// The CUDA devices this build can see (empty when none is usable).
 std::vector<CudaDevice> cuda_devices();
-
-/// The tiered placement's budgets (opt-in: without it every weight stays resident, the default path).
-/// A matrix that does not fit VRAM is streamed to the card per use from pinned RAM, pageable RAM, or an
-/// NVMe spill file with a 64-bit seek index; the plan is ms/GiB-priced (placement.hpp).
-struct PlacementOptions {
-    std::string qsa_path;
-    int64_t vram_budget_mib = -1;   ///< the weights' VRAM; < 0: the card's free memory
-    int64_t reserve_mib = -1;       ///< kept free beside the weights; < 0: 1024 when a budget is given
-    int64_t ram_budget_mib = -1;    ///< host RAM for streamed weights (a quarter pinned, the rest pageable); < 0: none
-    std::string nvme_dir;          ///< where the overflow spill file goes; empty: no spill
-    bool print_placement = false;
-};
 
 /// The decision table for `cfg`'s matrices on `device` under `placement`'s budgets - the form
 /// --print-placement prints.  It reads the tensors' sizes through `weights` and uploads nothing.

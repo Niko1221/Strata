@@ -30,3 +30,11 @@ test('text is kept out of the process command line', async () => {
     return {stdout: '{"text":"日本"}'};
   });
 });
+
+test('VRAM-only preset propagates to the Terminal', async () => {
+  await benchmark('moe4', '', {...env, STRATA_MUSE_VRAM_ONLY: '1'}, async (_, args) => {
+    assert.ok(args.includes('--vram-only'));
+    assert.ok(!args.includes('--ram-budget-mib'));
+    return {stdout: '{}'};
+  });
+});

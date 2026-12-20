@@ -42,3 +42,23 @@ def test_down(tmp_path):
     restored = np.concatenate([r[:, :b] for r,b in zip(result, BLOCKS)], axis=1)
     restored[:, :, :4].view("<f2")[:] *= 0.25
     assert np.array_equal(raw, restored)
+
+
+def test_kl_strict(tmp_path):
+    from muse_kl import compare
+    a, b = tmp_path / "a", tmp_path / "b"
+    np.array([0, 0, 0, 0], dtype="<f4").tofile(a)
+    b.write_bytes(a.read_bytes())
+    assert compare(a, b, 2)["passed"]
+    np.array([0, 0, 0, np.log(3)], dtype="<f4").tofile(b)
+    r = compare(a, b, 2)
+    assert r["max_kl"] == pytest.approx(0.5 * np.log(4/3))
+    assert not r["passed"] and r["exact_rows"] == 1
+    np.array([1, 1, 0, 0], dtype="<f4").tofile(b)
+    assert not compare(a, b, 2)["passed"]
+    np.array([0, 0, 0, np.nan], dtype="<f4").tofile(b)
+    with pytest.raises(ValueError):
+        compare(a, b, 2)
+    b.write_bytes(b"")
+    with pytest.raises(ValueError):
+        compare(a, b, 2)

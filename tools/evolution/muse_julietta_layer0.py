@@ -52,7 +52,7 @@ def gpu(x, grad=False):
     return jt.from_numpy(np.ascontiguousarray(x), 'cuda', grad)
 
 
-def features(root, test=False):
+def features(root, test=False, with_input=False):
     # Independent length-one inputs. The sole value has attention probability one.
     if test:
         emb = read(root, 'test.bin', '993b158a70130326a2d67f61532649335d47e034463c13c66028cbdd1c2e4212')
@@ -79,6 +79,8 @@ def features(root, test=False):
     f = (g / (1 + np.exp(-g))) * project(h, 1648769440, 19968)
     down = q4(data, 1723529632-base, 6656, 19968)
     teacher = jt.linear(gpu(f), gpu(down), None).cpu().numpy().copy()
+    if with_input:
+        return h, f, down, teacher
     return f, down, teacher
 
 
