@@ -69,7 +69,7 @@ class Fake(unittest.TestCase):
     def servers(self, a, b, c, extra=()):
         self.srv = (a, b, c)
         self.port_site = {a.port: SITES[0], b.port: SITES[1], c.port: SITES[2]}
-        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None: tagged(a, b, c, extra)))
+        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None, rehost=None: tagged(a, b, c, extra)))
 
     def setting(self, word):
         self.stack.enter_context(mock.patch.object(setup, "source_setting", return_value=(word, "the test")))
