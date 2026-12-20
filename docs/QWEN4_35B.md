@@ -519,3 +519,19 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+
+## 16. Optional four-column projection on Strix Halo (HIP, GGUF)
+
+For a `q4_lite` build with `-DSTRATA_HALO_Q4_BUILD=ON`, set `STRATA_HALO_Q4=1` and
+`STRATA_HALO_Q4_INJECT_EXACT=1` in the engine environment to try a narrower kernel during prefill.
+This second switch defaults to off, independently of `STRATA_HALO_Q4_EXACT`. Unset it or use `0` to return to the usual path.
+
+The kernel follows the three-way reduction order observed with rocBLAS `5.5.0.cd957402` on the integrated
+40-CU Radeon 8060S. It only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
+1–4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
+selections keep their existing paths.
+
+Mode `1` compares all four FP32 outputs per row with the library on first use and whenever the row count or stride
+changes. Mode `2` repeats that check on every eligible call and is for diagnosis. Look for `halo_inject_check`
+in stderr. A bit mismatch disables the kernel for that GEMM instance and reruns the current projection through
+the library. A successful shape check covers only the inputs checked. Both modes leave decoding alone.

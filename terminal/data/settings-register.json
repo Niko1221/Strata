@@ -17139,6 +17139,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HALO_Q4_INJECT_EXACT",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/halo_inject.inc",
+     "line": 52,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:526"
+   ],
+   "status": "opt-in",
+   "owner": "gpu-strixhalo-q4",
+   "note": "Qwen4 HC injection on the Radeon 8060S with STRATA_HALO_Q4=1 and rocBLAS 5.5.0.cd957402. Use 1 to compare the first call and each shape change against the library or 2 to check every eligible call. A mismatch falls back to the library.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HALO_Q4_KV_AUTO",
    "backends": [
     "cuda-hip"

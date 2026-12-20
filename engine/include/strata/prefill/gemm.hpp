@@ -49,6 +49,14 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+#if defined(STRATA_HALO_Q4_BUILD)
+    // Opt-in gfx1151 HC inject. Only the four-column BF16 projection calls this.
+    enum class Inject { skip, ready, error };
+    static int halo_inject_mode();
+    Inject halo_inject(const uint16_t* x, int64_t ld, const uint16_t* w, float* y, float* ref,
+                       int64_t t, std::string& err);
+#endif
+
     /// Y = X . W^T with both in FP16 (bits).
     /// Multi-stream bit-exact FP16 GEMM helper (R9700 EXACT=1 concurrent resident experts).
     static void* make_f16_handle(void* stream);
@@ -113,6 +121,9 @@ public:
 #endif  // STRATA_RTX30_CUDA
 
 private:
+#if defined(STRATA_HALO_Q4_BUILD)
+    int inject_shape_ = 0;  // 0 unchecked, negative disabled, otherwise last verified (T, stride)
+#endif
     void* handle_ = nullptr;
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;

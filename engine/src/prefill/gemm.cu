@@ -4,6 +4,9 @@
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#if defined(STRATA_HALO_Q4_BUILD)
+#include "strata/core/halo_q4.hpp"
+#endif
 #include "gemm_r9700.inc"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -1180,6 +1183,10 @@ void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 #else
 void gemm_set_dense_f32(int) {}
 #endif
+#if defined(STRATA_HALO_Q4_BUILD)
+#include "halo_inject.inc"
+#endif
+
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};

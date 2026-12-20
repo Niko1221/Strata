@@ -6141,6 +6141,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
+#if defined(STRATA_HALO_Q4_BUILD)
+                // Only replace the separate BF16 product. Leave both existing fusion paths alone.
+                if (!hcd && !inj_ready && Gemm::halo_inject_mode() && !pf_fuse_inject_mode() &&
+                    !m.xn16_lo && !xf16 && HC == 4 && D == 8192 &&
+                    wi->kind == core::WeightKind::Bf16InF32 && wi->data &&
+                    wi->ne0 == D && wi->ne1 == HC && !wi->q8_scale) {
+                    const auto status = m.gemm.halo_inject(m.xn16, ldx, (const uint16_t*) wi->data,
+                                                           inj_cur, inj_alt, T, err);
+                    if (status == Gemm::Inject::error) return false;
+                    inj_ready = status == Gemm::Inject::ready;
+                }
+#endif
                 if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
