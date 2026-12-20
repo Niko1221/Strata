@@ -33,6 +33,8 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
+#else
+#include <tlhelp32.h>
 #endif
 
 #include <algorithm>
@@ -46,6 +48,7 @@
 #include <deque>
 #include <fstream>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <sstream>
 #include <limits>
@@ -169,6 +172,35 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
 bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
     return available >= step + reserve;
 }
+
+#if defined(_WIN32)
+    // #4051 follow-up (2026-12-14): the RAM wait exists for an engine that was still exiting and is
+    // seconds from giving its arena back.  A solo start has no such engine: measured, a solo short-RAM
+    // start waited the full 20 s, stayed 0.04 GiB short and fell back to mmap anyway.  Any other
+    // process whose image name starts with "strata" (the engine family; the vision sidecar never holds
+    // an arena) counts as a possible arena holder - a false positive costs today's wait, a false skip
+    // costs one mmap-fallback start, so the check errs toward waiting whenever it cannot tell.
+    bool companion_engine_alive() {
+        const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return true;   // cannot tell: wait (today's behavior)
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof pe;
+        const DWORD self = GetCurrentProcessId();
+        bool alive = false;
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == self) continue;
+                if (_wcsnicmp(pe.szExeFile, L"strata", 6) == 0 &&
+                    _wcsnicmp(pe.szExeFile, L"strata-vision", 13) != 0) {
+                    alive = true;
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+        return alive;
+    }
+#endif
 
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
     std::istringstream in(meminfo_text);
@@ -2700,6 +2732,88 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
     fill_many(todo);
 }
 
+bool FileExpertSource::read_layer_regions(int64_t layer, uint8_t* const* dst, uint64_t* skip_out) const {
+    if (direct_.empty() || role_ptr_.empty() || layer < 0 || layer >= n_layers_) return false;
+    const uint64_t kSector = direct_sector_ >= 4096 ? direct_sector_ : 4096ull;
+#if defined(_WIN32)
+    OVERLAPPED ov[3];
+    HANDLE ev[3] = {nullptr, nullptr, nullptr};
+    HANDLE fh[3] = {nullptr, nullptr, nullptr};
+    DWORD got[3] = {0, 0, 0};
+    uint64_t need[3] = {0, 0, 0};
+    bool issued[3] = {false, false, false};
+    bool ok = true;
+    for (int r = 0; r < 3 && ok; ++r) {
+        const size_t i = (size_t) (3 * layer + r);
+        const Map& m = maps_[(size_t) role_file_[i]];
+        const uint64_t per = role_bytes_[i];
+        const uint64_t off = (uint64_t) (role_ptr_[i] - m.base);
+        const uint64_t len = per * (uint64_t) n_expert_;
+        const uint64_t a0 = off / kSector * kSector;
+        const uint64_t a1 = (off + len + kSector - 1) / kSector * kSector;
+        skip_out[r] = off - a0;
+        need[r] = skip_out[r] + len;   // the region's own bytes have to land; a read past the end is fine
+        ev[r] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        fh[r] = direct_[(size_t) role_file_[i]];
+        if (ev[r] == nullptr || fh[r] == nullptr || dst[r] == nullptr) { ok = false; break; }
+        OVERLAPPED& o = ov[r];
+        o.Offset = (DWORD) (a0 & 0xFFFFFFFF);
+        o.OffsetHigh = (DWORD) (a0 >> 32);
+        o.hEvent = ev[r];
+        if (!ReadFile(fh[r], dst[r], (DWORD) (a1 - a0), got + r, &o) && GetLastError() != ERROR_IO_PENDING) {
+            ok = false;
+            break;
+        }
+        issued[r] = true;
+    }
+    for (int r = 0; r < 3 && ok; ++r) {
+        if (!issued[r]) { ok = false; break; }
+        if (!GetOverlappedResult(fh[r], &ov[r], got + r, TRUE) || got[r] < need[r]) { ok = false; break; }
+    }
+    // drain every issued read before closing its event: a GetOverlappedResult-free close under an
+    // in-flight read would leave the stack's OVERLAPPED under DMA
+    for (int r = 0; r < 3; ++r) {
+        if (issued[r]) (void) GetOverlappedResult(fh[r], &ov[r], got + r, TRUE);
+        if (ev[r] != nullptr) CloseHandle(ev[r]);
+    }
+    return ok;
+#elif defined(__linux__)
+    // O_DIRECT descriptors (the same direct_/pdirect_ fds the batched reads use): one pread per region
+    // at its aligned start, sector-aligned length (O_DIRECT requires both), into the caller's buffer -
+    // the region's bytes land at dst[r] + skip_out[r].  A request that runs past the file's end is
+    // fine (the batch path accepts short reads too): only the region's own bytes have to arrive.
+    for (int r = 0; r < 3; ++r) {
+        const size_t i = (size_t) (3 * layer + r);
+        const Map& m = maps_[(size_t) role_file_[i]];
+        const uint64_t per = role_bytes_[i];
+        const uint64_t off = (uint64_t) (role_ptr_[i] - m.base);
+        const uint64_t len = per * (uint64_t) n_expert_;
+        const uint64_t a0 = off / kSector * kSector;
+        const uint64_t n = (off + len + kSector - 1) / kSector * kSector - a0;
+        skip_out[r] = off - a0;
+        if (dst[r] == nullptr) return false;
+        const int fd = (int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) role_file_[i]];
+        ssize_t k;
+        do {
+            k = ::pread(fd, dst[r], (size_t) n, (off_t) a0);
+        } while (k < 0 && errno == EINTR);
+        if (k < 0 || (uint64_t) k < skip_out[r] + len) return false;
+    }
+    return true;
+#else
+    (void) dst; (void) skip_out;
+    return false;
+#endif
+}
+
+uint64_t FileExpertSource::max_role_region_bytes(int role) const {
+    if (role < 0 || role > 2) return 0;
+    uint64_t m = 0;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        m = std::max(m, role_bytes_[(size_t) (3 * l + (size_t) role)] * (uint64_t) n_expert_);
+    return m;
+}
+
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
@@ -4858,7 +4972,133 @@ bool FileExpertSource::pin_cache_complement(
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
         }
     };
-    {
+    // #286 follow-up (2026-12-14): the complement's experts are a scattered subset of each layer, so the batch
+    // path's merge (read_direct's kGap) rarely lifts a request over ~0.4 MiB - the drive's small-request wall
+    // (measured: 6.79 GiB at 0.68 GiB/s, 10 s).  Read each layer's three role regions whole instead (>=98 MiB
+    // requests at ~2.7 GiB/s, the profile fill's shape) and copy the layer's complement experts out of the
+    // region buffers; the next wanted layer's read overlaps the current layer's copies.  A failed read resumes
+    // the batch path below at the first layer the pipeline did not finish - a drive quirk costs speed, never
+    // correctness.  Invalid bounds are deterministic and the batch path fails on the same offsets, so it
+    // resumes there too rather than being skipped.  No staging memory: the batch path, as before.
+    bool region_copied = false;
+    if (!direct_.empty() && layer_regions_supported()) {
+        size_t wave_bytes[3] = {};
+        for (int r = 0; r < 3; ++r) wave_bytes[r] = (size_t) max_role_region_bytes(r) + 2 * 4096;
+        uint8_t* wave_bufs[2][3] = {};
+        for (int p = 0; p < 2; ++p)
+            for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                wave_bufs[p][r] = (uint8_t*) VirtualAlloc(nullptr, wave_bytes[r], MEM_COMMIT | MEM_RESERVE,
+                                                          PAGE_READWRITE);
+#else
+                void* pbuf = nullptr;
+                wave_bufs[p][r] = posix_memalign(&pbuf, 4096, wave_bytes[r]) == 0 ? (uint8_t*) pbuf : nullptr;
+#endif
+            }
+        bool oom = false;
+        for (int p = 0; p < 2 && !oom; ++p)
+            for (int r = 0; r < 3 && !oom; ++r) oom = oom || wave_bufs[p][r] == nullptr;
+        if (oom) {
+            for (int p = 0; p < 2; ++p)
+                for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                    if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                    free(wave_bufs[p][r]);
+#endif
+                    wave_bufs[p][r] = nullptr;
+                }
+        } else {
+            uint64_t skips[2][3] = {};
+            bool wave_ok = true;
+            int64_t resume = 0;   // the first layer the batch path must copy after a failed read
+            auto read_layer = [&](int64_t lay, int slot) {
+                uint8_t* d[3] = { wave_bufs[(size_t) slot][0], wave_bufs[(size_t) slot][1],
+                                  wave_bufs[(size_t) slot][2] };
+                if (!read_layer_regions(lay, d, skips[(size_t) slot])) wave_ok = false;
+            };
+            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read
+            std::vector<int64_t> wanted;
+            for (int64_t l = 0; l < n_layers_; ++l)
+                for (int64_t e = 0; e < n_expert_; ++e)
+                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement) {
+                        wanted.push_back(l);
+                        break;
+                    }
+            if (wanted.empty()) {
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+            } else {
+                resume = wanted.front();
+                std::future<void> next_read;
+                read_layer(wanted.front(), 0);   // the prime: its read is synchronous, nothing to overlap yet
+                for (size_t wi = 0; wi < wanted.size() && wave_ok; ++wi) {
+                    const int64_t l = wanted[wi];
+                    if (wi > 0) {
+                        next_read.get();
+                        next_read = {};
+                        if (!wave_ok) {
+                            resume = l;   // this layer's read failed: the batch path redoes it
+                            break;
+                        }
+                    }
+                    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) l];
+                    if (wi + 1 < wanted.size())
+                        next_read = std::async(std::launch::async, [&, l1 = wanted[wi + 1], s1 = (int) ((wi + 1) & 1)] {
+                            strata::aux_cpus::pin_current_thread();
+                            read_layer(l1, s1);
+                        });
+                    // the layer's copies run while the next wanted layer's regions are being read
+                    const uint64_t role_at[3] = { 0,
+                                                  role_bytes_[(size_t) (3 * l + 0)],
+                                                  role_bytes_[(size_t) (3 * l + 0)] + role_bytes_[(size_t) (3 * l + 1)] };
+                    for (int64_t e = 0; e < n_expert_; ++e) {
+                        const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                        const uint64_t offset = offsets[index];
+                        if (offset == kNoComplement) continue;
+                        if (offset > bytes || blob_bytes > bytes - offset) {
+                            fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                            resume = l;   // deterministic: the batch path fails on the same offsets
+                            break;
+                        }
+                        uint8_t* dst = (uint8_t*) host + (size_t) offset;
+                        for (int r = 0; r < 3; ++r)
+                            std::memcpy(dst + role_at[r],
+                                        wave_bufs[(size_t) (wi & 1)][(size_t) r] + skips[(size_t) (wi & 1)][(size_t) r] +
+                                            (uint64_t) e * role_stride(l, r),
+                                        role_stride(l, r));
+                        copied.fetch_add(blob_bytes);
+                    }
+                    if (failed.load()) break;
+                    const int64_t done = layers_done.fetch_add(1) + 1;
+                    if (done % 8 == 0 || done == n_layers_)
+                        std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
+                                     (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
+                }
+                if (next_read.valid()) next_read.get();
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+                if (failed.load() || !wave_ok) next_layer.store(resume);   // the batch path picks up at `resume`
+                else region_copied = true;
+            }
+        }
+    }
+    if (!region_copied) {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
@@ -6992,6 +7232,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             }
             double waited = 0.0;
             uint64_t avail = hm.available;
+#if defined(_WIN32)
+            // A solo start cannot grow an arena: only another engine exiting (#4051) or a shared arena
+            // being populated can hand over ~21 GiB.  With no other strata process running and no shared
+            // arena, the wait is a guaranteed loss (measured 2026-12-14: solo start, 0.04 GiB short,
+            // waited the full 20 s, fell back anyway).  STRATA_ARENA_RAM_WAIT_S still forces the old
+            // behavior; Linux keeps the wait (#5327's hugetlb credit and the systemd cases are Linux-only).
+            if (wait_s > 0.0 && shared_arena_file.empty() && !detail::companion_engine_alive()) {
+                std::fprintf(stderr,
+                             "strata generate: the expert arena needs %.2f GiB of RAM and %.2f GiB is available: "
+                             "no other strata process is running, so no RAM can arrive - not waiting "
+                             "(STRATA_ARENA_RAM_WAIT_S changes this)\n",
+                             (double) need / gib, (double) hm.available / gib);
+                wait_s = 0.0;
+            }
+#endif
             if (wait_s > 0.0) {
                 const bool came = detail::wait_for_ram(
                     need, wait_s, 0.25, 5.0,
