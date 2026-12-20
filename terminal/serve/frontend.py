@@ -991,7 +991,44 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if _FAMILY == "qwen4":
         kwargs.update(custom_template_kwargs(ctk))
     kwargs.update(preserve_kwargs(req.get("chat_template_kwargs")))
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    messages = _env_to_user(_late_system_to_user(messages))
+    mark_continuation(messages, req)
+    return messages, tools, kwargs
+
+
+CONTINUE_KEY = "_continue"      # on the last message: the reply goes on from where it stops (continue_final_message)
+
+
+def mark_continuation(messages: list[dict], req: dict) -> None:
+    """vLLM's `continue_final_message` (opt-in): the last message is a reply that is not finished, and the model goes
+    on from its last character instead of starting a new turn.  A last message with text continues the answer; one
+    with only `reasoning_content` continues the thinking.  vLLM's `add_generation_prompt: false` is accepted with it.
+    Without the option nothing changes: `add_generation_prompt` is ignored then, as before."""
+    want = req.get("continue_final_message")
+    if want is None or want is False:       # (identity, not ==: 0 and 0.0 are not false here)
+        return
+    if want is not True:
+        raise ValueError("continue_final_message must be true or false")
+    if req.get("add_generation_prompt") is True:
+        raise ValueError("continue_final_message: true and add_generation_prompt: true cannot be used together")
+    last = messages[-1] if messages else None
+    if not isinstance(last, dict) or last.get("role") != "assistant":
+        raise ValueError("continue_final_message: the last message must be from the assistant")
+    if last.get("tool_calls"):
+        raise ValueError("continue_final_message: the last message cannot have tool calls")
+    if _has_image(last.get("content")):
+        raise ValueError("continue_final_message: the last message must be text only")
+    if not _text_of(last.get("content")) and not last.get("reasoning_content"):
+        raise ValueError("continue_final_message: the last message has no text and no reasoning_content to go on from")
+    last[CONTINUE_KEY] = True
+
+
+def continuation_of(messages) -> str | None:
+    """"answer", "reasoning" or None: what a continue_final_message request goes on writing."""
+    last = messages[-1] if messages else None
+    if not isinstance(last, dict) or not last.get(CONTINUE_KEY):
+        return None
+    return "answer" if _text_of(last.get("content")) else "reasoning"
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
