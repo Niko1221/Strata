@@ -2130,6 +2130,56 @@ static bool test_gpu_sampling() {
     return pass && edge_ok;
 }
 
+static bool test_gpu_topk_histogram_filter() {
+    const int V = 262144;
+    std::vector<float> h_logits(V);
+    for (int i = 0; i < V; ++i) {
+        // 4096 logits sit within 8.0 of max (would overflow MAX_CAND=1024 under min_p=1e-6 at temp=0.7)
+        h_logits[(size_t)i] = (i < 4096) ? (5.0f - 0.0005f * (float)i) : -12.0f;
+    }
+    h_logits[V - 1] = -INFINITY; // verify non-finite logits don't corrupt histogram indexing
+    std::vector<int> expected_top20;
+    for (int k = 0; k < 25; ++k) {
+        int id = 5000 + k * 9973;
+        h_logits[(size_t)id] = 12.0f - 0.2f * (float)k;
+        if (k < 20) expected_top20.push_back(id);
+    }
+    float* d_logits = nullptr; float* d_max = nullptr; int32_t* d_cnt = nullptr;
+    float* d_cval = nullptr; int32_t* d_cid = nullptr;
+    cudaMalloc(&d_logits, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max, 64 * sizeof(float));
+    cudaMalloc(&d_cnt, sizeof(int32_t));
+    cudaMalloc(&d_cval, 1024 * sizeof(float));
+    cudaMalloc(&d_cid, (1024 + 64) * sizeof(int32_t));
+    cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+
+    // Without top_k histogram, min_p=0.0 overflows MAX_CAND=1024; with top_k=20 it must stay in [20, 1024]
+    nc_filter_logits_f32(d_logits, V, 0.7f, 0.0f, d_max, d_cnt, d_cval, d_cid, 1024, nullptr, 0);
+    int32_t cnt_no_topk = 0;
+    cudaMemcpy(&cnt_no_topk, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+    nc_filter_logits_f32(d_logits, V, 0.7f, 0.0f, d_max, d_cnt, d_cval, d_cid, 1024, nullptr, 20);
+    int32_t cnt = 0;
+    cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    bool pass = (cnt_no_topk > 1024 && cnt >= 20 && cnt <= 1024);
+    if (pass) {
+        std::vector<float> vals((size_t)cnt);
+        std::vector<int32_t> ids((size_t)cnt);
+        cudaMemcpy(vals.data(), d_cval, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ids.data(), d_cid, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        std::vector<std::pair<float, int>> cands;
+        for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int k = 0; k < 20; ++k) {
+            if (cands[(size_t)k].second != expected_top20[(size_t)k]) pass = false;
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_max); cudaFree(d_cnt); cudaFree(d_cval); cudaFree(d_cid);
+    std::printf("[%s] GPU top_k=20 histogram filter (min_p=0.0, V=%d): no_topk_cnt=%d topk_cnt=%d\n",
+                pass ? "PASS/CHECK" : "FAIL", V, cnt_no_topk, cnt);
+    return pass;
+}
+
 static bool test_mxfp4_tc_grouped_parity() {
 #if defined(STRATA_USE_HIP)
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
@@ -5241,6 +5291,7 @@ int main() {
     ok &= test_elastic_vmm();
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
+    ok &= test_gpu_topk_histogram_filter();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_moe_combine_determinism();
