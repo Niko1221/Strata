@@ -193,6 +193,7 @@ struct GlimmerEngine::Impl {
     std::vector<float> h_logits;
     std::vector<int32_t> h_ids;
     std::vector<int32_t> cached_prompt;
+    int64_t oldest_swa = 0;
     float* h_stage_res = nullptr;
     float* h_stage_xnorm = nullptr;
     cudaGraphExec_t graph_t1 = nullptr;
@@ -752,9 +753,9 @@ struct GlimmerEngine::Impl {
             const auto& dl = model.df_layers[l];
             project(w, dl.wk, w.df_ctx, w.k, T, false);
             project(w, dl.wv, w.df_ctx, w.v, T, T <= 8);
-            // Append K (with k_norm + RoPE) and V to draft KV cache (use w.q dummy for first n_head=0? No, k_qk_norm_rope_kv expects n_head; use q=nullptr? No, pass w.q as scratch)
-            kernels::k_qk_norm_rope_kv<<<dim3(dc.n_head + dc.n_kv, T), dc.head_dim / 2, 0, w.stream>>>(
-                w.q, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
+            // Append K (with k_norm + RoPE) and V to draft KV cache (q=nullptr skips dummy Q head work)
+            kernels::k_qk_norm_rope_kv<<<dim3(dc.n_kv, T), dc.head_dim / 2, 0, w.stream>>>(
+                nullptr, w.k, w.v, dl.q_norm.d_ptr, dl.k_norm.d_ptr,
                 w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
                 dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dsw, false);
         }
@@ -895,9 +896,13 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (reuse_prefix && !impl_->cached_prompt.empty()) {
         const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
         while (cached < lim && impl_->cached_prompt[cached] == prompt_ids[cached]) ++cached;
-        // Never skip beyond sliding window on local layers
-        if (cached > 0 && n_prompt - cached < 1) cached = n_prompt - 1;
+        // Rebuild prefix if sliding-window history was evicted (matches muse_engine.cu)
+        if (impl_->oldest_swa > 0 &&
+            static_cast<int64_t>(cached) + 1 - cfg.sliding_window < impl_->oldest_swa) {
+            cached = 0;
+        }
     }
+    if (cached == 0) impl_->oldest_swa = 0;
 
     stats = RunStats{};
     stats.prompt_tokens = n_prompt;
@@ -949,6 +954,9 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (on_delta && !on_delta({tok})) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end());
+        if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
+            impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+        }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
         return generated;
@@ -1026,6 +1034,9 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     impl_->cached_prompt = prompt_ids;
     impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+    if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
+        impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+    }
     return generated;
 }
 

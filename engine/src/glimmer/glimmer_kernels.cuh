@@ -104,8 +104,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int tid = threadIdx.x; // 0..63 for head_dim=128
-    const bool is_q = (h < n_head);
-    const int kv_h = h - n_head;
+    const bool is_q = (q != nullptr && h < n_head);
+    const int kv_h = (q != nullptr) ? (h - n_head) : h;
     const int half_d = head_dim >> 1;
     const int i0 = interleaved_rope ? (2 * tid) : tid;
     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
