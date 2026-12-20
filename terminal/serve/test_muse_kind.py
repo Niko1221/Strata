@@ -74,5 +74,16 @@ class RefuseTest(unittest.TestCase):
         K.refuse(type("E", (), {"muse_engine": False})(), {"logprobs": True})
 
 
+class UnifiedBinaryTest(unittest.TestCase):
+    def test_generic_strata_exe_is_kept_for_muse_models(self):
+        # the unified strata binary runs Muse Glimmer in-process: arch is filled in, exe is not rewritten to a component
+        from serve import server
+        for exe in ("/opt/strata-muse", "strata", "/opt/strata", "component:strata-engine"):
+            cfg = {"exe": exe, "args": ["--model", "/models/muse-glimmer-1.5-30b.gguf"]}
+            server._autocorrect_shape_config(cfg)
+            self.assertEqual(cfg["arch"], K.ARCH)
+            self.assertEqual(cfg["exe"], exe)
+
+
 if __name__ == "__main__":
     unittest.main()
