@@ -52,6 +52,12 @@ def is_muse_exe(exe) -> bool:
     return _named(_base(exe))
 
 
+def uses_muse_reader(exe) -> bool:
+    """Only strata-muse consumes projected SVE1 rows via GENI. strata-glimmer has its own image protocol."""
+    base = _base(exe)
+    return exe == REFERENCE or (base.startswith(EXE_PREFIX) and not base.removesuffix(".exe").endswith("-ref"))
+
+
 def is_muse_model_path(path) -> bool:
     """True when a model path names a Muse Glimmer GGUF (even if the run config's arch/exe was miswritten)."""
     name = _base(path)

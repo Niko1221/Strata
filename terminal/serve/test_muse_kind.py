@@ -28,6 +28,15 @@ class DetectTest(unittest.TestCase):
         self.assertTrue(K.is_muse_exe("build/strata-muse.bin"))
         self.assertFalse(K.is_muse_exe("build/strata-muse-ref"))
 
+    def test_projected_image_protocol(self):
+        self.assertTrue(K.uses_muse_reader(K.REFERENCE))
+        self.assertTrue(K.uses_muse_reader("/opt/strata-muse"))
+        self.assertTrue(K.uses_muse_reader(r"C:\bin\Strata-Muse.exe"))
+        self.assertTrue(K.is_muse_exe("strata-glimmer"))
+        for exe in ("strata-glimmer", "strata-glimmer.exe", "strata-muse-ref", "strata-muse-ref.exe", None):
+            with self.subTest(exe=exe):
+                self.assertFalse(K.uses_muse_reader(exe))
+
     def test_other_engines(self):
         self.assertFalse(K.is_muse(None))
         self.assertFalse(K.is_muse({}))

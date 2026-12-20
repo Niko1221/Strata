@@ -401,6 +401,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import muse_vision
 from serve import images as images_api  # noqa: E402
 
 
@@ -3917,6 +3918,11 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class MuseVision(Vision):
+    load = staticmethod(muse_vision.inline)
+    normalize = staticmethod(muse_vision.rgb)
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -6201,6 +6207,8 @@ class Service:
     def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if isinstance(self.vision, MuseVision):
+            muse_vision.validate(images_of(messages))
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -6293,7 +6301,10 @@ class Service:
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
-        if images:
+        if images and isinstance(self.vision, MuseVision):
+            ids = muse_vision.markers(ids, len(images))
+            pad, start = muse_vision.PATCH, muse_vision.START
+        elif images:
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
@@ -10416,7 +10427,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
-                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                reader_class = MuseVision if muse_kind.uses_muse_reader(cfg.get("exe")) else Vision
+                vision = reader_class(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                 cfg = text_only_after_reader_failure(cfg, e)
