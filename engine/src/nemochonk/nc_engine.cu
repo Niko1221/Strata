@@ -809,6 +809,7 @@ struct NcEngine::Impl {
     bool is_gguf = false;
     bool is_strata = false;
     double pcie_frac = 1.0;   // --pcie-frac: share of cold experts streamed over PCIe (needs cold staging on)
+    double pcie_frac_now = -1.0;   // effective share for this request (adaptive: set in forward_input_impl)
     int  mix_chunk = 0;   // STRATA_NC_MIX_CHUNK: prefill sub-chunk for mixer / dense FFN / shared expert (0 = whole chunk)
     bool has_mtp_gguf = false;
     bool has_mtp_strata = false;
@@ -4290,12 +4291,13 @@ struct NcEngine::Impl {
                     }
                 }
             }
-            if (use_pcie_cold && pcie_frac < 0.9999 && !plan.cold_pcie.empty()) {
+            const double frac_sel = (pcie_frac_now >= 0.0) ? pcie_frac_now : pcie_frac;
+            if (use_pcie_cold && frac_sel < 0.9999 && !plan.cold_pcie.empty()) {
                 // --pcie-frac: a share of the cold experts goes over PCIe to the GPU, the rest stays on the CPU
                 // pool; both run at the same time (Flash-Next prompt-path split). The GPU takes the experts with
                 // the most tokens: staging costs bytes per expert, the CPU costs time per token.
-                size_t n_gpu = (size_t)(pcie_frac * (double)plan.cold_pcie.size() + 0.5);
-                if (pcie_frac > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
+                size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie.size() + 0.5);
+                if (frac_sel > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
                 std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
                                  [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
                                     const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
@@ -5524,8 +5526,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         // buffers (T*K*I) spill LLC above ~512 tokens while costing scarce VRAM expert slots (512 beats 1024/2048
         // by 5-10% on RTX 3080 Ti). On 24 GB+ / multi-GPU rigs (allow_1024), PCIe cold-expert GPU prefill and
         // 90%+ VRAM hit rates amortize best at 1024 (keeps +15..20% pp4K advantage over 512 on RTX 3090).
+        if (opts.pcie_frac < 0.9999 && headroom >= (1536ULL << 20) && Tmax < 2048) Tmax = 2048;
         if (expert_bytes > 0 && !experts_fit_vram) {
-            const int off_cap = allow_1024 ? 1024 : 512;
+            const int off_cap = (opts.pcie_frac < 0.9999) ? 2048 : (allow_1024 ? 1024 : 512);
             if (Tmax > off_cap) Tmax = off_cap;
         }
         if (!opts.quiet) {
@@ -6101,7 +6104,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
-                    if (gbps >= 36.0) {
+                    if (opts.pcie_frac < 0.9999 && gbps >= 1.0 && Tmax >= 256) {
+                        // A share (--pcie-frac F|auto) works on a slow link: the CPU keeps the larger part
+                        // and the GPU takes a slice while it streams, so the gate opens from ~1 GB/s on.
+                        enable_cold_stage = true;
+                        cold_min_t = 256;
+                    } else if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
                     } else if (impl_->is_strata && gbps >= 20.0 && Tmax >= 256) {
@@ -6903,6 +6911,20 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         return false;
     }
 
+    // --pcie-frac auto: the share follows the effective prefill chunk. A bigger chunk amortises the same
+    // staging bytes over more tokens, so it pays a larger GPU share (measured 2026-12-19: 0.25 at 512,
+    // 0.35 at 2048, 0.50 at 4096).
+    if (opts_.pcie_frac < 0.0) {
+        const int eff_chunk = (T < opts_.max_chunk) ? T : opts_.max_chunk;
+        double f;
+        if (eff_chunk <= 512)       f = 0.25;
+        else if (eff_chunk <= 1024) f = 0.30;
+        else if (eff_chunk <= 2048) f = 0.35;
+        else                        f = 0.50;
+        impl_->pcie_frac_now = f;
+    } else {
+        impl_->pcie_frac_now = opts_.pcie_frac;
+    }
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     while (done < T) {

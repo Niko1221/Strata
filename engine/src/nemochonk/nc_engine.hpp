@@ -31,7 +31,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
-    double pcie_frac = 1.0;             // --pcie-frac F: share of cold experts streamed over PCIe to the GPU (0..1; needs cold staging)
+    double pcie_frac = 1.0;             // --pcie-frac F|auto: share of cold experts streamed over PCIe (0..1, -1 = auto by chunk size)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     int conv_cache_mib = 0;             // --conversation-cache-mib: host-RAM copy of prefix checkpoints' DSA KV rows (0 = off)
     int conv_cache_min_tokens = 0;      // --conversation-cache-min-tokens: do not park conversations shorter than this
