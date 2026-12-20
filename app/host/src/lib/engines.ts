@@ -9,7 +9,8 @@ export function useEngineList() {
   const [list, setList] = useState<EngineList | null>(null);
   const [failed, setFailed] = useState(false);
   const reload = useCallback(async () => {
-    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined;
+    // Wait for the backend's 60s `components engines` deadline plus a 5s HTTP margin.
+    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(65_000) : undefined;
     try {
       setList(await api.get<EngineList>('/api/engines', signal));
       setFailed(false);
