@@ -367,8 +367,10 @@ struct GlimmerEngine::Impl {
         }
 
         if (T > 16) {
+            const bool nc_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 11 ||
+                                    mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 14);
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
-            if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
+            if (nc_deq_ok && strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN &&
                 static_cast<size_t>(N) * K <= w.nc_deq_elems) {
                 auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
