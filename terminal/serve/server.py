@@ -9686,6 +9686,36 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     return httpd
 
 
+def refresh_qwen4_gguf_profile(cfg: dict, env: dict) -> None:
+    """Publish the managed CUDA GGUF profile on Load, before the engine reads it."""
+    from strata_control import qwen4_family
+
+    if str(cfg.get("backend") or "cuda").strip().lower() != "cuda" or not qwen4_kind.is_qwen4(cfg):
+        return
+    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    if build and not qwen4_family.is_gguf_build(build):
+        return
+    args = cfg.get("args") or []
+    custom = user_args.capture(cfg)
+    if "--expert-profile" in custom or "--native" in custom or "--ple-gguf" in custom:
+        return
+    if "--ple-gguf" not in args or "--expert-profile" not in args[:-1]:
+        return
+    trunk = qwen4_family.model_arg(args)
+    profile = Path(args[args.index("--expert-profile") + 1])
+    if not trunk or profile != Path(trunk).parent / qwen4_family.GGUF_PROFILE_FILE:
+        return
+    profile = Path(cfg.get("cwd") or ".") / profile
+    try:
+        if profile.is_symlink() or profile.parent.resolve() != profile.parent.absolute() or not profile.parent.is_dir():
+            return
+        action = qwen4_family.ensure_gguf_profile(profile, env=env)
+    except (OSError, RuntimeError):                    # a busy or read-only directory should not stop the model
+        return
+    if action in ("calibrated", "migrated"):
+        print(f"[strata] calibrated Qwen4 expert profile: {profile}", flush=True)
+
+
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
                              batch_telemetry=None):
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
@@ -10456,6 +10486,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 split_mod.check_cfg(cfg, split)
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
+        refresh_qwen4_gguf_profile(cfg, env)
         extra_args = [*(effort_end or []), *loop_think]
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)

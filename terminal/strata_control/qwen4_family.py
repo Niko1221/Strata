@@ -2792,7 +2792,7 @@ def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Pat
 #: SHA-256 of the stock uniform 40 x 256 STRP v1 profile produced by `write_uniform_profile`.
 UNIFORM_PROFILE_40X256_SHA256 = "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
 
-#: The off switch of the calibrated expert profile (owner, 2026-12-16: "on by default, with an off switch"): STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the shell setup, `strata update` or Load runs in.
+#: The off switch of the calibrated expert profile (owner, 2026-12-16: "on by default, with an off switch"): STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the shell setup or Load runs in.
 #: Off: setup does not publish the calibrated profile and does not migrate a uniform one; a profile that is already there is never touched in either direction.
 STRP_PROFILE_ENV = "STRATA_QWEN4_STRP_PROFILE"
 
