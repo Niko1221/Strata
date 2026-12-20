@@ -734,15 +734,19 @@ def card_roles_lines(cfg: dict) -> list[str]:
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
-    in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
+    (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
+    from the checkout root, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
     p = Path(exe)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
+        # strata-sycl.sh runs STRATA_SYCL_BIN from the checkout root (parents[3]); engine/ (parents[2]) is the older base
+        parents = p.resolve().parents
+        for idx in (3, 2):
+            if idx < len(parents):
+                b = parents[idx] / rel
+                if b.is_file():
+                    return str(b)
     return exe
 
 
