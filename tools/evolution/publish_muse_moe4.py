@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import re
+from muse_practical import QSA_SHA
 from pathlib import Path
 import struct
 
@@ -61,6 +63,34 @@ REVIEWED_HEAD = "8c718215f00f563f89c65cc48224d31e4e46db4c"
 LICENSE_SHA = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 
 
+def placement_evidence(folder, qsa):
+    """Require matching physical cards and layer boundaries in all four runs."""
+    previous = None
+    for name in ("dense", "dense-forced", "candidate", "candidate-forced"):
+        text = (folder / (name + ".log")).read_text(encoding="utf8", errors="replace")
+        pci = re.findall(r"CUDA (\d+) PCI ([0-9a-fA-F:.]+)", text)
+        layers = re.findall(r"CUDA (\d+) (NVIDIA [^,\n]+) layers \[(\d+),(\d+)\)", text)
+        if (len(pci) != 2 or len(layers) != 2 or len({p[1].lower() for p in pci}) != 2
+                or len({p[0] for p in pci}) != 2 or [p[0] for p in pci] != [x[0] for x in layers]
+                or {x[1] for x in layers} != {"NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 5060 Ti"}
+                or layers[0][2] != "0" or layers[0][3] != layers[1][2]
+                or not 0 < int(layers[0][3]) < 52 or layers[1][3] != "52"):
+            raise ValueError("missing or invalid dual GPU placement in " + name)
+        pages = re.findall(r"CUDA (\d+) Muse QSA loaded (\d+) layers", text)
+        if qsa:
+            if (len(pages) != 2 or {x[0] for x in pages} != {x[0] for x in pci}
+                    or any(int(n) <= 0 for _, n in pages) or sum(int(n) for _, n in pages) != 13):
+                raise ValueError("incomplete QSA coverage in " + name)
+        elif pages:
+            raise ValueError("unexpected QSA in " + name)
+        current = (pci, layers, sorted(pages))
+        if previous is not None and current != previous:
+            raise ValueError("placement changed between runs")
+        previous = current
+    return [dict(model=model, start=int(start), end_exclusive=int(end))
+            for _, model, start, end in layers]
+
+
 def release_files(receipt, result, license_bytes):
     if hashlib.sha256(license_bytes).hexdigest() != LICENSE_SHA:
         raise ValueError("source license mismatch")
@@ -90,7 +120,7 @@ Use a Strata build with Muse MoE-4 support. Verify the GGUF SHA-256 before loadi
 
 The matched run reproduced Dense logits at {kl["rows"]} checked positions.
 This comparison covers only the tested inputs and build. See [verification.json](verification.json)
-for the engine and model hashes and measured rates in tokens per second.
+for the engine and model hashes, GPU layer ranges, QSA status and rates in tokens per second.
 The timing prompt repeats token IDs 15 and 198 to 512 tokens with 32 output tokens.
 Rates are medians of three runs following one warmup.
 
@@ -146,6 +176,10 @@ def qualify(path, args):
     if flags is None:
         return
     engine_sha = digest(args.engine)
+    publishing_compact = args.publish_sha256 and dtype == "Q4_K"
+    index = Path(args.qsa_index) if publishing_compact and args.qsa_index != "off" else None
+    if index and digest(index) != QSA_SHA:
+        raise ValueError("unexpected QSA index")
     result = measure(args.engine, args.dense, path, flags, args.evidence)
     if not result["exact"] or not result["speed_target"]:
         raise ValueError("quality or throughput target missed")
@@ -153,6 +187,11 @@ def qualify(path, args):
         raise ValueError("model or engine changed during measurement")
     receipt = dict(engine=engine_sha, dense=DENSE_SHA, candidate=sha, filename=filename,
                    result=digest(args.evidence / "result.json"))
+    if publishing_compact:
+        receipt["placement"] = placement_evidence(args.evidence, index is not None)
+        if index and digest(index) != QSA_SHA:
+            raise ValueError("QSA index changed during benchmark")
+        receipt["qsa_sha256"] = QSA_SHA if index else None
     (args.evidence / "verified.json").write_text(json.dumps(receipt, indent=2))
     if args.publish_sha256:
         from huggingface_hub import HfApi

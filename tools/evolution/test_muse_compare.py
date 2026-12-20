@@ -139,3 +139,20 @@ def test_compact_publication_offline(tmp_path, monkeypatch):
     call = api.create_commit.call_args.kwargs
     assert call["parent_commit"] == upload.REVIEWED_HEAD
     assert {op.path_in_repo for op in call["operations"]} == {*files, upload.COMPACT_NAME}
+
+
+def test_dual_gpu_evidence(tmp_path):
+    text = ("CUDA 0 PCI 0000:04:00.0, CUDA 1 PCI 0000:01:00.0\n"
+            "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,20), CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [20,52)\n"
+            "CUDA 0 Muse QSA loaded 5 layers\nCUDA 1 Muse QSA loaded 8 layers\n")
+    for name in ("dense", "dense-forced", "candidate", "candidate-forced"):
+        path = tmp_path / (name + ".log")
+        path.write_text(text)
+    assert upload.placement_evidence(tmp_path, True)[1]["start"] == 20
+    with pytest.raises(ValueError, match="unexpected QSA"):
+        upload.placement_evidence(tmp_path, False)
+    for bad in (text.replace("01:00", "04:00"), text.replace("01:00", "02:00"),
+                text.replace("8 layers", "7 layers"), text.replace("[20,", "[22,")):
+        path.write_text(bad)
+        with pytest.raises(ValueError):
+            upload.placement_evidence(tmp_path, True)
