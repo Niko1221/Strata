@@ -66,8 +66,17 @@ class ChatTemplate:
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
-        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
-        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
+        tool_format = _toolformat.tool_format(self.source)
+        self._muse_flat = None
+        if tool_format == "muse":
+            from serve import muse_dialect
+            # Muse emits {{ bos_token }} itself; its tokenizer does not auto-prepend it.
+            env.globals["bos_token"] = "<|begin_of_text|>"
+            flat = muse_dialect.flat_tool_template(self.source)
+            if flat is not None:
+                self._muse_flat = env.from_string(flat)
+        self._is_ling32 = tool_format == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_nemochonk = tool_format == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         template_source = self.source
@@ -111,8 +120,13 @@ class ChatTemplate:
                     kwargs["model_settings"] = settings
             text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
             return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        template = self.template
+        if self._muse_flat is not None and tools:
+            from serve import muse_dialect
+            if muse_dialect.flat_tools(tools):
+                template = self._muse_flat
+        return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                               **kwargs)
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -759,11 +773,10 @@ def require_messages(messages: list) -> None:
 def _name_tool_results(messages: list[dict]) -> None:
     """Give each tool result the name of the function whose call it answers (#7051), while the call ids are still here.
 
-    Inkling's template writes the header `<|message_tool|>NAME<|content_text|>` from `message.name` (its fallback by
-    `tool_call_id` can never match: the ids are private to this conversion).  The calls are those of the assistant message
-    before the whole run of results; a result whose id matches no call, or more than one, stays unnamed.  Other families'
-    templates do not read a tool message's name, so only Inkling gets it (their renders stay as they were)."""
-    if _FAMILY != "inkling2":
+    Inkling and Muse write the tool header from `message.name`. A template fallback by `tool_call_id` cannot
+    match: ids are private to this conversion. The calls are those of the assistant message before the whole
+    run of results; a result whose id matches no call, or more than one, stays unnamed."""
+    if _FAMILY not in ("inkling2", "muse"):
         return
     for i, m in enumerate(messages):
         if m["role"] != "tool" or m.get("name"):
@@ -3485,6 +3498,48 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class MuseOutputParser(JsonOutputParser):
+    """The parser for Muse Glimmer: the template's channels write the reply as ` to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>`, with a tool call sent to the
+    tool's own name in ATEM spelling (serve/muse_dialect.py).  The reply opens its channel itself, so the base parser starts in content mode; a whole call is translated to the XML form
+    the base parser reads in recovery mode."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import muse_dialect
+        self._dialect = muse_dialect.MuseDialect()
+
+    @property
+    def reasoning_now(self) -> bool:
+        """The model is inside its `to=self` channel (the base parser's own state stays "content": the reasoning is a channel here)."""
+        return self._dialect.in_reasoning
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf and self._dialect.state == "lead"
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        saw = False
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            else:
+                saw = True
+                out.extend(super().feed(chunk))
+        if not saw:
+            out.extend(super().feed(""))                             # a held call / tag of the base parser is looked at on every feed
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3499,4 +3554,6 @@ def parser_for_template(source: str | None):
         return NemochonkOutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "muse":
+        return MuseOutputParser
     return JsonOutputParser if kind == "json" else OutputParser
