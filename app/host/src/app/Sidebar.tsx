@@ -1,3 +1,4 @@
+import { useMuseRun, museLabel, museText } from '../lib/muse-run';
 import {sessionTitle} from '../lib/session-title';
 import { workspaceIdForSession } from '../lib/session-workspace';
 import { tr } from '../lib/i18n';
@@ -118,17 +119,18 @@ export function Sidebar({ containerRef }: {
     // A model picked from an API connection (chat header) is a model to chat with: the chip names it and its connection while no local model is loaded.
     const remoteChoice = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
     const remoteChosen = chosenRemote(remoteProviders, remoteChoice);
-    const modelName = remoteChosen?.model.name ?? nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? tr('No model loaded');
+    const muse = useMuseRun();
+    const modelName = muse?.busy ? 'Muse-Glimmer · ' + museLabel(muse.key) : remoteChosen?.model.name ?? nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? tr('No model loaded');
     // The version from the catalog and the card it runs on ("Q2_0 · GPU 2"), not the file id.
     const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = remoteChosen?.connection.name ?? nativeSecond ?? current?.quant ?? tr('View model versions');
     const modelState = projectedModelState(nativeCurrent, monitor, !!current || !!remoteChosen);
-    const status = modelState.status;
+    const status = muse?.busy ? 'Generating' : modelState.status;
     // The model is busy with a chat that is not the one in front of the person: the chip says which one (a title, or how many).
     const awayChats = [...working].filter(id => !(location.route === 'chat' && id === activeSession));
     const awayTitle = awayChats.length === 1 ? sessions.find(s => s.id === awayChats[0]) : undefined;
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
-    const modelLine = modelState.loaded ? workingLine ?? modelQuant : tr(status);
+    const modelLine = muse?.busy ? museText('実行中','Running') + ' · ' + muse.cards.map(c=>'GPU '+(c.index+1)).join(' → ') : modelState.loaded ? workingLine ?? modelQuant : tr(status);
     const menuSession = sessions.find(s => s.id === menuId);
     const menuWorkspace = workspaces.find(w => w.id === workspaceMenu?.id);
     const clearingWorkspace = workspaces.find(w => w.id === clearChats?.workspaceId);

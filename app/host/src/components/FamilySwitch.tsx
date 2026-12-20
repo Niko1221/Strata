@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
-import type { CatalogModel } from '../lib/native-catalog';
+import { MUSE_GLIMMER_FAMILY, type CatalogModel } from '../lib/native-catalog';
 import { FloatingMenu } from './FloatingMenu';
 import { Icon } from './ui';
 
@@ -9,7 +9,7 @@ import { Icon } from './ui';
  * Qwen3.6-35B-A3B, and future ones) to switch between. One family still shows as the same control, so the page looks the same as families arrive.
  */
 export function FamilySwitch({ families, selected, onPick }: { families: CatalogModel[]; selected?: string; onPick: (family: CatalogModel) => void }) {
-  const shown = families.filter(f => f.sizes.length);
+  const shown = families.filter(f => f.sizes.length || (f.family === MUSE_GLIMMER_FAMILY && f.available === true));
   const missing = families.filter(f => !f.sizes.length && f.available === false);      // a model of the update feed this engine does not run: said, never offered
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);

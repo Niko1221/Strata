@@ -228,6 +228,8 @@ if (control) {
   };
 }
 const fileDownloads=createDownloads({control});
+import { NATIVE_FIELDS as expertFields, SPEED_SWITCHES as expertSwitches } from './native-settings.mjs';
+import { museSelection } from './muse-selection.mjs';
 import * as museBench from './muse-bench.mjs';
 import * as benchmarks from './benchmarks.mjs';
 // Control verifies process identity and the lost owner. Never stop another live desktop or CLI runtime.
@@ -1627,11 +1629,22 @@ async function api(req, res, path, method, url) {
       return error(res, 400, e.message ?? 'Workspace search failed.');
     }
   }
+  if(path==='/api/native/expert-catalog' && method==='GET') {
+    return json(res,200,[...expertFields,...expertSwitches].map(({id,label,group})=>({id,label,group})));
+  }
   if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets());
   if(path==='/api/benchmarks/muse' && method==='POST'){
-    const {key,prompt}=await readBody(req);
+    const {key,prompt,options}=await readBody(req);
     if(!museBench.presets().includes(key)) return json(res,400,{error:'Unknown Muse-Glimmer preset'});
-    try { return json(res,200,await museBench.benchmark(key,prompt)); }
+    let selection;
+    if (options !== undefined) {
+      try { selection = await museSelection(options); }
+      catch { return json(res,400,{error:'Invalid GPU selection or memory budget'}); }
+    }
+    try {
+      const result = await museBench.benchmark(key,prompt,selection?.local);
+      return json(res,200,selection ? {...result, cards:selection.chosen} : result);
+    }
     catch { return json(res,500,{error:'Muse-Glimmer benchmark failed. Check the local paths and memory budgets.'}); }
   }
   if(path==='/api/benchmarks'&&method==='GET'){
