@@ -130,6 +130,17 @@ The CUDA runner updates the final layer’s keys and values for intermediate pro
 
 The comparison tool streams each runner’s output into its .protocol file. A partial trace can show where a run stopped. Only a completed comparison produces result.json.
 
+## Check the desktop host and Terminal together
+
+Use the CUDA test binary and runner from the same build. Choose a new directory. The test uses synthetic eight-layer weights, a byte tokenizer and two CUDA devices. It checks the desktop server function and the public Terminal command. It does not open the desktop window.
+
+```powershell
+python tools/evolution/muse_compact_fixture.py .\muse_glimmer_test.exe .\strata-muse-glimmer.exe .\host-check --host-fixture
+node app/host/scripts/check-muse-host.mjs (Get-Command python.exe).Source .\strata-muse-glimmer.exe .\host-check 0,1
+```
+
+The four benchmark IDs and 32 completion IDs must match between interfaces and across Dense and MoE-4. Random weights produce arbitrary bytes. Use this check for routing and token parity only.
+
 ## Host memory policy
 
 On ordinary installations, the Terminal retains its existing 12,288 MiB RAM budget when CUDA is selected without an explicit RAM budget. Two GPUs can relay hidden states through host memory. The desktop preset uses the same Terminal code.

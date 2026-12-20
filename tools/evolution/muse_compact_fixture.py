@@ -12,9 +12,22 @@ from muse_compare import execute, measure
 from muse_q4_experts import _convert
 
 
-def fixture(template, output):
+def fixture(template, output, *, byte_vocab=False):
     src = GgufHeader(template)
     records = list(src.records)
+    if byte_vocab:
+        # Exercise both fixed benchmark IDs (15, 198) and UTF-8 prompts via
+        # the actual Terminal tokenizer without shipping any model data.
+        printable = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+        tokens = [chr(i) for i in printable] + [chr(256+i) for i in range(256-len(printable))]
+        records = [(k, v) for k, v in records if k != "tokenizer.ggml.tokens"]
+        for suffix, data in (
+            ("model", struct.pack("<I", 8) + _encode_string("gpt2")),
+            ("tokens", struct.pack("<IIQ", 9, 8, 256) + b"".join(map(_encode_string, tokens))),
+            ("merges", struct.pack("<IIQ", 9, 8, 0)),
+        ):
+            key = "tokenizer.ggml." + suffix
+            records.append((key, _encode_string(key) + data))
     for key, value in (("embedding_length", 256), ("feed_forward_length", 19968)):
         _set_int_kv(records, "muse-glimmer." + key, value)
     header = bytearray(b"GGUF" + struct.pack("<IQQ", src.version, len(src.tensors), len(records)))
@@ -22,7 +35,9 @@ def fixture(template, output):
         header.extend(record)
     offset = 0
     for t in src.tensors:
-        if ".ffn_" in t.name and len(t.dims) == 2:
+        if byte_vocab and t.name in ("token_embd.weight", "output.weight"):
+            t.dims = [256, 256]
+        elif ".ffn_" in t.name and len(t.dims) == 2:
             t.type_id = 12
             t.dims = [19968, 256] if "down" in t.name else [256, 19968]
         elif len(t.dims) == 2:
@@ -79,6 +94,8 @@ if __name__ == "__main__":
     ap.add_argument("test_binary", type=Path)
     ap.add_argument("engine", type=Path)
     ap.add_argument("output", type=Path)
+    ap.add_argument("--host-fixture", action="store_true",
+                    help="emit Dense and MoE with a byte tokenizer for GUI/Terminal checks")
     ap.add_argument("--devices", nargs="+", type=int, default=[0])
     args = ap.parse_args()
     out = args.output
@@ -87,8 +104,10 @@ if __name__ == "__main__":
     dense = out / "dense.gguf"
     moe = out / "moe.gguf"
     subprocess.run([str(args.test_binary.resolve()), "--emit-model", str(template)], check=True)
-    fixture(template, dense)
+    fixture(template, dense, byte_vocab=args.host_fixture)
     _convert(dense, moe, False, layers=8, embedding=256)
+    if args.host_fixture:
+        raise SystemExit(0)
     passed = True
     for device in args.devices:
         directory = out / f"gpu-{device}"
