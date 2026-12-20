@@ -765,7 +765,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             return h;
         });
     }
+    // #9574: the chunk's whole dispatch list runs in one synchronous command buffer, and the serve
+    // watchdog only beats between chunks.  On Apple Silicon without the M5 layout (M1-M4) a 2048-row
+    // chunk takes 50-60 s on an M4 and more on a throttled MacBook Air, so the 60 s STRATA_WATCHDOG_S
+    // ended a read that was still making progress.  Give the wait a bounded allowance sized from the
+    // chunk's rows (8 rows/s is far below every measured Mac rate); a real hang is still ended, after
+    // the allowance.  Cleared right after, so every later step keeps the ordinary limit.
+    strata::core::progress_allow(30 + nT / 8);
     const double g = cx_->run(ds);
+    strata::core::progress_allow(0);   // the ordinary limit again, and a beat
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
     // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
