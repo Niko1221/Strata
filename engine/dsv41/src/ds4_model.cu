@@ -46,6 +46,9 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/dsv41/moe_win.hpp"
 #include "strata/dsv41/sampler.hpp"
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL)
+#include "strata/kernels/greedy_plan.h"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
 #endif
@@ -642,6 +645,7 @@ struct Dev {
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
+    strata_greedy_row* greedy_rows = nullptr;    // head device, kWin rows, ordered on st
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     uint8_t* eg_rows = nullptr;
     uint16_t *emb_rows = nullptr, *ext = nullptr;   // the window's embedding rows; the window attention's rows
@@ -3292,6 +3296,15 @@ struct Model::Impl {
                 if (!ok) return false;
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL) && CUDART_VERSION >= 12080
+            if ((int) di == head_dev && g.vocab == 129280) {
+                cudaDeviceProp props{};
+                if (cudaGetDeviceProperties(&props, d.id) == cudaSuccess) {
+                    const int sm = 10 * props.major + props.minor;
+                    if ((sm == 86 || sm == 120) && !dalloc(d, d.greedy_rows, kWin, err)) return false;
+                }
+            }
+#endif
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
             if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !hmap(d.hand, bounce_bytes(), err) || !hmap(d.hand_flag, 32, err) ||
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
@@ -11027,7 +11040,7 @@ struct Model::Impl {
                     sp.counter = dq_counter + (uint64_t) i;
                     strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
                 } else
-                    strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                    strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st, hd.greedy_rows, kWin);
             }
         }
         confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
@@ -11218,7 +11231,7 @@ struct Model::Impl {
                     int* ic = d_ints + (size_t) c * W;
                     if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    strata::dsv41k::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    strata::dsv41k::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st, hd.greedy_rows, kWin);
                 }
         }
         for (int c = 0; c < n; ++c)
@@ -11309,7 +11322,7 @@ struct Model::Impl {
         sp.logit_bias = bias;
         int h = 0;
         const int* hr = pen_rows(hist_end, 1, sp, h);
-        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st, d.greedy_rows, kWin);
         return tok_back(d);
     }
 
@@ -11342,7 +11355,7 @@ struct Model::Impl {
             sp.temperature = 0.0f;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
+            strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st, hd.greedy_rows, kWin);   // (the T rows at once)
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
@@ -14567,7 +14580,7 @@ struct Model::Impl {
         int h = 0;
         const int* hr = pen_rows((int64_t) toks.size(), 1, sp, h);   // (the last fed token's row: every token consumed)
         strata::dsv41k::sample_tokens(d.logits + (size_t) std::max(0, n_logits - 1) * g.vocab, 1, g.vocab, hr, h,
-                                       sp, d.tok, d.st);
+                                       sp, d.tok, d.st, d.greedy_rows, kWin);
         return tok_back(d);
     }
 
@@ -14754,7 +14767,7 @@ struct Model::Impl {
             sp.temperature = 0.0f;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            strata::dsv41k::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
+            strata::dsv41k::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st, hd.greedy_rows, kWin);
 #if defined(STRATA_METAL)
             ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
@@ -14796,7 +14809,7 @@ struct Model::Impl {
                 sp.counter = counter + (uint64_t) n;
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
-                strata::dsv41k::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
+                strata::dsv41k::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st, hd.greedy_rows, kWin);
                 next = tok_back(hd);
             }
         }
@@ -14879,7 +14892,7 @@ struct Model::Impl {
         const std::vector<int32_t>& hist = seq_tokens(mrows[(size_t) row]);
         int h = 0;
         const int* hr = pen_rows((int64_t) hist.size(), 1, sp, h, &hist);
-        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st, d.greedy_rows, kWin);
         int t = -1;
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)

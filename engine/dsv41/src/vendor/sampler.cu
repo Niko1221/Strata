@@ -12,7 +12,7 @@
 // produces a valid token, so only a comparison at the distribution level can tell them apart; the parity test
 // does that against an independently computed distribution.
 //
-// Both kernels put ONE BLOCK per token over the vocabulary: `sampler_greedy_kernel` is the plain argmax,
+// The fallback kernels use one block per token over the vocabulary: `sampler_greedy_kernel` is the plain argmax,
 // `sampler_kernel` runs the sampled chain as `top_k` block-argmax rounds followed by the top_p / temperature /
 // draw chain (its header says why the selection must be parallel and why the tie rule keeps the semantics).
 #include "../ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
@@ -22,6 +22,9 @@
 #endif
 
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL)
+#include "strata/kernels/parallel_top1.cuh"
+#endif
 #if defined(STRATA_METAL)
 #include <strata/gpu/runtime.hpp>
 #endif
@@ -732,7 +735,8 @@ void host_sample(const float* dlogits, int n_tokens, int n_vocab, const int* dhi
 #endif
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream) {
+                   const SamplerParams& p, int* out, void* stream,
+                   strata_greedy_row* workspace, int capacity) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
         std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
@@ -756,6 +760,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         static const bool scalar = std::getenv("STRATA_DSV41_SCALAR_GREEDY") != nullptr;
         if (!scalar && n_vocab == 129280 && (uintptr_t(logits) & 15) == 0 &&
             !p.logit_bias && p.penalty_last_n <= 0) {
+#ifdef STRATA_HAS_PARALLEL_GREEDY
+            if (workspace && n_tokens <= capacity && n_tokens <= 65535) {
+                ::strata::greedy::parallel_select<129280, false>(logits, n_tokens, out, workspace, (cudaStream_t) stream);
+                return;
+            }
+#endif
             strata_ds4_launch(greedy_vec4_kernel<1024>, (unsigned) n_tokens, gthreads, 0, (cudaStream_t) stream,
                               logits, n_vocab, out);
         } else

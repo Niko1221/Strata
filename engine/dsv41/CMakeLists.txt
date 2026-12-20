@@ -123,6 +123,6 @@ endif()
 # A small on-device A/B check with no external weights. Run explicitly.
 if(STRATA_BUILD_TESTS AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
   add_executable(ds4_greedy_1214 EXCLUDE_FROM_ALL tests/greedy_1214.cu)
-  target_include_directories(ds4_greedy_1214 PRIVATE include)
+  target_include_directories(ds4_greedy_1214 PRIVATE include "${CMAKE_SOURCE_DIR}/include")
   set_target_properties(ds4_greedy_1214 PROPERTIES CUDA_STANDARD 20)
 endif()

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <vector>
 
+struct strata_greedy_row;
+
 namespace strata::dsv41k {
 
 struct SamplerParams {
@@ -50,7 +52,8 @@ struct SamplerParams {
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream);
+                   const SamplerParams& p, int* out, void* stream,
+                   strata_greedy_row* workspace = nullptr, int capacity = 0);
 
 // SPECULATIVE SAMPLING (Leviathan et al. 2023, Chen et al. 2023) for the pipelined NextN decode - opt-in
 // (STRATA_GLM_SPEC_SAMPLE=1).  The draft is DRAWN from the draft block's own distribution q (this chain on its logits,

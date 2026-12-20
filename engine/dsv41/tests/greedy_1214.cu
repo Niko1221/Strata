@@ -1,5 +1,6 @@
 // Compile this test as a single translation unit. It exercises the production
 // sampler including the original greedy implementation, without a model.
+#include "strata/kernels/greedy_plan.h"
 #include "../src/vendor/sampler.cu"
 
 #include <limits>
@@ -28,13 +29,16 @@ int main() {
         int* picks = nullptr;
         CHECK(cudaMalloc(&logits,T*V*sizeof(float)));
         CHECK(cudaMalloc(&picks,4*T*sizeof(int)));
+        strata_greedy_row* work = nullptr;
+        CHECK(cudaMalloc(&work,(T+1)*sizeof(*work)));
+        CHECK(cudaMemsetAsync(work,0,(T+1)*sizeof(*work),stream));
         std::mt19937 gen(1214);
         std::vector<float> row(T*V);
         auto launch = [&](int which, int n) {
             if (!which) sampler_greedy_kernel<<<n,1024,0,stream>>>(logits,V,nullptr,0,p,0,0,picks);
             if (which==1) greedy_vec4_kernel<1024><<<n,1024,0,stream>>>(logits,V,picks+T);
             if (which==2) greedy_vec4_kernel<512><<<n,512,0,stream>>>(logits,V,picks+2*T);
-            if (which==3) sample_tokens(logits,n,V,nullptr,0,p,picks+3*T,stream);
+            if (which==3) sample_tokens(logits,n,V,nullptr,0,p,picks+3*T,stream,work,T);
         };
         for (int trial=0;trial<16;++trial) {
             for (auto& x : row) x = float(gen()%16384)-8192.f;
@@ -45,6 +49,13 @@ int main() {
                 row[3*V+1027] = row[4*V-1] = std::numeric_limits<float>::infinity();
                 row[5*V-1] = 10000.f;
                 std::fill_n(row.begin()+5*V,V,-0.f);
+            }
+            if (trial == 1) {
+                std::fill(row.begin(), row.end(), -1000.f);
+                for (int t=0;t<T;t++) {
+                    row[t*V+32900+t] = -0.f;
+                    row[t*V+V-1] = +0.f;
+                }
             }
             CHECK(cudaMemcpyAsync(logits,row.data(),T*V*4,cudaMemcpyHostToDevice,stream));
             for(int which=0;which<4;++which) launch(which,T);
@@ -69,17 +80,20 @@ int main() {
         CHECK(cudaMemcpyAsync(picks+8,&token,sizeof(int),cudaMemcpyHostToDevice,stream));
         auto bias = p;
         bias.logit_bias = logits + V;
-        sample_tokens(logits,1,V,nullptr,0,bias,picks,stream);
+        sample_tokens(logits,1,V,nullptr,0,bias,picks,stream,work,T);
         auto penalty = p;
         penalty.penalty_last_n = 1;
         penalty.penalty_repeat = 2.f;
-        sample_tokens(logits,1,V,picks+8,1,penalty,picks+1,stream);
-        sample_tokens(logits+1,1,V,nullptr,0,p,picks+2,stream);
-        sample_tokens(logits,1,V-1,nullptr,0,p,picks+3,stream);
-        int fallback[4];
+        sample_tokens(logits,1,V,picks+8,1,penalty,picks+1,stream,work,T);
+        sample_tokens(logits+1,1,V,nullptr,0,p,picks+2,stream,work,T);
+        sample_tokens(logits,1,V-1,nullptr,0,p,picks+3,stream,work,T);
+        // Neither an absent nor an undersized workspace may be touched.
+        sample_tokens(logits,1,V,nullptr,0,p,picks+4,stream,work,0);
+        sample_tokens(logits,1,V,nullptr,0,p,picks+5,stream);
+        int fallback[6];
         CHECK(cudaMemcpyAsync(fallback,picks,sizeof fallback,cudaMemcpyDeviceToHost,stream));
         CHECK(cudaStreamSynchronize(stream));
-        if (fallback[0]!=5 || fallback[1]!=5 || fallback[2]!=2 || fallback[3]!=3) return 3;
+        if (fallback[0]!=5 || fallback[1]!=5 || fallback[2]!=2 || fallback[3]!=3 || fallback[4]!=3 || fallback[5]!=3) return 3;
         CHECK(cudaMemcpyAsync(logits,row.data(),T*V*4,cudaMemcpyHostToDevice,stream));
         cudaEvent_t a,b;
         CHECK(cudaEventCreate(&a));
@@ -102,6 +116,11 @@ int main() {
             printf("%s rows=%d legacy_us=%.3f vec1024_us=%.3f vec512_us=%.3f dispatch_us=%.3f\n",
                    prop.name,n,times[0][4],times[1][4],times[2][4],times[3][4]);
         }
+        strata_greedy_row after[T+1];
+        CHECK(cudaMemcpyAsync(after,work,sizeof after,cudaMemcpyDeviceToHost,stream));
+        CHECK(cudaStreamSynchronize(stream));
+        for (auto& item:after) if (item.best || item.done || item.reserved) return 4;
+        CHECK(cudaFree(work));
         CHECK(cudaEventDestroy(a));
         CHECK(cudaEventDestroy(b));
         CHECK(cudaStreamDestroy(stream));
