@@ -588,6 +588,12 @@ struct GlimmerEngine::Impl {
 
         static const bool disable_tc16 = (std::getenv("GLIMMER_NO_TC16") != nullptr &&
                                           std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0);
+        static const int tc16_bm_mode = []() {
+            const char* e = std::getenv("GLIMMER_TC16_BM");
+            if (!e || !*e) return 0; // auto shape-aware wide BM=32/64
+            const int v = std::atoi(e);
+            return (v == 16 || v == 32 || v == 64) ? v : 0;
+        }();
         if (!disable_tc16 && T >= 4 && T <= 16 &&
                                   (mat.ggml_type == 8 || mat.ggml_type == 10 || mat.ggml_type == 11 ||
                                    mat.ggml_type == 12 || mat.ggml_type == 13 || mat.ggml_type == 16 ||
@@ -598,6 +604,10 @@ struct GlimmerEngine::Impl {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
+            }
+            if (tc16_bm_mode != 16 &&
+                tc16::launch_tc16_wide(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
+                return;
             }
             if (mat.ggml_type == 12 &&
                 tc16::launch_tc16_q4k(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
