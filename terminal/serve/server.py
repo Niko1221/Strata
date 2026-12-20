@@ -6296,7 +6296,7 @@ class Service:
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
         the sum of theirs."""
         with self.status_lock:
-            many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
+            many = [(dict(st), list(rt) if rt is not None else []) for st, rt in self.live_reqs.values()]
         if many:
             return sum(self._rate_of(st, rt) for st, rt in many)
         with self.status_lock:
@@ -6401,7 +6401,7 @@ class Service:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
-            many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]     # the running requests, oldest first
+            many = [(dict(st), list(rt) if rt is not None else []) for st, rt in self.live_reqs.values()]     # the running requests, oldest first
         now = time.time()
         progress = getattr(self.engine, "progress", None)
         replicas = hasattr(self.engine, "replica_view")
