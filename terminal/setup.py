@@ -9724,10 +9724,7 @@ def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -
     default (VISION).  More is allowed with a note on the time it takes: setup recommends, it does not cap."""
     default = VISION[vision]["max_tokens"]
     if asked is None and earlier is not None:
-        try:
-            v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
-        except (OSError, ValueError, AttributeError):
-            v = None
+        v = earlier if isinstance(earlier, dict) else saved_vision_section(earlier)
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
         if isinstance(mt, int) and mt > 0 and mt != default:
             asked = mt
