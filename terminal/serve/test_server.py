@@ -3694,7 +3694,6 @@ class LiveRate(unittest.TestCase):
         self.assertNotIn("images_total", live)
         list(gen)
         self.svc.status["busy"] = False
-        self.svc.status["busy"] = False
         self.assertIsNone(self.metrics()["live"]["reused"], "idle: there is no in-flight prefix to show")
 
     def test_the_live_number_is_a_rate(self):
