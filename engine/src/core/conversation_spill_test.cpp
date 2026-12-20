@@ -370,6 +370,25 @@ int main() {
         }   // the destructor: 7 finishes, 9 is not written (queued at the end)
         check(written == std::vector<int>({7}) || written == std::vector<int>({7, 9}),
               "the destructor finishes the write in flight and does not hang");
+        {   // #9664: wait_done returns once one image is written, not when the writer is idle
+            Gate g3, g4;
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t { (v == 1 ? g3 : g4).enter(); return 1; });
+            check(!w.wait_done(), "wait_done on an idle writer with nothing written: false at once");
+            w.push(1);
+            g3.wait_entered(1);
+            w.push(2);
+            std::atomic<bool> got{false};
+            std::thread t([&] { got = w.wait_done(); });
+            std::this_thread::sleep_for(100ms);
+            check(!got.load(), "wait_done waits while the first is being written");
+            g3.release();
+            g4.wait_entered(1);   // the first is done, the second is in flight
+            t.join();
+            check(got.load() && !w.idle() && w.take_done().size() == 1, "wait_done returns with the first written, the second in flight");
+            g4.release();
+            check(w.wait_done() && w.take_done().size() == 1, "and again for the second");
+            check(!w.wait_done(), "then nothing is left to wait for");
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;
