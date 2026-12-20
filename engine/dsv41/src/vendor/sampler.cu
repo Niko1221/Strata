@@ -80,6 +80,52 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL)
+// Four independent accumulators for aligned, unadjusted logits. DS4's
+// reference ignores NaNs and returns 0 when no score exceeds -infinity.
+template<int Threads>
+__global__ void greedy_vec4_kernel(const float* logits, int vocab, int* out) {
+    const int t = threadIdx.x;
+    const auto* row = reinterpret_cast<const float4*>(logits + size_t(blockIdx.x) * vocab);
+    const float none = __int_as_float(0xff800000);
+    float hi[4] = {none, none, none, none};
+    int ids[4] = {vocab, vocab, vocab, vocab};
+#pragma unroll 4
+    for (int i = t; i < vocab / 4; i += Threads) {
+        const float4 v = row[i];
+        const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (f[j] > hi[j]) { hi[j] = f[j]; ids[j] = 4 * i + j; }
+        }
+    }
+    float high = hi[0];
+    int best = ids[0];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+        if (hi[i] > high || (hi[i] == high && ids[i] < best)) { high = hi[i]; best = ids[i]; }
+    }
+    __shared__ float values[Threads / 32];
+    __shared__ int indices[Threads / 32];
+    for (int stage = 0; stage < 2; ++stage) {
+#pragma unroll
+        for (int shift = 16; shift; shift /= 2) {
+            const float v = __shfl_xor_sync(0xffffffffu, high, shift);
+            const int id = __shfl_xor_sync(0xffffffffu, best, shift);
+            if (v > high || (v == high && id < best)) { high = v; best = id; }
+        }
+        if (stage == 0) {
+            if ((t & 31) == 0) { values[t / 32] = high; indices[t / 32] = best; }
+            __syncthreads();
+            if (t >= 32) return;
+            high = t < Threads / 32 ? values[t] : none;
+            best = t < Threads / 32 ? indices[t] : vocab;
+        }
+    }
+    if (!t) out[blockIdx.x] = best < vocab ? best : 0;
+}
+#endif
+
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
@@ -706,8 +752,18 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                                                        p.penalty_present, p.logit_bias, out))
             return;
 #endif
-        strata_ds4_launch(sampler_greedy_kernel, (unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream, 
-            logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_METAL)
+        static const bool scalar = std::getenv("STRATA_DSV41_SCALAR_GREEDY") != nullptr;
+        if (!scalar && n_vocab == 129280 && (uintptr_t(logits) & 15) == 0 &&
+            !p.logit_bias && p.penalty_last_n <= 0) {
+            strata_ds4_launch(greedy_vec4_kernel<1024>, (unsigned) n_tokens, gthreads, 0, (cudaStream_t) stream,
+                              logits, n_vocab, out);
+        } else
+#endif
+        {
+            strata_ds4_launch(sampler_greedy_kernel, (unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream,
+                              logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+        }
     } else {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.

@@ -1,6 +1,6 @@
 # Token selection and host transfers
 
-Source review against e9bbb361f. Changes in this candidate are uncompiled. Counts describe payloads for the token choice alone. Router traffic, staging, verification, telemetry and communication between devices are separate.
+Source review against e9bbb361f. CUDA checks below cover selected operations. Counts describe payloads for the token choice alone. Router traffic, staging, verification, telemetry and communication between devices are separate.
 
 | Path | Finding and scope |
 | --- | --- |
@@ -10,12 +10,40 @@ Source review against e9bbb361f. Changes in this candidate are uncompiled. Count
 | Ergo CUDA | Greedy CLI prints ID and score. Return both after the chunked projection. Set STRATA_ERGO_FULL_LOGITS=1 to compare with the full row. The CPU API is unchanged. |
 | Qwen 3.6 | q36_engine.cu greedy() already reads one four-byte value. |
 | Qwen MoE and MTP | core/verify.cpp has a device argmax route and full-row reads. Check core/mtp.cpp and speculative acceptance separately before narrowing transfers. |
-| DeepSeek V4.1 | ds4_kernels.cu has argmax_share_kernel. Distributed verification may need several candidates. |
+| DeepSeek V4.1 | The 1214 sampler reads four aligned scores per load in plain greedy mode. The distributed argmax_share_kernel has its own communication path. |
 | HY4 Flash | Metal has argmax_row. The GGUF CUDA runner has gpu_pick.cuh and full-row output options. |
 | Q4 Lite, Ling32, Inkling2 and split | Existing device selection in q4_engine.cu, ling32_layers.cu, ink_cuda_backend.cu and split/src/kernels.cu. No blanket replacement of verification. |
 | Metal and SYCL | Metal sample.metal contains a two-pass maximum. SYCL verify.cpp has row selection. Backend execution remains untested. |
 | Standalone dense library | Returns logits to its caller by contract. Preserve that API. |
 | Spark | Build wrapper. Review the selected backend. |
+
+## Local CUDA measurements
+
+On Windows with CUDA 13.5, the Q38, NemoChonk and Ergo CUDA sources
+compiled for SM86 and SM120. The standalone greedy_top1_test passed 117
+checks on each GPU, including non-default streams, ties, selected scores,
+NaNs and scratch bounds. These are kernel checks. Testing these three
+engines with full weights is still pending.
+
+The [DeepSeek V4.1 Flash 1214 vocabulary](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/config.json)
+has 129,280 entries. The small CUDA target ds4_greedy_1214 compares
+sample_tokens with the previous scalar kernel on synthetic FP32 rows.
+The two paths and a CPU scan agreed on 96 rows per GPU. Four extra
+checks exercise bias, repeat penalty, misalignment and a different width.
+Set STRATA_DSV41_SCALAR_GREEDY=1 before startup to disable vector reads.
+
+| GPU | Rows | Previous (us) | sample_tokens (us) | Throughput ratio |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 3080 | 1 | 33.290 | 15.718 | 2.12x |
+| RTX 3080 | 6 | 29.179 | 14.802 | 1.97x |
+| RTX 5060 Ti | 1 | 24.210 | 15.434 | 1.57x |
+| RTX 5060 Ti | 6 | 23.700 | 14.203 | 1.67x |
+
+Each time is the median of nine CUDA event measurements of 200 calls,
+divided by 200. We discarded three warmups and rotated run order.
+The input stayed on each device. Each GPU ran separately. These times
+exclude model execution, tokenization, host transfers and startup.
+They do not measure prefill, decode or performance against other engines.
 
 ## Validation before rollout
 

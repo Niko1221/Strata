@@ -108,6 +108,7 @@ struct ErgoCudaEngine::Impl {
     float* d_rlogits   = nullptr;  // [E]
     float* d_e_hid     = nullptr;  // [max(I_moe, SH, dense_chunk)]
     float* d_e_out     = nullptr;  // [H]
+    int greedy_blocks = 1;
     float* d_logits    = nullptr;  // [vocab_size]
 
     std::vector<KvLayerDev> kv_layers;
@@ -304,6 +305,7 @@ struct ErgoCudaEngine::Impl {
         const size_t HID = static_cast<size_t>(std::max({cfg.moe_intermediate_size, cfg.shared_intermediate_size, plan.dense_ffn_chunk_rows}));
 
         if (!alloc_dev(d_x,        H,   "d_x",        err)) return false;
+        greedy_blocks = strata_greedy_blocks(prop.major * 10 + prop.minor, cfg.vocab_size, int(H));
         if (!alloc_dev(d_cur,      H,   "d_cur",      err)) return false;
         if (!alloc_dev(d_qkv,      QKV, "d_qkv",      err)) return false;
         if (!alloc_dev(d_attn_out, Q,   "d_attn_out", err)) return false;
@@ -605,8 +607,8 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
 
     if (pick && score) {
         // Reuse two distinct workspace buffers after the projection.
-        ::strata::greedy::k_top1<<<1, 256, 0, cs>>>(d.d_logits, cfg.vocab_size,
-                                                     reinterpret_cast<int*>(d.d_x), d.d_cur);
+        ::strata::greedy::launch_top1(d.d_logits, cfg.vocab_size, reinterpret_cast<int*>(d.d_x),
+                                      d.greedy_blocks, cs, d.d_cur);
         if (!ck(cudaGetLastError(), "greedy pick", err)) return false;
         if (!ck(cudaMemcpyAsync(pick, d.d_x, sizeof(int), cudaMemcpyDeviceToHost, cs), "token", err)) return false;
         if (!ck(cudaMemcpyAsync(score, d.d_cur, sizeof(float), cudaMemcpyDeviceToHost, cs), "score", err)) return false;

@@ -32,7 +32,7 @@ static __global__ void k_top1(const float* scores, int n, int* result, float* sc
 // Stage one saves only indices. The second pass reads the winning scores
 // from the original vector before overwriting scratch[0].
 template<bool Final>
-static __global__ void top1_pass(const float* scores, int count, int* scratch) {
+static __global__ void top1_pass(const float* scores, int count, int* scratch, float* score) {
     const int t = threadIdx.x;
     int id = 0;
     float high = scores[0];
@@ -57,15 +57,20 @@ static __global__ void top1_pass(const float* scores, int count, int* scratch) {
             id = ids[t & 7];
         }
     }
-    if (t == 0) scratch[blockIdx.x] = id;
+    if (t == 0) {
+        scratch[blockIdx.x] = id;
+        if (Final && score) *score = high;
+    }
 }
 
-static inline void launch_top1(const float* scores, int n, int* scratch, int blocks) {
+// scratch contains at least blocks int32s. Keep both passes on the caller's stream.
+static inline void launch_top1(const float* scores, int n, int* scratch, int blocks,
+                               cudaStream_t stream = nullptr, float* score = nullptr) {
     if (blocks == 1) {
-        k_top1<<<1, 256>>>(scores, n, scratch);
+        k_top1<<<1, 256, 0, stream>>>(scores, n, scratch, score);
     } else {
-        top1_pass<false><<<blocks, 256>>>(scores, n, scratch);
-        top1_pass<true><<<1, 256>>>(scores, blocks, scratch);
+        top1_pass<false><<<blocks, 256, 0, stream>>>(scores, n, scratch, nullptr);
+        top1_pass<true><<<1, 256, 0, stream>>>(scores, blocks, scratch, score);
     }
 }
 }

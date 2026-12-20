@@ -78,6 +78,7 @@ struct Engine {
     bool fp32_decode=false;
     bool fp32_prefill=false;
     bool fp16_gemv=false;  // policy-B opt-in: FP16 dequant + cuBLAS GEMM for decode-sized batches
+    int sm=0,greedy_blocks=1;
     bool rh_opt=false;  // opt-in: STRATA_Q38_RH_OPT=1 (RH-tuned fused & SM-aware decode kernels)
     int spec_draft_n_max=0;
     bool mtp_present=false;
@@ -130,6 +131,7 @@ struct Engine {
         const int device_id=stream.device;
         Q::host_resources();cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
         Q::require(prop.major>=8,"this build requires CUDA SM80+ device");
+        sm=10*prop.major+prop.minor;
         size_t before_preload=0,after_preload=0,preload_total=0;
         Q::ck(cudaMemGetInfo(&before_preload,&preload_total));Q::warmup_runtime(stream.s);
         Q::ck(cudaMemGetInfo(&after_preload,&preload_total));
@@ -153,8 +155,9 @@ struct Engine {
         o_bfg=0;
         o_bfu=size_t(G.ffn);
         o_sub=std::max({o_be+size_t(G.rank),o_batt+size_t(G.attn_out_rows()),o_bfu+size_t(G.ffn)});
+        greedy_blocks=strata_greedy_blocks(sm,G.vocab,256);
         uint64_t base_scratch=(uint64_t(G.hidden)*3+uint64_t(G.gdn_qkv_channels())*2+uint64_t(G.inner)*5+uint64_t(G.rank)*2+uint64_t(G.attn_q_rows())+uint64_t(G.attn_kv_rows())*2+uint64_t(G.ffn)*2+uint64_t(G.vocab))*4
-            +uint64_t(scores_elems)*4+4+uint64_t(G.ffn)*4+emb_stride;
+            +uint64_t(scores_elems)*4+4+uint64_t(G.ffn)*4+emb_stride+uint64_t(greedy_blocks)*sizeof(int);
         for(const auto& entry:admission.signs)base_scratch+=entry.second.size()*4;
         // Include measured 2 MiB backing slack for large cudaMalloc buffers.
         // The retained 16 MiB safety allowance also covers small-buffer pools.
@@ -260,7 +263,7 @@ struct Engine {
         auto a=[](Q::Buffer& b,size_t n){b.allocate(n*4);};
         a(x,G.hidden);a(h,G.hidden);a(y,G.hidden);a(qkv,G.gdn_qkv_channels());a(hc,G.gdn_qkv_channels());a(z,G.inner);a(gdn,G.inner);a(al,G.rank);a(be,G.rank);
         a(qg,G.attn_q_rows());a(k,G.attn_kv_rows());a(v,G.attn_kv_rows());a(q,G.attn_out_rows());a(gate,G.attn_out_rows());a(att,G.attn_out_rows());a(fg,G.ffn);a(fu,G.ffn);
-        a(scores,scores_elems);a(logits,G.vocab);a(greedy_id,1);a(error,1);
+        a(scores,scores_elems);a(logits,G.vocab);a(greedy_id,greedy_blocks);a(error,1);
         embrow.allocate(emb_stride);
         if(emb_stride>0){
             const int want_slots=(size_t(prefill_chunk)*emb_stride<=16ull*1024*1024)?std::max(1,prefill_chunk):1;
@@ -761,7 +764,7 @@ struct Engine {
     }
     int pick_gpu(const float* row) {
         int id = -1;
-        ::strata::greedy::k_top1<<<1,256,0,stream.s>>>(row,G.vocab,greedy_id.as<int>());
+        ::strata::greedy::launch_top1(row,G.vocab,greedy_id.as<int>(),greedy_blocks,stream.s);
         Q::ck(cudaGetLastError());
         Q::ck(cudaMemcpyAsync(&id,greedy_id.data,sizeof(id),cudaMemcpyDeviceToHost,stream.s));
         Q::ck(cudaStreamSynchronize(stream.s));
@@ -936,7 +939,7 @@ static void serve(Engine& e){
     // All INFO values are fixed ASCII tokens or numbers, never file metadata.
     const auto& c=e.kv->config();
     std::printf("INFO output_language=%s orthography=%s session_reset=every_request private_kv=unsupported\n",e.japanese?"ja":"model-default",e.japanese?Q::orthography_version:"off");
-    std::printf("INFO backend=strata_native_cuda engine=qwen38_dense weight_runtime=strata cuda_arch=120 context=%d sampling=strata_cpu greedy_gpu_capable=1 weights=original_gpu embedding=host_mmap_row_upload kv=%s kv_k=%s kv_v=%s kv_requested=%s kv_selection_reason=%s kv_required_with_reserve=%llu kv_available_at_admission=%llu kv_reserve=%llu spin8_view=%s spin8_profile_sha256=%s spin8_matrix_sha256=%s recurrent=f32 weight_bytes=%llu cache_bytes=%llu kv_payload_bytes=%llu kv_scratch_bytes=%llu kv_coefficient_bytes=%llu prefix=0 graph=0 batch=1 drafting=off\nREADY %d stop\n",e.ctx,c.name(),c.key_format(),c.value_format(),e.kv_selection.requested.c_str(),e.kv_selection.reason.c_str(),(unsigned long long)e.kv_selection.required,(unsigned long long)e.kv_selection.available,(unsigned long long)e.kv_selection.reserve,c.view_name(),c.profile_sha.c_str(),c.matrix_sha.c_str(),(unsigned long long)e.admission.gpu_weights,(unsigned long long)e.cache_bytes,(unsigned long long)e.kv->persistent_bytes(),(unsigned long long)e.kv->scratch_bytes(),(unsigned long long)e.kv->coefficient_bytes(),e.ctx);std::fflush(stdout);
+    std::printf("INFO backend=strata_native_cuda engine=qwen38_dense weight_runtime=strata cuda_arch=%d context=%d sampling=strata_cpu greedy_gpu_capable=1 weights=original_gpu embedding=host_mmap_row_upload kv=%s kv_k=%s kv_v=%s kv_requested=%s kv_selection_reason=%s kv_required_with_reserve=%llu kv_available_at_admission=%llu kv_reserve=%llu spin8_view=%s spin8_profile_sha256=%s spin8_matrix_sha256=%s recurrent=f32 weight_bytes=%llu cache_bytes=%llu kv_payload_bytes=%llu kv_scratch_bytes=%llu kv_coefficient_bytes=%llu prefix=0 graph=0 batch=1 drafting=off\nREADY %d stop\n",e.sm,e.ctx,c.name(),c.key_format(),c.value_format(),e.kv_selection.requested.c_str(),e.kv_selection.reason.c_str(),(unsigned long long)e.kv_selection.required,(unsigned long long)e.kv_selection.available,(unsigned long long)e.kv_selection.reserve,c.view_name(),c.profile_sha.c_str(),c.matrix_sha.c_str(),(unsigned long long)e.admission.gpu_weights,(unsigned long long)e.cache_bytes,(unsigned long long)e.kv->persistent_bytes(),(unsigned long long)e.kv->scratch_bytes(),(unsigned long long)e.kv->coefficient_bytes(),e.ctx);std::fflush(stdout);
     Q38Protocol::Event ev{};
     while(state.next(ev)){
         if(ev.kind!=Q38Protocol::Kind::command){state.finish_reply([&]{std::puts(ev.kind==Q38Protocol::Kind::busy?"ERR single session is busy":"ERR input queue full");std::fflush(stdout);});continue;}

@@ -427,6 +427,7 @@ private:
     float* d_cur_ = nullptr;
     float* d_shortcut_ = nullptr;
     float* d_y_ = nullptr;
+    int greedy_blocks_ = 1;
     float* d_x_ = nullptr;
     float* d_hc_mixed_ = nullptr;
     float* d_qkv_ = nullptr;
@@ -511,6 +512,7 @@ GpuModel::GpuModel(const Config& cfg, const WeightSource& weights, int64_t conte
     ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
 
     n_embd_ = g.n_embd;
+    greedy_blocks_ = strata_greedy_blocks(prop.major * 10 + prop.minor, (int) g.n_vocab, (int) n_embd_);
     ctx_ = std::max<int64_t>(context, 1);
     const int64_t R = cfg_.householder;
     const int64_t kvw = g.n_head_kv * g.head_dim;
@@ -1159,7 +1161,8 @@ bool GpuModel::forward(int64_t token, std::vector<float>& logits, std::string& e
         gemv("output.weight", out, 0, g.n_vocab, d_x_, d_logits_);
         if (id) {
             int pick = -1;
-            ::strata::greedy::k_top1<<<1, 256, 0, stream_>>>(d_logits_, (int) g.n_vocab, reinterpret_cast<int*>(d_x_));
+            ::strata::greedy::launch_top1(d_logits_, (int) g.n_vocab, reinterpret_cast<int*>(d_x_),
+                                          greedy_blocks_, stream_);
             ck(cudaGetLastError(), "greedy selection");
             ck(cudaMemcpyAsync(&pick, d_x_, sizeof(pick), cudaMemcpyDeviceToHost, stream_), "token copy");
             ck(cudaStreamSynchronize(stream_), "step");
