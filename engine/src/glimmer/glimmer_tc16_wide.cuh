@@ -1126,7 +1126,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
 } // namespace wide
 
 // Dispatch wide BM=32 (RM=2) / BM=64 (RM=4) tc16 kernels.
-// bm_mode: 0 = auto shape-aware (N>=16384 -> BM=64, N>=5120 -> BM=32, else BM=32/fallback 16),
+// bm_mode: 0 = auto shape-aware (LUT-free Q4_K/Q2_K/Q2_0 only: N>=16384 -> BM=64, N>=6144 -> BM=32, else BM=16),
 //          16 = disable wide (force Round 1 BM=16), 32 = force BM=32, 64 = force BM=64.
 inline bool launch_tc16_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                              int K, int N, int T, cudaStream_t s, int bm_mode = 0) {
@@ -1135,10 +1135,13 @@ inline bool launch_tc16_wide(int ggml_type, const void* weights, const void* x_q
     if (bm_mode == 64) bm = 64;
     else if (bm_mode == 32) bm = 32;
     else {
-        // Auto shape-aware for RTX 5090 (170 SMs):
-        //   N=19968 (ffn_gate/up), N=202048 (lm_head) -> BM=64 (312 / 3157 CTAs)
-        //   N=6656  (wo/ffn_down)                     -> BM=32 (208 CTAs)
-        //   N=4096  (wq/wgate)                        -> BM=32 (128 CTAs; sweep vs 16)
+        // Measured on RTX 5090 (170 SMs, GLIMMER_PROFILE_OPS=1):
+        //   - LUT-free Q4_K (12), Q2_K (10), Q2_0 (42) gain at BM=32/64 when N>=6144:
+        //       Q4_K ffn_gu 921->1255 GB/s, lm_head 1108->1469 GB/s, ffn_dn 772->831 GB/s.
+        //   - N=4096 (qkvg) regresses at BM=32 (128 CTAs leaves 42/170 SMs idle): keep BM=16.
+        //   - LUT-based IQ/Q3_K kernels regress at BM=32/64 (register/occupancy): keep BM=16.
+        const bool lut_free = (ggml_type == 12 || ggml_type == 10 || ggml_type == 42);
+        if (!lut_free || N < 6144) return false;
         bm = (N >= 16384) ? 64 : 32;
     }
     const bool t8 = (T <= 8);

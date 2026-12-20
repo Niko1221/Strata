@@ -977,7 +977,147 @@ __global__ void __launch_bounds__(256) k_tc16_iq1m_2stage(
 #endif
 }
 
+// Deterministic Split-K Q8_0 (8) tc16 verify kernel for small-N projections (e.g. attn_k/attn_v N=256).
+// Eliminates 91% SM underutilization on RTX 5090 (16 CTAs -> up to 208 CTAs at SK=13).
+template <int NTILES>
+__global__ void __launch_bounds__(256) k_tc16_q8_0_splitk_s1(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+    float* __restrict__ part, int n_in, int n_out, int T, int num_splits) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int BN = NTILES * 8;
+    constexpr int CHUNK_BYTES = 272;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int m0 = static_cast<int>(blockIdx.x) * 16;
+    const int sk = static_cast<int>(blockIdx.y);
+    const int r0 = m0 + g, r1 = r0 + 8;
+    const bool v0 = r0 < n_out, v1 = r1 < n_out;
+    const int chunks = n_in >> 8, nb32 = n_in >> 5;
+    const int c_per = (chunks + num_splits - 1) / num_splits;
+    const int c0 = sk * c_per;
+    const int c1 = min(chunks, c0 + c_per);
+    const size_t rbytes = static_cast<size_t>(chunks) * CHUNK_BYTES;
+
+    __shared__ alignas(16) uint32_t sw[2][16][68];
+    __shared__ union {
+        struct {
+            alignas(16) int8_t xq[2][BN][256];
+            float dx[2][BN][8];
+        } act;
+        float red[8][BN][16];
+    } u;
+
+    if (c0 < c1) {
+        const int w_row = tid >> 4, w_col = tid & 15;
+        const bool w_ok = (m0 + w_row) < n_out;
+        const uint8_t* const row_ptr = weights + static_cast<size_t>(w_ok ? (m0 + w_row) : 0) * rbytes;
+        uint32_t pf[5] = {};
+        auto pf_w = [&](int chunk) {
+            if (w_ok) {
+                const uint8_t* p = row_ptr + static_cast<size_t>(chunk) * CHUNK_BYTES;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pf[i] = ld_u32_safe(p + (w_col + i * 16) * 4);
+                if (w_col < 4) pf[4] = ld_u32_safe(p + (w_col + 64) * 4);
+            }
+        };
+        auto cm_w = [&](int slot) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sw[slot][w_row][w_col + i * 16] = pf[i];
+            if (w_col < 4) sw[slot][w_row][w_col + 64] = pf[4];
+        };
+
+        pf_w(c0); cm_w(0);
+        stage_act_blk<BN>(xq, c0, 0, tid, nb32, T, u.act.xq, u.act.dx);
+        __syncthreads();
+
+        float acc[NTILES][4] = {};
+        const int b = warp;
+
+        for (int chunk = c0; chunk < c1; ++chunk) {
+            const int it = chunk - c0;
+            const int slot = it & 1, next_slot = slot ^ 1;
+            if (chunk + 1 < c1) {
+                pf_w(chunk + 1);
+                stage_act_blk<BN>(xq, chunk + 1, next_slot, tid, nb32, T, u.act.xq, u.act.dx);
+            }
+            const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(sw[slot][g]) + b * 34;
+            const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(sw[slot][g + 8]) + b * 34;
+            const float dw0 = v0 ? smem_f16_a2(blk0) : 0.0f;
+            const float dw1 = v1 ? smem_f16_a2(blk1) : 0.0f;
+            const uint32_t a0 = v0 ? smem_u32_a2(blk0 + 2 + tig * 4) : 0u;
+            const uint32_t a2 = v0 ? smem_u32_a2(blk0 + 18 + tig * 4) : 0u;
+            const uint32_t a1 = v1 ? smem_u32_a2(blk1 + 2 + tig * 4) : 0u;
+            const uint32_t a3 = v1 ? smem_u32_a2(blk1 + 18 + tig * 4) : 0u;
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&u.act.xq[slot][tg][b * 32 + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&u.act.xq[slot][tg][b * 32 + 16 + tig * 4]);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                acc[nt][0] = fmaf(dw0 * u.act.dx[slot][t0][b], static_cast<float>(d[0]), acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * u.act.dx[slot][t1][b], static_cast<float>(d[1]), acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * u.act.dx[slot][t0][b], static_cast<float>(d[2]), acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * u.act.dx[slot][t1][b], static_cast<float>(d[3]), acc[nt][3]);
+            }
+            if (chunk + 1 < c1) {
+                cm_w(next_slot);
+                __syncthreads();
+            }
+        }
+        reduce_and_store_16r<NTILES, BN>(acc, u.red, part + static_cast<size_t>(sk) * T * n_out,
+                                         m0, n_out, T, tid, warp, g, tig);
+    } else {
+        for (int idx = tid; idx < T * 16; idx += 256) {
+            const int tk = idx >> 4;
+            const int lr = idx & 15;
+            const int row = m0 + lr;
+            if (row < n_out) {
+                part[(static_cast<size_t>(sk) * T + tk) * n_out + row] = 0.0f;
+            }
+        }
+    }
+#endif
+}
+
+template <int UNUSED = 0>
+__global__ void k_tc16_q8_0_splitk_s2(
+    const float* __restrict__ part, float* __restrict__ y,
+    int n_out, int T, int num_splits) {
+    const int tk = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    if (tk >= T || row >= n_out) return;
+    float sum = 0.0f;
+    const size_t stride = static_cast<size_t>(T) * n_out;
+    const float* p = part + static_cast<size_t>(tk) * n_out + row;
+    for (int sk = 0; sk < num_splits; ++sk) {
+        sum += p[static_cast<size_t>(sk) * stride];
+    }
+    y[static_cast<size_t>(tk) * n_out + row] = sum;
+}
+
 } // namespace ext
+
+inline bool launch_tc16_q8_0_splitk(const void* weights, const void* x_q8_1, float* y,
+                                    float* scratch, int K, int N, int T, cudaStream_t s) {
+    if (!scratch || (K & 255) != 0 || T <= 0 || T > 16 || N > 1024) return false;
+    const int chunks = K >> 8;
+    const int n_tiles = (N + 15) / 16;
+    // Target ~192-224 CTAs across RTX 5090 (170 SMs). For N=256, K=6656: 16 * 13 = 208 CTAs, 2 chunks/CTA.
+    int sk = (chunks >= 26) ? 13 : ((chunks >= 16) ? 8 : ((chunks >= 8) ? 4 : 1));
+    if (n_tiles * sk > 256) sk = std::max(1, 256 / std::max(1, n_tiles));
+    if (sk <= 1) return false;
+    const dim3 g1(static_cast<unsigned>(n_tiles), static_cast<unsigned>(sk));
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if (T <= 8) ext::k_tc16_q8_0_splitk_s1<1><<<g1, 256, 0, s>>>(w, x, scratch, K, N, T, sk);
+    else        ext::k_tc16_q8_0_splitk_s1<2><<<g1, 256, 0, s>>>(w, x, scratch, K, N, T, sk);
+    const dim3 g2(static_cast<unsigned>(T), static_cast<unsigned>((N + 255) / 256));
+    ext::k_tc16_q8_0_splitk_s2<0><<<g2, 256, 0, s>>>(scratch, y, N, T, sk);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 inline bool launch_tc16_ext(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                             int K, int N, int T, cudaStream_t s) {

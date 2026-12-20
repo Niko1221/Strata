@@ -672,6 +672,10 @@ struct GlimmerEngine::Impl {
                 tc16::launch_tc16_iq3(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
+            if (mat.ggml_type == 8 && mat.n_out <= 1024 && w.kv_part_o != nullptr &&
+                tc16::launch_tc16_q8_0_splitk(mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, K, N, T, w.stream)) {
+                return;
+            }
             if (tc16::launch_tc16_ext(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 return;
             }
@@ -1612,7 +1616,6 @@ std::vector<int32_t> GlimmerEngine::generate(
     const int last_logit_row = (use_dflash && last_T > 0 && last_T <= Impl::kMaxDraft) ? (last_T - 1) : 0;
     int32_t tok = 0;
     if (impl_->use_ze_spec && opts.temperature > 0.0f) {
-        int dummy_acc = 0;
         const int td = impl_->model.num_gpus - 1;
         auto& w = impl_->ws[td];
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -1625,7 +1628,6 @@ std::vector<int32_t> GlimmerEngine::generate(
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(&tok, w.argmax_ids, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        (void)dummy_acc;
     } else {
         tok = impl_->next_token(last_logit_row, opts, rng);
     }
