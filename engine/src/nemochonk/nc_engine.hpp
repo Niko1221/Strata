@@ -40,6 +40,7 @@ struct NcEngineOpts {
     int image_cache_disk_mib = 4096;    // --image-cache-disk-mib: disk cache size cap (0 = off)
     int image_cache_disk_days = 30;     // --image-cache-disk-days: delete entries unused this long (0 = no age limit)
     bool mmproj_keep_weights = true;    // --mmproj-ram 0|1: projector weights kept in RAM as BF16 after the first image
+    bool mmproj_vision_cpu = false;     // --vision-cpu 0|1: run the Pixtral vision tower on the host CPU (no CUDA/VRAM)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)

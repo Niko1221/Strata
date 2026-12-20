@@ -163,6 +163,7 @@ void print_usage() {
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+        "  --vision-cpu 0|1       Run the Pixtral vision projector on the CPU (host fp32, multithreaded, no CUDA/VRAM)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -974,6 +975,7 @@ int main(int argc, char** argv) {
         else if (a == "--image-cache-disk-mib") opts.image_cache_disk_mib = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--image-cache-disk-days") opts.image_cache_disk_days = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--mmproj-ram") opts.mmproj_keep_weights = std::atoi(nx().c_str()) != 0;
+        else if (a == "--vision-cpu") opts.mmproj_vision_cpu = std::atoi(nx().c_str()) != 0;
         else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--elastic") {
             const std::string v = nx();

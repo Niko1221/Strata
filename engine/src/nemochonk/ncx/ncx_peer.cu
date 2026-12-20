@@ -270,7 +270,7 @@ PeerExperts::~PeerExperts() {
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
-    cudaFree(xs1_.h); cudaFree(xs1_.y);
+    cudaFree(xs1_.h); cudaFree(xs1_.y); cudaFree(xs1_.a); cudaFree(xs1_.aq); cudaFree(xs1_.as);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
@@ -318,6 +318,9 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaMalloc(&d_lat1_, sz_lat_));
     PCK(cudaMalloc(&xs1_.h, (size_t)tmax * 10 * 4096 * 4));
     PCK(cudaMalloc(&xs1_.y, sz_y_));
+    PCK(cudaMalloc(&xs1_.a, (size_t)tmax * 10 * 4096 * 4));   // grouped-prefill scratch on the peer card
+    PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
+    PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
