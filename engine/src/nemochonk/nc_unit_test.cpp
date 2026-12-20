@@ -2954,6 +2954,271 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_gpu_mxfp4_sparse_w2_col_parity() {
+    const int L = 768, I = 5120;
+    const size_t w1p_b = (size_t)I * (L >> 1), w1s_b = (size_t)I * (L >> 5);
+    const size_t w2p_b = (size_t)L * (I >> 1), w2s_b = (size_t)L * (I >> 5);
+    const size_t w2c_b = nc_mxfp4_w2_col_bytes(L, I);
+    if (w2p_b + w2s_b != w2c_b) {
+        std::printf("[FAIL] GPU MXFP4 sparse w2_col size mismatch\n");
+        return false;
+    }
+
+    std::mt19937 rng(4242);
+    std::vector<uint8_t> h_w1p(w1p_b), h_w1s(w1s_b), h_w2p(w2p_b), h_w2s(w2s_b), h_w2c_cpu(w2c_b), h_w2c_gpu(w2c_b);
+    for (size_t i = 0; i < w1p_b; ++i) h_w1p[i] = (uint8_t)(rng() & 0xFFu);
+    for (size_t i = 0; i < w1s_b; ++i) h_w1s[i] = (uint8_t)(124 + (rng() & 3u));
+    for (size_t i = 0; i < w2p_b; ++i) h_w2p[i] = (uint8_t)(rng() & 0xFFu);
+    for (size_t i = 0; i < w2s_b; ++i) h_w2s[i] = (uint8_t)(124 + (rng() & 3u));
+    nc_mxfp4_transpose_w2(h_w2p.data(), h_w2s.data(), h_w2c_cpu.data(), L, I);
+
+    uint8_t *d_w1p = nullptr, *d_w1s = nullptr, *d_w2p = nullptr, *d_w2s = nullptr, *d_w2c = nullptr;
+    cudaMalloc(&d_w1p, w1p_b); cudaMalloc(&d_w1s, w1s_b);
+    cudaMalloc(&d_w2p, w2p_b); cudaMalloc(&d_w2s, w2s_b); cudaMalloc(&d_w2c, w2c_b);
+    cudaMemcpy(d_w1p, h_w1p.data(), w1p_b, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1s, h_w1s.data(), w1s_b, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2p, h_w2p.data(), w2p_b, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2s, h_w2s.data(), w2s_b, cudaMemcpyHostToDevice);
+    nc_mxfp4_repack_w2_col_gpu(d_w2p, d_w2s, d_w2c, L, I, nullptr);
+    cudaDeviceSynchronize();
+    cudaMemcpy(h_w2c_gpu.data(), d_w2c, w2c_b, cudaMemcpyDeviceToHost);
+
+    bool pass = (std::memcmp(h_w2c_cpu.data(), h_w2c_gpu.data(), w2c_b) == 0);
+    if (!pass) {
+        std::printf("[FAIL] GPU MXFP4 repack_w2_col byte mismatch vs CPU transpose\n");
+    }
+
+    const int MAX_T = 20;
+    std::vector<__nv_bfloat16> h_lat((size_t)MAX_T * L);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = __float2bfloat16(ud(rng));
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    float *d_out0 = nullptr, *d_out1 = nullptr;
+    cudaMalloc(&d_lat, h_lat.size() * 2);
+    cudaMalloc(&d_inter, (size_t)MAX_T * I * 2);
+    cudaMalloc(&d_out0, (size_t)MAX_T * L * 4);
+    cudaMalloc(&d_out1, (size_t)MAX_T * L * 4);
+    cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+
+    auto cos_diff = [&](int T, float& max_abs) -> double {
+        std::vector<float> a((size_t)T * L), b((size_t)T * L);
+        cudaMemcpy(a.data(), d_out0, a.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), d_out1, b.size() * 4, cudaMemcpyDeviceToHost);
+        double dot = 0, n0 = 0, n1 = 0;
+        max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double)a[i] * (double)b[i];
+            n0 += (double)a[i] * (double)a[i];
+            n1 += (double)b[i] * (double)b[i];
+            max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
+        }
+        return (n0 > 0 && n1 > 0) ? dot / std::sqrt(n0 * n1) : 1.0;
+    };
+
+    double worst_cos = 1.0;
+    float worst_abs = 0.0f;
+    // 1) Batched T=1 (3 tasks)
+    {
+        const int NT = 3;
+        const uint8_t* hw1p[NT] = {d_w1p, d_w1p, d_w1p};
+        const uint8_t* hw1s[NT] = {d_w1s, d_w1s, d_w1s};
+        const uint8_t* hw2p[NT] = {d_w2p, d_w2p, d_w2p};
+        const uint8_t* hw2s[NT] = {d_w2s, d_w2s, d_w2s};
+        const uint8_t* hw2c[NT] = {d_w2c, d_w2c, d_w2c};
+        const int32_t htk[NT] = {0, 0, 0};
+        const float hwt[NT] = {0.4f, 0.35f, 0.25f};
+        const uint8_t **dw1p, **dw1s, **dw2p, **dw2s, **dw2c;
+        int32_t* dtk; float* dwt;
+        cudaMalloc(&dw1p, sizeof(hw1p)); cudaMalloc(&dw1s, sizeof(hw1s));
+        cudaMalloc(&dw2p, sizeof(hw2p)); cudaMalloc(&dw2s, sizeof(hw2s)); cudaMalloc(&dw2c, sizeof(hw2c));
+        cudaMalloc(&dtk, sizeof(htk)); cudaMalloc(&dwt, sizeof(hwt));
+        cudaMemcpy(dw1p, hw1p, sizeof(hw1p), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw1s, hw1s, sizeof(hw1s), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2p, hw2p, sizeof(hw2p), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2s, hw2s, sizeof(hw2s), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2c, hw2c, sizeof(hw2c), cudaMemcpyHostToDevice);
+        cudaMemcpy(dtk, htk, sizeof(htk), cudaMemcpyHostToDevice);
+        cudaMemcpy(dwt, hwt, sizeof(hwt), cudaMemcpyHostToDevice);
+
+        cudaMemset(d_out0, 0, (size_t)L * 4);
+        cudaMemset(d_out1, 0, (size_t)L * 4);
+        nc_mxfp4_experts_gpu_batched(d_lat, dw1p, dw1s, dw2p, dw2s, dtk, dwt, d_inter, d_out0, NT, L, I, 16.0f, nullptr, false);
+        nc_mxfp4_experts_gpu_batched(d_lat, dw1p, dw1s, dw2c, dw2s, dtk, dwt, d_inter, d_out1, NT, L, I, 16.0f, nullptr, true);
+        cudaDeviceSynchronize();
+        float ma = 0; double cv = cos_diff(1, ma);
+        worst_cos = std::min(worst_cos, cv); worst_abs = std::max(worst_abs, ma);
+        if (cv < 0.999999) pass = false;
+
+        // Cold-DRAM realistic 85.6% ReLU2 sparsity microbenchmark (20 distinct experts = 84 MiB > 32 MiB L2!)
+        const int NEXP = 20;
+        const size_t exp_b = w1p_b + w1s_b + w2c_b;
+        uint8_t *d_pool_d = nullptr, *d_pool_s = nullptr;
+        if (cudaMalloc(&d_pool_d, (size_t)NEXP * exp_b) == cudaSuccess &&
+            cudaMalloc(&d_pool_s, (size_t)NEXP * exp_b) == cudaSuccess) {
+            // Craft w1 so ~85.6% of rows produce negative dot product -> exact 0.0 after clamped_relu2
+            std::vector<uint8_t> h_w1p_sp(w1p_b);
+            for (int r = 0; r < I; ++r) {
+                const bool neg_row = ((r * 73) % 1000) < 856;
+                const uint8_t bval = neg_row ? 0x99u : 0x11u; // -0.5 or +0.5
+                std::memset(h_w1p_sp.data() + (size_t)r * (L >> 1), bval, (size_t)(L >> 1));
+            }
+            std::vector<__nv_bfloat16> h_lat_pos(L, __float2bfloat16(1.0f));
+            __nv_bfloat16* d_lat_pos = nullptr;
+            cudaMalloc(&d_lat_pos, (size_t)L * 2);
+            cudaMemcpy(d_lat_pos, h_lat_pos.data(), (size_t)L * 2, cudaMemcpyHostToDevice);
+            for (int e = 0; e < NEXP; ++e) {
+                uint8_t* bd = d_pool_d + (size_t)e * exp_b;
+                uint8_t* bs = d_pool_s + (size_t)e * exp_b;
+                cudaMemcpy(bd, h_w1p_sp.data(), w1p_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bd + w1p_b, h_w1s.data(), w1s_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bd + w1p_b + w1s_b, h_w2p.data(), w2p_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bd + w1p_b + w1s_b + w2p_b, h_w2s.data(), w2s_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bs, h_w1p_sp.data(), w1p_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bs + w1p_b, h_w1s.data(), w1s_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(bs + w1p_b + w1s_b, h_w2c_cpu.data(), w2c_b, cudaMemcpyHostToDevice);
+            }
+            const uint8_t *hw1p_e[NEXP], *hw1s_e[NEXP], *hw2p_e[NEXP], *hw2s_e[NEXP], *hw2c_e[NEXP];
+            int32_t htk_e[NEXP]; float hwt_e[NEXP];
+            for (int e = 0; e < NEXP; ++e) {
+                uint8_t* bd = d_pool_d + (size_t)e * exp_b;
+                uint8_t* bs = d_pool_s + (size_t)e * exp_b;
+                hw1p_e[e] = bd; hw1s_e[e] = bd + w1p_b;
+                hw2p_e[e] = bd + w1p_b + w1s_b; hw2s_e[e] = bd + w1p_b + w1s_b + w2p_b;
+                hw2c_e[e] = bs + w1p_b + w1s_b;
+                htk_e[e] = 0; hwt_e[e] = 0.05f;
+            }
+            const uint8_t **dw1p_e, **dw1s_e, **dw2p_e, **dw2s_e, **dw2c_e;
+            int32_t* dtk_e; float* dwt_e; __nv_bfloat16* d_inter_e;
+            cudaMalloc(&dw1p_e, sizeof(hw1p_e)); cudaMalloc(&dw1s_e, sizeof(hw1s_e));
+            cudaMalloc(&dw2p_e, sizeof(hw2p_e)); cudaMalloc(&dw2s_e, sizeof(hw2s_e)); cudaMalloc(&dw2c_e, sizeof(hw2c_e));
+            cudaMalloc(&dtk_e, sizeof(htk_e)); cudaMalloc(&dwt_e, sizeof(hwt_e));
+            cudaMalloc(&d_inter_e, (size_t)NEXP * I * 2);
+            cudaMemcpy(dw1p_e, hw1p_e, sizeof(hw1p_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw1s_e, hw1s_e, sizeof(hw1s_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw2p_e, hw2p_e, sizeof(hw2p_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw2s_e, hw2s_e, sizeof(hw2s_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dw2c_e, hw2c_e, sizeof(hw2c_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dtk_e, htk_e, sizeof(htk_e), cudaMemcpyHostToDevice);
+            cudaMemcpy(dwt_e, hwt_e, sizeof(hwt_e), cudaMemcpyHostToDevice);
+
+            // Warmup + parity check at 85.6% sparsity
+            cudaMemset(d_out0, 0, (size_t)L * 4); cudaMemset(d_out1, 0, (size_t)L * 4);
+            nc_mxfp4_experts_gpu_batched(d_lat_pos, dw1p_e, dw1s_e, dw2p_e, dw2s_e, dtk_e, dwt_e, d_inter_e, d_out0, NEXP, L, I, 16.0f, nullptr, false);
+            nc_mxfp4_experts_gpu_batched(d_lat_pos, dw1p_e, dw1s_e, dw2c_e, dw2s_e, dtk_e, dwt_e, d_inter_e, d_out1, NEXP, L, I, 16.0f, nullptr, true);
+            cudaDeviceSynchronize();
+            float ma_sp = 0; double cv_sp = cos_diff(1, ma_sp);
+            if (cv_sp < 0.999999) pass = false;
+
+            cudaEvent_t ev0, ev1, ev2;
+            cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
+            cudaEventRecord(ev0);
+            for (int it = 0; it < 10; ++it)
+                nc_mxfp4_experts_gpu_batched(d_lat_pos, dw1p_e, dw1s_e, dw2p_e, dw2s_e, dtk_e, dwt_e, d_inter_e, d_out0, NEXP, L, I, 16.0f, nullptr, false);
+            cudaEventRecord(ev1);
+            for (int it = 0; it < 10; ++it)
+                nc_mxfp4_experts_gpu_batched(d_lat_pos, dw1p_e, dw1s_e, dw2c_e, dw2s_e, dtk_e, dwt_e, d_inter_e, d_out1, NEXP, L, I, 16.0f, nullptr, true);
+            cudaEventRecord(ev2);
+            cudaEventSynchronize(ev2);
+            float ms_d = 0, ms_s = 0;
+            cudaEventElapsedTime(&ms_d, ev0, ev1);
+            cudaEventElapsedTime(&ms_s, ev1, ev2);
+            std::printf("  [BENCH] GPU MXFP4 cold-DRAM (20 distinct experts, 85.6%% ReLU2 sparse): dense=%.3fms sparse=%.3fms (%.2fx, cos=%.7f)\n",
+                        ms_d / 10.0f, ms_s / 10.0f, ms_d / (ms_s + 1e-6f), cv_sp);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+            cudaFree(dw1p_e); cudaFree(dw1s_e); cudaFree(dw2p_e); cudaFree(dw2s_e); cudaFree(dw2c_e);
+            cudaFree(dtk_e); cudaFree(dwt_e); cudaFree(d_inter_e); cudaFree(d_lat_pos);
+        }
+        if (d_pool_d) cudaFree(d_pool_d);
+        if (d_pool_s) cudaFree(d_pool_s);
+
+        cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s); cudaFree(dw2c);
+        cudaFree(dtk); cudaFree(dwt);
+    }
+
+    // 2) Grouped non-TC (cnt=1, 3, 6) and WMMA TC (cnt=20)
+    int cc_major = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    for (int cnt : {1, 3, 6, 20}) {
+        const bool use_tc = (cnt == 20 && cc_major >= 8);
+        if (cnt == 20 && !use_tc) continue;
+        GpuExpertGroup g0{d_w1p, d_w1s, d_w2p, d_w2s, 0, cnt};
+        GpuExpertGroup g1{d_w1p, d_w1s, d_w2c, d_w2s, 0, cnt};
+        std::vector<int32_t> htk((size_t)cnt);
+        std::vector<float> hwt((size_t)cnt);
+        for (int i = 0; i < cnt; ++i) { htk[(size_t)i] = i; hwt[(size_t)i] = 0.25f + 0.03f * (float)i; }
+        GpuExpertGroup *dg0, *dg1; int32_t* dtk; float* dwt;
+        cudaMalloc(&dg0, sizeof(g0)); cudaMalloc(&dg1, sizeof(g1));
+        cudaMalloc(&dtk, htk.size() * 4); cudaMalloc(&dwt, hwt.size() * 4);
+        cudaMemcpy(dg0, &g0, sizeof(g0), cudaMemcpyHostToDevice);
+        cudaMemcpy(dg1, &g1, sizeof(g1), cudaMemcpyHostToDevice);
+        cudaMemcpy(dtk, htk.data(), htk.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwt, hwt.data(), hwt.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_out0, 0, (size_t)cnt * L * 4);
+        cudaMemset(d_out1, 0, (size_t)cnt * L * 4);
+        nc_mxfp4_experts_gpu_grouped(d_lat, dg0, 1, dtk, dwt, d_inter, d_out0, L, I, 16.0f, nullptr, use_tc, false);
+        nc_mxfp4_experts_gpu_grouped(d_lat, dg1, 1, dtk, dwt, d_inter, d_out1, L, I, 16.0f, nullptr, use_tc, true);
+        cudaDeviceSynchronize();
+        float ma = 0; double cv = cos_diff(cnt, ma);
+        worst_cos = std::min(worst_cos, cv); worst_abs = std::max(worst_abs, ma);
+        if (cv < 0.99999) pass = false;
+        cudaFree(dg0); cudaFree(dg1); cudaFree(dtk); cudaFree(dwt);
+    }
+
+    cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s); cudaFree(d_w2c);
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_out0); cudaFree(d_out1);
+    std::printf("[%s] GPU MXFP4 VRAM ReLU2-sparse w2_col (repack+T1+grp1/3/6+TC20): min_cos=%.7f max_abs=%.6f\n",
+                pass ? "PASS/CHECK" : "FAIL", worst_cos, worst_abs);
+    return pass;
+}
+
+static bool test_cpu_fused_sparse_w2col_parity() {
+    const int H = 128, I = 256;
+    const size_t w1p_b = (size_t)I * (H >> 1), w1s_b = (size_t)I * (H >> 5);
+    const size_t w2p_b = (size_t)H * (I >> 1), w2s_b = (size_t)H * (I >> 5);
+    std::vector<uint8_t> w1p(w1p_b), w1s(w1s_b), w2p(w2p_b), w2s(w2s_b), w2c(nc_mxfp4_w2_col_bytes(H, I));
+    for (size_t i = 0; i < w1p_b; ++i) w1p[i] = (uint8_t)((i * 53 + 11) & 0xFF);
+    for (size_t i = 0; i < w1s_b; ++i) w1s[i] = (uint8_t)(123 + (i & 5));
+    for (size_t i = 0; i < w2p_b; ++i) w2p[i] = (uint8_t)((i * 71 + 19) & 0xFF);
+    for (size_t i = 0; i < w2s_b; ++i) w2s[i] = (uint8_t)(123 + (i & 5));
+    nc_mxfp4_transpose_w2(w2p.data(), w2s.data(), w2c.data(), H, I);
+
+    CpuMxfp4Pool pool(4);
+    bool pass = true;
+    double worst_cos = 1.0;
+    for (int T : {1, 4}) {
+        std::vector<float> lat((size_t)T * H);
+        for (int i = 0; i < T * H; ++i) lat[(size_t)i] = 0.25f * std::sin((float)i * 0.17f);
+        CpuExpertGroup g_ref{}, g_opt{};
+        g_ref.fmt = g_opt.fmt = ExpertFmt::MXFP4;
+        g_ref.w1_packed = g_opt.w1_packed = w1p.data();
+        g_ref.w1_scale  = g_opt.w1_scale  = w1s.data();
+        g_ref.w2_packed = g_opt.w2_packed = w2p.data();
+        g_ref.w2_scale  = g_opt.w2_scale  = w2s.data();
+        g_opt.w2_col = w2c.data();
+        g_ref.count = g_opt.count = T;
+        for (int m = 0; m < T; ++m) {
+            g_ref.token_idx[m] = g_opt.token_idx[m] = m;
+            g_ref.weight[m] = g_opt.weight[m] = 0.5f + 0.1f * (float)m;
+        }
+        std::vector<float> o_ref((size_t)T * H, 0.0f), o_opt((size_t)T * H, 0.0f);
+        pool.run_groups(&g_ref, 1, lat.data(), o_ref.data(), T, H, I, 16.0f);
+        pool.run_groups(&g_opt, 1, lat.data(), o_opt.data(), T, H, I, 16.0f);
+        double dot = 0, n0 = 0, n1 = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            dot += (double)o_ref[i] * (double)o_opt[i];
+            n0 += (double)o_ref[i] * (double)o_ref[i];
+            n1 += (double)o_opt[i] * (double)o_opt[i];
+        }
+        double cos_v = (n0 > 0 && n1 > 0) ? dot / std::sqrt(n0 * n1) : 1.0;
+        worst_cos = std::min(worst_cos, cos_v);
+        if (cos_v < 0.9998) pass = false;
+    }
+    std::printf("[%s] CPU fused sparse w2_col MXFP4 (%s, T=1,4): min_cos=%.7f\n",
+                pass ? "PASS/CHECK" : "FAIL", active_mxfp4_cpu_isa(), worst_cos);
+    return pass;
+}
+
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2998,6 +3263,8 @@ int main() {
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
+    ok &= test_gpu_mxfp4_sparse_w2_col_parity();
+    ok &= test_cpu_fused_sparse_w2col_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

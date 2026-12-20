@@ -19,6 +19,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace strata::nemochonk {
 
@@ -154,6 +157,9 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    std::unique_ptr<uint8_t[]> host_w2_col; // Column-major block-32 MXFP4 w2 for ReLU2-sparse fused CPU decode
+    size_t w2_col_exp_bytes = 0;
+    bool gpu_w2_col_sparse = false;         // VRAM slots store column-major block-32 w2_col (0 extra VRAM, bit-exact)
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -2447,6 +2453,8 @@ struct NcEngine::Impl {
                     cg.w1_scale  = m.host_w1_s(e);
                     cg.w2_packed = m.host_w2_p(e);
                     cg.w2_scale  = m.host_w2_s(e);
+                    cg.w2_col    = (m.host_w2_col && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4)
+                                   ? (m.host_w2_col.get() + (size_t)e * m.w2_col_exp_bytes) : nullptr;
                     cg.count     = 1;
                     cg.token_idx[0] = 0;
                     cg.weight[0]    = wt;
@@ -2635,6 +2643,8 @@ struct NcEngine::Impl {
                             cg.w1_scale  = m.host_w1_s(e);
                             cg.w2_packed = m.host_w2_p(e);
                             cg.w2_scale  = m.host_w2_s(e);
+                            cg.w2_col    = (m.host_w2_col && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4)
+                                           ? (m.host_w2_col.get() + (size_t)e * m.w2_col_exp_bytes) : nullptr;
                             cg.count     = c;
                             for (int j = 0; j < c; ++j) {
                                 cg.token_idx[j] = cb[i + j].first;
@@ -2834,13 +2844,14 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, m.gpu_w2_col_sparse);
             } else {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                    m.gpu_w2_col_sparse);
             }
         }
 
@@ -2985,7 +2996,20 @@ struct NcEngine::Impl {
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                if (m.gpu_w2_col_sparse) {
+                    const size_t w1_b = m.eb.w1_packed + m.eb.w1_scale;
+                    const size_t w2_b = m.eb.w2_packed + m.eb.w2_scale;
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), w1_b);
+                    if (m.host_w2_col) {
+                        std::memcpy(g.h_promo_ring[ri] + w1_b,
+                                    m.host_w2_col.get() + (size_t)cand * m.w2_col_exp_bytes, w2_b);
+                    } else {
+                        nc_mxfp4_transpose_w2(m.host_w2_p(cand), m.host_w2_s(cand),
+                                              g.h_promo_ring[ri] + w1_b, L, I);
+                    }
+                } else {
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                }
                 cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
                                 g.h_promo_ring[ri], m.eb.total(),
                                 cudaMemcpyHostToDevice, g.copy_stream);
@@ -4036,20 +4060,90 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
         }
         int slots_per_layer = 0;
+        size_t sum_eb = 0;
         if (!gpu_moes.empty()) {
-            size_t sum_eb = 0;
             for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
             if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
         }
+        // Non-uniform per-layer VRAM expert budget (STRATA_NC_OPT_BUDGET, default ON when eprof loaded with >=10k hits):
+        // Greedily allocates slots + integer-floor remainder slots across MoE layers by marginal eprof hit gain.
+        std::vector<int> layer_slots(gpu_moes.size(), slots_per_layer);
+        {
+            const char* ob_env = std::getenv("STRATA_NC_OPT_BUDGET");
+            const bool opt_budget = ob_env ? (std::atoi(ob_env) != 0) : true;
+            size_t ref_eb = 0;
+            bool all_same_eb = !gpu_moes.empty();
+            for (size_t i = 0; i < gpu_moes.size(); ++i) {
+                const size_t eb_t = gpu_moes[i].first->eb.total();
+                if (ref_eb == 0) ref_eb = eb_t;
+                else if (eb_t != ref_eb) { all_same_eb = false; break; }
+            }
+            if (opt_budget && all_same_eb && placement_.eprof_loaded &&
+                slots_per_layer > 0 && slots_per_layer < cfg_.num_experts) {
+                const int E = cfg_.num_experts;
+                std::vector<int> eligible;
+                uint64_t total_ep = 0;
+                for (size_t i = 0; i < gpu_moes.size(); ++i) {
+                    const int mi = gpu_moes[i].second;
+                    if (mi >= 0 && mi < cfg_.num_moe_layers) {
+                        eligible.push_back((int)i);
+                        const uint64_t* row = impl_->eprof_counts.data() + (size_t)mi * E;
+                        for (int e = 0; e < E; ++e) total_ep += row[e];
+                    }
+                }
+                if (eligible.size() >= 2 && total_ep >= 10000ULL) {
+                    std::vector<std::vector<uint64_t>> sorted_rows(eligible.size());
+                    for (size_t k = 0; k < eligible.size(); ++k) {
+                        const int mi = gpu_moes[(size_t)eligible[k]].second;
+                        const uint64_t* row = impl_->eprof_counts.data() + (size_t)mi * E;
+                        sorted_rows[k].assign(row, row + E);
+                        std::sort(sorted_rows[k].begin(), sorted_rows[k].end(), std::greater<uint64_t>());
+                    }
+                    const int min_sl = std::min(slots_per_layer, 4);
+                    const size_t rem_b = (avail_b > (size_t)slots_per_layer * sum_eb)
+                        ? (avail_b - (size_t)slots_per_layer * sum_eb) : 0u;
+                    const int extra_sl = (ref_eb > 0 && eligible.size() == gpu_moes.size())
+                        ? (int)(rem_b / ref_eb) : 0;
+                    int budget = std::min((int)eligible.size() * E, (int)eligible.size() * slots_per_layer + extra_sl);
+                    std::vector<int> alloc(eligible.size(), min_sl);
+                    budget -= (int)eligible.size() * min_sl;
+                    while (budget > 0) {
+                        int best_k = -1;
+                        uint64_t best_gain = 0;
+                        for (size_t k = 0; k < eligible.size(); ++k) {
+                            if (alloc[k] < E && sorted_rows[k][(size_t)alloc[k]] >= best_gain) {
+                                best_gain = sorted_rows[k][(size_t)alloc[k]];
+                                best_k = (int)k;
+                            }
+                        }
+                        if (best_k < 0) break;
+                        alloc[(size_t)best_k]++;
+                        --budget;
+                    }
+                    int mn = cfg_.num_experts, mx = 0, sum_sl = 0;
+                    for (size_t k = 0; k < eligible.size(); ++k) {
+                        layer_slots[(size_t)eligible[k]] = alloc[k];
+                        mn = std::min(mn, alloc[k]);
+                        mx = std::max(mx, alloc[k]);
+                        sum_sl += alloc[k];
+                    }
+                    if (!opts.quiet) {
+                        std::fprintf(stderr, "[nc]   GPU %d non-uniform eprof expert budget: %d..%d slots/MoE (total %d, avg %.1f, STRATA_NC_OPT_BUDGET)\n",
+                                     g.dev_id, mn, mx, sum_sl, (double)sum_sl / (double)eligible.size());
+                    }
+                }
+            }
+        }
         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
             size_t total_exp_bytes = 0;
-            for (auto& pr : gpu_moes) {
-                MoeLayerWeights* mp = pr.first;
+            for (size_t i = 0; i < gpu_moes.size(); ++i) {
+                MoeLayerWeights* mp = gpu_moes[i].first;
+                const int lsl = layer_slots[i];
                 g.elastic_moes.push_back(mp);
                 g.elastic_moe_off.push_back(total_exp_bytes);
-                g.elastic_moe_max_slots.push_back(slots_per_layer);
-                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
+                g.elastic_moe_max_slots.push_back(lsl);
+                total_exp_bytes += (size_t)lsl * mp->eb.total();
             }
             if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
                 !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
@@ -4063,17 +4157,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
-        for (auto& pr : gpu_moes) {
+        for (size_t gi_m = 0; gi_m < gpu_moes.size(); ++gi_m) {
+            auto& pr = gpu_moes[gi_m];
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
+            const int lsl = layer_slots[gi_m];
             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
             const bool use_gguf_exp = (mp->gguf_src != nullptr);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, lsl, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                : impl_->load_moe_experts_placed(g, *mp, cfg_, lsl, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
@@ -4083,6 +4179,123 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    {   // Column-major block-32 MXFP4 w2 host mirror for ReLU2-sparse fused CPU decode (zero quality loss)
+        const char* sp_env = std::getenv("STRATA_NC_SPARSE_W2");
+        const int sp_mode = sp_env ? std::atoi(sp_env) : -1; // -1=auto (if MemAvailable >= need + 12 GiB), 0=off, 1=force
+        if (sp_mode != 0 && nc_cpu_has_avx2() && (cfg_.expert_latent_dim & 31) == 0 &&
+            (cfg_.expert_hidden_dim & 31) == 0 && cfg_.expert_latent_dim <= 2048) {
+            const size_t exp_col_b = nc_mxfp4_w2_col_bytes(cfg_.expert_latent_dim, cfg_.expert_hidden_dim);
+            std::vector<MoeLayerWeights*> targets;
+            for (auto& bw : impl_->blocks) {
+                auto& m = bw.moe;
+                if (bw.spec.ffn != FfnKind::MOE || !m.host_arena || m.slices.empty() ||
+                    m.is_kquant || m.slices[0].fmt != ExpertFmt::MXFP4) continue;
+                targets.push_back(&m);
+            }
+            const size_t need_b = targets.size() * (size_t)cfg_.num_experts * exp_col_b;
+            bool ram_ok = (sp_mode > 0);
+#if defined(__linux__)
+            if (!ram_ok && need_b > 0) {
+                std::ifstream mf("/proc/meminfo");
+                std::string k; size_t kb = 0; std::string unit;
+                while (mf >> k >> kb >> unit) {
+                    if (k == "MemAvailable:") {
+                        ram_ok = (kb * 1024ULL) >= (need_b + (12ULL << 30));
+                        break;
+                    }
+                }
+            }
+#endif
+            if (ram_ok && !targets.empty()) {
+                const auto ts0 = std::chrono::steady_clock::now();
+                for (auto* mp : targets) {
+                    const size_t lb = (size_t)cfg_.num_experts * exp_col_b;
+                    mp->w2_col_exp_bytes = exp_col_b;
+                    mp->host_w2_col.reset(new uint8_t[lb]);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                    madvise(mp->host_w2_col.get(), lb, MADV_HUGEPAGE);
+#endif
+                }
+                const int n_thr = std::max(1, std::min(16, nc_usable_cpu_count()));
+                const int total_jobs = (int)targets.size() * cfg_.num_experts;
+                std::atomic<int> next_j{0};
+                std::vector<std::thread> ths;
+                ths.reserve((size_t)n_thr);
+                for (int t = 0; t < n_thr; ++t) {
+                    ths.emplace_back([&]() {
+                        while (true) {
+                            const int j = next_j.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= total_jobs) break;
+                            auto* mp = targets[(size_t)(j / cfg_.num_experts)];
+                            const int e = j % cfg_.num_experts;
+                            if (mp->slices[(size_t)e].fmt == ExpertFmt::MXFP4 &&
+                                !(mp->pinned_mxfp4_no_host && mp->expert_to_slot[(size_t)e] >= 0)) {
+                                nc_mxfp4_transpose_w2(
+                                    mp->host_w2_p(e), mp->host_w2_s(e),
+                                    mp->host_w2_col.get() + (size_t)e * exp_col_b,
+                                    cfg_.expert_latent_dim, cfg_.expert_hidden_dim);
+                            }
+                        }
+                    });
+                }
+                for (auto& th : ths) th.join();
+                const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+                if (!opts.quiet) {
+                    std::fprintf(stderr, "[nc]   built %.2f GiB ReLU2-sparse column-major w2 mirror in %.2fs (STRATA_NC_SPARSE_W2)\n",
+                                 (double)need_b / (1024.0 * 1024.0 * 1024.0), secs);
+                }
+            }
+        }
+    }
+    {   // In-place GPU VRAM routed MXFP4 column-major sparse w2 repack (0 extra VRAM, bit-exact)
+        const char* gsp_env = std::getenv("STRATA_NC_GPU_MXFP4_SPARSE_W2");
+        const bool gsp_on = (!gsp_env || std::atoi(gsp_env) != 0);
+        if (gsp_on && (cfg_.expert_latent_dim & 31) == 0 && (cfg_.expert_hidden_dim & 31) == 0) {
+            const size_t exp_col_b = nc_mxfp4_w2_col_bytes(cfg_.expert_latent_dim, cfg_.expert_hidden_dim);
+            int repacked_slots = 0, repacked_layers = 0;
+            const auto tg0 = std::chrono::steady_clock::now();
+            for (int gi = 0; gi < n_gpus; ++gi) {
+                auto& g = impl_->gpus[(size_t)gi];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                uint8_t* d_tmp = nullptr;
+                for (auto& bw : impl_->blocks) {
+                    if (bw.gpu_slot != gi || bw.spec.ffn != FfnKind::MOE) continue;
+                    auto& m = bw.moe;
+                    if (m.vram_slots <= 0 || m.is_kquant || m.slices.empty() ||
+                        m.slices[0].fmt != ExpertFmt::MXFP4) continue;
+                    if (m.eb.w2_packed + m.eb.w2_scale != exp_col_b) continue;
+                    for (int s = 0; s < m.vram_slots; ++s) {
+                        const int e = m.slot_to_expert[(size_t)s];
+                        if (e < 0) continue;
+                        uint8_t* dst = const_cast<uint8_t*>(m.gpu_w2_p(s, m.eb));
+                        if (m.host_w2_col && !m.pinned_mxfp4_no_host) {
+                            NC_CUDA_CHECK(cudaMemcpyAsync(dst, m.host_w2_col.get() + (size_t)e * exp_col_b,
+                                                          exp_col_b, cudaMemcpyHostToDevice, g.stream));
+                        } else {
+                            if (!d_tmp) {
+                                if (cudaMalloc(&d_tmp, exp_col_b) != cudaSuccess) { d_tmp = nullptr; break; }
+                            }
+                            nc_mxfp4_repack_w2_col_gpu(m.gpu_w2_p(s, m.eb), m.gpu_w2_s(s, m.eb),
+                                                       d_tmp, cfg_.expert_latent_dim, cfg_.expert_hidden_dim, g.stream);
+                            NC_CUDA_CHECK(cudaMemcpyAsync(dst, d_tmp, exp_col_b, cudaMemcpyDeviceToDevice, g.stream));
+                        }
+                        ++repacked_slots;
+                    }
+                    if ((m.host_w2_col && !m.pinned_mxfp4_no_host) || d_tmp != nullptr) {
+                        m.gpu_w2_col_sparse = true;
+                        ++repacked_layers;
+                    }
+                }
+                NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+                if (d_tmp) cudaFree(d_tmp);
+            }
+            if (repacked_slots > 0 && !opts.quiet) {
+                const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                std::fprintf(stderr, "[nc]   repacked %d VRAM MXFP4 w2 slots (%d layers) to ReLU2-sparse col-major in %.2fs (STRATA_NC_GPU_MXFP4_SPARSE_W2)\n",
+                             repacked_slots, repacked_layers, secs);
+            }
         }
     }
     placement_.total_vram_experts = total_vram_exp;

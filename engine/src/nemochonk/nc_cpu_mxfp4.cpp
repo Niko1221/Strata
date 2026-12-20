@@ -62,13 +62,57 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avxvnni() noexcept {
+#if defined(NC_HAVE_AVXVNNI_TU)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    if (!nc_cpu_has_avx2()) return false;
+    int regs[4] = {0, 0, 0, 0};
+    __cpuidex(regs, 7, 1);
+    return (regs[0] & (1 << 4)) != 0;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    return nc_cpu_has_avx2() && __builtin_cpu_supports("avxvnni");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avxvnni()) return "avx2-vnni";
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
 #else
     return "scalar";
 #endif
+}
+
+void nc_mxfp4_transpose_w2(const uint8_t* w2_packed, const uint8_t* w2_scale,
+                           uint8_t* out, int H, int I) noexcept {
+    const int nb = I >> 5;
+    const size_t ps = static_cast<size_t>(I >> 1);
+    const size_t ss = static_cast<size_t>(nb);
+    const size_t blk_stride = static_cast<size_t>(H) + 32u * static_cast<size_t>(H >> 1);
+    for (int b = 0; b < nb; ++b) {
+        uint8_t* dst_s = out + static_cast<size_t>(b) * blk_stride;
+        for (int h = 0; h < H; ++h) dst_s[h] = w2_scale[static_cast<size_t>(h) * ss + static_cast<size_t>(b)];
+        uint8_t* dst_n = dst_s + H;
+        for (int l = 0; l < 32; ++l) {
+            uint8_t* nl = dst_n + static_cast<size_t>(l) * static_cast<size_t>(H >> 1);
+            const int byte_in_blk = l >> 1;
+            const int shift = (l & 1) ? 4 : 0;
+            for (int h0 = 0; h0 < H; h0 += 32) {
+                uint8_t* out16 = nl + (h0 >> 1);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q_lo = (w2_packed[static_cast<size_t>(h0 + j) * ps + static_cast<size_t>(b << 4) + byte_in_blk] >> shift) & 0x0Fu;
+                    const uint8_t q_hi = (w2_packed[static_cast<size_t>(h0 + 16 + j) * ps + static_cast<size_t>(b << 4) + byte_in_blk] >> shift) & 0x0Fu;
+                    out16[j] = static_cast<uint8_t>(q_lo | (q_hi << 4));
+                }
+            }
+        }
+    }
 }
 
 static inline float e8m0_to_f32(uint8_t e) noexcept {
@@ -605,6 +649,7 @@ int nc_auto_cpu_threads() {
 }
 
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
+    use_avxvnni_ = nc_cpu_has_avxvnni();
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
@@ -879,6 +924,135 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 inter_buf_.data() + static_cast<size_t>(idx) * I,
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
         }
+    } else if (p == 4) {
+        // Fused single-phase MXFP4 w1 + clamped_relu2 + ReLU2-sparse column-major w2_col (zero inter-phase barrier!)
+        static const int TILE_BLK = []() {
+            const char* v = std::getenv("STRATA_NC_SPARSE_TILE_BLK");
+            int t = v ? std::atoi(v) : 2;
+            return (t >= 1 && t <= 16) ? t : 2;
+        }();
+        const int n_blks = I >> 5;
+        const int tiles_per_grp = (n_blks + TILE_BLK - 1) / TILE_BLK;
+        const int total_work = n_groups * tiles_per_grp;
+        const size_t blk_stride = static_cast<size_t>(H) + 32u * static_cast<size_t>(H >> 1);
+        const size_t q8_per_H = static_cast<size_t>(H >> 5);
+        float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
+        std::memset(my_out, 0, static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H) * sizeof(float));
+
+        while (true) {
+            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
+            if (w >= total_work) break;
+            const int g_i = w / tiles_per_grp;
+            const int b0 = (w % tiles_per_grp) * TILE_BLK;
+            const int b1 = std::min(b0 + TILE_BLK, n_blks);
+            const auto& grp = cur_groups_[g_i];
+            const int cnt = grp.count;
+
+            if (cnt == 1) {
+                const int tok = grp.token_idx[0];
+                const float wt = grp.weight[0];
+                float* dst_out = my_out + static_cast<size_t>(tok) * H;
+                const NcActQ8Deint* xa = fused_w2col_vnni_ ? (mxfp4_x_q8_.data() + static_cast<size_t>(tok) * q8_per_H) : nullptr;
+                const float* xd = fused_w2col_vnni_ ? nullptr : (mxfp4_x_deint_.data() + static_cast<size_t>(tok) * H);
+
+                for (int b = b0; b < b1; ++b) {
+                    int act_l[32];
+                    float act_v[32];
+                    int k = 0;
+                    const int row_base = b << 5;
+                    for (int lr = 0; lr < 32; lr += 4) {
+                        const int r = row_base + lr;
+                        float o4[4];
+#if defined(NC_HAVE_AVXVNNI_TU)
+                        if (fused_w2col_vnni_ && use_avxvnni_) {
+                            nc_mxfp4_gemv_4rows_q8_avxvnni_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                                xa, H, o4);
+                        } else
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+                        if (fused_w2col_vnni_) {
+                            nc_mxfp4_gemv_4rows_q8_avx2_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                                xa, H, o4);
+                        } else {
+                            nc_mxfp4_gemv_4rows_deint_f32_avx2_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
+                                xd, H, o4);
+                        }
+#else
+                        o4[0] = o4[1] = o4[2] = o4[3] = 0.0f;
+#endif
+                        for (int j = 0; j < 4; ++j) {
+                            const float v = clamped_relu2_scalar(o4[j], cur_clamp_);
+                            if (v > 0.0f) {
+                                act_l[k] = lr + j;
+                                act_v[k] = v * wt;
+                                ++k;
+                            }
+                        }
+                    }
+                    if (k > 0) {
+#if defined(NC_HAVE_AVX2_TU)
+                        nc_mxfp4_w2_col_block_accum_avx2_impl(
+                            grp.w2_col + static_cast<size_t>(b) * blk_stride, H, act_l, act_v, k, dst_out);
+#endif
+                    }
+                }
+            } else {
+                const NcActQ8Deint* xa_ptrs[8];
+                const float* xd_ptrs[8];
+                float* out_ptrs[8];
+                for (int m = 0; m < cnt; ++m) {
+                    const int tok = grp.token_idx[m];
+                    xa_ptrs[m] = fused_w2col_vnni_ ? (mxfp4_x_q8_.data() + static_cast<size_t>(tok) * q8_per_H) : nullptr;
+                    xd_ptrs[m] = fused_w2col_vnni_ ? nullptr : (mxfp4_x_deint_.data() + static_cast<size_t>(tok) * H);
+                    out_ptrs[m] = my_out + static_cast<size_t>(tok) * H;
+                }
+                float inter32_x_wt[8 * 32];
+                for (int b = b0; b < b1; ++b) {
+                    const int row_base = b << 5;
+                    for (int lr = 0; lr < 32; ++lr) {
+                        const int r = row_base + lr;
+                        float om[8];
+#if defined(NC_HAVE_AVXVNNI_TU)
+                        if (fused_w2col_vnni_ && use_avxvnni_) {
+                            nc_mxfp4_row_multi_tok_q8_avxvnni_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                                xa_ptrs, cnt, H, om);
+                        } else
+#endif
+#if defined(NC_HAVE_AVX2_TU)
+                        if (fused_w2col_vnni_) {
+                            nc_mxfp4_row_multi_tok_q8_avx2_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                                xa_ptrs, cnt, H, om);
+                        } else {
+                            nc_mxfp4_row_multi_tok_deint_f32_avx2_impl(
+                                grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
+                                grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
+                                xd_ptrs, cnt, H, om);
+                        }
+#else
+                        for (int m = 0; m < cnt; ++m) om[m] = 0.0f;
+#endif
+                        for (int m = 0; m < cnt; ++m) {
+                            const float v = clamped_relu2_scalar(om[m], cur_clamp_);
+                            inter32_x_wt[m * 32 + lr] = (v > 0.0f) ? (v * grp.weight[m]) : 0.0f;
+                        }
+                    }
+#if defined(NC_HAVE_AVX2_TU)
+                    nc_mxfp4_w2_col_block_accum_multi_avx2_impl(
+                        grp.w2_col + static_cast<size_t>(b) * blk_stride, H, cnt, inter32_x_wt, out_ptrs);
+#endif
+                }
+            }
+        }
     } else if (p == 3) {
         const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
         const size_t span = (out_elems + static_cast<size_t>(num_threads_) - 1) / static_cast<size_t>(num_threads_);
@@ -1072,6 +1246,66 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
             cpu_relax();
         }
     };
+
+    // Fast path: fused single-phase w1 + clamped_relu2 + ReLU2-sparse column-major w2_col (T <= 8, pure MXFP4)
+    static const bool allow_fused_w2col = []() {
+        const char* e = std::getenv("STRATA_NC_SPARSE_W2");
+        return !e || std::atoi(e) != 0;
+    }();
+    static const bool allow_vnni_q8 = []() {
+        const char* e = std::getenv("STRATA_NC_MXFP4_VNNI");
+        return !e || std::atoi(e) != 0;
+    }();
+    bool can_fused_w2col = allow_fused_w2col && use_avx2_ &&
+                           n_tokens <= 8 && latent_dim <= 2048 &&
+                           ((latent_dim & 31) == 0) && ((inter_dim & 31) == 0) &&
+                           !has_sk_groups_ && !has_kq_groups_;
+    if (can_fused_w2col) {
+        for (int g = 0; g < n_groups; ++g) {
+            if (groups[g].fmt != ExpertFmt::MXFP4 || groups[g].w2_col == nullptr || groups[g].count > 8) {
+                can_fused_w2col = false;
+                break;
+            }
+        }
+    }
+    if (can_fused_w2col) {
+        fused_w2col_vnni_ = allow_vnni_q8;
+        if (fused_w2col_vnni_) {
+            const size_t q8_per_H = static_cast<size_t>(latent_dim >> 5);
+            if (mxfp4_x_q8_.size() < static_cast<size_t>(n_tokens) * q8_per_H) {
+                mxfp4_x_q8_.resize(static_cast<size_t>(n_tokens) * q8_per_H);
+            }
+#if defined(NC_HAVE_AVX2_TU)
+            for (int t = 0; t < n_tokens; ++t) {
+                nc_quant_f32_to_q8_deint_avx2_impl(
+                    latent_in_all + static_cast<size_t>(t) * latent_dim,
+                    mxfp4_x_q8_.data() + static_cast<size_t>(t) * q8_per_H, latent_dim);
+            }
+#endif
+        } else {
+            if (mxfp4_x_deint_.size() < static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim)) {
+                mxfp4_x_deint_.resize(static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim));
+            }
+            const int nb = latent_dim >> 5;
+            for (int t = 0; t < n_tokens; ++t) {
+                const float* xs = latent_in_all + static_cast<size_t>(t) * latent_dim;
+                float* xd = mxfp4_x_deint_.data() + static_cast<size_t>(t) * latent_dim;
+                for (int b = 0; b < nb; ++b) {
+                    for (int j = 0; j < 16; ++j) {
+                        xd[b * 32 + j]      = xs[b * 32 + 2 * j];
+                        xd[b * 32 + 16 + j] = xs[b * 32 + 2 * j + 1];
+                    }
+                }
+            }
+        }
+        run_phase(4);
+        const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+        for (int t = 0; t < num_threads_; ++t) {
+            const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
+            for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
+        }
+        return;
+    }
 
     run_phase(0);
     if (has_kq_groups_) {

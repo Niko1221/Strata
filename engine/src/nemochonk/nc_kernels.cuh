@@ -274,6 +274,10 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
+void nc_mxfp4_repack_w2_col_gpu(
+    const uint8_t* w2_packed, const uint8_t* w2_scale, uint8_t* w2_col_out,
+    int latent_dim, int inter_dim, cudaStream_t stream);
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs,
@@ -285,7 +289,7 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, bool w2_col_sparse = false);
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -311,7 +315,7 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false, bool w2_col_sparse = false);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

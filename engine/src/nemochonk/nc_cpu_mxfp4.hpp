@@ -28,6 +28,12 @@ struct NcCpuActQ8_1 {
     int8_t qs[32];
 };
 
+// De-interleaved Q8_0 activation block for MXFP4 AVX2/AVX-VNNI: qs[0..15]=even elements, qs[16..31]=odd elements
+struct NcActQ8Deint {
+    float d;
+    int8_t qs[32];
+};
+
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
     ExpertFmt fmt = ExpertFmt::MXFP4;
@@ -37,6 +43,7 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    const uint8_t* w2_col    = nullptr;  // Optional column-major block-32 MXFP4 w2 for ReLU2-sparse fused execution
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -53,9 +60,16 @@ struct CpuExpertTask {
     int            token_idx = 0;
 };
 
-// Active CPU ISA name ("avx2-fma", "neon", or "scalar")
+// Active CPU ISA name ("avx2-vnni", "avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+bool nc_cpu_has_avxvnni() noexcept;
+
+inline size_t nc_mxfp4_w2_col_bytes(int H, int I) noexcept {
+    return static_cast<size_t>(I >> 5) * (static_cast<size_t>(H) + 32u * static_cast<size_t>(H >> 1));
+}
+void nc_mxfp4_transpose_w2(const uint8_t* w2_packed, const uint8_t* w2_scale,
+                           uint8_t* out, int H, int I) noexcept;
 
 // Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
 // std::thread::hardware_concurrency() elsewhere. Always >= 1.
@@ -104,6 +118,10 @@ private:
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
+    bool use_avxvnni_ = false;
+    bool fused_w2col_vnni_ = false;
+    std::vector<NcActQ8Deint> mxfp4_x_q8_;
+    std::vector<float> mxfp4_x_deint_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
@@ -164,6 +182,23 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_quant_f32_to_q8_deint_avx2_impl(const float* x, NcActQ8Deint* out, int K) noexcept;
+void nc_mxfp4_gemv_4rows_deint_f32_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                             const uint8_t* scale_base,  size_t scale_stride,
+                                             const float* xd, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_deint_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                                const float* const* xd_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_gemv_4rows_q8_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                      const uint8_t* scale_base,  size_t scale_stride,
+                                      const NcActQ8Deint* xa, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_q8_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                         const NcActQ8Deint* const* xa_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_w2_col_block_accum_avx2_impl(const uint8_t* blk_ptr, int H,
+                                           const int* act_l, const float* act_v, int k,
+                                           float* my_out) noexcept;
+void nc_mxfp4_w2_col_block_accum_multi_avx2_impl(const uint8_t* blk_ptr, int H, int cnt,
+                                                 const float* inter32_x_wt,
+                                                 float* const* out_ptrs) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
@@ -177,6 +212,16 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
+#endif
+
+// Internal AVX-VNNI hooks (compiled in nc_cpu_mxfp4_avxvnni.cpp, called only when nc_cpu_has_avxvnni())
+#if defined(NC_HAVE_AVXVNNI_TU)
+void nc_mxfp4_gemv_4rows_q8_avxvnni_impl(const uint8_t* packed_base, size_t packed_stride,
+                                         const uint8_t* scale_base,  size_t scale_stride,
+                                         const NcActQ8Deint* xa, int K, float out4[4]) noexcept;
+void nc_mxfp4_row_multi_tok_q8_avxvnni_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                            const NcActQ8Deint* const* xa_ptrs, int cnt, int K,
+                                            float* out_m) noexcept;
 #endif
 
 }  // namespace strata::nemochonk
