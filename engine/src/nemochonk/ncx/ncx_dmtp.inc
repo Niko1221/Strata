@@ -239,8 +239,9 @@ bool Engine::load_dmtp(const std::string& path) {
     m.u0_anchor = dalloc<bf16>(H);
     m.x_attn_anchor = dalloc<bf16>(H);
 #if defined(STRATA_USE_HIP)
-    // On HIP, keep MTP graphs & dual-stream opt-in until measured on ROCm/WDDM; the eager single-stream path uses the same Fast Partial-MTP kernels.
-    m.mtp_graphs_on = (std::getenv("NCX_MTP_GRAPH") && std::atoi(std::getenv("NCX_MTP_GRAPH")) != 0);
+    // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
+    if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
+    else m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
     m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
 #else
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
@@ -633,8 +634,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         m.accepted += (uint64_t)n_acc;
         m.emitted += (uint64_t)n_acc + 1;
         const double tcp = now_s(); m.t_verify += tcp - tcv;
-        // roll the GDP state and the KV position back to "after y_cur + n_acc drafts"
-        nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, st);
+        // roll the GDP state and the KV position back to "after y_cur + n_acc drafts" (skip when all K drafts were accepted: live state already matches!)
+        if (n_acc < K) nc_rollback_copy(m.d_rb, m.n_rb, n_acc, m.rb_max, st);
         pos = pos0 + n_acc + 1;
         // MTP cache sync: pairs (chain[j], h after token j) for the accepted drafts
         if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);
