@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
+#include <type_traits>
 
 namespace ncsy {
 
@@ -1261,9 +1262,8 @@ inline void gemv_multi(sycl::queue& q, const MultiItem* it_, int nitems, int N, 
     if (g_multi_lc && K % 256 == 0) {
         static const int rw1 = std::getenv("NCSY_LCR1") ? std::atoi(std::getenv("NCSY_LCR1")) : 4, rw2 = std::getenv("NCSY_LCR2") ? std::atoi(std::getenv("NCSY_LCR2")) : 4;
         const int R = N >= 2048 ? rw1 : rw2;
-        if (R == 4 && N % 4 == 0) gemv_multi_lcr<4>(q, it_, nitems, N, K, e8p);
+        if (R >= 4 && N % 4 == 0) gemv_multi_lcr<4>(q, it_, nitems, N, K, e8p);
         else if (R == 2 && N % 2 == 0) gemv_multi_lcr<2>(q, it_, nitems, N, K, e8p);
-        else if (R == 8 && N % 8 == 0) gemv_multi_lcr<8>(q, it_, nitems, N, K, e8p);
         else if (R == 0) gemv_multi_lc(q, it_, nitems, N, K, e8p);
         else gemv_multi_lcr<1>(q, it_, nitems, N, K, e8p);
         return;
