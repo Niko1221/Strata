@@ -43,5 +43,9 @@
   "et42": "Elige un motor de la lista.",
   "et43": "Este equipo ya tiene un motor más reciente. Actualizar cambia a él; no se descarga nada.",
   "et44": "{0} funcionará con el motor {1} a partir de su próximo inicio. Tus modelos y ajustes no cambian. Puedes volver cuando quieras.",
-  "et45": "Tu modelo está descargado, pero el motor para este equipo aún no está listo. Abre Ajustes > Acerca de para instalarlo."
+  "et45": "Tu modelo está descargado, pero el motor para este equipo aún no está listo. Abre Ajustes > Acerca de para instalarlo.",
+  "et46": "El motor instalado está dañado (falta un archivo o fue modificado), por eso no se inició.",
+  "et47": "Abre Ajustes, Acerca de y pulsa Actualizar motor: Strata descarga una copia limpia de su feed firmado, la comprueba y sustituye la dañada. Tus modelos y ajustes se conservan.",
+  "et48": "El fragmento de la tabla de palabras de este modelo (per_layer_token_embd.weight) está guardado en un formato que el motor no puede leer.",
+  "et49": "Abre los detalles para ver el formato y los que el motor acepta, y usa para esa tabla un fragmento del modelo en uno de esos formatos (el oficial funciona)."
 }

@@ -1,0 +1,10 @@
+Strata engine for NemoChonk-Nano-95B-A7B (strata-nemochonk)
+
+This program runs the NemoChonk-Nano-95B-A7B model in Strata's own .strata format (v1.2 / v3.1 containers).  It does not link llama.cpp or ggml (the package check looks for ggml in the program).
+
+Model: NemoChonk-Nano-95B-A7B-Preview ("Mistral 5 Nano") by Mistral AI (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), under the Mistral 5 Ecosystem Open-Weight License
+of its model card.  The packs (Ultra, Compact), the DMTP5 drafting shard and the Vision shard are Strata's own quantization of that model, distributed under the same terms.
+The Tekken v15 tokenizer (tekken.json) is Mistral AI's.
+
+Third-party libraries that travel in this package (the CUDA / ROCm / oneAPI runtime libraries the program imports, the Microsoft Visual C++ runtime on Windows) keep their own licences:
+see the licenses folder of this package and the notices folder of the Strata release.  The model files are NOT part of this package: they are downloaded separately (the packs, DMTP5 and Vision shards and the tokenizer folder).

@@ -12,7 +12,7 @@ export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&v
  * NVFP4 packs and Qwen3.6 keep the installer for their pictures. With these the Load of a model that is on this computer never runs the installer again just
  * because the picture files are missing.
  */
-export const PICTURE_FETCH_FAMILIES = ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b'];
+export const PICTURE_FETCH_FAMILIES = ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen4-35b-a3b'];
 export const fetchesPictures = (version: { sourceFamily?: string } | undefined, packaged: boolean | undefined) => !!version && packaged === true && PICTURE_FETCH_FAMILIES.includes(version.sourceFamily ?? '');
 /** The one line that says how a version differs from its neighbours (the three NVFP4 versions); empty for the rest. */
 export const versionNote=(model:string)=>{const nv=nvfp4Version(model);return nv?tr(nv.note):'';};
@@ -45,11 +45,13 @@ export const LING_FAMILY='ling-3.2-air';
 export const DSV41_FAMILY='deepseek-v4.1-flash';
 /** NemoChonk-Nano-95B-A7B (terminal/setup.py NEMOCHONK_FAMILIES): a display group of its own, listed as unavailable until a Strata engine runs it. */
 export const NEMOCHONK_FAMILY='nemochonk';
+/** The conversation sizes NemoChonk-Nano-95B-A7B offers (nemochonk_family.CONTEXTS, server/nemochonk.mjs): 4K up to 1M; the DSA K/V cache costs 5 KB a token and grows with the conversation. */
+export const NEMOCHONK_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);
 /** Muse-Glimmer 1.5 30B (terminal/setup.py MUSE_GLIMMER_FAMILIES): a display group of its own, listed as unavailable until a serving path is distributed. */
 export const MUSE_GLIMMER_FAMILY='muse-glimmer';
 export const isDsv41Family=(family:{family?:string;title?:string})=>/^(?:dsv41|deepseek41|deepseek[-_]?v4\.?1)/i.test(family.family??'')||/deepseek[-_ ]?v4\.?1/i.test(family.title??'');
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B. */
-export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY;
+export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY||group===NEMOCHONK_FAMILY;
 /** Display groups are distinct from the engine's installation family IDs. */
 export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|{installed?:{models?:readonly CustomRow[]|null}|null;servingPolicies?:Record<string,{id?:string}|undefined>}|null):CatalogModel[]{
  // The person's own builds (installed rows with custom:true) are versions of their parent model, listed after the official ones.
@@ -71,7 +73,7 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  if(!families.length)return[];
  const groups:CatalogModel[]=[{family:'qwen3.8',title:'Qwen3.8-Flash-Next',about:'',experimental:false,images:false,sizes:[]},{family:'qwen3.6',title:'Qwen3.6-35B-A3B',about:'',experimental:false,images:false,sizes:[]}];
  for(const family of families){
-  if(isNativeStrataFamily(family.family)){const ordered=family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':''):family.family===QWEN4_FAMILY?'':size.format==='gguf'?'GGUF · NVIDIA':'',images:family.images}))});continue;}
+  if(isNativeStrataFamily(family.family)){const ordered=family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===LING_FAMILY||family.family===NEMOCHONK_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^Unbound-v3\.1-/i.test(size.model)?'Unbound':/^Cyber-/i.test(size.model)?'Cyber':''):family.family===QWEN4_FAMILY?'':size.format==='gguf'?'GGUF · NVIDIA':'',images:family.images}))});continue;}
   if(isDsv41Family(family)){groups.push({family:family.family,title:family.title||'DeepSeek-V4.1-Flash',about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:/^IQ[123]_/i.test(size.model)?'GSQ-RCO':'',images:family.images}))});continue;}
  if(family.family===NEMOCHONK_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:false,...(family.available===false?{available:false,unavailable_reason:family.unavailable_reason??'No Strata engine runs this model yet'}:{available:true}),sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:false}))});continue;}
  if(family.family===MUSE_GLIMMER_FAMILY){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:false,...(family.available===false?{available:false,unavailable_reason:family.unavailable_reason??'No Strata engine serves this model yet'}:{available:true}),sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:false}))});continue;}

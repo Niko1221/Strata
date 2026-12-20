@@ -43,5 +43,9 @@
   "et42": "Wählen Sie eine Engine aus der Liste.",
   "et43": "Auf diesem Computer ist schon eine neuere Engine. Das Update wechselt zu ihr; es wird nichts heruntergeladen.",
   "et44": "{0} läuft ab dem nächsten Start mit Engine {1}. Ihre Modelle und Einstellungen bleiben unverändert. Sie können jederzeit zurückwechseln.",
-  "et45": "Ihr Modell ist heruntergeladen, aber die Engine für diesen PC ist noch nicht bereit. Öffnen Sie Einstellungen > Über, um sie zu installieren."
+  "et45": "Ihr Modell ist heruntergeladen, aber die Engine für diesen PC ist noch nicht bereit. Öffnen Sie Einstellungen > Über, um sie zu installieren.",
+  "et46": "Die installierte Engine ist beschädigt (eine Datei fehlt oder wurde verändert) und wurde deshalb nicht gestartet.",
+  "et47": "Öffnen Sie Einstellungen, Über und klicken Sie auf Engine aktualisieren: Strata lädt eine saubere Kopie aus dem signierten Feed, prüft sie und ersetzt die beschädigte. Ihre Modelle und Einstellungen bleiben erhalten.",
+  "et48": "Die Worttabellen-Datei dieses Modells (per_layer_token_embd.weight) ist in einem Format gespeichert, das die Engine nicht lesen kann.",
+  "et49": "Öffnen Sie die Details, um das Format und die akzeptierten Formate zu sehen, und verwenden Sie für diese Tabelle eine Modelldatei in einem akzeptierten Format (die offizielle Datei funktioniert)."
 }

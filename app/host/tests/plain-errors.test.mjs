@@ -33,6 +33,8 @@ const cases = [
   ['No engine for this PC was found in C:/x/components: the component folder holds no engine package. The app never downloads an engine while it starts or serves.', 'engine-missing', /engine for this computer isn’t installed yet/],
   ['cannot reach huggingface.co (<urlopen error [Errno 11001] getaddrinfo failed>)', 'network', /couldn’t reach the internet/],
   ['sha256 mismatch for Qwen3.8-Flash-Next-00001-of-00002.gguf', 'integrity', /safety check/],
+  ['The engine package failed its integrity check, so it was not started: 0.1.84 windows-x86_64-hip: amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c). Repair or reinstall the engine component with Update engine in the app\'s Settings or `strata update` in the Terminal (`strata install` also works); the app never downloads one while it runs.', 'engine-damaged', /installed engine is damaged/],  // #10186: not "isn’t installed yet" and not "a downloaded file"
+  ['server_exited (exit code 2): strata generate: native embedding: per_layer_token_embd.weight is Q4_1, not one of IQ4_NL, Q5_0, Q5_1, Q8_0, Q4_0, BF16', 'ple-format', /word-table shard.*format the engine cannot read/],     // #10210: a custom GGUF whose PLE shard is Q4_1
   ['The agent component (DeepSeek Harness) is not installed.', 'assistant-missing', /coding assistant isn’t installed/],
   ['component-missing', 'assistant-missing', /coding assistant/],
   ['Strata Control did not answer within 60 s (models list).', 'control', /couldn’t read its own components/],

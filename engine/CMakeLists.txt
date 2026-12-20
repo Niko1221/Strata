@@ -1299,6 +1299,11 @@ if(MSVC)
       target_link_options(${_hakua_tgt} PRIVATE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
     endif()
   endforeach()
+# ---- NemoChonk pack libraries (.strata v1.2/v3.1 loader, verifier, tiers, DMTP-5, EP planner; CPU sim or GPU) ----
+# OFF in the root build; the runtime itself is src/nemochonk (STRATA_BUILD_NEMOCHONK below).
+option(STRATA_BUILD_NEMOCHONK_PACK "Build the NemoChonk pack libraries + strata-nemochonk-pack + CTest suite" OFF)
+if(STRATA_BUILD_NEMOCHONK_PACK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/pack/CMakeLists.txt")
+  add_subdirectory(src/nemochonk/pack ncpack)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
@@ -1368,4 +1373,13 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(muse_glimmer_test PRIVATE strata_muse_glimmer_cuda ${_strata_gpu_runtime_target})
   endif()
   add_test(NAME muse_glimmer_test COMMAND muse_glimmer_test)
+endif()
+# ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
+# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
+option(STRATA_BUILD_NEMOCHONK "Build strata-nemochonk: Mistral 5 NemoChonk native CUDA+AVX2 engine" OFF)
+if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_NEMOCHONK requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/nemochonk nemochonk)
 endif()

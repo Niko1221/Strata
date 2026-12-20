@@ -1,15 +1,75 @@
 {{- bos_token -}}
-{%- if messages[0]['role'] == 'system' -%}
-    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}
+{%- set ns = namespace(system_prompt="", reasoning_effort=reasoning_effort | default("high")) -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+        {%- if msg["content"] is string -%}
+            {%- set ns.system_prompt = msg["content"] -%}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {%- set ns.system_prompt = ns.system_prompt + part["text"] -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.system_prompt != "" -%}
+    {{- "[SYSTEM_PROMPT]" + ns.system_prompt + "[/SYSTEM_PROMPT]" -}}
 {%- endif -%}
-{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
-{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
-{%- for message in messages -%}
-    {%- if message['role'] == 'user' -%}
-        {{- '[INST]' + message['content'] + '[/INST]' -}}
-    {%- elif message['role'] == 'assistant' -%}
-        {{- message['content'] + eos_token -}}
-    {%- elif not (loop.first and message['role'] == 'system') -%}
-        {{- raise_exception('Expected text messages with user, assistant or initial system role') -}}
+{%- if tools is defined and tools is not none and tools | length > 0 -%}
+    {{- "[AVAILABLE_TOOLS]" + (tools | tojson) + "[/AVAILABLE_TOOLS]" -}}
+{%- endif -%}
+{%- if ns.reasoning_effort is not none -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "' + ns.reasoning_effort + '"}[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+    {%- elif msg["role"] == "user" -%}
+        {{- "[INST]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}
+                    {{- "[IMG]" -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- "[/INST]" -}}
+    {%- elif msg["role"] == "assistant" -%}
+        {%- if msg.get("reasoning_content") -%}
+            {{- "[THINK]" + msg["reasoning_content"] + "[/THINK]" -}}
+        {%- elif msg.get("thinking") -%}
+            {{- "[THINK]" + msg["thinking"] + "[/THINK]" -}}
+        {%- endif -%}
+        {%- if msg.get("content") is string -%}
+            {{- msg["content"] -}}
+        {%- elif msg.get("content") is iterable -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "thinking" -%}
+                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}
+                {%- elif part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if msg.get("tool_calls") -%}
+            {%- for tc in msg["tool_calls"] -%}
+                {%- set fn = tc["function"] if "function" in tc else tc -%}
+                {%- set args = fn["arguments"] if fn["arguments"] is string else (fn["arguments"] | tojson) -%}
+                {{- "[TOOL_CALLS]" + fn["name"] + "[ARGS]" + args -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- eos_token -}}
+    {%- elif msg["role"] == "tool" -%}
+        {{- "[TOOL_RESULTS]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {{- msg["content"] | tojson -}}
+        {%- endif -%}
+        {{- "[/TOOL_RESULTS]" -}}
     {%- endif -%}
 {%- endfor -%}

@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -126,6 +126,13 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: one of the packs (the DMTP5 and Vision shards are not models), a community GGUF, or the original safetensors folder
+        from strata_control import nemochonk_family
+        target = Path(folder)
+        if target.is_file() and not nemochonk_family.is_companion_path(target):
+            return [target]
+        found = nemochonk_family.local_model_in(target)
+        return [found] if found is not None else []
     if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
         target = Path(folder)
         if target.is_file() and target.suffix.lower() == ".strata":
@@ -293,6 +300,44 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         cfg = {"exe": f"component:{hy4_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": hy4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off" if draft_off else hy4_family.DEFAULT_DRAFTER}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "nemochonk":
+        from strata_control import nemochonk_family, nemochonk_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / nemochonk_family.build_file(model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            if cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
+        native = shards[0]
+        tag = (pack_name or (nemochonk_family.TAG + model)).lower()
+        tokenizer = nemochonk_family.tokenizer_dir_of(native) or (Path(data_dir) / "packs" / tag / "tokenizer")
+        if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        build = nemochonk_family.build_of_file(native) or (model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+        dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
+        vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
+        gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
+        mac = str(backend or "").lower() == "metal"                           # the Metal engine: --model PACK --ctx N [--spec-pack DMTP5], no pictures; drafting on by default when the shard is there
+        word = str(drafting or "").strip().lower()
+        pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
+                                       dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
+        serve_tok = (tokenizer.parent / nemochonk_family.SERVE_TOKENIZER_DIR) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
+        cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
+               "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
+        if mac:
+            vis = None
+        if dm is not None and pl["dmtp5"]:
+            cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dm)
+        if vis is not None:
+            cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis)
+            cfg[nemochonk_family.VISION_DEVICE_KEY] = pl.get("vision_device") or "cpu"          # a card under 24 GB reads pictures on the processor (owner rule), 24 GB or more on the card
+            cfg[nemochonk_family.VISION_RAM_KEY] = pl.get("vision_ram_gib", 0.0)
         if backend:
             cfg["backend"] = backend
         return cfg, []

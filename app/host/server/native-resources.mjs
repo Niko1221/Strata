@@ -2,6 +2,7 @@ import {USER_KEY,flagValue,setFlag,capture} from './native-user-args.mjs';
 import {parseEngineVersion} from './engine-version.mjs';
 import {isHy4} from './hy4.mjs';
 import {isLing32} from './ling32.mjs';
+import {isNemochonk} from './nemochonk.mjs';
 import {isQwen4} from './qwen4.mjs';
 import {isNativeStrata} from './native-strata.mjs';
 
@@ -169,7 +170,7 @@ export const engineVersionOfExe=exe=>{const m=/engine[\\/](\d+(?:\.\d+)+)-/.exec
 export function saferStart(config,hardware,model,failure){
  // The Q36 adapter neither accepts --resident-budget-gib nor renegotiates context on retry.
  if(['qwen35moe','qwen36'].includes(config?.arch||config?.family))return null;
- if(isHy4(config)||isLing32(config)||isQwen4(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
+ if(isHy4(config)||isLing32(config)||isQwen4(config)||isNemochonk(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
  const text=String(failure??'');
  // The engine refused an oversized prompt chunk at the start (an APU whose pool the expert cache fills; the person or the environment named the chunk): the same chunk would fail again, and a memory setting is not the cause.
  if(/prompt chunk does not fit/i.test(text))return null;
