@@ -837,6 +837,13 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     for (cudaStream_t s : {cs_, copy_}) {
         if (s == nullptr) continue;
         while (cudaStreamQuery(s) == cudaErrorNotReady) {
+            // An in-flight cuStreamWriteValue32 on copy_ (STRATA_FLAGB_MEMOP=1) is an unconditional store
+            // and can overwrite UINT32_MAX back down to an earlier layer's want; re-raise so cs_ cannot re-hang.
+            if (h_flagB_ != nullptr && *(volatile uint32_t*) h_flagB_ != UINT32_MAX) {
+                *(volatile uint32_t*) h_flagB_ = UINT32_MAX;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                strata_store_fence();
+            }
             if (ms_since(t0) > timeout_ms) {
                 trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
                 return false;
@@ -2425,6 +2432,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     if (pcie_fetch_ov)
         strata::dispatch::notef("win pcie_fetch_overlap=1 ctas=%ld", (long) pcie_fetch_ctas);
+    strata::dispatch::notef("win flagb_memop=%ld", (long) strata::core::flag_b_memop_enabled());
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
@@ -7205,7 +7213,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
 void Verifier::raise_flag_b_ordered(uint32_t want) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
-    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
+    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want, m_flagB_);
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "strata DMA: ordered flag B completion failed: %s\n", cudaGetErrorString(e));
