@@ -16,8 +16,13 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   MuseIoGuard io_guard;
   if (!io_guard) return 75;
-#endif
+  MuseFileGuard files;
+  const auto paths = strata::gguf_split_paths(argv[1]);
+  for (const auto& path : paths) if (!files.protect(path)) return 75;
+  const strata::GgufModel model(paths, files.shards());
+#else
   const auto model = strata::GgufModel::open(argv[1]);
+#endif
   Config cfg;
   std::string err;
   if (!config_from_gguf(model.meta(), cfg, err)) {

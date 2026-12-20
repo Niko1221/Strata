@@ -40,25 +40,32 @@ public:
 
     template<class Consumer>
     void visit(const std::string& path, uint64_t offset, uint64_t bytes, Consumer&& consume) {
-        std::lock_guard<std::mutex> lock(guard_);
         File file{CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                               OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr)};
         if (file.handle == INVALID_HANDLE_VALUE)
             throw std::runtime_error("Cannot open unbuffered GGUF, Win32 " + std::to_string(GetLastError()));
+        visit(file.handle, offset, bytes, consume);
+    }
+
+    // The owner holds the exclusive open. DuplicateHandle shares a file
+    // position, so serialize the complete seek/read/consume sequence.
+    template<class Consumer>
+    void visit(HANDLE handle, uint64_t offset, uint64_t bytes, Consumer&& consume) {
+        std::lock_guard<std::mutex> lock(guard_);
         LARGE_INTEGER size{};
-        if (!GetFileSizeEx(file.handle, &size) || offset > uint64_t(size.QuadPart) ||
+        if (!GetFileSizeEx(handle, &size) || offset > uint64_t(size.QuadPart) ||
             bytes > uint64_t(size.QuadPart) - offset)
             throw std::runtime_error("GGUF direct read exceeds file length");
         DWORD skip = DWORD(offset % alignment);
         LARGE_INTEGER start{};
         start.QuadPart = LONGLONG(offset - skip);
-        if (!SetFilePointerEx(file.handle, start, nullptr, FILE_BEGIN))
+        if (!SetFilePointerEx(handle, start, nullptr, FILE_BEGIN))
             throw std::runtime_error("GGUF direct read seek failed");
         while (bytes) {
             const DWORD take = DWORD(std::min<uint64_t>(bytes, capacity - skip));
             const DWORD request = (skip + take + alignment - 1) & ~(alignment - 1);
             DWORD got = 0;
-            if (!ReadFile(file.handle, buffer_, request, &got, nullptr))
+            if (!ReadFile(handle, buffer_, request, &got, nullptr))
                 throw std::runtime_error("GGUF direct read failed, Win32 " + std::to_string(GetLastError()));
             if (got < skip + take) throw std::runtime_error("Short GGUF direct read");
             consume(buffer_ + skip, take);

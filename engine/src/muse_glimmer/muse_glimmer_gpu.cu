@@ -1,4 +1,11 @@
 #include "strata/kernels/greedy_top1.cuh"
+#if defined(_WIN32) && defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#define STRATA_MUSE_WIN_RELAY 1
+#ifndef STRATA_ENABLE_CUDA_PSEUDO_P2P
+#define STRATA_ENABLE_CUDA_PSEUDO_P2P 1
+#endif
+#include "strata/comm/win_pseudo_p2p_si.hpp"
+#endif
 // src/muse_glimmer/muse_glimmer_gpu.cu - the Muse-Glimmer CUDA forward (C++20, CUDA 13.5).
 //
 // The same block and head as the CPU reference in forward.hpp, on one card:
@@ -472,6 +479,13 @@ public:
         }
     }
 
+#ifdef STRATA_MUSE_WIN_RELAY
+    void connect_relay(CudaModel& next, strata::comm::win_p2p_si::CudaPseudoP2PChannel& relay, bool overlap) {
+        relay_ = &relay;
+        next.relay_prefill_ = overlap;
+        connect_peer(next);
+    }
+#endif
     void connect_peer(CudaModel& next) {
         peer_out_ = next.x_;
         peer_device_ = next.dev_;
@@ -563,7 +577,9 @@ public:
                 }
                 if (final_kv) {
                     cuda_check(cudaGetLastError(), "prefill cache update");
-                    cuda_check(cudaDeviceSynchronize(), "prefill completion");
+                    // The pinned ring orders the next read/write with events.
+                    // The final prompt step still waits for the actual output.
+                    if (!relay_prefill_) cuda_check(cudaDeviceSynchronize(), "prefill completion");
                     logits.clear();
                     ++pos_;
                     ++step_no_;
@@ -655,6 +671,12 @@ public:
             }
             if (last_ < g.n_layers) {
                 cuda_check(cudaGetLastError(), "first GPU kernels");
+#ifdef STRATA_MUSE_WIN_RELAY
+                if (relay_) {
+                    cuda_check(relay_->relay_async(peer_out_, x_, N * sizeof(float), nullptr, nullptr),
+                               "Muse pseudo-P2P relay");
+                } else
+#endif
                 if (peer_out_) {
                     cuda_check(cudaMemcpyPeer(peer_out_, peer_device_, x_, dev_, N * sizeof(float)), "peer hidden state");
                 } else {
@@ -1337,6 +1359,10 @@ private:
     float* peer_out_ = nullptr;
     int peer_device_ = -1;
     bool peer_input_ = false;
+    bool relay_prefill_ = false;
+#ifdef STRATA_MUSE_WIN_RELAY
+    strata::comm::win_p2p_si::CudaPseudoP2PChannel* relay_ = nullptr;
+#endif
     Config cfg_;
     int dev_ = 0;
     int64_t first_, last_;
@@ -1396,6 +1422,11 @@ private:
 // Host staging works even on consumer cards without peer access. The second
 // stage consumes the residual vector before replacing it with vocabulary logits.
 class SplitRunner final : public Runner {
+#ifdef STRATA_MUSE_WIN_RELAY
+    // Outlives both models. The shared channel uses two portable pinned
+    // buffers and cross-device CUDA events, with no conversion of FP32.
+    std::unique_ptr<strata::comm::win_p2p_si::CudaPseudoP2PChannel> relay_;
+#endif
     std::unique_ptr<CudaModel> a_, b_;
     // At most one residual is in flight. Only the worker touches b_ until get().
     bool pipeline_ = false;
@@ -1425,15 +1456,60 @@ public:
         cuda_check(cudaGetDeviceProperties(&pb, b), "second CUDA device");
         const int64_t layers = cfg.g.n_layers;
         if (a == b || layers < 2) throw std::runtime_error("need two devices and at least two layers");
-        const int64_t cut = std::clamp<int64_t>(layers * pa.totalGlobalMem / (pa.totalGlobalMem + pb.totalGlobalMem), 1, layers - 1);
+        int64_t cut = std::clamp<int64_t>(layers * pa.totalGlobalMem / (pa.totalGlobalMem + pb.totalGlobalMem), 1, layers - 1);
         PlacementOptions local = options ? *options : PlacementOptions{};
         int peer = 0;
         if (local.vram_only) {
             cuda_check(cudaDeviceCanAccessPeer(&peer, a, b), "peer access check");
             if (!peer) throw std::runtime_error("VRAM-only inference needs CUDA P2P, host relay refused");
         }
-        pipeline_ = !peer && !std::getenv("STRATA_MUSE_SERIAL_PREFILL") &&
-                    !std::getenv("STRATA_MUSE_GLIMMER_DUMP");
+        const bool overlap = !std::getenv("STRATA_MUSE_SERIAL_PREFILL") &&
+                             !std::getenv("STRATA_MUSE_GLIMMER_DUMP");
+        pipeline_ = !peer && overlap;
+#ifdef STRATA_MUSE_WIN_RELAY
+        namespace link = strata::comm::win_p2p_si;
+        const auto enabled = [](const char* key) {
+            const char* v = std::getenv(key);
+            return !v || std::strcmp(v, "0") != 0;
+        };
+        if (enabled("STRATA_HAKUA_EVOLVE") && enabled("STRATA_PSEUDO_SI")) {
+            // Preserve the requested PCI order and per-device budgets. Only
+            // these two cards may participate in the layer assignment.
+            link::DeviceDescriptor lhs{}, rhs{};
+            lhs.device_id = a;
+            rhs.device_id = b;
+            lhs.free_vram_bytes = budget_of(local, a).vram_bytes;
+            rhs.free_vram_bytes = budget_of(local, b).vram_bytes;
+            if (lhs.free_vram_bytes && rhs.free_vram_bytes) {
+                link::PseudoSIFabric si;
+                si.init({lhs, rhs}, layers, 1);
+                cut = std::clamp<int64_t>(si.plan_layer_split(int(layers))[0], 1, layers - 1);
+                std::fprintf(stderr, "Muse Pseudo-SI usable MiB %llu + %llu, cut %lld/%lld\n",
+                             (unsigned long long)(lhs.free_vram_bytes >> 20),
+                             (unsigned long long)(rhs.free_vram_bytes >> 20), (long long)cut, (long long)layers);
+            }
+        }
+        if (!peer && enabled("STRATA_HAKUA_EVOLVE") && enabled("STRATA_PSEUDO_P2P")) {
+            relay_ = std::make_unique<link::CudaPseudoP2PChannel>(a, b, size_t(cfg.g.n_embd) * sizeof(float) * 8, 2);
+            if (!relay_->init()) {
+                // A failed pinned allocation may be recoverable on the old relay.
+                relay_.reset();
+                cudaGetLastError();
+                std::fprintf(stderr, "Muse pinned relay unavailable, using pageable transfer\n");
+            } else if (relay_->hardware_p2p_safe()) {
+                const auto set = cudaSetDevice(a);
+                cuda_check(set, "select peer source");
+                const auto status = cudaDeviceEnablePeerAccess(b, 0);
+                if (status == cudaSuccess || status == cudaErrorPeerAccessAlreadyEnabled) {
+                    peer = 1;
+                    relay_.reset();
+                }
+                if (status != cudaSuccess) cudaGetLastError();
+            }
+            // The ring already overlaps both GPUs on their CUDA streams.
+            if (peer || relay_) pipeline_ = false;
+        }
+#endif
         if (local.ram_budget_mib > 0) local.ram_budget_mib /= 2;
         a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
         b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
@@ -1443,6 +1519,14 @@ public:
             if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
             else cuda_check(status, "enable direct peer access");
             a_->connect_peer(*b_);
+            std::fprintf(stderr, "Muse transfer: CUDA P2P FP32\n");
+#ifdef STRATA_MUSE_WIN_RELAY
+        } else if (relay_) {
+            a_->connect_relay(*b_, *relay_, overlap);
+            std::fprintf(stderr, "Muse transfer: Pseudo-P2P FP32 pinned ring x2, overlap=%d\n", int(overlap));
+#endif
+        } else {
+            std::fprintf(stderr, "Muse transfer: pageable FP32\n");
         }
         std::fprintf(stderr, "CUDA %d PCI %s, CUDA %d PCI %s\n",
                      a, pci_address(a).c_str(), b, pci_address(b).c_str());

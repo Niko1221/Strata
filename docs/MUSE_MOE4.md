@@ -218,3 +218,44 @@ logit difference of 1.20e-7. This fixture has four equal-width experts.
 It does not establish KL parity on the 30B model. The Windows test
 muse_direct_read_test checks misaligned starts, multiple windows, a
 partial final sector and out-of-range reads.
+
+The Windows runner opens every shard and the configured Dense/MoE
+pair without sharing. It checks for an existing mapped view. If this
+check is unavailable or a competing reader exists, startup fails. The
+metadata view and the unbuffered tensor reader use duplicates of the
+same open file handle. The legacy research executables on the test
+machine are retired. Use the current engine.
+
+## Two GPUs on Windows
+
+With two selected CUDA devices the Windows runner uses Pseudo-SI for
+the layer boundary and a two-slot pinned ring for FP32 hidden states
+when native peer access is unavailable. The layer plan uses free memory
+after the per-device reserve and VRAM budget. It preserves the caller's
+PCI order. The log reports the split and the transport. This keeps two
+independent allocations. Neither SLI nor an NVLink bridge is required.
+The runner honors STRATA_PSEUDO_SI=0 for the old layer plan and
+STRATA_PSEUDO_P2P=0 for the pageable relay. STRATA_HAKUA_EVOLVE=0
+disables both choices. An explicit --vram-only still requires CUDA P2P.
+
+Run the optional muse_transfer_test target on two visible GPUs to check
+both directions. It uses small synthetic buffers, checks every transfer
+and tests reuse of both ring slots before synchronization. On Windows
+with driver 610.88, CUDA Toolkit 13.5 and runtime 13.3, neither direction
+reported hardware peer access or native atomics. Median wall times in
+microseconds include waiting for completion. Each sample used five
+copies, with two warmups and nine timed rounds.
+
+| PCI direction | Bytes | Pageable | Pinned ring |
+| --- | ---: | ---: | ---: |
+| 3080 (04) to 5060 Ti (01) | 26,624 | 58.88 | 53.30 |
+| 3080 (04) to 5060 Ti (01) | 212,992 | 276.48 | 222.18 |
+| 5060 Ti (01) to 3080 (04) | 26,624 | 53.76 | 52.22 |
+| 5060 Ti (01) to 3080 (04) | 212,992 | 278.86 | 235.28 |
+
+In a four-layer synthetic Q4_K test with hidden width 256, FFN width
+19,968 and vocabulary 256, nine requests at each device order gave
+identical prompt logits and token IDs across Dense, packed MoE-4 and
+both relay modes. Reversing the device order changed some logits by
+up to 1.20e-7. Timing with these small hidden states varied. The ring
+was slower on some short requests. These checks do not qualify 30B.

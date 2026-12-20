@@ -408,6 +408,8 @@ public:
 
     bool init() {
         destroy();
+        hw_p2p_safe_ = false;
+        submitted_ = 0;
         if (src_dev_ == dst_dev_) return true;
 
         // Probe native hardware P2P only when native atomics are supported
@@ -453,6 +455,9 @@ public:
     }
 
     void destroy() noexcept {
+        // The caller can release a channel with a final async relay in flight.
+        for (auto e : d2h_events_) if (e) cudaEventSynchronize(e);
+        for (auto e : h2d_events_) if (e) cudaEventSynchronize(e);
         for (auto& e : d2h_events_) {
             if (e != nullptr) {
                 cudaSetDevice(src_dev_);
@@ -487,6 +492,45 @@ public:
     bool copy_sync(void* dst_ptr, const void* src_ptr, size_t bytes) {
         if (!ready_ && src_dev_ != dst_dev_) return false;
         return execute_pseudo_p2p(*this, src_dev_, src_ptr, dst_dev_, dst_ptr, bytes, hw_p2p_safe_, chunk_bytes_, ring_depth_);
+    }
+
+    // Transfer one hidden state without synchronizing the CPU. The caller
+    // enqueues the producer first and must enqueue the consumer on dst_stream
+    // before reusing dst. A slot cannot be refilled until its last H2D ends.
+    // Serial submissions only. Use a separate channel for copy_sync.
+    cudaError_t relay_async(void* dst, const void* src, size_t bytes,
+                            cudaStream_t src_stream, cudaStream_t dst_stream) {
+        if (!ready_ || !dst || !src || !bytes || bytes > chunk_bytes_)
+            return cudaErrorInvalidValue;
+        const size_t slot = submitted_ % ring_depth_;
+        int previous = -1;
+        auto status = cudaGetDevice(&previous);
+        if (status != cudaSuccess) return status;
+        if (previous != src_dev_) status = cudaSetDevice(src_dev_);
+        if (status == cudaSuccess && submitted_ >= ring_depth_)
+            status = cudaStreamWaitEvent(src_stream, h2d_events_[slot], 0);
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(staging_[slot], src, bytes, cudaMemcpyDeviceToHost, src_stream);
+        if (status == cudaSuccess) status = cudaEventRecord(d2h_events_[slot], src_stream);
+        if (status == cudaSuccess) status = cudaSetDevice(dst_dev_);
+        if (status == cudaSuccess) status = cudaStreamWaitEvent(dst_stream, d2h_events_[slot], 0);
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(dst, staging_[slot], bytes, cudaMemcpyHostToDevice, dst_stream);
+        if (status == cudaSuccess) status = cudaEventRecord(h2d_events_[slot], dst_stream);
+        const auto restore = cudaSetDevice(previous);
+        if (status != cudaSuccess) {
+            // If a copy succeeded and its event failed, drain the borrowed
+            // streams before any error path can free the staging buffers.
+            cudaSetDevice(src_dev_);
+            cudaStreamSynchronize(src_stream);
+            cudaSetDevice(dst_dev_);
+            cudaStreamSynchronize(dst_stream);
+            cudaSetDevice(previous);
+            ready_ = false;
+            return status;
+        }
+        ++submitted_;
+        return restore;
     }
 
     bool hardware_p2p_safe() const noexcept { return hw_p2p_safe_; }
@@ -534,6 +578,7 @@ private:
     int dst_dev_ = 0;
     size_t chunk_bytes_ = kDefaultChunkBytes;
     size_t ring_depth_ = kDefaultRingDepth;
+    size_t submitted_ = 0;
     bool hw_p2p_safe_ = false;
     bool ready_ = false;
     cudaStream_t src_stream_ = nullptr;
@@ -549,7 +594,7 @@ private:
 // Physical PCIe 3.0 links (8 GT/s: ~7.88 GB/s x8, ~3.94 GB/s x4) cannot raise
 // electrical link clocks in software, but halving wire payload via lossless-range
 // BF16 (2:1) or block-scaled Q8 (3.76:1) overlapped with full-duplex dual-DMA
-// staging delivers effective PCIe 4.0-class activation throughput on PCIe 3.0 boards.
+// staging can reduce traffic. BF16 and Q8 can change FP32 values.
 
 enum class WireCompressionMode : uint8_t {
     None = 0,          // 1.0x wire (raw FP32/FP16)

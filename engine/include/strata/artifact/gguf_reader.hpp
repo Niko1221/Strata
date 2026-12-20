@@ -430,6 +430,18 @@ public:
         try { open(); }
         catch (...) { close(); throw; }
     }
+#ifdef _WIN32
+    struct BorrowedFile { HANDLE handle; };
+    GgufFile(const std::string& path, BorrowedFile source) : path_(path) {
+        HANDLE h = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), source.handle, GetCurrentProcess(), &h,
+                             0, FALSE, DUPLICATE_SAME_ACCESS))
+            throw std::runtime_error("GGUF: cannot duplicate model handle");
+        try { map_windows(h); parse(); }
+        catch (...) { close(); throw; }
+    }
+    HANDLE native_file() const { return file_; }
+#endif
     ~GgufFile() { close(); }
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
@@ -488,13 +500,13 @@ public:
     }
 
 private:
-    void open() {
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
+    void map_windows(HANDLE h) {
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
+            CloseHandle(h);
+            throw std::runtime_error("GGUF: empty file or unavailable length");
+        }
         size_ = (uint64_t)li.QuadPart;
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!m) {
@@ -509,6 +521,14 @@ private:
         }
         map_ = m;
         file_ = h;
+    }
+#endif
+    void open() {
+#ifdef _WIN32
+        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
+        map_windows(h);
 #else
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
@@ -648,6 +668,19 @@ public:
     explicit GgufModel(const std::vector<std::string>& paths) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
+        index_shards();
+    }
+#ifdef _WIN32
+    GgufModel(const std::vector<std::string>& paths, const std::vector<HANDLE>& handles) {
+        if (paths.empty() || handles.size() != paths.size())
+            throw std::runtime_error("GGUF: invalid model handle list");
+        for (size_t i = 0; i < paths.size(); ++i)
+            shards_.push_back(std::make_unique<GgufFile>(paths[i], GgufFile::BorrowedFile{handles[i]}));
+        index_shards();
+    }
+#endif
+private:
+    void index_shards() {
         validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
@@ -658,6 +691,7 @@ public:
                                              shards_[i]->path() + ")");
             }
     }
+public:
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
 

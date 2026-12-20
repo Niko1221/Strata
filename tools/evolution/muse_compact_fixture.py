@@ -12,9 +12,18 @@ from muse_compare import execute, measure
 from muse_q4_experts import _convert
 
 
-def fixture(template, output, *, byte_vocab=False):
+def fixture(template, output, *, byte_vocab=False, layers=8):
     src = GgufHeader(template)
     records = list(src.records)
+    if layers not in (4, 8) or src.values["muse-glimmer.block_count"] != 8:
+        raise ValueError("expected an eight-layer template and four or eight output layers")
+    if layers == 4:
+        # Keep one full cycle of three sliding layers and one full-attention layer.
+        src.tensors = [t for t in src.tensors if not t.name.startswith("blk.") or int(t.name.split(".")[1]) < layers]
+        _set_int_kv(records, "muse-glimmer.block_count", layers)
+        key = "muse-glimmer.attention.sliding_window_pattern"
+        pat = _encode_string(key) + struct.pack("<IIQ", 9, 7, layers) + bytes([1, 1, 1, 0])
+        records = [(k, pat if k == key else data) for k, data in records]
     if byte_vocab:
         # Exercise both fixed benchmark IDs (15, 198) and UTF-8 prompts via
         # the actual Terminal tokenizer without shipping any model data.
@@ -96,6 +105,7 @@ if __name__ == "__main__":
     ap.add_argument("output", type=Path)
     ap.add_argument("--host-fixture", action="store_true",
                     help="emit Dense and MoE with a byte tokenizer for GUI/Terminal checks")
+    ap.add_argument("--layers", type=int, choices=(4, 8), default=8)
     ap.add_argument("--devices", nargs="+", type=int, default=[0])
     args = ap.parse_args()
     out = args.output
@@ -104,8 +114,8 @@ if __name__ == "__main__":
     dense = out / "dense.gguf"
     moe = out / "moe.gguf"
     subprocess.run([str(args.test_binary.resolve()), "--emit-model", str(template)], check=True)
-    fixture(template, dense, byte_vocab=args.host_fixture)
-    _convert(dense, moe, False, layers=8, embedding=256)
+    fixture(template, dense, byte_vocab=args.host_fixture, layers=args.layers)
+    _convert(dense, moe, False, layers=args.layers, embedding=256)
     if args.host_fixture:
         raise SystemExit(0)
     passed = True
@@ -115,9 +125,9 @@ if __name__ == "__main__":
         result = measure(args.engine, dense, moe, flags, directory, vocab=8,
                          prompts=((1, 2), (3, 1, 2), (1, 2, 5, 3)), bench=(1, 2)*16, count=8)
         for name in ("candidate", "candidate-forced"):
-            if "compact Q4_K reduction for 8 layers" not in (directory / (name+".log")).read_text():
+            if f"compact Q4_K reduction for {args.layers} layers" not in (directory / (name+".log")).read_text():
                 raise RuntimeError("compact kernel did not run on all layers")
-            if "paired gate/up for 8 layers" not in (directory / (name+".log")).read_text():
+            if f"paired gate/up for {args.layers} layers" not in (directory / (name+".log")).read_text():
                 raise RuntimeError("paired gate/up did not run on all layers")
         logits = np.fromfile(directory / "dense-forced.f32", dtype="<f4").reshape(-1, 8)
         if len(np.unique(logits, axis=0)) < 2:

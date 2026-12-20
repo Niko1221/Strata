@@ -20,6 +20,7 @@
 #include "forward.hpp"
 #include "direct_read.hpp"
 #include "muse_io_guard.hpp"
+#include "muse_file_guard.hpp"
 #include <cstdlib>
 #include "muse_glimmer_cuda.hpp"
 #include <filesystem>
@@ -96,10 +97,10 @@ public:
             if (rows <= 0 || !row_bytes || offset < file.data_start() || offset > file.file_size() ||
                 uint64_t(rows) > (file.file_size() - offset) / row_bytes)
                 throw std::runtime_error("Invalid Muse tensor size: " + name);
-            m.stream_raw = [reader = direct_, path = file.path(), offset, size = size_t(rows) * row_bytes]
+            m.stream_raw = [reader = direct_, handle = file.native_file(), offset, size = size_t(rows) * row_bytes]
                            (size_t at, size_t count, const Mat::Consume& sink) {
                 if (at > size || count > size - at) throw std::runtime_error("Invalid Muse upload range");
-                reader->visit(path, offset + at, count, sink);
+                reader->visit(handle, offset + at, count, sink);
             };
         }
 #endif
@@ -634,8 +635,18 @@ int run(int argc, char** argv) {
 #ifdef _WIN32
         MuseIoGuard io_guard;
         if (!io_guard) return 75;
-#endif
+        MuseFileGuard files;
+        const auto paths = strata::gguf_split_paths(model_path);
+        for (const auto& shard : paths) {
+            if (!files.protect(shard)) {
+                std::fprintf(stderr, "Muse I/O busy or inaccessible (Windows %lu). Request skipped.\n", GetLastError());
+                return 75;
+            }
+        }
+        const GgufModel model(paths, files.shards());
+#else
         const GgufModel model = GgufModel::open(model_path);
+#endif
         Config cfg;
         std::string err;
         if (!config_from_gguf(model.meta(), cfg, err)) {
