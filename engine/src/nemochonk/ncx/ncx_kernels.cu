@@ -994,6 +994,21 @@ __global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restr
         top_val[blockIdx.x * 8 + tid] = sv[tid];
     }
 }
+// sampling candidates of one logits row: every entry >= the row's best - cut, at most cap of them (*cnt above cap = overflow, the caller falls back)
+__global__ void k_row_cands(const float* __restrict__ lg, int n, const float* __restrict__ mx, float cut, int cap, int* cnt, int* __restrict__ ids, float* __restrict__ vals) {
+    const float thr = *mx - cut;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = lg[i];
+        if (v >= thr) {
+            const int p = atomicAdd(cnt, 1);
+            if (p < cap) { ids[p] = i; vals[p] = v; }
+        }
+    }
+}
+void launch_row_cands(const float* lg, int n, const float* d_mx, float cut, int cap, int* d_cnt, int* d_ids, float* d_vals, cudaStream_t st) {
+    cudaMemsetAsync(d_cnt, 0, 4, st);
+    k_row_cands<<<128, 256, 0, st>>>(lg, n, d_mx, cut, cap, d_cnt, d_ids, d_vals);
+}
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st) {
     k_top8_softmax<<<rows, 256, 0, st>>>(lg, n, top_pos, top_val, pmax);
 }

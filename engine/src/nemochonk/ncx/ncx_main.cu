@@ -882,6 +882,11 @@ struct Engine {
     bool load_dmtp(const std::string& path);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
+    // NCX_SAMPLE_GPU=1: sampling without copying the logits row to the host: the entries within `cut` of each row's best
+    static constexpr int CAND_CAP = 512;
+    int32_t* d_cand_cnt = nullptr; int32_t* d_cand_ids = nullptr; float* d_cand_val = nullptr;
+    int h_cand_cnt[8] = {}; std::vector<int32_t> h_cand_ids; std::vector<float> h_cand_val;
+    void row_cands(int n, float cut, bool have_max);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
     bool load(const std::string& path, int ctx, int tmax);
