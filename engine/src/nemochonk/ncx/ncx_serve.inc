@@ -340,10 +340,20 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
-    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
+#if defined(STRATA_USE_HIP)
+    const char* ncx_backend = "hip";
+#else
+    const char* ncx_backend = "cuda";
+#endif
+    const int ncx_gpus = 1 + ((e.peer_dev >= 0 && e.peer) ? 1 : 0);
+    uint64_t ncx_cache_bytes = 0;
+    for (uint32_t c : e.tier.slot_cap) ncx_cache_bytes += c;
+    if (ncx_cache_bytes == 0 && e.tier.nslots > 0) ncx_cache_bytes = (uint64_t)e.tier.nslots * e.tier.slot_bytes;
+    const int ncx_cache_mib = (int)(ncx_cache_bytes >> 20);
+    std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
-                VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+                ncx_backend, ncx_gpus, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
+                (int)e.pack.experts.size(), ncx_cache_mib, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
