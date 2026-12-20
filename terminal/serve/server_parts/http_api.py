@@ -364,7 +364,8 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
+                          muse: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -382,11 +383,11 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            elif qwen4 and value == "max":
-                value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
+            elif (qwen4 or muse) and value == "max":
+                value = "xhigh"                                 # (the app's check accepts max for Qwen4/Muse; the request side maps it the same way)
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4's template also has max (so does Ling's config check); Qwen4 and Muse have xhigh
                 raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
-                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
+                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:

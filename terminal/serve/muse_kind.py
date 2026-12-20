@@ -89,13 +89,8 @@ def refuse(engine, req: dict) -> None:
     from serve.server_parts.core import top_logprobs
     if top_logprobs(req) is not None:
         raise ValueError(REFUSED["logprobs"])
-
-
-def literal_tags(tokenizer) -> list[str]:
-    """The texts of Muse's tagged tokens that are not special: written inside a message they stay text."""
-    types = getattr(tokenizer, "token_types", None) or []
-    toks = getattr(tokenizer, "tokens", None) or []
-    return [toks[i] for i, ty in enumerate(types) if ty == 4 and i < len(toks)]
+    if req.get("logit_bias"):
+        raise ValueError(REFUSED["logit_bias"])
 
 
 def end_ids(tokenizer) -> set[int]:
