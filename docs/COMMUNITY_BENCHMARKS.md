@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-19: 2x NVIDIA GeForce RTX 3090 24 GB (sm_86, PCIe Gen3 x4) + RTX 5060 Ti 16 GB + RTX 3060 12 GB (other/idle), Xeon W-1350, 123 GiB RAM](bench-results/2026-12-19-community-rtx-5060-ti-plus-2x-rtx-3090-plus-rtx-3060-model/README.md):
+  NemoChonk-Nano-95B-A7B (Mistral 5 Nano) UD-Q4_K_XL GGUF + mtp-Q8_0 draft, `strata-nemochonk` source build of main `1503ce9f3`, 2x3090 peer-direct + MTP d=2, 262,144-token context: chat decode 116.1 tok/s, agent decode 148.5, prompt 1,905/1,881 at 4K/16K, agent TTFT 1.17 s, cache hit 68.6%, MTP acceptance 83.3%. Includes the release ncx 0.1.85 baseline arm (decode 17.8 on 1x3090), the ncx MTP OOM wall on 24 GB cards, the Ultra peer refusal, and two tooling findings (see the report's Field notes).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
