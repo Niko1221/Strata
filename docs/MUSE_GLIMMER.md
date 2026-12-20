@@ -131,7 +131,9 @@ baseline, so exact reference equality is not a valid boundary assertion. `MUSE_K
 passes a KV type to every engine call when the default FP16 KV does not fit; an engine that dies
 is reported with its stderr, never as an empty result. The exact performance
 binary passed both strict-reference cases, both chunk-consistency cases, the tiered case and the
-Q8 case, as well as the independent tool/rewind regression below.
+Q8 case, as well as the independent tool/rewind regression below. The parity matrix covers the
+window edge, one-row remainders and chunk boundaries; ring wraparound at positions at or beyond
+`swa + chunk - 1` is exercised only by the benchmark depths.
 
 The pack's weight types must be among F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
 Any other GGUF type (a mixed UD pack carries IQ3_S `ffn_down` tensors, for example) is refused at
@@ -171,7 +173,7 @@ so every row has the same token count. These are engine timings, not a compariso
 
 | prompt tokens | baseline cold prompt t/s | baseline decode t/s | decode-only candidate t/s | decode delta |
 |---:|---:|---:|---:|---:|
-| 16 | 85.65 | 28.98 | 29.35 | +1.2% |
+| 16 | 85.65 | 28.98 | 29.35 | +1.3% |
 | 1,024 | 128.11 | 23.01 | 26.21 | +13.9% |
 | 4,096 | 81.15 | 17.70 | 22.76 | +28.6% |
 | 8,192 | 69.26 | 15.19 | 21.01 | +38.3% |
@@ -179,14 +181,19 @@ so every row has the same token count. These are engine timings, not a compariso
 | 32,768 | 43.67 | 8.23 | 14.39 | +74.8% |
 | 65,536 | 30.00 | 5.10 | 10.15 | +99.0% |
 
-The 4,096-token cached-prefix control processed only its new 128-token suffix in 2.10 s. Candidate
-prompt-processing figures are within 0.1% of baseline, as expected because that candidate changes
-decode attention only. The resumed candidate baseline at 16 tokens is 29.01 t/s (28.98 in the first
-baseline run). The shallow synthetic comparison matches 45 of 128 baseline tokens after a near-tie;
-the 65,536-token comparison matches all 128. These token counts are not bitwise-quality metrics.
-The independent tool regression and complete exact-binary GPU matrix pass.
+The baseline column through 32,768 comes from the first complete baseline pass; the 65,536 baseline
+comes from the resumed pass. The repeated baseline differed by at most about 0.3%, so the cold-prefix
+deltas are reported against the matched first-pass baseline. The 4,096-token cached-prefix control
+processed only its new 128-token suffix in 2.10 s. The decode-only candidate (an intermediate build
+that called the warp kernel only from the decode path) has prompt processing within 0.1% of baseline
+from 1,024 through 65,536 tokens. At 16 tokens it measures 85.06 t/s: +2.0% against the resumed
+baseline of 83.42 and -0.7% against the first-pass 85.65. Its shallow synthetic output matches 45 of
+128 baseline tokens after a near-tie. The combined candidate's 65,536 output matches 4 of 128 tokens
+against the baseline; the decode-only candidate reproduced the baseline exactly at that depth. These
+token counts are not bitwise-quality metrics. The independent tool regression and complete
+exact-binary GPU matrix pass.
 
-The combined prefill/activation-reuse candidate has also started its matrix:
+The combined prefill/activation-reuse candidate's matrix:
 
 | case | baseline prompt t/s | combined prompt t/s | prompt delta | baseline decode t/s | combined decode t/s |
 |---|---:|---:|---:|---:|---:|
@@ -199,13 +206,15 @@ The combined prefill/activation-reuse candidate has also started its matrix:
 | 4,224 cold cache control | 80.51 | 154.04 | +91.3% | 17.76 | 23.09 |
 | 4,096 cached suffix | 61.09 | 132.49 | +116.9% | 17.76 | 23.09 |
 
-The combined candidate's prefill accumulation order diverges earlier on synthetic prompts (14/128
-at 1,024 and 13/128 at 4,096 against the decode-only candidate; all 128 match at 8,192, 16,384 and 32,768, and 4 match at 65,536). The
-independent tool regression and exact-binary parity matrix remain the quality gates. Both full
-matrices are complete. The repeated combined candidate measured 164.02 / 154.83 / 150.02 / 142.91 /
-130.81 / 111.85 prompt t/s at 1k / 4k / 8k / 16k / 32k / 65k and 26.41 / 22.89 / 21.14 / 18.35 /
-14.48 / 10.20 decode t/s, within 0.2% of the first pass. The 65k repeat processed its prompt in
-585.9 s, compared with 2,187.4 s for the repeated baseline.
+The combined candidate's prefill accumulation order diverges earlier on synthetic prompts: 14/128 at
+1,024 and 13/128 at 4,096 against decode-only, while all 128 match at 8,192, 16,384 and 32,768. Its
+65,536-token output matches 4/128 against the baseline. The repeat's 4,096-token count is 20/128
+against the repeat baseline, a different reference. The independent tool regression and exact-binary
+parity matrix remain the quality gates. Both full matrices are complete. The repeated combined
+candidate measured 164.02 / 154.83 / 150.02 / 142.91 / 130.81 / 111.85 prompt t/s at 1k / 4k / 8k /
+16k / 32k / 65k and 26.41 / 22.89 / 21.14 / 18.35 / 14.48 / 10.20 decode t/s, within 0.2% of the
+first pass. The 65k repeat processed its prompt in 585.9 s, compared with 2,187.4 s for the repeated
+baseline.
 
 ## Experimental Linux HIP build for gfx1030
 
