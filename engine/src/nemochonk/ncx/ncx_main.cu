@@ -32,6 +32,7 @@
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include <new>
 #include <random>
 #include <cmath>
 #include <cstdio>
@@ -146,6 +147,11 @@ constexpr int GDP_FUSED = DQ + DK + DV + DG + DD + DB;  // 18528
 constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOPK = 2048, IDX_TILE = 32;
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 
+// Exact device bytes allocated by load_dmtp/gdp_hist_setup for every GDP layer's rollback history.
+static constexpr size_t gdp_history_bytes(size_t ngdp) {
+    return ngdp * (size_t)HIST_SLOTS * ((size_t)(DQ + DK + DV) * 3 * sizeof(bf16) + (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float));
+}
+
 // A trunk linear [N,K]: int8 + per-64 float scale (S8_K re-laid out on the GPU) or plain BF16
 struct QLin {
     int N = 0, K = 0;
@@ -190,7 +196,7 @@ struct Layer {
 };
 
 // routed-expert storage: either every slab resident in one exact copy of Section 4 (FULL), or a slot pool in VRAM
-// fed from pinned host RAM / the mmap'd pack (POOL) with a non-evicting scratch region for prefill batches
+// fed from pinned host RAM / ordinary pageable host RAM / the mmap'd pack (POOL) with a non-evicting scratch region for prefill batches
 struct Tier {
     bool full = true;
     uint8_t* d_pool = nullptr;
@@ -205,11 +211,15 @@ struct Tier {
     uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
+    std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
+    std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
+    uint64_t pageable_bytes = 0;
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
-    std::vector<float> heat;        // decayed use count per expert (seeded from the pack prior): admission into the pool (NCX_POOL_HEAT)
+    std::vector<float> heat;        // decayed use count per expert (seeded from the pack prior): admission into the pool
     std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
-    static constexpr int NSTAGE = 16;  // pinned staging ring for slabs that are not in the pinned RAM tier
+    static constexpr int NSTAGE = 16;  // pinned staging ring for pageable-RAM and PACK slabs (never pass pageable homes to cudaMemcpyAsync)
     uint8_t* h_stage = nullptr;
+    bool stage_unavailable = false;  // allocation/setup failed: use synchronous copies from the valid source home
     cudaEvent_t stage_ev[NSTAGE] = {};
     bool stage_used[NSTAGE] = {};
     int stage_cur = 0;
@@ -242,6 +252,13 @@ struct Engine {
     uint8_t* d_sec4 = nullptr;
     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
     Tier tier;
+    enum TierHome { HOME_VRAM = 0, HOME_PINNED = 1, HOME_PAGEABLE = 2, HOME_PACK = 3, HOME_COUNT = 4 };
+    // The one source-of-truth for a nonresident expert. PAGEABLE remains ordinary host memory: only CPU code may dereference it directly.
+    TierHome source_home(int g) const {
+        if (!tier.pin_off.empty() && tier.pin_off[(size_t)g] >= 0) return HOME_PINNED;
+        if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) return HOME_PAGEABLE;
+        return HOME_PACK;
+    }
     double vram_cap_gib = 0;        // 0 = whole GPU
     double ram_gib = -1;            // pinned host budget for cold experts, <0 = auto
     float* d_xh = nullptr;          // [8, 12288] activation scratch for the int8 GEMV
@@ -804,7 +821,7 @@ struct Engine {
             if (pack.find(pre + "attention.w_gdp_in.weight")) ++ngdp;
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
-        if (want_hist) state += ngdp * (double)HIST_SLOTS * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);  // nc-fastmtp: verify-window state history
+        if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // nc-fastmtp: verify-window state history
         state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         if (!std::getenv("NCX_ELASTIC_KV")) state += ndsa * (double)max_ctx * (ATT_HD + ATT_HD + IDX_HD) * 2;  // elastic KV is mapped as the context grows
         const double T = Tmax;
@@ -887,6 +904,7 @@ struct Engine {
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
+    bool ensure_stage();
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
@@ -1228,7 +1246,13 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
+    size_t history_reserve = 0;
+    if (want_hist) {
+        size_t ngdp = 0;
+        for (const auto& l : L) if (l.mixer == 1) ++ngdp;
+        history_reserve = gdp_history_bytes(ngdp);
+    }
+    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0) + history_reserve;
     const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
@@ -1430,25 +1454,102 @@ void Engine::setup_experts() {
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         uint64_t off = 0;
         std::vector<int> pinned;
+        std::vector<int64_t> offsets(total_experts, -1);
         for (int g : order) {
             if (off + pack.experts[(size_t)g].bytes > budget) break;
-            tier.pin_off[(size_t)g] = (int64_t)off;
+            offsets[(size_t)g] = (int64_t)off;
             off += pack.experts[(size_t)g].bytes;
             pinned.push_back(g);
         }
-        tier.pin_bytes = off;
         if (off > 0) {
-            CK(cudaMallocHost(&tier.h_pin, (size_t)off));
-            const int nth = 16;
-            std::vector<std::thread> th;
-            for (int t = 0; t < nth; ++t)
-                th.emplace_back([&, t]() {
-                    for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                        const ncx::Expert& x = pack.experts[(size_t)pinned[i]];
-                        if (!pack.pread_all(tier.h_pin + tier.pin_off[(size_t)pinned[i]], x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
+            // Do not publish offsets, the pointer, or the byte count until allocation and every read succeed.
+            // A failure leaves the hottest experts on PACK, or lets the pageable setup below retain them.
+            uint8_t* pin = nullptr;
+            const cudaError_t alloc_rc = cudaMallocHost(&pin, (size_t)off);
+            if (alloc_rc != cudaSuccess) {
+                if (pin) (void)cudaFreeHost(pin);
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "[ncx] pinned RAM tier: %llu-byte allocation failed (%s); its experts remain on PACK/pageable\n",
+                             (unsigned long long)off, cudaGetErrorString(alloc_rc));
+            } else {
+                std::atomic<bool> read_ok{true};
+                const int nth = 16;
+                std::vector<std::thread> th;
+                th.reserve(nth);
+                for (int t = 0; t < nth; ++t)
+                    th.emplace_back([&, t]() {
+                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
+                            if (!read_ok.load(std::memory_order_relaxed)) break;
+                            const int g = pinned[i];
+                            const ncx::Expert& x = pack.experts[(size_t)g];
+                            if (!pack.pread_all(pin + offsets[(size_t)g], x.off, x.bytes)) {
+                                read_ok.store(false, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    });
+                for (auto& x : th) x.join();
+                if (!read_ok.load()) {
+                    (void)cudaFreeHost(pin);
+                    std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
+                } else {
+                    tier.h_pin = pin;
+                    tier.pin_off.swap(offsets);
+                    tier.pin_bytes = off;
+                }
+            }
+        }
+    }
+    // Optional ordinary-pageable homes for additional hot experts. Nothing is published until allocation and every parallel pack read succeed;
+    // any failure therefore leaves all of these experts on the existing PACK path, with no partially initialized home offsets.
+    if (const char* v = std::getenv("NCX_PAGEABLE_RAM_GIB")) {
+        const double pageable_gib = std::atof(v);
+        if (pageable_gib > 0 && std::isfinite(pageable_gib)) {
+            try {
+                const double requested = pageable_gib * 1073741824.0;
+                const uint64_t budget = requested >= (double)n4 ? n4 : (uint64_t)requested;
+                std::vector<int64_t> offsets(total_experts, -1);
+                std::vector<int> pageable;
+                uint64_t off = 0;
+                for (int g : order) {
+                    if (tier.pin_off[(size_t)g] >= 0) continue;  // no duplicate pinned/pageable homes
+                    const uint32_t bytes = pack.experts[(size_t)g].bytes;
+                    if (off + bytes > budget) break;
+                    offsets[(size_t)g] = (int64_t)off;
+                    off += bytes;
+                    pageable.push_back(g);
+                }
+                if (off > 0) {
+                    std::vector<uint8_t> data;
+                    data.resize((size_t)off);
+                    std::atomic<bool> read_ok{true};
+                    const int nth = (int)std::min<size_t>(16, pageable.size());
+                    std::vector<std::thread> th;
+                    th.reserve((size_t)nth);
+                    for (int t = 0; t < nth; ++t)
+                        th.emplace_back([&, t]() {
+                            for (size_t i = (size_t)t; i < pageable.size(); i += (size_t)nth) {
+                                if (!read_ok.load(std::memory_order_relaxed)) break;
+                                const int g = pageable[i];
+                                const ncx::Expert& x = pack.experts[(size_t)g];
+                                if (!pack.pread_all(data.data() + offsets[(size_t)g], x.off, x.bytes)) {
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                            }
+                        });
+                    for (auto& t : th) t.join();
+                    if (!read_ok.load()) {
+                        std::fprintf(stderr, "[ncx] pageable RAM tier: pack read failed; all of its experts remain on PACK\n");
+                    } else {
+                        tier.pageable_off.swap(offsets);
+                        tier.h_pageable.swap(data);
+                        tier.pageable_bytes = off;
                     }
-                });
-            for (auto& x : th) x.join();
+                }
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[ncx] pageable RAM tier: %.2f GiB allocation failed; all of its experts remain on PACK\n", pageable_gib);
+            }
         }
     }
     if (cpu_calib && cpool) {
@@ -1504,8 +1605,8 @@ void Engine::setup_experts() {
         for (size_t sl = 0; sl < total_experts / NEXP; ++sl) tab_build_layer((int)sl);
         CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
-    std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
-                 tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
+    std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
+                 tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
 }
 
@@ -1609,31 +1710,70 @@ void Engine::pp_end() {
     pp_ev.clear();
 }
 
+bool Engine::ensure_stage() {
+    if (tier.h_stage) return true;
+    if (tier.stage_unavailable) return false;
+    uint8_t* stage = nullptr;
+    const size_t bytes = (size_t)Tier::NSTAGE * tier.slot_bytes;
+    cudaError_t rc = cudaMallocHost(&stage, bytes);
+    if (rc != cudaSuccess) {
+        if (stage) (void)cudaFreeHost(stage);
+        (void)cudaGetLastError();
+        tier.stage_unavailable = true;
+        std::fprintf(stderr, "[ncx] pinned staging: %llu-byte allocation failed (%s); using synchronous source-home copies\n",
+                     (unsigned long long)bytes, cudaGetErrorString(rc));
+        return false;
+    }
+    // Publish neither the pointer nor partially initialized events unless the whole ring is ready.
+    cudaEvent_t events[Tier::NSTAGE] = {};
+    int made = 0;
+    for (; made < Tier::NSTAGE; ++made) {
+        rc = cudaEventCreateWithFlags(&events[made], cudaEventDisableTiming);
+        if (rc != cudaSuccess) break;
+    }
+    if (made != Tier::NSTAGE) {
+        for (int i = 0; i < made; ++i) (void)cudaEventDestroy(events[i]);
+        (void)cudaFreeHost(stage);
+        (void)cudaGetLastError();
+        tier.stage_unavailable = true;
+        std::fprintf(stderr, "[ncx] pinned staging: event setup failed (%s); using synchronous source-home copies\n", cudaGetErrorString(rc));
+        return false;
+    }
+    tier.h_stage = stage;
+    for (int i = 0; i < Tier::NSTAGE; ++i) tier.stage_ev[i] = events[i];
+    return true;
+}
+
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     const ncx::Expert& x = pack.experts[(size_t)g];
-    const uint8_t* src;
-    if (tier.pin_off[(size_t)g] >= 0) src = tier.h_pin + tier.pin_off[(size_t)g];
-    else {
-        // not in the pinned RAM tier: read the slab from the pack (page cache or SSD) through a pinned staging ring
-        ++tier.ssd_reads;
-        if (!tier.h_stage) {
-            tier.h_stage = (uint8_t*)nullptr;
-            CK(cudaMallocHost(&tier.h_stage, (size_t)Tier::NSTAGE * tier.slot_bytes));
-            for (int i = 0; i < Tier::NSTAGE; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
-        }
-        const int si = tier.stage_cur;
-        tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
-        if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
-        uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
-        if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, cs));
-        CK(cudaEventRecord(tier.stage_ev[si], cs));
-        tier.stage_used[si] = true;
+    const TierHome home = source_home(g);
+    if (home == HOME_PINNED) {
+        // Pinned homes keep the original direct asynchronous H2D path.
+        const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
+        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
         tier.fetch_bytes += x.bytes;
         return;
     }
-    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
+    // PAGEABLE and PACK both use pinned staging. A pageable source is copied by the CPU first; only the pinned ring slot goes to CUDA.
+    if (home == HOME_PACK) ++tier.ssd_reads;
+    if (!ensure_stage()) {
+        // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
+        const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+                                                   : pack.map + x.off;
+        CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
+        tier.fetch_bytes += x.bytes;
+        return;
+    }
+    const int si = tier.stage_cur;
+    tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
+    if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));  // the previous H2D must finish before this pinned slot is overwritten
+    uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
+    if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g], x.bytes);
+    else if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
+    CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, cs));
+    CK(cudaEventRecord(tier.stage_ev[si], cs));
+    tier.stage_used[si] = true;
     tier.fetch_bytes += x.bytes;
 }
 
@@ -1811,8 +1951,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
-            const uint8_t* slab = tier.pin_off[(size_t)g] >= 0 ? tier.h_pin + tier.pin_off[(size_t)g] : pack.map + x.off;
-            if (tier.pin_off[(size_t)g] < 0) ++tier.ssd_reads;
+            const TierHome home = source_home(g);
+            const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
+                                  : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+                                                          : pack.map + x.off;
+            if (home == HOME_PACK) ++tier.ssd_reads;
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
@@ -2657,6 +2800,8 @@ int main(int argc, char** argv) {
         pe.max_ctx = ctx;
         pe.Tmax = tmax;
         pe.want_golden = (taps == "golden");
+        pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
+        if (!dmtp_path.empty()) pe.mtp_gib_plan = 1.25;
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
@@ -2683,7 +2828,7 @@ int main(int argc, char** argv) {
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
-    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2";  // the plan keeps room for the verify-window state history
+    e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty();  // load_dmtp allocates history even with --spec 0
     {
         // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
         size_t fb = 0, tb = 0;
