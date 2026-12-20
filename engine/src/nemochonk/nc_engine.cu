@@ -856,7 +856,7 @@ struct NcEngine::Impl {
     // k in [0..kmax] maximizing expected tokens/ms; probs[i] = P(draft i accepted | previous accepted)
     int df2_pick_k(const float* probs, int kmax) const {
         int best_k = 0;
-        double best = 1.0 / df2_vcost_at(1);
+        double best = 1.0 / (df2_draft_ms + df2_vcost_at(1));
         double reach = 1.0, ev = 0.0;
         for (int k = 1; k <= kmax; ++k) {
             reach *= (double)probs[k - 1];
@@ -7456,7 +7456,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                     const int n = std::min<int32_t>(std::max<int32_t>(0, h_tree_n), hard_cap);
                     int m = n;
                     if (df2_adapt && impl_->df2_measured()) {
-                        double best = 1.0 / impl_->df2_vcost_at(1), reach = 0.0;
+                        double best = 1.0 / (impl_->df2_draft_ms + impl_->df2_vcost_at(1)), reach = 0.0;
                         m = 0;
                         for (int i = 1; i <= n; ++i) {
                             reach += h_tree_cum[i];
