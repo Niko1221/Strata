@@ -19,6 +19,7 @@ from pathlib import Path
 
 ARCH = "muse-glimmer"
 EXE_PREFIX = "strata-muse"
+EXE_PREFIXES = ("strata-muse", "strata-glimmer")
 REFERENCE = "component:strata-muse"
 #: the ids that end a reply: <|eot|> 200008 (the pack's tokenizer.ggml.eot_token_id) and <|end_of_text|> 200001 (eos; the engine stops on it itself)
 END_TEXTS = ("<|eot|>", "<|end_of_text|>")
@@ -33,8 +34,8 @@ def _base(exe) -> str:
 
 
 def _named(base: str) -> bool:
-    """`strata-muse` itself, not the reference checker (`strata-muse-ref`), which takes the one-shot tokens, not the serve protocol."""
-    return base.startswith(EXE_PREFIX) and not base.endswith("-ref")
+    """`strata-muse` or `strata-glimmer`, not the reference checker (`strata-muse-ref`)."""
+    return any(base.startswith(p) for p in EXE_PREFIXES) and not base.endswith("-ref")
 
 
 def is_muse(cfg: dict | None) -> bool:

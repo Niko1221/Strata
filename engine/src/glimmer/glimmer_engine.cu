@@ -974,8 +974,10 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool prof = (std::getenv("GLIMMER_PROFILE") != nullptr);
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = cached;
+    int last_T = 0;
     for (int off = cached; off < n_prompt; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, n_prompt - off);
+        last_T = chunk;
         const bool is_last = (off + chunk == n_prompt);
         const double tp0 = prof ? now_sec() : 0.0;
         impl_->forward_target(prompt_ids.data() + off, chunk, pos, is_last, use_dflash);
@@ -996,7 +998,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
-    int32_t tok = impl_->next_token(0, opts, rng);
+    const int last_logit_row = (use_dflash && last_T > 0 && last_T <= Impl::kMaxDraft) ? (last_T - 1) : 0;
+    int32_t tok = impl_->next_token(last_logit_row, opts, rng);
 
     const double t_pp_done = now_sec();
     stats.pp_s = t_pp_done - t_setup_done;
