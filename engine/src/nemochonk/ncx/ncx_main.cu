@@ -19,6 +19,7 @@
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
+#include "ncx_gguf_serve.hpp"
 #include "nc_pdl.cuh"
 
 #ifndef NCX_VERSION
@@ -4656,6 +4657,13 @@ int main(int argc, char** argv) {
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
+    // community GGUF (issue #10327): ncx packs carry the STRATA\0\1 magic, a GGUF the "GGUF" magic. A GGUF is not a pack the
+    // ncx Engine can read, but nemochonk_core (linked here) holds the native GGUF reader of PR #10138: route the serve
+    // command to it (the same --serve line protocol, or the OpenAI HTTP server with --port) instead of dying on "not a .strata file".
+    if (cmd == "serve" && !model.empty() && ncx::gguf_model_detected(model)) {
+        std::fprintf(stderr, "[ncx] %s is a GGUF (magic): serving it with the native GGUF reader (strata-nemochonk engine)\n", model.c_str());
+        return ncx::gguf_serve_main(argc, argv);
+    }
     if (cmd == "plan") {
         Engine pe;
         std::string err;

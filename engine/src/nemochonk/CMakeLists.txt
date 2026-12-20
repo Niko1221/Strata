@@ -100,6 +100,7 @@ set(_nc_core_srcs
   nc_kernels.cu
   nc_kquant_kernels.cu
   nc_engine.cu
+  nc_serve.cpp
 )
 if(_nc_is_x86)
   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
@@ -124,7 +125,7 @@ target_include_directories(nemochonk_core PUBLIC
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_serve.cpp nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
   target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
@@ -216,7 +217,7 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_gguf_serve.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
