@@ -52,7 +52,8 @@ def generate(proc, ids, n):
 
 def main():
     model = Path(os.environ["MUSE_MODEL"])
-    exe = Path(os.environ.get("MUSE_BIN", ROOT / "build-muse-cuda")) / "strata-muse"
+    bin_dir = Path(os.environ.get("MUSE_BIN", ROOT / "engine/build"))
+    exe = bin_dir / ("strata-glimmer.exe" if os.name == "nt" else "strata-glimmer")
     tok = Tokenizer.from_gguf(model)
     prompt = tool_prompt(model, tok)
     assert len(prompt) == 639 and prompt[0] == 200000, f"unexpected template/pack ({len(prompt)} tokens)"
