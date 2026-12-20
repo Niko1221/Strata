@@ -1,3 +1,6 @@
+#ifdef STRATA_SPLIT_LANE_HEAD
+#include "lane_head.hpp"
+#endif
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -1091,6 +1094,14 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+#ifdef STRATA_SPLIT_LANE_HEAD
+            if (project_) {
+                if (tree_mode_) throw std::runtime_error("split requires linear top16");
+                lane_head::Outputs output{cs,topval_,toptok_,dvocab_};
+                project_(xq_,logits_,ndraft_,&output);
+            }
+            else
+#endif
             if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                 native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                 native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
@@ -1098,6 +1109,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
         }
         stamp("native_mmvq");
+#ifdef STRATA_SPLIT_LANE_HEAD
+        if (!project_)
+#endif
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
@@ -1223,6 +1237,9 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 }
 
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
+#ifdef STRATA_SPLIT_LANE_HEAD
+    if (parent.project_) { err = "shared head requires regular block drafting"; return false; }
+#endif
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
@@ -2444,6 +2461,9 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
 }
 
 bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::string& err, bool rope) {
+#ifdef STRATA_SPLIT_LANE_HEAD
+    if (project_) { err = "shared head requires regular block drafting"; return false; }
+#endif
     using namespace kernels;
     try {
         static const bool causal = [] {
@@ -2597,6 +2617,9 @@ bool Dflash2Drafter::draft_block_eagle(int64_t s_start, const int32_t* prefix_to
 }
 
 bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool use_eagle, std::string& err, bool rope) {
+#ifdef STRATA_SPLIT_LANE_HEAD
+    if (project_) { err = "shared head requires regular block drafting"; return false; }
+#endif
     using namespace kernels;
     try {
         static const bool causal = [] {

@@ -31,7 +31,7 @@
 namespace fnx {
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes, df2::Bridge* draft) : m_(m), max_ctx_(max_ctx) {
     // the 27B build's settings: this Flash-Next engine has none of what they set, so one given is a mistake, not a
     // run of the default
     for (const char* k : {"FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_SCORE_MIB", "FNX_PF_WINDOWS", "FNX_PF_SCORES",
@@ -314,6 +314,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     if (NCARD > 2 && env_int("FNX_ONEHOP", 1) != 0 && cb_[0]->ring.f32)
         std::fprintf(stderr, "fnx: FNX_RING_F32: the one-hop sum carries fp16 words only, the rings stay\n");
+#if defined(STRATA_SPLIT_LANE_HEAD) && FNX_DF2
+    if (draft && (env_int("FNX_DF2_DUAL",0)==1 || env_int("FNX_DF2_SHARED_HEAD",0)==1)) {
+        std::vector<df2::HeadShard> shards;
+        if (lanes==1 || lanes==2) for(const auto& w:m.cards)
+            shards.push_back({w.dev,w.v0,w.v1,w.out.s.q,w.out.s.d});
+        if (shards.empty() || !draft->try_shared_head(shards)) {
+            if(env_int("FNX_DF2_DUAL",0)) throw std::runtime_error("split: paired head validation failed");
+            std::fprintf(stderr,"split: retaining original draft head\n");
+        }
+    }
+#endif
     // the prompt path's buffers now, so the arena below is sized from what is left after them
     prefill_alloc();
     // FNX_ARENA: the pool's own pages are those, or as many as every card's free VRAM holds beside the arena pool's
@@ -1226,6 +1237,11 @@ void Engine::df2_tap_window(int l, int T) {
     CardBuf& b = *cb_[0];
     ck(cudaSetDevice(b.dev), "set");
     df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+    if(float* taps=df2_->second_taps()){
+        CardBuf& b1=*cb_[1];ck(cudaSetDevice(b1.dev),"second tap");
+        df2::Bridge::tap(b1.R,b1.bo_f,b1.inj_f,T,df2_slot_[(size_t) l],taps,(int64_t)df2::kTaps*df2::kNEmbd,b1.st);
+        ck(cudaSetDevice(b.dev),"restore tap");
+    }
 }
 
 void Engine::df2_attach(df2::Bridge& br) {
@@ -1240,6 +1256,7 @@ void Engine::df2_attach(df2::Bridge& br) {
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    br.alloc_taps((size_t)MAXT*df2::kTaps*df2::kNEmbd);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }

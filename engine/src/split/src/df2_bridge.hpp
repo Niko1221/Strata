@@ -1,7 +1,7 @@
 // The DFlash2 drafter for the all-cards split engine. strata::core::Dflash2Drafter (src/core/dflash2.cpp) is compiled in the strata world
 // (src/split/CMakeLists.txt, library strata_split_df2) and this header is all the fnx world sees of it: raw pointers, plain C++, no strata header.
 //
-// One drafter per lane, all on ONE card (the pack and the draft head live there once; a lane owns a K/V ring of about 100 MiB). The taps it
+// One drafter per lane, on card 0 by default (the pack and the draft head live there once; a lane owns a K/V ring of about 100 MiB). The taps it
 // reads (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) are made by tap() inside the engine's window graphs.
 #pragma once
 
@@ -20,6 +20,17 @@ constexpr int kTaps = 5;      // tapped layers
 constexpr int kNEmbd = 2560;
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 
+struct HeadShard {
+    int device, first, last;
+    const int8_t* q;
+    const uint16_t* d;
+};
+
+#ifdef STRATA_SPLIT_LANE_HEAD
+using HeadFn = std::function<void(const void*, float*, int, void*)>;
+HeadFn make_head(const std::vector<HeadShard>&, const std::vector<int32_t>&, const void*, void*, size_t&);
+#endif
+
 class Bridge {
 public:
     Bridge();
@@ -32,7 +43,11 @@ public:
     // embed(tok, out): the token's embedding row (N floats), host side. Everything is allocated here, before the engine sizes its K/V pool
     bool load(const std::string& pack, int device, int lanes, const std::vector<int32_t>& vocab, const void* head_rows, size_t row_bytes,
               int head_type, std::function<void(int, float*)> embed, std::string& err);
+    bool try_shared_head(const std::vector<HeadShard>& shards);
     int device() const;
+    int owner(int lane) const;
+    float* second_taps() const;
+    void alloc_taps(size_t elements);
     int lanes() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
     uint64_t vram_bytes() const;                  // everything it holds on its card

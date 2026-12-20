@@ -1088,7 +1088,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     };
     std::string err;
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    std::fprintf(stderr, "sfnx: DFlash2 before arena sizing: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
@@ -1128,7 +1128,7 @@ int main(int argc, char** argv) {
         } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
-        e.emplace(*m, a.max_ctx, a.batch);
+        e.emplace(*m, a.max_ctx, a.batch, df2 ? &*df2 : nullptr);
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2);
     } catch (const std::exception& ex) {

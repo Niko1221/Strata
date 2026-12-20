@@ -64,6 +64,11 @@ public:
     bool head_shared() const { return dhead_shared_; }
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
+#ifdef STRATA_SPLIT_LANE_HEAD
+    // Split-only, single-lane regular block. Installed before the first capture.
+    using PeerProjection = std::function<void(const void*, float*, int, void*)>;
+    void use_peer_head(PeerProjection fn) { project_ = std::move(fn); head_w_ = nullptr; }
+#endif
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
@@ -274,6 +279,9 @@ private:
 
     // target pieces
     EmbedFn embed_;
+#ifdef STRATA_SPLIT_LANE_HEAD
+    PeerProjection project_;
+#endif
     const void* head_w_ = nullptr;
     int head_type_ = -1;
     int64_t n_dvocab_ = 0;
