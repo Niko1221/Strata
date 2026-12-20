@@ -8,6 +8,8 @@
 // whatever nt and however the tokens are grouped inside.  Compiled with AVX2 + FMA + F16C (MSVC /arch:AVX2).
 #pragma once
 
+#include <cstddef>
+
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"   // the forwarder to strata-quant-common.h: block_q4_K, block_q5_1, block_q8_0, block_q8_K, block_q8_1
 
