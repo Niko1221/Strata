@@ -406,7 +406,7 @@ class _AmdWin:
 
     STALL_LIMIT = 60   # consecutive 1 s samples with identical util+power before the stream is restarted
 
-    def __init__(self, index=0):
+    def __init__(self, index=0, hip_names=None):
         self.adl = _Adl()
         self.lib = self.adl.lib
         self.ctx = None
@@ -415,6 +415,7 @@ class _AmdWin:
         self.dev_code = None
         self.display_name = None
         self.integrated = False
+        self.note = None
         self.device = ctypes.c_uint(0)
         self.data = None
         self._stall = 0
@@ -422,7 +423,7 @@ class _AmdWin:
         self._bus_gen_max = None   # the highest slot-link generation PMLog's BUS_SPEED reported (see _adl_link)
         if self.lib is not None:
             try:
-                self._setup(index)
+                self._setup(index, hip_names)
             except Exception:  # noqa: BLE001 - a driver that answers oddly leaves the reader off, never the server down
                 self.adapter = None
 
@@ -432,7 +433,7 @@ class _AmdWin:
         except (AttributeError, OSError, ctypes.ArgumentError):
             return None
 
-    def _setup(self, index):
+    def _setup(self, index, hip_names=None):
         ctx = ctypes.c_void_p()
         if self._call("ADL2_Main_Control_Create", self.adl.ALLOC, 1, ctypes.byref(ctx)) != 0:
             return
@@ -446,7 +447,20 @@ class _AmdWin:
             return
         cards = _adl_cards(buf, count)
         self.card_count = len(cards)
-        pick = _pick_card([c[2] for c in cards], index, [c["name"] for c in windows_amd_cards()])
+        names = [c[2] for c in cards]
+        registry = windows_amd_cards()
+        # `hip_names`: the cards the HIP runtime itself enumerates, in its own order, when the server could ask the engine
+        # package (server.hip_device_names) - a card the runtime cannot run (an older AMD generation beside a 7900 XTX) is
+        # not in that list, so the Monitor's number lines up with the engine's, not the registry's (#7900XTX + RX 550: the
+        # registry lists two cards, HIP enumerates one, and the registry's order put the old card first).
+        pick = _pick_card(names, index, hip_names or [c["name"] for c in registry])
+        if pick is None:
+            # The HIP number matches no card the runtime enumerates: read the registry's biggest card rather than nothing -
+            # the Monitor showed a dead tile instead of the card that runs.
+            pick = _biggest_card_row(names, registry)
+            if pick is not None:
+                self.note = ("HIP device %d matches no card the runtime enumerates; reading the registry's biggest card instead (%s)"
+                             % (index, cards[pick][2]))
         if pick is None:
             return
         self.adapter, self.dev_code, self.display_name, self.integrated = cards[pick]
@@ -518,6 +532,7 @@ class _AmdWin:
             self.ctx = None
         self.adapter = None
         self.card_count = 0
+        self.note = None
 
     def __del__(self):
         try:
@@ -590,6 +605,19 @@ def _pick_card(adl_names, index, hip_names):
         rows = [r for r, n in enumerate(adl_names) if n.strip().lower() == want]
         return rows[k] if k < len(rows) else None
     return index if 0 <= index < len(adl_names) else None
+
+
+def _biggest_card_row(adl_names, registry_cards):
+    """The ADL row of the registry's card with the most VRAM: the Monitor's fallback when HIP's number cannot be matched to a
+    row (#7900XTX beside an older AMD card - the runtime skips the old one, so its number points at nothing).  None when the
+    registry names no card with a size, or no ADL row carries that name."""
+    sized = [c for c in registry_cards if c.get("vram_bytes")]
+    if not sized:
+        return None
+    biggest = max(sized, key=lambda c: c["vram_bytes"])
+    want = biggest["name"].strip().lower()
+    rows = [r for r, n in enumerate(adl_names) if n.strip().lower() == want]
+    return rows[0] if len(rows) == 1 else None
 
 
 def _bus_gen(value):
@@ -1650,18 +1678,20 @@ def gpu_reader(index=0, amd=False):
     return nv
 
 
-def monitor_reader(index=0, amd=False):
+def monitor_reader(index=0, amd=False, hip_names=None):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
-    gpu_reader, so their decisions are unchanged."""
+    gpu_reader, so their decisions are unchanged.  `hip_names`: the cards the HIP runtime itself enumerates, in its own order,
+    when the server could ask the engine package (server.hip_device_names), so the ADL2 reader's number lines up with the
+    engine's (#7900XTX + RX 550)."""
     g = gpu_reader(index, amd)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
             g.attach_sensors(sensors)
     if amd and os.name == "nt" and not g.ok():
-        return _AmdWin(index)
+        return _AmdWin(index, hip_names)
     return g
 
 
@@ -1931,20 +1961,22 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
-        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
+        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301).  `hip_names`: the card names the HIP runtime
+        enumerates in its own order, so the Windows ADL2 reader lines its number up with the engine's
+        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX)."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
-        self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
+        readers = [(i, monitor_reader(i, amd, hip_names)) for i in idx]
+        self.gpus = [(i, g) for i, g in readers if g.ok()] or readers[:1]
         self.gpu = self.gpus[0][1]
         try:
             import psutil  # noqa: F401

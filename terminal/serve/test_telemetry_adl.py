@@ -2,6 +2,7 @@
 Monitor uses, and stay inside the Monitor (the server's own VRAM checks keep their reader).  No GPU or driver is needed: on a box
 without atiadlxx.dll every reader reports "unavailable" (ok() False, read() {}) and never raises.  Tests adapted from the PR's
 serve/test_telemetry_adl.py (Lip Wee Yeo)."""
+import ctypes
 import os
 import subprocess
 import sys
@@ -43,7 +44,9 @@ class OnlyTheMonitor(unittest.TestCase):
             self.assertIsInstance(t.gpu_reader(0, amd=True), t._Amd)             # the server's checks: unchanged
             win.assert_not_called()
             t.monitor_reader(1, amd=True)                                        # the Monitor: ADL2 when sysfs reads nothing
-            win.assert_called_once_with(1)
+            win.assert_called_once_with(1, None)                                 # no HIP list: the reader keeps the registry's list
+            t.monitor_reader(1, amd=True, hip_names=["AMD Radeon RX 7900 XTX"])
+            self.assertEqual(win.call_args.args, (1, ["AMD Radeon RX 7900 XTX"]))   # the runtime's own list reaches the reader (#7900XTX + RX 550)
         with mock.patch.object(t.os, "name", "posix"), mock.patch.object(t, "_AmdWin") as win:
             self.assertIsInstance(t.monitor_reader(0, amd=True), t._Amd)
             win.assert_not_called()
@@ -100,6 +103,47 @@ class Mapping(unittest.TestCase):
         self.assertEqual(t._pick_card(adl, 1, []), 1)                                                         # no registry list
         self.assertIsNone(t._pick_card(adl, 2, []))
         self.assertIsNone(t._pick_card(["AMD Radeon(TM) Graphics"], 0, ["AMD Radeon RX 6900 XT"]))           # no ADL row for the HIP card: no reading
+
+    def test_biggest_card_row_is_the_fallback_when_hip_numbers_do_not_match(self):
+        """#7900XTX beside an older AMD card: HIP skips the old one, so its number points at nothing.  The registry's
+        biggest card is the reading's fallback; an unambiguous name only (two rows of it: no guess)."""
+        adl = ["Radeon RX550/550 Series", "AMD Radeon RX 7900 XTX"]
+        registry = [{"name": "Radeon RX550/550 Series", "vram_bytes": 4 << 30},
+                    {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
+        self.assertEqual(t._biggest_card_row(adl, registry), 1)                       # the 24 GiB card, not the 4 GiB one
+        self.assertIsNone(t._biggest_card_row(adl, []))                              # no registry list: no guess
+        self.assertIsNone(t._biggest_card_row(adl, [{"name": "AMD Radeon RX 7900 XTX", "vram_bytes": None}]))   # no size: no guess
+        two = adl + ["AMD Radeon RX 7900 XTX"]
+        self.assertIsNone(t._biggest_card_row(two, registry))                        # two rows of that name: no guess
+        self.assertEqual(t._biggest_card_row(adl, [{"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]), 1)
+
+    def test_setup_falls_back_to_the_biggest_card_and_says_so(self):
+        """_AmdWin._setup: a HIP number that matches no registry card reads the registry's biggest card, and the reader
+        carries a note saying which card it fell back to (the Monitor's tile then names that card, not a dead one)."""
+        A = t._Adl.AdapterInfo
+        buf = (A * 2)()
+        for k, (name, dev) in enumerate(((b"Radeon RX550/550 Series", b"699f"), (b"AMD Radeon RX 7900 XTX", b"744c"))):
+            buf[k].AdapterName, buf[k].UDID, buf[k].Present = name, b"PCI_VEN_1002&DEV_" + dev + b"&SUBSYS", 1
+        registry = [{"name": "Radeon RX550/550 Series", "vram_bytes": 4 << 30},
+                    {"name": "AMD Radeon RX 7900 XTX", "vram_bytes": 24 << 30}]
+        r = t._AmdWin.__new__(t._AmdWin)
+        r.adl = mock.Mock(ALLOC=1, AdapterInfo=A)
+        r.lib = object()
+        r.ctx = r.adapter = r.dev_code = r.display_name = None
+        r.integrated = False
+        r.note = None
+        r.device = ctypes.c_uint(0)
+        r.data = None
+        r._stall = r._sig = 0
+        r._call = lambda name, *a: (0 if name in ("ADL2_Main_Control_Create", "ADL2_Adapter_NumberOfAdapters_Get",
+                                                  "ADL2_Adapter_AdapterInfo_Get") else 1)
+        with mock.patch.object(t, "_adl_cards", return_value=[(0, "699F", "Radeon RX550/550 Series", False),
+                                                              (1, "744C", "AMD Radeon RX 7900 XTX", False)]):
+            with mock.patch.object(t, "windows_amd_cards", return_value=registry):
+                r._setup(5)                       # HIP number 5: matches nothing in the two-card registry list
+        self.assertEqual(r.adapter, 1)            # the 24 GiB card's row, not the 4 GiB one
+        self.assertEqual(r.display_name, "AMD Radeon RX 7900 XTX")
+        self.assertIn("7900 XTX", r.note)         # the tile says which card it fell back to
 
     def test_hip_device_beyond_a_one_card_list_reads_the_only_card(self):
         # 0.2.17 (#5946): an iGPU + one RX 9070 XT; the run config says "gpu": 1 (HIP counts the iGPU), the registry list holds

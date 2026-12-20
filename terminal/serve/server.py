@@ -4750,16 +4750,9 @@ def hip_resolve_card_devices(cfg: dict, env: dict, selected: list[int]) -> list[
     return mapped
 
 
-def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
-    """HIP_VISIBLE_DEVICES for a start that names no card (see pick_hip_devices), asked of the engine package's own `strata-device`.
-    None leaves everything as it was: a card the config or the environment names, no probe next to the engine, or a probe that fails.
-    SystemExit with the plain line when no card of this computer can run."""
-    if cfg.get("backend") != "hip" or gpu_list(cfg) or gpu_all_off(cfg) or str(cfg.get("hip_ordinal") if cfg.get("hip_ordinal") is not None else "").strip() \
-            or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
-        return None
-    exe = cfg.get("exe")
-    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
-        return None
+def probe_hip_devices(exe: str, env: dict | None = None) -> list[dict] | None:
+    """What the engine package's own `strata-device --list-devices` says of this computer's cards, numbered as the HIP runtime
+    numbers them (parse_hip_devices).  None when no probe sits next to the engine, or a probe that fails."""
     probe = Path(exe).with_name("strata-device.exe" if os.name == "nt" else "strata-device")
     if not probe.is_file():
         return None
@@ -4770,7 +4763,42 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
         return None
     if done.returncode != 0:
         return None
-    devices = parse_hip_devices(done.stdout)
+    return parse_hip_devices(done.stdout) or None
+
+
+_HIP_NAMES_CACHE = {"at": 0.0, "exe": None, "names": None}
+_HIP_NAMES_TTL = 60.0
+
+
+def hip_device_names(exe: str | None, env: dict | None = None) -> list[str] | None:
+    """The card names the HIP runtime itself enumerates, in its own order (the engine's numbering), cached for a minute per
+    engine: what the Windows ADL2 reader lines its card number up with.  None when the probe is unavailable, and the Monitor's
+    reader then keeps the registry's list (#7900XTX + RX 550: the registry lists two cards, HIP enumerates one - the old card -
+    and the registry's order put the old card first)."""
+    if not isinstance(exe, str) or not exe:
+        return None
+    now = time.monotonic()
+    if _HIP_NAMES_CACHE["names"] is not None and _HIP_NAMES_CACHE["exe"] == exe and now - _HIP_NAMES_CACHE["at"] < _HIP_NAMES_TTL:
+        return _HIP_NAMES_CACHE["names"]
+    devices = probe_hip_devices(exe, env)
+    names = [d["name"] for d in sorted(devices, key=lambda d: d["index"])] if devices else None
+    _HIP_NAMES_CACHE.update(at=now, exe=exe, names=names)
+    return names
+
+
+def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
+    """HIP_VISIBLE_DEVICES for a start that names no card (see pick_hip_devices), asked of the engine package's own `strata-device`.
+    None leaves everything as it was: a card the config or the environment names, no probe next to the engine, or a probe that fails.
+    SystemExit with the plain line when no card of this computer can run."""
+    if cfg.get("backend") != "hip" or gpu_list(cfg) or gpu_all_off(cfg) or str(cfg.get("hip_ordinal") if cfg.get("hip_ordinal") is not None else "").strip() \
+            or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
+        return None
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
+        return None
+    devices = probe_hip_devices(exe, env)
+    if devices is None:
+        return None
     visible, problem = pick_hip_devices(devices)
     if problem:
         raise SystemExit(problem)
@@ -6194,11 +6222,18 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            amd = getattr(self, "backend", None) == "hip"
+            # The cards the HIP runtime itself enumerates, asked of the engine package, so the Windows ADL2 reader's card
+            # number lines up with the engine's (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates
+            # only the XTX).  None before the engine starts, or off Windows: the reader keeps the registry's list.
+            spawn = getattr(self.engine, "spawn", None) if getattr(self, "engine", None) is not None else None
+            hip_names = hip_device_names(spawn[0] if spawn else None) if amd and os.name == "nt" else None
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
+                                       amd=amd,
+                                       hip_names=hip_names)
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
