@@ -58,16 +58,63 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
 
     // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
     float min_logit_cut = -1e30f;
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+    const bool use_min_p = (sp.min_p > 0.0f && sp.min_p < 1.0f);
+    if (use_min_p) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+    auto better = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
     std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+    if (sp.top_k > 0 && !use_min_p && sp.top_k < V / 4) {
+        // top_k with no min_p cut: sorting the whole vocab is not needed. Keep the k best logits in a min-heap
+        // with one pass over V (O(V) compares, O(k) memory) and sort only those k. Ids enter the heap in increasing
+        // order and an equal logit never replaces the root, so ties go to the lower id (same order as `better`).
+        const size_t k = (size_t)sp.top_k;
+        cands.reserve(k);
+        auto sift_down = [&](size_t pos) {
+            while (true) {
+                const size_t l = 2 * pos + 1;
+                if (l >= k) break;
+                const size_t r = l + 1;
+                const size_t worst = (r < k && better(cands[l], cands[r])) ? r : l;
+                if (better(cands[pos], cands[worst])) {
+                    std::swap(cands[pos], cands[worst]);
+                    pos = worst;
+                } else {
+                    break;
+                }
+            }
+        };
+        int i = 0;
+        for (; i < V && cands.size() < k; ++i) {
+            if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        }
+        if (cands.size() == k) {
+            for (size_t p = k / 2; p > 0; --p) sift_down(p - 1);
+            float worst_l = cands[0].first;
+            for (; i < V; ++i) {
+                const float v = logits[i];
+                if (v > worst_l) {
+                    cands[0] = {v, i};
+                    sift_down(0);
+                    worst_l = cands[0].first;
+                }
+            }
+        }
+        if (cands.empty()) { set_greedy(); return; }
+        std::sort(cands.begin(), cands.end(), better);
+    } else {
+        cands.reserve(4096);
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        }
+        if (cands.empty()) { set_greedy(); return; }
+        if (sp.top_k > 0 && (int)cands.size() > sp.top_k) {
+            std::partial_sort(cands.begin(), cands.begin() + sp.top_k, cands.end(), better);
+            cands.resize((size_t)sp.top_k);
+        } else {
+            std::sort(cands.begin(), cands.end(), better);
+        }
     }
-    if (cands.empty()) { set_greedy(); return; }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
 
     double sum = 0.0;
     std::vector<double> probs(cands.size());
