@@ -2201,6 +2201,173 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+static bool test_moe_combine_determinism() {
+    const int E = 16, K = 10, L = 768, I = 1024, T_DEC = 4, T_PF = 32;
+    const float clamp = 7.0f;
+    std::mt19937 rng(988203);
+    std::uniform_int_distribution<int> u8(0, 255);
+    std::uniform_int_distribution<int> sc(120, 130);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+    const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+    std::vector<uint8_t> hw1p((size_t)E * w1p_b), hw1s((size_t)E * w1s_b);
+    std::vector<uint8_t> hw2p((size_t)E * w2p_b), hw2s((size_t)E * w2s_b);
+    for (auto& b : hw1p) b = (uint8_t)u8(rng);
+    for (auto& b : hw2p) b = (uint8_t)u8(rng);
+    for (auto& b : hw1s) b = (uint8_t)sc(rng);
+    for (auto& b : hw2s) b = (uint8_t)sc(rng);
+
+    std::vector<uint16_t> hlat((size_t)T_PF * L);
+    for (auto& v : hlat) v = f32_to_bf16(dist(rng));
+
+    uint8_t *dw1p = nullptr, *dw1s = nullptr, *dw2p = nullptr, *dw2s = nullptr;
+    __nv_bfloat16 *dlat = nullptr, *dinter = nullptr;
+    float *dacc = nullptr, *dslot = nullptr, *dwts = nullptr;
+    int32_t *dtoks = nullptr, *dslts = nullptr;
+    const uint8_t **pw1 = nullptr, **ps1 = nullptr, **pw2 = nullptr, **ps2 = nullptr;
+    GpuExpertGroup* dgrps = nullptr;
+
+    const size_t max_tasks = (size_t)T_PF * K;
+    cudaMalloc(&dw1p, hw1p.size()); cudaMalloc(&dw1s, hw1s.size());
+    cudaMalloc(&dw2p, hw2p.size()); cudaMalloc(&dw2s, hw2s.size());
+    cudaMalloc(&dlat, hlat.size() * 2);
+    cudaMalloc(&dinter, max_tasks * I * 2);
+    cudaMalloc(&dacc, (size_t)T_PF * L * sizeof(float));
+    cudaMalloc(&dslot, max_tasks * L * sizeof(float));
+    cudaMalloc(&dtoks, max_tasks * sizeof(int32_t));
+    cudaMalloc(&dslts, max_tasks * sizeof(int32_t));
+    cudaMalloc(&dwts, max_tasks * sizeof(float));
+    cudaMalloc(&pw1, K * sizeof(void*)); cudaMalloc(&ps1, K * sizeof(void*));
+    cudaMalloc(&pw2, K * sizeof(void*)); cudaMalloc(&ps2, K * sizeof(void*));
+    cudaMalloc(&dgrps, max_tasks * sizeof(GpuExpertGroup));
+    cudaMemcpy(dw1p, hw1p.data(), hw1p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw1s, hw1s.data(), hw1s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2p, hw2p.data(), hw2p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw2s, hw2s.data(), hw2s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dlat, hlat.data(), hlat.size() * 2, cudaMemcpyHostToDevice);
+
+    // Build deterministic routing table [T_PF, K] with distinct experts per token and shared experts across tokens
+    std::vector<int> r_exp(max_tasks);
+    std::vector<float> r_wt(max_tasks);
+    for (int t = 0; t < T_PF; ++t) {
+        for (int k = 0; k < K; ++k) {
+            r_exp[(size_t)t * K + k] = (t * 3 + k * 5 + 1) % E;
+            r_wt[(size_t)t * K + k]  = 0.05f + 0.02f * (float)k + 0.001f * (float)t;
+        }
+    }
+
+    bool ok = true;
+    // 1. Batched T=1 row-by-row (2 runs) vs Grouped T=4 non-TC (8 runs): must be 0 differing bits
+    std::vector<float> seq1((size_t)T_DEC * L), seq2((size_t)T_DEC * L);
+    for (int rep = 0; rep < 2; ++rep) {
+        std::vector<float>& dst = (rep == 0) ? seq1 : seq2;
+        for (int t = 0; t < T_DEC; ++t) {
+            std::vector<const uint8_t*> hw1(K), hs1(K), hw2(K), hs2(K);
+            std::vector<int32_t> htk(K, 0), hsl(K);
+            std::vector<float> hwt(K);
+            for (int k = 0; k < K; ++k) {
+                int e = r_exp[(size_t)t * K + k];
+                hw1[k] = dw1p + (size_t)e * w1p_b; hs1[k] = dw1s + (size_t)e * w1s_b;
+                hw2[k] = dw2p + (size_t)e * w2p_b; hs2[k] = dw2s + (size_t)e * w2s_b;
+                hsl[k] = k;
+                hwt[k] = r_wt[(size_t)t * K + k];
+            }
+            cudaMemcpy(pw1, hw1.data(), K * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(ps1, hs1.data(), K * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(pw2, hw2.data(), K * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(ps2, hs2.data(), K * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(dtoks, htk.data(), K * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(dslts, hsl.data(), K * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(dwts,  hwt.data(), K * sizeof(float),   cudaMemcpyHostToDevice);
+            cudaMemset(dacc, 0, (size_t)L * sizeof(float));
+            nc_mxfp4_experts_gpu_batched(dlat + (size_t)t * L, pw1, ps1, pw2, ps2, dtoks, dwts,
+                                         dinter, dacc, K, L, I, clamp, nullptr, dslot, dslts, 1, K);
+            cudaDeviceSynchronize();
+            cudaMemcpy(dst.data() + (size_t)t * L, dacc, (size_t)L * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+    }
+    size_t seq_rep_diff = 0;
+    for (size_t i = 0; i < seq1.size(); ++i) seq_rep_diff += (std::memcmp(&seq1[i], &seq2[i], 4) != 0);
+
+    auto build_groups = [&](int T, int max_g, std::vector<GpuExpertGroup>& grps,
+                            std::vector<int32_t>& toks, std::vector<int32_t>& slts, std::vector<float>& wts) {
+        grps.clear(); toks.clear(); slts.clear(); wts.clear();
+        for (int e = 0; e < E; ++e) {
+            std::vector<int> ts, ks;
+            for (int t = 0; t < T; ++t)
+                for (int k = 0; k < K; ++k)
+                    if (r_exp[(size_t)t * K + k] == e) { ts.push_back(t); ks.push_back(k); }
+            for (size_t off = 0; off < ts.size(); off += (size_t)max_g) {
+                int c = (int)std::min<size_t>((size_t)max_g, ts.size() - off);
+                GpuExpertGroup g{};
+                g.w1_packed = dw1p + (size_t)e * w1p_b; g.w1_scale = dw1s + (size_t)e * w1s_b;
+                g.w2_packed = dw2p + (size_t)e * w2p_b; g.w2_scale = dw2s + (size_t)e * w2s_b;
+                g.tok_offset = (int32_t)toks.size();
+                g.count = c;
+                grps.push_back(g);
+                for (int j = 0; j < c; ++j) {
+                    int t = ts[off + j], k = ks[off + j];
+                    toks.push_back(t);
+                    slts.push_back(t * K + k);
+                    wts.push_back(r_wt[(size_t)t * K + k]);
+                }
+            }
+        }
+    };
+
+    std::vector<GpuExpertGroup> hgrps;
+    std::vector<int32_t> htoks, hslts;
+    std::vector<float> hwts;
+    build_groups(T_DEC, 8, hgrps, htoks, hslts, hwts);
+    cudaMemcpy(dgrps, hgrps.data(), hgrps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(dtoks, htoks.data(), htoks.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dslts, hslts.data(), hslts.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwts,  hwts.data(),  hwts.size()  * sizeof(float),   cudaMemcpyHostToDevice);
+
+    size_t grp_vs_seq_diff = 0;
+    for (int rep = 0; rep < 8; ++rep) {
+        std::vector<float> got((size_t)T_DEC * L);
+        cudaMemset(dacc, 0, got.size() * sizeof(float));
+        nc_mxfp4_experts_gpu_grouped(dlat, dgrps, (int)hgrps.size(), dtoks, dwts, dinter, dacc,
+                                     L, I, clamp, nullptr, false, dslot, dslts, T_DEC, K);
+        cudaDeviceSynchronize();
+        cudaMemcpy(got.data(), dacc, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < got.size(); ++i) grp_vs_seq_diff += (std::memcmp(&got[i], &seq1[i], 4) != 0);
+    }
+
+    // 2. Prefill TC grouped (T=32, use_tc=true): 8 runs must be 0 differing bits
+    build_groups(T_PF, 64, hgrps, htoks, hslts, hwts);
+    cudaMemcpy(dgrps, hgrps.data(), hgrps.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemcpy(dtoks, htoks.data(), htoks.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dslts, hslts.data(), hslts.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dwts,  hwts.data(),  hwts.size()  * sizeof(float),   cudaMemcpyHostToDevice);
+
+    std::vector<float> tc_ref((size_t)T_PF * L);
+    size_t tc_rep_diff = 0;
+    for (int rep = 0; rep < 8; ++rep) {
+        std::vector<float> got((size_t)T_PF * L);
+        cudaMemset(dacc, 0, got.size() * sizeof(float));
+        nc_mxfp4_experts_gpu_grouped(dlat, dgrps, (int)hgrps.size(), dtoks, dwts, dinter, dacc,
+                                     L, I, clamp, nullptr, true, dslot, dslts, T_PF, K);
+        cudaDeviceSynchronize();
+        cudaMemcpy(got.data(), dacc, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        if (rep == 0) tc_ref = got;
+        else for (size_t i = 0; i < got.size(); ++i) tc_rep_diff += (std::memcmp(&got[i], &tc_ref[i], 4) != 0);
+    }
+
+    const bool cuda_ok = (cudaGetLastError() == cudaSuccess);
+    cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
+    cudaFree(dlat); cudaFree(dinter); cudaFree(dacc); cudaFree(dslot);
+    cudaFree(dtoks); cudaFree(dslts); cudaFree(dwts);
+    cudaFree(pw1); cudaFree(ps1); cudaFree(pw2); cudaFree(ps2); cudaFree(dgrps);
+
+    ok = cuda_ok && (seq_rep_diff == 0) && (grp_vs_seq_diff == 0) && (tc_rep_diff == 0);
+    std::printf("[%s] MoE MXFP4 combine determinism (batched==grouped + TC prefill): seq_rep=%zu grp_vs_seq=%zu tc_rep=%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", seq_rep_diff, grp_vs_seq_diff, tc_rep_diff);
+    return ok;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -4839,6 +5006,7 @@ int main() {
     ok &= test_eprof_peer_interleave_placement();
     ok &= test_gpu_sampling();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_moe_combine_determinism();
     ok &= test_mmproj_gguf();
     ok &= test_gguf_handle_lifetime();
     ok &= test_dsa_indexer_tc_parity();
