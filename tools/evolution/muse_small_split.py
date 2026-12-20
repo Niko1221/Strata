@@ -22,16 +22,18 @@ def measure(args):
     for devices in args.gpus:
         flags = ["--gpus", devices, "--qsa-index", "off"]
         measurements = {}
-        variants = [("dense", 0), ("moe", 1), ("moe", 0), ("dense", 1)]
+        variants = [("dense", 0, 1), ("moe", 1, 1), ("moe", 0, 1), ("dense", 1, 1)]
+        if args.compare_kv:
+            variants.extend((kind, 0, 0) for kind in ("moe", "dense"))
         for rep in range(args.rounds):
-            for kind, bandwidth in (variants if rep % 2 == 0 else reversed(variants)):
-                name = f"{kind}-roof{bandwidth}"
+            for kind, bandwidth, hint in (variants if rep % 2 == 0 else reversed(variants)):
+                name = f"{kind}-roof{bandwidth}-hint{hint}"
                 stem = f"{devices.replace(':', '_').replace('.', '_')}-{rep}-{name}"
                 base = args.output / stem
                 env = dict(STRATA_MUSE_PREFILL_BATCH="8", STRATA_MUSE_IMMA="1",
                            STRATA_PSEUDO_P2P="1", STRATA_PSEUDO_SI="1", STRATA_HAKUA_EVOLVE="1",
                            STRATA_MUSE_VRAM_ONLY="0", STRATA_MUSE_GRAPH="1",
-                           STRATA_MUSE_ROOFLINE=str(bandwidth))
+                           STRATA_MUSE_ROOFLINE=str(bandwidth), STRATA_MUSE_KV_HINT=str(hint))
                 with patch.dict(os.environ, env):
                     rows = execute(args.engine, args.fixture / (kind + ".gguf"), flags, runs, base,
                                    256, dump=True, ctx=128)
@@ -44,6 +46,8 @@ def measure(args):
                         ("Pseudo-P2P" not in log and "CUDA P2P" not in log)):
                     raise RuntimeError(f"wrong route: {stem}")
                 replay = re.findall(r"Muse graph recordings=(\d+) replays=(\d+)", log)
+                if args.compare_kv and log.count("Muse prompt KV reserved 128 positions") != 2*hint:
+                    raise RuntimeError(f"unexpected initial KV growth: {stem}")
                 if len(replay) != 2 or min(int(r[1]) for r in replay) <= 0:
                     raise RuntimeError(f"missing graph replay: {stem}")
                 scores = base.with_suffix(".f32").read_bytes()
@@ -78,4 +82,5 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--gpus", nargs="+", default=["0,1", "1,0"])
     parser.add_argument("--rounds", type=int, choices=range(1, 9), default=2)
+    parser.add_argument("--compare-kv", action="store_true", help="also test incremental KV growth")
     measure(parser.parse_args())

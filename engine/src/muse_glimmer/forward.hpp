@@ -189,6 +189,8 @@ public:
         return true;
     }
     virtual int64_t position() const = 0;
+    // A hint only. CPU and streaming implementations grow on demand.
+    virtual bool prepare_prompt(size_t, std::string&) { return true; }
 };
 
 /// The router's decision for one token: the selected experts (highest score first) and their
@@ -271,7 +273,7 @@ public:
             }
             reserve(pos_ + 1);
             const int64_t N = g.n_embd, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
-            const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff;
+            const int64_t QW = H * D, KVW = KVH * D;
             std::vector<float> x((size_t) N);
             {
                 Mat e = need_mat("token_embd.weight", g.n_vocab, N);

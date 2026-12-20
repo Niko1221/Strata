@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <future>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -361,6 +362,8 @@ public:
         name_ = prop.name;
         const int64_t N = g.n_embd, V = g.n_vocab, D = g.head_dim;
         const int64_t QW = g.n_head * D, KVW = g.n_head_kv * D, FF = g.n_ff;
+        if (placement && placement->reserve_mib >= 0)
+            reserve_mib_ = uint64_t(placement->reserve_mib);
         const bool strict = placement && placement->vram_only;
         if (strict && (std::getenv("STRATA_MUSE_EXPERT_PROBE") ||
                        std::getenv("STRATA_MUSE_GLIMMER_DUMP")))
@@ -588,6 +591,33 @@ public:
     }
     bool step_top1(int64_t token, std::vector<float>& scratch, int64_t& best, std::string& err) override {
         return forward_step(token, scratch, err, false, &best);
+    }
+    bool prepare_prompt(size_t tokens, std::string& err) override {
+        // A growth invalidates every recorded graph. At the start of a
+        // request, grow once to the same power of two the first <=2048
+        // prompt tokens would have required, without copying old KV.
+        if (!cursor_ || pos_ || tokens <= size_t(cap_) || cap_ >= 2048) return true;
+        const char* opt = std::getenv("STRATA_MUSE_KV_HINT");
+        if (opt && std::strcmp(opt, "0") == 0) return true;
+        try {
+            const auto want = std::bit_ceil(std::min<size_t>(tokens,2048));
+            cuda_check(cudaSetDevice(dev_), "KV hint device");
+            size_t free_b = 0, total_b = 0;
+            cuda_check(cudaMemGetInfo(&free_b,&total_b), "KV hint capacity");
+            // Charge all new pages while retaining the current pages, and
+            // preserve the entire requested GPU reserve. Tight configurations
+            // still use the existing per-step admission and growth.
+            const uint64_t row_bytes = 2ull*cfg_.g.n_head_kv*cfg_.g.head_dim*sizeof(float);
+            if (reserve_mib_ > (free_b >> 20)) return true;
+            const uint64_t available = free_b - (reserve_mib_ << 20);
+            if (!row_bytes || available/row_bytes/want < uint64_t(last_-first_)) return true;
+            reserve(int64_t(want));
+            std::fprintf(stderr,"CUDA %d Muse prompt KV reserved %zu positions\n",dev_,want);
+            return true;
+        } catch (const std::exception& e) {
+            err=e.what();
+            return false;
+        }
     }
     size_t prefill_width() const override { return (size_t) batch_; }
     bool prefill_many(std::span<const int64_t> ids, std::vector<float>& scratch, std::string& err) override {
@@ -1485,7 +1515,6 @@ private:
         }
         kernels::iq_mmvq(W.type, ptr, xq_, y, (int) W.cols, (int) nrows, batch, stream);
     }
-    void gemv(const GpuMat& W, const float* x, float* y) { gemv_rows(W, x, y, 0, W.rows); }
 
     // ---- the tensors as files (the F32 widening is the default path's) ------------------------------
     GpuMat upload_mat(const WeightSource& w, const std::string& name, int64_t rows, int64_t cols) {
@@ -1559,6 +1588,7 @@ private:
     int64_t first_, last_;
     std::string name_;
     int64_t pos_ = 0, cap_ = 0;
+    uint64_t reserve_mib_ = 1024;
     std::vector<DevPtr> owned_;          // the weights and the scratch, freed at the end
     std::vector<DevPtr> kv_own_;         // the KV cache, reallocated when the context grows
     std::vector<float*> kv_;
@@ -1744,6 +1774,9 @@ public:
                      a, pa.name, (long long) cut, b, pb.name, (long long) cut, (long long) layers);
     }
     const Config& config() const override { return a_->config(); }
+    bool prepare_prompt(size_t tokens, std::string& err) override {
+        return drain(err) && a_->prepare_prompt(tokens,err) && b_->prepare_prompt(tokens,err);
+    }
     size_t prefill_width() const override {
         return std::min(a_->prefill_width(), b_->prefill_width());
     }

@@ -219,6 +219,31 @@ IDs against their corresponding reference inputs. This establishes zero
 KL for these recorded prompt rows only. It does not establish equality
 to a previous executable, sparse expert routing or the 30B model.
 
+### KV allocation for known prompts
+
+Before recording a graph, Muse can allocate enough cache for the
+known prompt, capped at the first 2,048 positions. It uses the same
+power-of-two growth sizes as ordinary inference. When the full reserve
+would be consumed or graphs are off, it grows on demand. Set
+`STRATA_MUSE_KV_HINT=0` to turn off the hint.
+
+Run the split comparison with `--compare-kv`. In 744 small-fixture
+requests all prompt scores and token sequences matched, including the
+incremental controls. For the 97-token first request followed by the
+short cases, the two devices made six graph recordings in total,
+down from twelve. With two process starts per condition the initial
+prefill times in milliseconds were as follows. They include allocation
+and graph creation. Model initialization precedes the timed section.
+
+| Order | Model | Incremental | Hint |
+| --- | --- | ---: | ---: |
+| 3080 then 5060 Ti | Dense | 150.3 | 141.2 |
+| 3080 then 5060 Ti | MoE-4 | 136.7 | 133.5 |
+| 5060 Ti then 3080 | Dense | 139.3 | 132.7 |
+| 5060 Ti then 3080 | MoE-4 | 134.4 | 136.8 |
+
+The sample is too small to establish an overall latency improvement.
+
 ## DeepSeek V4.1 Flash 1214 handoff
 
 In the Windows CUDA build use `strata.exe --dsv41 --p2p-si-info` or

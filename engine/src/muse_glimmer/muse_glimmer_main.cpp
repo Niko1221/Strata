@@ -297,6 +297,7 @@ std::vector<int32_t> parse_ids(const char* p) {
 template<class Id>
 bool prefill_chunk(Runner& m, const std::vector<Id>& ids, size_t& i, std::vector<float>& scratch,
                    std::string& err) {
+    if (i == 0 && !m.prepare_prompt(ids.size(), err)) return false;
     const auto n = std::min({Runner::kMaxPrefillRows, m.prefill_width(), ids.size() - i - 1});
     if (n <= 1) return m.prefill_step(ids[i], scratch, err);
     int64_t tokens[Runner::kMaxPrefillRows];
