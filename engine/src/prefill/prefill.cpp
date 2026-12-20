@@ -6735,7 +6735,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                                       mirror ? &hv : nullptr, staged ? &sv : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     } else {
@@ -11498,7 +11498,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, sl.pos0, sl.n, m.Vc, m.Vc, s, cs,
                                                       mirror ? &hv : nullptr, staged ? &sv : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
                                                                 core::qsa_kv_format(st), sl.pos0 / s.page_size,
                                                                 (sl.pos0 + sl.n + s.page_size - 1) / s.page_size, s, cs);
                     } else {
