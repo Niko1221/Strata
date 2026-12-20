@@ -31,30 +31,31 @@ class Numbers(unittest.TestCase):
         self.assertGreater(N.kv_gib(4096, "bf16", True), N.kv_gib(4096, "bf16", False))      # DMTP5 adds one DSA layer
 
     def test_fixed_part_follows_the_engines_plan_code(self):
-        self.assertAlmostEqual(N.fixed_gib(1, False, 8.0), 0.78 + 4.95 + 0.10 + 0.24 + 0.45, places=3)        # 8 GB card (Tmax 512): ncx_main.cu ctx_overhead + trunk + sec2 + GDP state + scratch
-        self.assertAlmostEqual(N.fixed_gib(1, False, 12.0), 0.78 + 4.95 + 0.10 + 0.24 + 0.70, places=3)       # 12 GB card (Tmax 1024)
-        self.assertAlmostEqual(N.fixed_gib(1, False, 24.0), 0.78 + 4.95 + 0.10 + 0.24 + 1.15, places=3)       # >=16 GB card (Tmax 2048)
-        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)        # ncx_main.cu mtp_gib_plan (weights + caches)
+        self.assertAlmostEqual(N.fixed_gib(1, False, 8.0), 0.78 + 4.95 + 0.10 + 0.03 + 0.30, places=3)        # 8 GB card: 6.16 GiB fixed + 1.25 GiB 128K KV = 7.41 GiB total
+        self.assertAlmostEqual(N.fixed_gib(1, False, 12.0), 0.78 + 4.95 + 0.10 + 0.03 + 0.55, places=3)       # 12 GB card
+        self.assertAlmostEqual(N.fixed_gib(1, False, 24.0), 0.78 + 4.95 + 0.10 + 0.03 + 0.85, places=3)       # >=16 GB card
+        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), N.DMTP5_VRAM_GIB + N.GDP_HIST_GIB, places=3)   # DMTP-5 weights/caches + 8-slot verify history
 
 
 class Profiles(unittest.TestCase):
     def test_8gb_card_runs_from_ram_and_ssd(self):
-        # #10330: 128K KV (1.25 GiB) + fixed (6.52 GiB) + margin (0.375) + min pool (0.08) = 8.225 GiB > 8 GB -> 128K does not fit on 8 GB; 64K and below fit
+        # Upgraded ncx footprint: 6.16 GiB fixed + 1.25 GiB 128K KV = 7.41 GiB -> 128K fits cleanly on 8 GB with elastic 16K init leaving ~1.3 GiB hot slots; 256K does not fit
         p128 = N.plan("Ultra", [8], 32, ctx=131072)
-        self.assertFalse(p128["fits"])
-        self.assertGreater(p128["need_more_gib"], 0.0)
-        self.assertEqual(N.supported_context("Compact", [8], 32)[-1], 65536)
-        p32 = N.plan("Ultra", [8], 32, ctx=65536)
-        self.assertTrue(p32["fits"])
+        self.assertTrue(p128["fits"])
+        self.assertTrue(p128["elastic"])
+        self.assertGreater(p128["experts_vram_gib"], 1.0)            # elastic 16K init leaves ~1.31 GiB (~721-1,554 hot slots)
+        self.assertFalse(N.plan("Ultra", [8], 32, ctx=262144)["fits"])
+        self.assertEqual(N.supported_context("Compact", [8], 32)[-1], 131072)
+        p32 = N.plan("Ultra", [8], 32, ctx=131072)
         self.assertEqual(p32["tier"], "nvme")
         self.assertEqual(p32["tier_mode"], "C")
         self.assertGreater(p32["ssd_gib"], 10)                    # 32 GB of RAM: the free RAM less 2 GiB holds most of the rest (the Computer use rule)
         self.assertLess(p32["vram_use_gib"], 8.0)
         self.assertFalse(p32["dmtp5"])                              # a card under 12 GiB starts without the drafter
         self.assertIn("SSD", p32["words"])
-        p64 = N.plan("Ultra", [8], 64, ctx=65536)
+        p64 = N.plan("Ultra", [8], 64, ctx=131072)
         self.assertLess(p64["ssd_gib"], p32["ssd_gib"])             # more RAM, less SSD
-        pc = N.plan("Compact", [8], 64, ctx=65536)
+        pc = N.plan("Compact", [8], 64, ctx=131072)
         self.assertLessEqual(pc["ssd_gib"], p64["ssd_gib"])         # the smaller build reads no more
         self.assertEqual(p64["ssd_gib"], 0.0)                         # 64 GB of RAM pin all of Ultra's experts that the card cannot hold
 
@@ -127,12 +128,25 @@ class Profiles(unittest.TestCase):
         self.assertEqual(N.tier_flag("C"), "nvme")
         self.assertEqual(N.tier_flag("nonsense"), "auto")
 
-    def test_long_context_is_not_elastic_for_ncx(self):
-        p = N.plan("Ultra", [24], 64, ctx=1_048_576)
-        self.assertFalse(p["elastic"])
+    def test_elastic_kv_and_long_context_across_backends(self):
+        p = N.plan("Ultra", [24], 64, ctx=1_048_576, backend="cuda")
+        self.assertTrue(p["elastic"])                                 # CUDA discrete uses elastic KV + VMM shrinkable pool above 16K
         self.assertEqual(p["ctx"], 1_048_576)
-        self.assertTrue(p["fits"])                                  # 1M BF16 KV (10 GiB) + fixed fits on a 24 GB card
-        self.assertFalse(N.plan("Compact", [12], 64, ctx=524_288)["fits"])   # 512K BF16 KV (5 GiB) + fixed > 12 GB
+        self.assertTrue(p["fits"])                                    # 1M BF16 KV (10 GiB) + fixed fits on a 24 GB+ card
+        # 12 GB & 16 GB CUDA cards (3060 / 5070 / 5080) freely pick 128K, 256K, 512K (1M stays rejected)
+        for vram in (12, 16):
+            for c in (131_072, 262_144, 524_288):
+                pc = N.plan("Compact", [vram], 64, ctx=c, backend="cuda")
+                self.assertTrue(pc["fits"], (vram, c))
+                self.assertTrue(pc["elastic"], (vram, c))
+            self.assertFalse(N.plan("Compact", [vram], 64, ctx=1_048_576, backend="cuda")["fits"], vram)
+        # HIP and SYCL use static KV (elastic=False) and safely plan 128K-1M by card VRAM
+        p_hip = N.plan("Ultra", [32], 64, ctx=1_048_576, backend="hip")
+        self.assertFalse(p_hip["elastic"])
+        self.assertTrue(p_hip["fits"])
+        p_sycl = N.plan("Ultra", [31], 64, ctx=1_048_576, backend="sycl")
+        self.assertFalse(p_sycl["elastic"])
+        self.assertTrue(p_sycl["fits"])
         small = N.plan("Ultra", [24], 64, ctx=4096)
         self.assertFalse(small["elastic"])
 
@@ -345,7 +359,7 @@ class DraftingDefault(unittest.TestCase):
         on = N.plan("Compact", [31.4], 128, card=RTX5090)
         self.assertTrue(on["dmtp5"])
         self.assertGreater(off["experts_vram_gib"], on["experts_vram_gib"] + 2.0)     # 1.25 held back (the picture room is held either way), plus DMTP-5's own 1.25 and its KV layer
-        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), 1.25, places=3)
+        self.assertAlmostEqual(N.fixed_gib(1, True) - N.fixed_gib(1, False), N.DMTP5_VRAM_GIB + N.GDP_HIST_GIB, places=3)
 
     def test_vram_cap_with_a_hold(self):
         self.assertIsNone(F.vram_cap_gib(31.4, None, 0.0))

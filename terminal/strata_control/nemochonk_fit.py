@@ -46,10 +46,13 @@ TRUNK_GIB = 4.95                    # architecture doc, section 12
 SECTION2_GIB = 0.10                 # lookahead / draft screening head: 51 MiB L2 head + ids + small tables
 CTX_OVERHEAD_GIB = 0.78             # ncx_main.cu: CUDA/HIP context + cuBLAS + loaded kernel modules (calibrated)
 GDP_SLOT_GIB = F.GDP_STATE_MIB_PER_SLOT / 1024.0
-GDP_STATE_GIB = 0.24                # ncx_main.cu: 32 GDP layers FP32 state + conv + 8-slot verify history
+GDP_BASE_GIB = 0.03                 # ncx_main.cu: 32 GDP layers FP32 state + conv (~30 MiB) when not drafting
+GDP_HIST_GIB = 0.21                 # ncx_main.cu: 8-slot verify history allocated when drafting (--dmtp5)
+GDP_STATE_GIB = 0.24                # GDP_BASE_GIB + GDP_HIST_GIB (32 GDP layers state + conv + 8-slot verify history)
 DMTP5_VRAM_GIB = 1.25               # ncx_main.cu mtp_gib_plan: the DMTP-5 block weights + its caches, the room the engine's own plan keeps for --dmtp5 (the old 300 MiB was the weights alone)
 ACT_SCRATCH_GIB = 0.25              # legacy constant kept for callers; plan() uses scratch_gib(card_gib) matching ncx_main.cu
 MIN_POOL_GIB = 0.08                 # ncx_main.cu: at least 24 expert pool slots (~3.2 MiB max slab)
+ELASTIC_KV_INIT_CTX = 16_384        # ncx CUDA elastic KV + VMM shrinkable pool: initial 16K KV allocation grows on demand up to --ctx
 #: No reserve of ours beside the Computer use rule (nemochonk_family.RAM_RESERVE_*): the video memory a card keeps free of experts is the ENGINE's own driver margin (ncx NCX_RESERVE_GIB 0.375, on every
 #: card), the RAM kept free is the profile's (2 GiB, or a fifth of the RAM; the person's own number wins), and a pool shared with the system (Strix Halo, DGX Spark, a Mac) is the free RAM less that same RAM
 #: reserve.  Earlier numbers (6 GiB for the system, 45 % of the RAM as the pinned roof, 75 % of a Mac as the pool, 8 GiB on a shared-memory PC, 0.5 GiB for experts, 0.25 GiB headroom) are gone.
@@ -311,19 +314,20 @@ def kv_gib(ctx: int, kv: str = F.DEFAULT_KV, dmtp5: bool = True) -> float:
 
 
 def scratch_gib(card_gib: float | None = None) -> float:
-    """Activation + GEMM + dequant scratch by card size, matching ncx_arch.hpp default_tmax (512 on <=8.5 GiB, 1024 on <=12.5 GiB, 2048 on larger cards)."""
+    """Activation + GEMM + dequant scratch by card size, matching ncx_arch.hpp compact 8 GB workspace (7.41 GiB total at 128K), 12 GB, and >=16 GB cards."""
     if card_gib is not None and float(card_gib) <= 8.5:
-        return 0.45
+        return 0.30
     if card_gib is not None and float(card_gib) <= 12.5:
-        return 0.70
-    return 1.15
+        return 0.55
+    return 0.85
 
 
 def fixed_gib(slots: int = 1, dmtp5: bool = True, card_gib: float | None = None, *, cpu_only: bool = False) -> float:
-    """VRAM that does not depend on where the experts are or on the context: CUDA/HIP context overhead, trunk, Section 2, GDP state (+ verify history), DMTP5, and card-sized scratch
+    """VRAM that does not depend on where the experts are or on the context: CUDA/HIP context overhead, trunk, Section 2, GDP state (+ verify history when drafting), DMTP5, and card-sized scratch
     (aligned with ncx_main.cu Engine::plan; the engine's own driver margin, F.ENGINE_VRAM_MARGIN_GIB, is taken off the card separately)."""
     ctx_oh = 0.0 if cpu_only else CTX_OVERHEAD_GIB
-    return ctx_oh + TRUNK_GIB + SECTION2_GIB + GDP_STATE_GIB * max(1, int(slots)) + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + scratch_gib(card_gib)
+    gdp = (GDP_STATE_GIB if dmtp5 else GDP_BASE_GIB) * max(1, int(slots))
+    return ctx_oh + TRUNK_GIB + SECTION2_GIB + gdp + (DMTP5_VRAM_GIB if dmtp5 else 0.0) + scratch_gib(card_gib)
 
 
 def dmtp5_word(choice) -> str | None:
@@ -458,9 +462,9 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         if room < kv_gib(MIN_CONTEXT * 2, kv, use_dmtp5) and use_dmtp5 and str(dmtp5).lower() not in ("on", "true", "1", "yes"):
             use_dmtp5 = False                     # no room for the drafter's extra KV layer: it is left out (unless the person asked for it)
             fixed = fixed_gib(slots, False, card_gib)
-    elastic = False                               # ncx does not use elastic KV by default (only NCX_ELASTIC_KV env): the whole requested context is allocated up front
+    elastic = bool(discrete and str(backend or "cuda").lower() == "cuda" and want_ctx > ELASTIC_KV_INIT_CTX)   # ncx CUDA elastic KV + VMM shrinkable pool (starts at 16K, grows to --ctx)
     kv_total = kv_gib(want_ctx, kv, use_dmtp5)
-    kv_on_card = kv_total
+    kv_on_card = kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
     vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on the card (or the shared pool) they are part of the card's use
     if discrete and vision and vdev == "gpu":
@@ -469,8 +473,9 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         per_fixed = fixed + kv_on_card
         second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
         exp_vram = max(0.0, min(experts, (vram - per_fixed - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second)))
-        pinned = max(0.0, free_ram - keep - vision_ram)                       # the rest of the free RAM (less the reserve) holds the experts the card cannot
-        rest = experts - exp_vram
+        peak_exp_vram = max(0.0, min(experts, (vram - (fixed + kv_total) - F.ENGINE_VRAM_MARGIN_GIB) + max(0.0, second))) if elastic else exp_vram
+        pinned = max(0.0, free_ram - keep - vision_ram)                       # the rest of the free RAM (less the reserve) holds the experts the card cannot (including those VMM evicts as elastic KV grows)
+        rest = experts - peak_exp_vram
         exp_ram = min(rest, pinned)
         ssd = max(0.0, rest - exp_ram)
         vram_use = min(vram, per_fixed) + exp_vram
@@ -508,7 +513,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     need_more = 0.0
     fits = True
     if discrete:
-        min_vram = fixed + kv_on_card + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB
+        min_vram = fixed + kv_total + F.ENGINE_VRAM_MARGIN_GIB + MIN_POOL_GIB     # peak KV at requested ctx must fit alongside fixed + margin + minimum expert pool
         if vram < min_vram:
             fits, need_more = False, min_vram - vram
     elif unified:

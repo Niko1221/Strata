@@ -298,7 +298,8 @@ class Plan(unittest.TestCase):
 
     def test_the_card_gives_all_but_the_engines_margin(self):
         p = N.plan("Ultra", [24.0], 64.0, profile="performance")
-        per_fixed = N.fixed_gib(1, p["dmtp5"]) + N.kv_gib(p["ctx"], p["kv"], p["dmtp5"]) + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
+        kv_now = N.kv_gib(min(p["ctx"], N.ELASTIC_KV_INIT_CTX) if p["elastic"] else p["ctx"], p["kv"], p["dmtp5"])
+        per_fixed = N.fixed_gib(1, p["dmtp5"], 24.0) + kv_now + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
         self.assertAlmostEqual(p["experts_vram_gib"], round(24.0 - per_fixed - F.ENGINE_VRAM_MARGIN_GIB, 2), delta=0.01)
 
     def test_the_persons_gpu_number_shrinks_the_card_only_then(self):
