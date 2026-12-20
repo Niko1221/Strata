@@ -225,6 +225,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
 
 #else
 #include "ncx_expert_grouped_hip.inc"
+#include "ncx_expert_grouped_r2.inc"
 #endif  // !STRATA_USE_HIP
 
 struct GroupedScratch {
@@ -313,6 +314,26 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     }
     k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
 #else
+    if (r2_enabled() && sc.aq != nullptr && sc.as != nullptr) {  // RDNA2: sdot4 grouped experts (ncx_expert_grouped_r2.inc)
+        { static bool said_r2 = false; if (!said_r2) { said_r2 = true; std::fprintf(stderr, "[ncx] RDNA2 grouped sdot4 prefill experts active (%d pairs per item)\n", R2_GPC); } }
+        if (g_cur_T > g_r2_zq_cap) {
+            if (g_r2_zq) { cudaFree(g_r2_zq); cudaFree(g_r2_zs); }
+            g_r2_zq_cap = std::max(g_cur_T, 1024);
+            if (cudaMalloc(&g_r2_zq, (size_t)g_r2_zq_cap * 3072) != cudaSuccess || cudaMalloc(&g_r2_zs, (size_t)g_r2_zq_cap * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: r2 latent scratch alloc failed\n"); std::abort(); }
+        }
+        k_group_pairs_t<R2_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
+        k_r2_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_r2_zq, g_r2_zs);
+        if (g_r2_lut == nullptr) {
+            if (cudaMalloc(&g_r2_lut, 4096 * 4) != cudaSuccess) { std::fprintf(stderr, "ncx: r2 lut alloc failed\n"); std::abort(); }
+            k_r2_lut_init<<<1, 256, 0, st>>>(g_r2_lut);
+        }
+        k_r2g_w1<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, g_r2_zq, g_r2_zs, e8p, g_r2_lut, K10, sc.h);
+        if (g_probe) g_probe("x_w1");
+        k_r2_act_q<<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+        k_r2g_w2<1024><<<dim3(768 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.aq, sc.as, e8p, g_r2_lut, sc.y);
+        if (g_probe) g_probe("x_w2");
+        return true;
+    }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     k_expert_w1_w<<<dim3(4096 / 128, need2), 256, 0, st>>>(tab, g_gs.order, wl_e, wl_s, wl_c, g_gs.ng, sc.z, e8p, K10, sc.h);
 #endif

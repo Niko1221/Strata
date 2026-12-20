@@ -96,12 +96,14 @@ __global__ void __launch_bounds__(256) k_gemm_q8_w(const int8_t* __restrict__ q,
 #endif
 }
 
+#include "ncx_r2_gemm.inc"
 static _Float16* g_xh_h = nullptr;
 static size_t g_xh_h_cap = 0;
 static int g_gemm_wmma_on = 0;  // set from the arch table / NCX_WMMA_GEMM
 
 template <typename OutT>
 static bool gemm_q8_w_launch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, OutT* y, cudaStream_t st) {
+    if (!g_gemm_wmma_on && r2t_gemm_launch<OutT>(q, sc, x, M, N, K, fwht, y, st)) return true;  // RDNA2: sdot4 trunk GEMM (ncx_r2_gemm.inc)
     if (!g_gemm_wmma_on || M <= 8 || (K % NCX_GEMM_KT) != 0 || (N % 16) != 0) return false;
     const size_t need = (size_t)M * K * sizeof(_Float16);
     if (need > g_xh_h_cap) {

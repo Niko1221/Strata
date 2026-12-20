@@ -269,6 +269,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;  // sp-hip PP: the chunked WY prefill (hipBLAS strided sgemm) costs 2.9 ms/token on the R9700 (58%% of the prefill) vs 0.026 with the per-token recurrence kernel; equal or better on gfx1100 (0.128 vs 0.087)
             // gfx1030 / 1031 / 1032 have v_dot4_i32_i8 (sdot4, no sudot4 / WMMA); hip_compat __dp4a picks it, other gfx103x fall back to the emulation.
             k.trunk_dp = true; k.expert_i8 = 2;
+            k.grouped_prefill = true;  // sdot4 grouped prefill experts (ncx_expert_grouped_r2.inc): RX 6700 XT 4096-token prefill 146 -> 198 tok/s, golden top-1 97.8% / KL 0.0023
             // RX 6700 XT 12 GB (gfx1031, boxia, pinned H2D only 2.8 GB/s, so most experts are computed on the CPU / streamed): the prefill chunk decides how often an expert
             // is fetched: tmax 512 23.5 prefill / 19.8 decode, 1024 39 / 19.0, 2048 152 / 17.7, 4096 180 / 13.9 tok/s (4096-token prefill, 128 decode)
             k.default_tmax = 2048;

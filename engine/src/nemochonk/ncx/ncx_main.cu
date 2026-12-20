@@ -51,6 +51,9 @@
 #define NCX_MEGA_DEFAULT true
 #endif
 #include <thread>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -1761,6 +1764,23 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
         else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
     }
+#if defined(__linux__)
+    {   // start the SSD reads of the missing slabs that are not in the RAM tier now (kernel readahead, async), so fetch_expert's
+        // synchronous pread finds them in the page cache instead of stalling the copy loop one slab at a time
+        static const bool fadv = !(std::getenv("NCX_FADVISE") && std::atoi(std::getenv("NCX_FADVISE")) == 0);
+        if (fadv && pack.fd >= 0) {
+            uint64_t ahead = 0;  // at most 512 MiB of readahead per layer call, so a huge prefill chunk cannot thrash the page cache
+            for (int e : missing) {
+                const int g = base_g + e;
+                const uint64_t nb = pack.experts[(size_t)g].bytes;
+                if (tier.pin_off[(size_t)g] >= 0 || nb == 0) continue;  // (length 0 would mean "to the end of the file")
+                if (ahead + nb > ((uint64_t)512 << 20)) break;
+                posix_fadvise(pack.fd, (off_t)pack.experts[(size_t)g].off, (off_t)nb, POSIX_FADV_WILLNEED);
+                ahead += nb;
+            }
+        }
+    }
+#endif
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
