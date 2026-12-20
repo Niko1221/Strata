@@ -250,7 +250,8 @@ public:
         const bool supported_type = (gt == 0 || gt == 1 || gt == 2 || gt == 3 || gt == 6 || gt == 7 ||
                                      gt == 8 || gt == 9 || gt == 10 || gt == 11 || gt == 12 || gt == 13 ||
                                      gt == 14 || gt == 16 || gt == 17 || gt == 18 || gt == 19 || gt == 20 ||
-                                     gt == 21 || gt == 22 || gt == 23 || gt == 29 || gt == 30 || gt == 39);
+                                     gt == 21 || gt == 22 || gt == 23 || gt == 29 || gt == 30 || gt == 39 ||
+                                     gt == 42);
         if (!supported_type) {
             throw std::runtime_error("Unsupported GGML tensor type " + std::to_string(gt) + " for " + name);
         }

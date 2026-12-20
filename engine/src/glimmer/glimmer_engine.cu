@@ -671,7 +671,7 @@ struct GlimmerEngine::Impl {
         const bool native_ok = (mat.ggml_type == 2 || mat.ggml_type == 6 || mat.ggml_type == 8 ||
                                 mat.ggml_type == 11 || mat.ggml_type == 12 || mat.ggml_type == 13 ||
                                 mat.ggml_type == 14 || mat.ggml_type == 19 || mat.ggml_type == 23 ||
-                                is_iq_type(mat.ggml_type));
+                                mat.ggml_type == 42 || is_iq_type(mat.ggml_type));
         if (native_ok && T <= 8) {
             if (!w.q8_1_valid) {
                 strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
