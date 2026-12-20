@@ -661,7 +661,7 @@ struct TekkenTokenizer {
     }
 
 
-    // Load Tekken v15 vocabulary directly from embedded GGUF metadata (tokenizer.ggml.tokens) — zero external tekken.json!
+    // Load Tekken v15 vocabulary directly from embedded GGUF metadata (tokenizer.ggml.tokens) - zero external tekken.json!
     bool load_from_gguf(const NcGgufDir& gguf, std::string& err) {
         const auto* toks = gguf.get_meta("tokenizer.ggml.tokens");
         if (!toks || toks->arr_str.empty()) {

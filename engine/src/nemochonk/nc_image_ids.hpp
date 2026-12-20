@@ -145,15 +145,13 @@ struct NcImageDiskCache {
         const fs::path r(root);
         fs::create_directories(r, ec);
         if (ec) return "image disk cache off: cannot create " + root + " (" + ec.message() + ")";
-#ifndef _WIN32
-        fs::permissions(r, fs::perms::owner_all, fs::perm_options::replace, ec);   // POSIX dir bits; Windows maps ACLs, not these
-#endif
+        static constexpr const char* kMarker = ".ncimg-cache";
         const std::string id = hex16(ident);
         int stale = 0;
         for (const auto& e : fs::directory_iterator(r, ec)) {
             const std::string n = e.path().filename().string();
             std::error_code ec2;
-            if (n != id && is_hex16(n) && e.is_directory(ec2)) {
+            if (n != id && is_hex16(n) && e.is_directory(ec2) && fs::is_regular_file(e.path() / kMarker, ec2)) {
                 fs::remove_all(e.path(), ec2);
                 ++stale;
             }
@@ -164,6 +162,10 @@ struct NcImageDiskCache {
 #ifndef _WIN32
         fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec);
 #endif
+        {
+            std::ofstream mf(d / kMarker, std::ios::binary | std::ios::trunc);
+            if (mf) mf << "ncimg-v" << kVersion << "\n";
+        }
         dir = d;
         cap = cap_bytes;
         dim = dim_;

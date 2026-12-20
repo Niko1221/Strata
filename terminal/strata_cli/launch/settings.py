@@ -508,9 +508,16 @@ def expert_skip_applies(s: LaunchSettings, comp) -> bool:
         return False
 
 
-def nemochonk_mtp(s: LaunchSettings) -> str | None:
-    """NemoChonk's drafting word: --mtp, else `--drafting mtp|off` (the Docker image's DRAFTING), which asks the same question: its only drafter is the DMTP5 shard.  None = not said (auto)."""
-    return s.mtp or {"mtp": "on", "off": "off"}.get(str(s.drafting or "").strip().lower())
+def nemochonk_mtp_choice(s: LaunchSettings) -> str | None:
+    """Effective DMTP-5 choice for NemoChonk (PR #10370): explicit --mtp on|off wins, else --drafting mtp|on (Docker DRAFTING=mtp) -> 'on' and --drafting off -> 'off'."""
+    if s.mtp in ("on", "off"):
+        return s.mtp
+    d = str(s.drafting or "").strip().lower()
+    if d in ("mtp", "on"):
+        return "on"
+    if d == "off":
+        return "off"
+    return None
 
 
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
@@ -524,8 +531,10 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
-        p = nemochonk_fit.plan(build, [] if unified else gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
-                               vision=s.vision not in ("off", "no"), dmtp5=nemochonk_mtp(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto")
+        plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
+        p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=bool(unified or mac), mac=mac,
+                               vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
+                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")

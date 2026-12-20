@@ -1255,6 +1255,21 @@ def _open_net(req, check_memory: bool = True):
     return netpolicy.open_url(_urlopen, req, say=lambda line: say(f"  {line} ..."), check_memory=check_memory)
 
 
+def http_words(code, url: str):
+    """(headline, next step) for an HTTP answer that says the REPOSITORY or the file is the problem, not the network: 401 / 403 (it needs access, or is not public yet) and 404 (it is not there).
+    None for any other answer (a server error or a real network failure keeps the internet wording).  Shared by every family's download: the pack, the tokenizer files, the picture reader."""
+    if code not in (401, 403, 404):
+        return None
+    host = url.split("/")[2] if "//" in url else url
+    hf = "huggingface" in host.lower() or "hf-mirror" in host.lower() or host.lower() == (urllib.parse.urlsplit(hf_endpoint()).hostname or "").lower()
+    who = "Hugging Face" if hf else host
+    if code == 404:
+        return (f"{who} does not have this file (HTTP 404): the {'repository' if hf else 'address'} may not be public yet. Nothing is wrong with your internet connection.",
+                "run it again later; if it stays, the files are not published yet")
+    return (f"{who} says this {'repository' if hf else 'address'} needs access (HTTP {code}): it may not be public yet. Nothing is wrong with your internet connection.",
+            "run it again later; if it stays, the files are not published yet or need an account that has access")
+
+
 def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
     """setup's stop for a host that cannot be reached: the plain sentence, the one next step, then the proxy and ModelScope hints."""
     extra = "".join(" " + h[2:3].upper() + h[3:] + "." for h in (proxy_hint(), source_hint(url)) if h)
@@ -4001,6 +4016,13 @@ def download_single(url: str, part: Path, total: int, label: str):
             print()
             if not total or have >= total:
                 break
+        except urllib.error.HTTPError as e:
+            print()
+            words = http_words(e.code, url)
+            if words:                                    # the same answer every time: no ten-second retries
+                fail(*words)
+            warn(f"download interrupted ({e}); retrying in 10 s ...")
+            time.sleep(10)
         except (OSError, http.client.HTTPException) as e:
             print()
             if part.exists() and total and part.stat().st_size > total:
@@ -4087,6 +4109,9 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
                 url = hf_unpinned(url)
                 pin = None
                 continue
+            words = http_words(e.code, url)
+            if words and (e.code != 403 or "huggingface" in url.split("/")[2].lower()):   # a repository that needs access or is not there: say so, not "check your internet connection"
+                fail(*words)
             if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
                 break
             fail(f"cannot reach {url.split('/')[2]} ({e})",
@@ -8326,6 +8351,29 @@ def ling32_off_cleaner(a):
     return clean
 
 
+def nemochonk_off_cleaner(a, drafting_on: bool):
+    """Same for NemoChonk: a run that does not put the DMTP5 drafter in (Draft layer Off, `--mtp off`, a card that does not draft, the shard left out) drops the drafter key and any drafter
+    flag carry_over brought back from the earlier config (live-qa-winmac 12-19: Off after On kept `nemochonk_dmtp5`, so the engine still started with the shard); `--mtp on` clears the app's Off."""
+    def clean(cfg: dict) -> None:
+        if not drafting_on:
+            cfg.pop(nemochonk_family.DMTP5_CONFIG_KEY, None)
+            args = cfg.get("args")
+            if isinstance(args, list):
+                out, i = [], 0
+                while i < len(args):
+                    if str(args[i]) in ("--dmtp5", "--spec-pack"):
+                        i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+                        continue
+                    out.append(args[i])
+                    i += 1
+                cfg["args"] = out
+            if str(getattr(a, "mtp", None) or "").lower() == "off":
+                cfg["mtp"] = False                       # the person's Off is kept (the app's switch reads it; a later start says nothing about a default)
+        elif str(getattr(a, "mtp", None) or "").lower() == "on" and cfg.get("mtp") is False:
+            cfg.pop("mtp", None)
+    return clean
+
+
 def carry_profile_args(old: dict, cfg: dict) -> list[str]:
     """#775: a learned expert profile the user wired in by hand (--expert-profile <their file>, --expert-profile-save
     <file>) survives a setup run: setup writes the shipped profile, which a measured one of their own beats (2.5-3.1x at
@@ -8552,25 +8600,22 @@ def choices_from_config(cfg_path: Path) -> dict:
     tag = cfg_path.stem[len("strata-"):]
     if custom_models.is_custom_cfg(cfg):               # a custom build is read as the published size it is run as (base_family, base_model), whatever its own tag says
         tag = custom_models.FAMILY_TAGS.get(cfg["base_family"], "") + str(cfg.get("base_model") or "")
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}
-    own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"]) or tag == d["tag"].rstrip("-")), None)
-    if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / NemoChonk: own sizes; no Flash-Next KV / projection settings
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}
+    own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
+    if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
-        suffix = tag[len(d["tag"]):] if tag.startswith(d["tag"]) else ""
-        size = next((m for m in sizes_of_family(d) if m.lower() == suffix.lower()), None)
-        if size is None and d.get("nemochonk"):
-            model_val = str(cfg.get("model") or "")
-            size = "Q4_K_M" if model_val.lower().endswith(".gguf") else "BF16-MXFP4"
+        size = next((m for m in sizes_of_family(d) if m.lower() == tag[len(d["tag"]):].lower()), None)
         a = cfg.get("args", [])
         ctx_flag = "--context" if (cfg.get("arch") == "hy4-flash" and "--context" in a) else ("--max-context" if "--max-context" in a else "--ctx")        # the Hy4-Flash GGUF engine's own spelling; Ling-3.2-Air's engine calls it --ctx
         ctx = a[a.index(ctx_flag) + 1] if ctx_flag in a and a.index(ctx_flag) + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
-                "vision": ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4") or d.get("nemochonk")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                "vision": ("yes" if (cfg.get(nemochonk_family.VISION_CONFIG_KEY) or "--vision" in a) else "none") if d.get("nemochonk") else ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
                 **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {}),
+                **({"mtp": "on" if cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) else "off"} if d.get("nemochonk") else {}),
                 **({"mtp": "on" if cfg.get(qwen4_family.MTP_CONFIG_KEY) else "off"} if d.get("qwen4") else {})}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
@@ -8596,7 +8641,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(QWEN4_FAMILIES) | set(NEMOCHONK_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES)
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -10400,7 +10445,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.NEMOCHONK_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
@@ -10427,10 +10472,6 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
         target = "strata-ling32"
-    elif shape == shape_engine.NEMOCHONK_SHAPE:
-        cfg_cmd += ["-DSTRATA_BUILD_NEMOCHONK=ON", "-DSTRATA_OWN_CPU_QUANT=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
-        cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
-        target = "strata-nemochonk"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -10445,7 +10486,6 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     run([cmake, "--build", str(build_dir), "--target", target, "--config", "Release"])
     built = None
     for cand in (build_dir / exe_name, build_dir / "Release" / exe_name,
-                 build_dir / "nemochonk" / exe_name, build_dir / "nemochonk" / "Release" / exe_name,
                  build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name,
                  build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name):
         if cand.is_file():
@@ -11006,7 +11046,7 @@ def own_strata_check(path: Path) -> None:
         head = strata_manifest.read_header(path)
     except (ValueError, OSError) as e:
         fail(f"{path.name} is not a usable .strata file: {e}", "your file was left as it is; it may be cut short (a copy that did not finish) or not a .strata model")
-    if path.name not in hy4_family.FILES and path.name not in inkling_family.ALL_FILES:
+    if path.name not in hy4_family.FILES and path.name not in inkling_family.ALL_FILES and path.name not in nemochonk_family.FILES:
         warn(f"{path.name} ({head['size']:,} bytes) is not one of the files Strata publishes; it is used as it is. It may be a fine-tune or another build: check a few answers before you rely on it")
 
 
@@ -11237,136 +11277,6 @@ def hy4_tokenizer_dir(model: Path, out: Path, engine: Path | None, a=None, folde
 
 #: inclusionAI Ling-3.2-Air (104B-A7.4B, `.strata` v1.1): ONE file for every PC, the engine program strata-ling32 (component, shape "ling32") places the experts by the PC's memory (tiers
 #: A / B / C, strata_control/ling32_fit.py).  Its own installer, install_ling32_air; files, sizes and the rule are strata_control/ling32_family.py and ling32_fit.py.
-NEMOCHONK_FAMILIES = {
-    nemochonk_family.FAMILY: {
-        "title": nemochonk_family.TITLE,
-        "by": nemochonk_family.BY,
-        "tag": nemochonk_family.TAG,
-        "name": nemochonk_family.FAMILY,
-        "arch": nemochonk_family.ARCH,
-        "nemochonk": True,
-        "about": "95B-A7B hybrid GDP + DSA MoE (NVIDIA CUDA only; safetensors or GGUF, asymmetric --peer-device + --peer-direct)",
-        "models": {
-            "BF16-MXFP4": {"about": "Official Mistral BF16 + MXFP4 safetensors (~63 GB, native MTP d=2)", "ram_gb": 32},
-            "Q4_K_M": {"about": "4-bit GGUF (~55 GiB, ~30 GiB Host RAM Peer-Direct or ~52 GiB Pipeline/1-GPU)", "ram_gb": 32},
-        },
-    }
-}
-
-
-def _find_local_nemochonk(a) -> str:
-    """Locate an existing local NemoChonk safetensors folder or GGUF file without hardcoded paths."""
-    raw_gguf = getattr(a, "gguf_dir", None)
-    if raw_gguf:
-        p = Path(str(raw_gguf)).expanduser()
-        if p.exists():
-            if p.is_file() or (p.is_dir() and (p / "params.json").is_file() and (p / "tekken.json").is_file()):
-                return str(p)
-            if p.is_dir():
-                for cand in sorted(p.glob("*.gguf")):
-                    if nemochonk_family.is_nemochonk_path(cand):
-                        return str(cand)
-    raw_model = getattr(a, "model", None)
-    if raw_model:
-        p = Path(str(raw_model)).expanduser()
-        if p.exists():
-            return str(p)
-    base = Path(getattr(a, "models_dir", None) or (home() / "models")) / nemochonk_family.FAMILY
-    if base.is_dir():
-        if (base / "params.json").is_file() and (base / "tekken.json").is_file():
-            return str(base)
-        for cand in sorted(base.iterdir()):
-            if cand.is_file() and cand.suffix.lower() == ".gguf" and nemochonk_family.is_nemochonk_path(cand):
-                return str(cand)
-            if cand.is_dir() and (cand / "params.json").is_file() and (cand / "tekken.json").is_file():
-                return str(cand)
-    return ""
-
-
-def nemochonk_offered(a=None, *, hip: bool = False, gpu=None) -> bool:
-    """Offer Mistral 5 NemoChonk strictly on NVIDIA CUDA hosts (never macOS, AMD HIP, or Intel SYCL)."""
-    if sys.platform == "darwin" or hip:
-        return False
-    backend = str(getattr(a, "backend", None) or "").strip().lower() if a is not None else ""
-    if backend in ("hip", "amd", "sycl", "intel", "metal", "cpu"):
-        return False
-    if gpu is not None:
-        arch = str(gpu.get("arch") or "").lower()
-        return bool(gpu) and not arch.startswith(("gfx", "xe", "arc"))
-    try:
-        found = gpus()
-    except Exception:                                  # noqa: BLE001 - the menu never fails on probe
-        return False
-    return any(gpu_problem(g) is None for g in found)
-
-
-def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
-    from strata_control import shape_engine
-    backend = str(getattr(a, "backend", None) or "").strip().lower()
-    gpu_arch = str((gpu or {}).get("arch") or "").lower()
-    if sys.platform == "darwin" or hip or backend in ("hip", "amd", "sycl", "intel", "metal", "cpu") or not gpu or gpu_arch.startswith(("gfx", "xe", "arc")):
-        fail("Mistral 5 NemoChonk runs on NVIDIA CUDA only")
-    exe_name = shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
-    cands = [
-        Path(__file__).resolve().parents[1] / "build-nemochonk" / exe_name,
-        home() / f"engine-{shape_engine.NEMOCHONK_SHAPE}" / exe_name,
-    ]
-    exe = next((c for c in cands if c.is_file()), None)
-    if exe is None or getattr(a, "build", False):
-        built_dir = build_shape_engine(shape_engine.NEMOCHONK_SHAPE, gpu, hip, cuda_tk, yes=getattr(a, "yes", False))
-        if built_dir is not None and (built_dir / exe_name).is_file():
-            exe = built_dir / exe_name
-    if exe is None or not exe.is_file():
-        fail(f"{exe_name} not found (pass --build to compile it from engine/src/nemochonk)")
-
-    model_path = _find_local_nemochonk(a)
-    non_interactive = bool(getattr(a, "yes", False)) or CONTROL or not (sys.stdin and sys.stdin.isatty())
-    if not model_path and not non_interactive:
-        try:
-            model_path = input("  NemoChonk model dir or GGUF path: ").strip()
-        except EOFError:
-            fail("input ended before a NemoChonk model path was received",
-                 "pass --gguf-dir <path> to a NemoChonk safetensors folder or GGUF file")
-    if not model_path or not Path(model_path).exists():
-        fail(f"NemoChonk model path not found: {model_path or '(empty)'}",
-             "pass --gguf-dir <path> to a NemoChonk safetensors folder or GGUF file")
-
-    by_idx = {g.get("index"): g for g in (gpus() if "gpus" in globals() else []) if isinstance(g, dict)}
-    if isinstance(gpu, dict) and gpu.get("index") is not None:
-        by_idx[gpu["index"]] = gpu
-    if multi:
-        all_gpus = [i if isinstance(i, dict) else (by_idx.get(i) or gpu_info(i)) for i in multi]
-    elif gpu:
-        all_gpus = [gpu]
-    else:
-        all_gpus = list(by_idx.values())
-    ctx = int(getattr(a, "context", None) or nemochonk_family.DEFAULT_CONTEXT)
-    mtp = getattr(a, "mtp", None) != "off"
-    cfg = nemochonk_family.build_run_config(
-        model_path, exe, all_gpus, float(ram or 64.0),
-        ctx=ctx, mtp=mtp,
-    )
-    cfg["port"] = int(port or 8080)
-    variant = "Q4_K_M" if Path(model_path).suffix.lower() == ".gguf" else "BF16-MXFP4"
-    model_choice = getattr(a, "model", None) or variant
-    tag = run_tag(a, family, NEMOCHONK_FAMILIES[family], model_choice)
-    mp_path = Path(model_path)
-    if not cfg.get("tokenizer"):
-        cfg["tokenizer"] = str(mp_path if mp_path.is_dir() and (mp_path / "vocab.json").is_file() else (home() / "tokenizers" / tag.lower()))
-    if custom_requested(a):
-        cfg["custom"] = True
-        cfg["display_name"] = _CUSTOM.get("label") or custom_models.clean_label(getattr(a, "custom_label", ""))
-        cfg["base_family"] = family
-        cfg["base_model"] = model_choice
-        cfg["custom_source"] = _CUSTOM.get("source") or str(Path(model_path).resolve())
-    out = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(out, cfg)
-    say(f"\n  OK Saved {out}")
-    say(f"  Mode: {cfg['mode']} ({cfg['note']})")
-    say(f"  Run:  {exe} {' '.join(cfg['args'])}")
-    return 0
-
-
 LING32_FAMILIES = {
     ling32_family.FAMILY: {
         "title": ling32_family.TITLE, "by": ling32_family.BY, "tag": ling32_family.TAG, "name": ling32_family.FAMILY, "arch": ling32_family.ARCH, "ling32": True, "vision": ling32_family.DEFAULT_VISION,
@@ -11658,6 +11568,22 @@ def ling32_intel_setup(a, cards: list[dict]) -> int:
     if getattr(a, "models_dir", None) is None:
         a.models_dir = str(data / "models")
     return install_ling32_air(a, a.family, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
+
+
+def nemochonk_intel_setup(a, cards: list[dict]) -> int:
+    """NemoChonk-Nano-95B-A7B on an Intel Arc card (the SYCL engine strata-nemochonk): the same steps as the NVIDIA and AMD installs (install_nemochonk) with `backend` "sycl"."""
+    say("Strata: NemoChonk-Nano-95B-A7B on an Intel Arc card (the SYCL engine)")
+    step(1, "checking this computer")
+    if not cards:
+        fail("no Intel Arc card Strata can use was found in this computer", "an Arc card with its own memory (A-series or B-series, 8 GB or more is best) and its graphics driver")
+    sel = _select_sycl_cards(a, cards)
+    main_gpu = {**sel[-1], "count": len(cards)}
+    ok("Intel Arc: " + ", ".join(f"{c['name']} ({float(c['vram_gb']):.0f} GB)" for c in sel))
+    a.backend = "sycl"
+    data, _elsewhere = data_folder_for(a)
+    if getattr(a, "models_dir", None) is None:
+        a.models_dir = str(data / "models")
+    return install_nemochonk(a, a.family, main_gpu, False, [], None, sel if len(sel) > 1 else [], a.port or 8080, ram_gb(), None)
 
 
 def install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -15858,6 +15784,491 @@ def mac_inkling_setup(a) -> int:
     return install_inkling2(a, a.family or inkling_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+#: Mistral 5 NemoChonk-Nano-95B-A7B (95B-A6.7B, `.strata` v1.2 / v3.1, Tekken v15): two builds (Ultra, Compact), the Vision shard and the DMTP5 drafter shard, the engine program strata-nemochonk (component,
+#: shape "nemochonk"), which places the experts by the PC's memory (strata_control/nemochonk_fit.py).  Its own installer, install_nemochonk; files, sizes and sources are strata_control/nemochonk_family.py.
+#: Files a person already has also run (the community GGUF builds and the original safetensors folder, PR #10138's formats): they are `legacy_models` here, never listed for download.
+NEMOCHONK_FAMILIES = {
+    nemochonk_family.FAMILY: {
+        "title": nemochonk_family.TITLE, "by": nemochonk_family.BY, "tag": nemochonk_family.TAG, "name": nemochonk_family.FAMILY, "arch": nemochonk_family.ARCH, "nemochonk": True, "vision": True,
+        "about": "a 95B-A6.7B mixture-of-experts model (6.7B active; thinking effort low / high / max, tool calls, reads pictures, 1M-token context): from a card of 8 GB of video memory up; "
+                 "what does not fit the card sits in RAM or is read from the SSD (slower)",
+        "license": nemochonk_family.LICENSE_NOTE,
+        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB} for b in nemochonk_family.BUILDS},
+        "legacy_models": {b: {"about": "your own " + b + " file (a community build; run as it is)", "ram_gb": nemochonk_fit.MIN_RAM_GIB, "format": "gguf" if b != nemochonk_family.SAFETENSORS_SIZE else "safetensors"}
+                          for b in nemochonk_family.COMMUNITY_SIZES},
+    }
+}
+
+
+def nemochonk_folder(a) -> Path:
+    """Where the NemoChonk files live: --gguf-dir (the person's own folder or file), else <models>/nemochonk."""
+    if getattr(a, "gguf_dir", None):
+        p = Path(a.gguf_dir)
+        return p.parent if p.is_file() else p
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / nemochonk_family.FAMILY
+
+
+def nemochonk_store(a) -> Path:
+    """Strata's own NemoChonk folder (<models>/nemochonk), also when the person named their own files (--gguf-dir): where the files their folder lacks are downloaded (the tokenizer, Vision, DMTP5)."""
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / nemochonk_family.FAMILY
+
+
+def nemochonk_offered(a=None, hip=None, gpu=None) -> bool:
+    """Is NemoChonk in the menu: released (data/nemochonk-sources.json), a download source by hand, STRATA_NEMOCHONK_SHOW=1, or its files are already in the model folder.  (`hip` and `gpu` are
+    PR #10138's arguments of the same name: NVIDIA, AMD, Intel and Apple get their own engine package, so they do not change the answer.)"""
+    try:
+        asked = getattr(a, "backend", None) if a is not None else None
+        backend = {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}.get(str(asked or ""), asked) if asked not in (None, "auto") else None
+        feed = None
+        try:
+            from strata_control import feed_models
+            feed = feed_models.cached_feed()           # the loaded feed: no strata-nemochonk row for this platform and backend in it = no offer
+        except Exception:                              # noqa: BLE001
+            feed = None
+        if not (nemochonk_family.engine_offered(backend, feed) if backend else any(nemochonk_family.engine_offered(b, feed) for b in nemochonk_family.BACKENDS)):
+            return False                               # THE switch (nemochonk_family.SHIPPED_BACKENDS) and the feed: no engine for this backend / platform in this release
+        return nemochonk_family.shown(folder=nemochonk_folder(a) if a is not None else None)
+    except Exception:                                  # noqa: BLE001 - the menu never fails on this
+        return False
+
+
+def nemochonk_have(a, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        return True
+    pin = nemochonk_family.FILES.get(dst.name) or nemochonk_family.TOKENIZER_FILES.get(dst.name)
+    return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
+
+
+def nemochonk_verify(dst: Path, name: str, own: bool) -> None:
+    size, sha = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES[name]
+    verify_sha256(dst, size, sha, own=own)
+
+
+def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
+    """One NemoChonk file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  A tokenizer file is
+    kept in `folder`/tokenizer, as it is at the repository."""
+    dst = folder / (f"{nemochonk_family.TOKENIZER_DIR}/{name}" if name in nemochonk_family.TOKENIZER_FILES else name)
+    if nemochonk_have(a, dst):
+        ok(f"{name} already downloaded")
+        nemochonk_verify(dst, name, own)
+        return dst
+    if own:
+        fail(f"{dst} is missing", f"put {name} in {dst.parent}, or drop --gguf-dir to download it")
+    srcs, mirrors, switch = nemochonk_source_plan(name)
+    if not srcs:
+        fail(f"no download source for {name} is configured", f"put the file in {dst.parent} (or set {nemochonk_family.SOURCE_ENV} to a base URL that holds it) and run this again")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    last = None
+    for i, src in enumerate(srcs):
+        urls = nemochonk_family.urls_for(name, src)
+        if not urls:
+            continue
+        try:
+            with next_source_follows(i + 1 < len(srcs)):
+                download(urls[0], dst, name, mirrors=mirrors, switch_below=switch if i == 0 else None)
+                nemochonk_verify(dst, name, own)
+            return dst
+        except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there (same bytes by pin), what came is kept
+            nxt = next((u for s in srcs[i + 1:] for u in nemochonk_family.urls_for(name, s)), "")
+            warn(f"{name}: {urls[0].split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {nxt.split('/')[2] if nxt else 'the next host'} (the same file, checked against the same SHA-256)")
+            last = None
+        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
+            last = e
+            if i + 1 >= len(srcs):
+                raise
+            warn(f"{name}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
+    fail(f"no source lists {name}")
+
+
+_NEMO_RATES: dict = {}                               # this run's measured pace (bytes/s, None = did not answer) of each host of the NemoChonk repo, by site
+_NEMO_SAID: set = set()                              # the one-line statements already made in this run
+_NEMO_SITE_ALIASES = {"huggingface.co": download_source.SITE_HF, "hf": download_source.SITE_HF, "hf.co": download_source.SITE_HF}
+
+
+def nemochonk_repo_sources(env=None) -> list:
+    """The NemoChonk download sources as nemochonk_family.sources lists them (the config's and STRATA_NEMOCHONK_SOURCE's first: untagged, they keep their place), with the shipped hosts tagged by
+    download_source's site names (data/nemochonk-sources.json says "huggingface.co") and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
+    env = os.environ if env is None else env
+    out = []
+    for s in nemochonk_family.sources(env, cfg=None):
+        site = download_source.site_of(s)
+        out.append(dict(s, site=_NEMO_SITE_ALIASES.get(site, site)) if site else s)
+    return download_source.with_endpoint(out, env.get("MODELSCOPE_ENDPOINT"))
+
+
+def nemochonk_repo_rates(srcs: list, sites: list, name: str, size: int | None) -> dict:
+    """The pace of each of `sites` for the NemoChonk repo, measured at most once per run on the first file big enough (the pack, a shard; the tokenizer files take what it measured), the same
+    measurement as Qwen4's (qwen4_repo_rates: 16 connections, a few seconds per host).  A host that does not answer (modelscope.cn answers 404 for this repo) costs only its probe."""
+    if not sites:
+        return {}
+    need = [s for s in sites if s not in _NEMO_RATES]
+    if need and size and size >= REPO_PROBE_MIN:
+        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
+        for site in need:
+            urls = nemochonk_family.urls_for(name, by_site[site])
+            _NEMO_RATES[site] = download_source.measure(urls[0], size, _urlopen, conns=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
+    return {s: _NEMO_RATES[s] for s in sites if s in _NEMO_RATES}
+
+
+def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
+    """(the NemoChonk sources of `name` in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first host, or None).  The Download source setting
+    decides (source_setting: --source / STRATA_SOURCE, the saved setting, else auto): under Automatic Hugging Face and the ModelScope hosts are measured (nemochonk_repo_rates) and the fastest goes
+    first; a host that did not answer while another did is left out quietly (no line, no try); nothing measured (offline, a small file first) keeps the listed order.  A source set by hand
+    (STRATA_NEMOCHONK_SOURCE, the config's nemochonk_source) always goes first and nothing is measured.  Every file is pinned (size and SHA-256), so a .part from one host is continued from another."""
+    choice, _where = source_setting()
+    srcs = nemochonk_repo_sources()
+    if any(not download_source.site_of(s) for s in srcs):
+        return srcs, (), None                          # the person's own source: theirs first, the shipped hosts after it as listed, no measurement
+    pin = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
+    rates = nemochonk_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, pin[0] if pin else None)
+    ordered = download_source.arrange(srcs, choice, rates)
+    answered = any((r or 0) >= download_source.MIN_RATE for r in rates.values())
+    if answered:
+        ordered = [s for s in ordered if not (download_source.site_of(s) in rates and rates[download_source.site_of(s)] is None)]      # a host that did not answer (a 404) is skipped quietly
+    else:
+        rates = {}                                     # nothing answered (offline, every probe failed): the listed order, as before, and no line about it
+        ordered = download_source.arrange(srcs, choice, rates)
+    sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
+    mirrors = tuple(u for s in ordered for u in nemochonk_family.urls_for(name, s))
+    switch = download_source.switch_below(rates, sites) if sites and rates and len(sites) > 1 and rates.get(sites[0]) else None
+    said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))
+    if sites and said not in _NEMO_SAID:
+        _NEMO_SAID.add(said)
+        names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
+        if rates:
+            ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, [s for s in sites if s in rates], names)}); "
+               f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
+        elif choice != "auto":
+            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
+    return ordered, mirrors, switch
+
+
+def nemochonk_fetch_optional(a, name: str, folder: Path, own: bool, what: str) -> Path | None:
+    """The Vision or DMTP5 shard: beside the model, else downloaded.  None (with one warning, the feature off) when it is nowhere and cannot be fetched."""
+    p = folder / name
+    try:
+        if p.is_file() and (own or nemochonk_have(a, p)):
+            return p
+    except OSError:
+        pass
+    if own:
+        warn(f"{name} is not beside your file: {what} is off (put it in {folder} to use it)")
+        return None
+    try:
+        with fail_carries_on():
+            return nemochonk_fetch(a, name, folder, False)
+    except SystemExit:
+        warn(f"{name} could not be fetched: {what} is off (run this again when a source has it, or put the file in {folder})")
+        return None
+
+
+def nemochonk_tokenizer_files(a, folder: Path, own: bool) -> Path | None:
+    """The tokenizer folder (`tokenizer/` next to the packs: tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): every needed file there and checked, downloaded when it is not.
+    None (one warning) when a file is missing and cannot be fetched: the model is still installed, setup finishes the folder when it is run again."""
+    got = []
+    for n in nemochonk_family.TOKENIZER_NEEDED:
+        try:
+            with fail_carries_on():
+                got.append(nemochonk_fetch(a, n, folder, own))
+        except SystemExit:
+            warn(f"{n} could not be fetched: the tokenizer folder is not complete (run this again when a source has it, or put the files in {folder / nemochonk_family.TOKENIZER_DIR})")
+            return None
+    return got[0].parent
+
+
+def nemochonk_backend(a, hip, amd) -> str:
+    return nemochonk_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+
+
+def nemochonk_kv(a) -> str:
+    """The KV format of the person's `--kv` when it is one the engine takes (bf16, q8_0, q4_0); Flash-Next's words (int8, fp16 ...) leave the family default."""
+    word = str(getattr(a, "kv", None) or "").lower()
+    return word if word in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV
+
+
+def nemochonk_cards(gpu, multi, hip=False, amd=None) -> tuple[list, bool, bool]:
+    """(the cards as dicts for the planner, unified, mac) of this PC: a unified-memory PC has no cards, one pool; otherwise the chosen cards (resolving integer GPU indices in `multi` to card dicts)."""
+    g = gpu or {}
+    if g.get("unified_gb"):
+        return [], True, True
+    if g.get("uma"):
+        return [], True, False
+    chosen = []
+    if isinstance(multi, list) and multi:
+        by_idx = {int(c["index"]): c for c in (amd or []) if isinstance(c, dict) and "index" in c}
+        if isinstance(g, dict) and "index" in g:
+            by_idx.setdefault(int(g["index"]), g)
+        for item in multi:
+            if isinstance(item, dict):
+                chosen.append(item)
+            elif isinstance(item, int):
+                if item in by_idx:
+                    chosen.append(by_idx[item])
+                elif not hip:
+                    try:
+                        info = gpu_info(item)
+                        if isinstance(info, dict):
+                            chosen.append(info)
+                    except Exception:                      # noqa: BLE001
+                        pass
+    if not chosen and g:
+        chosen = [g]
+    cards = []
+    for i, c in enumerate(chosen):
+        cards.append({**c, "index": int(c.get("index", i)), "vram_gb": effective_vram_gb(c) or float(c.get("vram_gb") or 0.0)})
+    return cards, False, False
+
+
+def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
+    """Live available RAM in GiB when it belongs to this machine (never leaking host RAM into a synthetic total `ram_gib`)."""
+    free = ram_free_gb()
+    if free is None or free <= 0:
+        return None
+    try:
+        total = float(ram_gb() or 0.0)
+    except Exception:                                  # noqa: BLE001
+        total = 0.0
+    if total > 0 and abs(float(ram_gib or 0.0) - total) > 2.0:
+        return None
+    return min(float(free), float(ram_gib)) if ram_gib else float(free)
+
+
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None) -> dict:
+    """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
+    return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
+                                     vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
+                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
+
+
+def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Mistral 5 NemoChonk-Nano-95B-A7B (NEMOCHONK_FAMILIES): the build (Ultra or Compact, the one the PC fits unless named), the context, the memory placement the PC gets
+    (strata_control/nemochonk_fit.py: shown with its warnings), the engine program strata-nemochonk (its own component, fetched through the signed feed like a model shape's), the pack, the Vision and
+    DMTP5 shards and the tokenizer folder (pinned size and SHA-256, from the configured sources or already in the folder), the config and the start script.  A file the person already has (`--gguf-dir`:
+    one of our packs, a community GGUF or the original safetensors folder) is used as it is.  The engine places the experts itself."""
+    fam = NEMOCHONK_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    backend = nemochonk_backend(a, hip, amd)
+    if not nemochonk_family.backend_shipped(backend):
+        fail(nemochonk_family.not_shipped_words(backend), "choose another model or another computer; STRATA_NEMOCHONK_BACKENDS lets a developer try it" if backend == "sycl" else "use a PC with an NVIDIA card; STRATA_NEMOCHONK_BACKENDS=all lets a developer try it")
+    cards, unified, mac = nemochonk_cards(gpu, multi, hip=hip, amd=amd)
+    vram_gib, ram_gib, _unified = hy4_pc(gpu, ram)
+    ram_avail = nemochonk_ram_available_gib(ram_gib)
+    vision = getattr(a, "vision", None) not in ("no", "none")
+    if backend == "metal":                              # the Mac engine reads no pictures: no Vision shard, no picture keys.  It drafts with the DMTP5 shard (on by default: DEFAULT_DMTP5_METAL; --mtp off leaves it out)
+        vision = False
+    folder = nemochonk_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    local = None                                       # the person's own file: a pack of ours, a community GGUF or the safetensors folder
+    if own:
+        p = Path(a.gguf_dir)
+        if p.is_file() and p.suffix.lower() in (".strata", ".gguf") and not nemochonk_family.is_companion_path(p):
+            local = p
+        elif p.is_dir():
+            cand = nemochonk_family.local_model_in(p, build=a.model)
+            local = cand
+        if local is not None and local.suffix.lower() == ".gguf":
+            fail(nemochonk_family.GGUF_UNSUPPORTED_WORDS, "install Compact or Ultra (.strata) instead")
+        if local is not None and local.suffix.lower() == ".strata":
+            own_strata_check(local)
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (a.model if a.model in nemochonk_family.BUILDS else None) or (
+        nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
+    if a.model and a.model not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
+        fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.BUILDS))
+    if own and local is None:
+        fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")
+    ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC; --model Compact / Ultra names one)"))
+    tag = run_tag(a, family, fam, model)
+    ctx = a.context or nemochonk_family.DEFAULT_CONTEXT
+    if not a.context:
+        ctxs = nemochonk_family.CONTEXTS
+        say()
+        say(f"  Context length = how much text the model can see at once ({nemochonk_family.DEFAULT_CONTEXT // 1024}K by default; its memory cache is small, 9 KiB a token in bf16, half of it with --kv q8_0).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == nemochonk_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(nemochonk_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    if ctx > nemochonk_family.MAX_CONTEXT:
+        warn(f"{ctx} tokens is beyond the {nemochonk_family.MAX_CONTEXT} the model was trained for")
+    ok(f"context: {ctx} tokens")
+    pack = model in nemochonk_family.BUILDS
+    model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
+    if local is not None and not pack:
+        say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the Strata packs)")
+    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
+    say()
+    say("  memory plan: " + plan["words"])
+    say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
+    if vision or backend == "metal":
+        say("    " + plan["vision_words"])
+    if backend == "metal":
+        say("    " + (nemochonk_family.METAL_DRAFTING_WORDS if plan.get("dmtp5_planned") else nemochonk_family.METAL_NO_DRAFTING_WORDS))
+    for w in plan["warnings"]:
+        warn(w)
+    if not plan["fits"]:
+        warn(f"{plan['words']}: the engine will not start on this PC as it is")
+    if int(getattr(a, "parallel", None) or 1) > 1:
+        warn(f"{fam['title']} answers one request at a time with this engine: --parallel {a.parallel} is not used")
+    own_pack = bool(own and pack and local is not None and local.suffix.lower() == ".strata")
+    store = nemochonk_store(a) if own_pack else folder         # one of our packs from the person's folder (--gguf-dir / --model-path): what is not beside it (tokenizer, Vision, DMTP5) goes to Strata's own folder
+    side = lambda n: folder if (own_pack and (folder / n).is_file()) else store     # where a shard is (or goes): beside the person's pack, else Strata's folder
+
+    def _left(names) -> float:
+        total = 0.0
+        for n in names:
+            p = side(n) / n
+            if not nemochonk_have(a, p):
+                part = p.with_name(p.name + ".part")
+                total += (nemochonk_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+        return total
+    needed = [model_name] if (pack and local is None) else []
+    fetch_extras = own_pack or not own
+    extras = ([nemochonk_family.VISION_FILE] if vision and fetch_extras else []) + ([nemochonk_family.DMTP5_FILE] if plan["dmtp5_planned"] and fetch_extras else [])
+    left, left_extra = _left(needed), _left(extras)
+    free = free_gb(folder) if folder.exists() or folder.parent.exists() else None
+    if left and free is not None and free < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    skip_extras = bool(left_extra and free is not None and free < left + left_extra + 1)      # the shards are optional: a full disk leaves them out (pictures / drafting off), never the model
+    if skip_extras:
+        warn(f"little free disk space in {folder} ({free:.1f} GB): the optional " + " and ".join(n for n in extras) + " are left out (" +
+             ("pictures and drafting" if len(extras) > 1 else "pictures" if nemochonk_family.VISION_FILE in extras else "drafting") + " off; run this again with more space to add them)")
+    else:
+        left += left_extra
+    if left and free is not None and free < left + 1:
+        warn(f"little free disk space in {folder}: {free:.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+    if a.rope_scaling or a.rope_scale or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+        warn(f"--rope-scaling / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} does not use them")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the NemoChonk engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = nemochonk_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    if meta.get("component") == "missing":
+        pass                                           # no engine yet: the model downloads now, the engine is looked up when it loads
+    else:
+        engine_program = Path(eng) / nemochonk_family.EXE
+        ok(f"engine: {engine_program}")
+        asked = nemochonk_fit.engine_plan(engine_program, folder / model_name, (cards[0]["vram_gb"] if cards else 0.0), ram_gib, kv=plan["kv"], ctx=plan["ctx"]) if (folder / model_name).is_file() else None
+        if asked:                                      # the engine's own plan replaces this table's numbers where it gives them (only an engine that has a plan command)
+            plan = nemochonk_fit.merge_engine_plan(plan, asked)
+            ok(f"the engine's own plan: {plan['words']}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    path = local if local is not None else nemochonk_fetch(a, model_name, folder, own)
+    ok(f"model file: {path}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    if own_pack:                                       # the person's own pack: its tokenizer/ beside it, else fetched (pinned size and SHA-256) into Strata's own folder (live 0.2.35: the engine stopped, tokenizer missing)
+        tokdir = nemochonk_family.tokenizer_dir_of(local) or nemochonk_tokenizer_files(a, store, False)
+    else:
+        tokdir = nemochonk_tokenizer_files(a, folder, own) if (pack and local is None) or (local is not None and local.suffix.lower() == ".strata") else None
+    pack_tok = data / "packs" / tag.lower() / "tokenizer"
+    if tokdir is not None:
+        ok(f"tokenizer: {tokdir}")
+        pack_tok = tokdir
+    elif pack:
+        warn("the tokenizer folder is not complete yet: run this again once a source has it (nothing is downloaded twice)")
+    else:
+        ok("tokenizer: read from the model files by the engine and by serve")
+
+    step(7, "writing the start script")
+    may_fetch = lambda n: not skip_extras or (side(n) / n).is_file()                   # a full disk: only a shard that is already there (no download)
+    shard_own = lambda n: own and not own_pack or (own_pack and side(n) == folder)     # the person's file beside their pack is used as it is; Strata's own copy is checked and fetched
+    vis_path = nemochonk_fetch_optional(a, nemochonk_family.VISION_FILE, side(nemochonk_family.VISION_FILE), shard_own(nemochonk_family.VISION_FILE), "pictures") if (vision and pack and may_fetch(nemochonk_family.VISION_FILE)) else None
+    ok("pictures: " + (f"on ({vis_path.name})" if vis_path is not None else "off"))
+    dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
+    ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
+    if pack:
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail)
+    else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
+        built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off")
+        plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}
+        if backend == "metal":
+            plan["args"] = nemochonk_fit.metal_args(ctx)
+    args = ["--model", str(path), *plan["args"]]
+    serve_tok = nemochonk_family.serve_tokenizer_dir(pack_tok, data_dir=home()) if (pack and pack_tok.name == nemochonk_family.TOKENIZER_DIR) else pack_tok      # a pack: serve converts into its own writable folder (falls back to data_dir if model folder is :ro, #10337)
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(serve_tok), "model_name": nemochonk_family.model_key(model) if pack else nemochonk_family.TAG + model.lower(), "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}
+    if backend != "cuda":
+        cfg["backend"] = backend
+    if vis_path is not None:
+        cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis_path)
+    if dmtp5_path is not None:
+        cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dmtp5_path)
+    if vis_path is not None:                                                  # where the picture encoder runs (owner rule: a card under 24 GB reads on the processor) and the RAM it takes
+        cfg[nemochonk_family.VISION_DEVICE_KEY] = plan.get("vision_device") or "cpu"
+        cfg[nemochonk_family.VISION_RAM_KEY] = plan.get("vision_ram_gib", 0.0)
+    cfg["nemochonk_plan"] = {k: plan[k] for k in ("tier", "tier_mode", "words", "vram_use_gib", "ram_use_gib", "ssd_gib") if k in plan}      # what the launcher and the app say about the placement
+    if nemochonk_fit.tier_flag(getattr(a, "tier", None)) != "auto":
+        cfg["nemochonk_tier"] = nemochonk_fit.tier_flag(a.tier)                      # asked for: the engine has no flag for it yet (nemochonk_fit.ENGINE_FLAGS["tier"]), serve and the plan carry it
+    effort = getattr(a, "effort", None)
+    if effort:                                         # the model card's levels (low / high / max; off = no [MODEL_SETTINGS] block); a request can still ask the other way
+        cfg["reasoning_effort"] = {"off": "none", "xhigh": "max"}.get(effort, effort)
+    cfg["sampling"] = {k: nemochonk_family.SAMPLING_DEFAULTS[k] for k in ("temperature", "top_p", "min_p")}
+    if isinstance(getattr(a, "_roles", None), dict):
+        from strata_control import gpu_roles as GR
+        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        cfg.update(GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards))
+        cfg["gpus_asked"] = True
+    elif "--peer-device" in args and len(cards) >= 2:
+        peer_idx = int(args[args.index("--peer-device") + 1])
+        lead_idx = next((int(c["index"]) for c in cards if int(c["index"]) != peer_idx), int(gpu.get("index", 0)))
+        cfg["gpu"] = [lead_idx, peer_idx]
+        cfg["gpus_asked"] = True
+    elif gpu.get("count", 1) > 1 or a.gpu is not None or len(cards) > 1:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=nemochonk_off_cleaner(a, dmtp5_path is not None))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {nemochonk_family.FAMILY})")
+    return 0
+
+
+def mac_nemochonk_setup(a) -> int:
+    """NemoChonk-Nano-95B-A7B on a Mac (Apple Silicon, Metal): one memory pool, strata-nemochonk Metal component.  The same installer as every other platform (install_nemochonk with the Metal
+    backend); this only does what the Mac needs before it: the check of the Mac and the unified-memory card."""
+    from strata_control import mac_fit as MF
+    say("Strata - Mistral 5 NemoChonk-Nano-95B-A7B on a Mac (Apple Silicon, Metal)")
+    step(1, "checking your Mac")
+    info = MF.mac_info()
+    ram = float(info["ram_gb"] or ram_gb())
+    ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
+    problems = MF.mac_problems(info, need_compiler=False)
+    for p in problems:
+        warn(p)
+    data, _ = data_folder_for(a)
+    if a.models_dir is None:
+        a.models_dir = str(data / "models")
+    free = free_gb(data if data.exists() else home())
+    ok(f"free disk: {free:.0f} GB at {data}")
+    if a.check:
+        return 1 if problems else 0
+    if problems:
+        fail(problems[0])
+    gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
+    return install_nemochonk(a, a.family or nemochonk_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+
+
 def mac_ling32_setup(a) -> int:
     """inclusionAI Ling-3.2-Air on a Mac (Apple Silicon, Metal): unified memory, the whole model in memory (no tiers), strata-ling32 Metal component, no pictures yet.  The same installer as every
     other platform (install_ling32_air with the Metal backend); this only does what the Mac needs before it: the check of the Mac and the unified-memory card."""
@@ -15937,32 +16348,31 @@ def main() -> int:
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
     _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"]))
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
+    _nemo_ask = _peek("--family") in NEMOCHONK_FAMILIES                # (Ultra / Compact are Qwen4-35B-A3B sizes too: NemoChonk is asked for by --family only)
     _q4_ask = _peek("--family") in QWEN4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in qwen4_family.BUILDS)      # (UD-Q4_K_XL alone is Unsloth's Flash-Next size: the fourth Qwen4 build needs --family)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
-    if sys.platform == "darwin" and _peek("--family") in NEMOCHONK_FAMILIES:
-        fail("Mistral 5 NemoChonk runs on NVIDIA CUDA only (macOS is not supported)")
+    _ling_ask = _ling_ask or _nemo_ask                  # NemoChonk-Nano-95B-A7B goes on below like Ling-3.2-Air (its own Mac path, mac_nemochonk_setup)
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(QWEN4_FAMILIES) + list(NEMOCHONK_FAMILIES),
-                    help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(NEMOCHONK_FAMILIES) + list(QWEN4_FAMILIES),
+                    help="nemochonk = Mistral 5 Nano NemoChonk-Nano-95B-A7B (Ultra / Compact; --tier, --effort, --kv, --parallel), qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), ornith = Ornith-1.5-35B-A3B (the same engine path; Q4_K_M / Q5_K_M / Q6_K / Q8_0), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
-                         "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
-                         "nemochonk = Mistral 5 NemoChonk-Nano-95B (NVIDIA CUDA only)")
+                         "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
-                                                                       *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"])])))
+                                                                       *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
+                                                                       *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15971,12 +16381,14 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor, finite and >= 1 (default: the final context over the trained "
                          "262144, at least 1 - 1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
-                    help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
-                         "under 24 GB of VRAM, the GPU from 24 GB, any make; gpu / cpu = that reader; no = text only)")
+                    help="let the model read images (on by default where the model can; yes = the best reader for this card: NemoChonk uses CPU "
+                         "under 40 GB discrete and GPU on 40 GB+ / unified memory; other models use CPU under 24 GB; gpu / cpu = that reader; no = text only)")
+    ap.add_argument("--vision-mode", choices=["cpu", "gpu"], default=None,
+                    help="choose where NemoChonk runs the picture encoder (cpu or gpu; overrides the default <40 GB CPU rule)")
     ap.add_argument("--vision-tokens", type=int, metavar="N",
                     help="the most image tokens a picture becomes (default 1024 with the encoder on the GPU, 300 on "
                          "the CPU): more reads small text and charts better, and takes longer to encode; remembered "
@@ -16192,8 +16604,8 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES and a.family not in NEMOCHONK_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}.items()
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in NEMOCHONK_FAMILIES and a.family not in QWEN4_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
         path = download_source.save(source_home(), a.set_source)
@@ -16218,6 +16630,8 @@ def main() -> int:
             return mac_inkling_setup(a)
         if a.family in LING32_FAMILIES or (not a.family and a.model in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY])):
             return mac_ling32_setup(a)
+        if a.family in NEMOCHONK_FAMILIES:
+            return mac_nemochonk_setup(a)
         if a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS):
             return mac_qwen4_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
@@ -16226,13 +16640,15 @@ def main() -> int:
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
+    if a.family in NEMOCHONK_FAMILIES and a.backend in (None, "sycl"):       # NemoChonk on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
+        intel = ling32_intel_cards()
+        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+            return nemochonk_intel_setup(a, intel)
     if a.family in QWEN4_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             a.backend = "sycl"
             return intel_control_setup(a)
-    if a.backend == "sycl" and a.family in NEMOCHONK_FAMILIES:
-        fail("Mistral 5 NemoChonk runs on NVIDIA CUDA only (Intel SYCL is not supported)")
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)
@@ -16271,7 +16687,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -16620,10 +17036,10 @@ def main() -> int:
                 *(f for f in HY4_FAMILIES if hy4_offered(a)),
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
                 *(f for f in LING32_FAMILIES if ling32_offered(a)),
-                *(f for f in QWEN4_FAMILIES if qwen4_offered(a)),
-                *(f for f in NEMOCHONK_FAMILIES if nemochonk_offered(a, hip=hip, gpu=gpu))]
+                *(f for f in NEMOCHONK_FAMILIES if nemochonk_offered(a)),
+                *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES, **NEMOCHONK_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -16641,10 +17057,10 @@ def main() -> int:
         return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in LING32_FAMILIES:                      # Ling-3.2-Air: its own engine program (strata-ling32), one file, the memory tier by the PC, its own steps 2-7
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in NEMOCHONK_FAMILIES:                   # NemoChonk-Nano-95B-A7B: its own engine program (strata-nemochonk), Ultra or Compact, the memory tier by the PC, its own steps 2-7
+        return install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
         return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
-    if family in NEMOCHONK_FAMILIES:
-        return install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

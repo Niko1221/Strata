@@ -5,7 +5,7 @@
 // A neuron j (column j of w2, row j of w1) is dead iff every weight in column j of w2 is 0x0 or 0x8.
 // Because j is strictly internal to each expert (y = w2 @ act(w1 @ x)), removing dead neuron j from
 // BOTH row j of w1 and column j of w2 is permutation-invariant and mathematically lossless (0.000 KL).
-// No runtime gather/scatter index map is required — only per-expert live_inter[e] (rounded up to a
+// No runtime gather/scatter index map is required - only per-expert live_inter[e] (rounded up to a
 // multiple of 32 for MXFP4 block alignment).
 #pragma once
 

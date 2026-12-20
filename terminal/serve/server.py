@@ -90,6 +90,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     FIT_MIN_ROOM,
     HIGH_EFFORT,
     HOLD_KEY,
+    SERVICE_TIER_REPORTED,
+    check_service_tier,
     IMAGE_PAD,
     IM_END,
     KEEPALIVE_S,
@@ -351,7 +353,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     openai_collect,
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
-                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, NemochonkOutputParser, OutputParser,
+                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
@@ -369,12 +371,13 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
+from serve import nemochonk_kind  # noqa: E402
+from serve import nemochonk_dialect  # noqa: E402
+from serve import nemochonk_images  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
-from serve import nemochonk_kind  # noqa: E402
-from serve import nemochonk_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -395,7 +398,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, schema_of, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -638,6 +641,8 @@ def echo_requests(log_path: str, offset: int) -> None:
 
 
 OPENS_BROWSER = False        # set in main() when the server was started with --open: only then may a message say a browser opens
+# the engine's start-up line when the card is nearly full (generate.cpp): "226 MiB of VRAM free with everything loaded - LOW: requests may stall; add --vram-reserve-mib 414 ..."
+LOW_VRAM_LINE = re.compile(r"(?P<free>\d+) MiB of VRAM free with everything loaded - LOW: requests may stall; add --vram-reserve-mib (?P<want>\d+)")
 
 
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
@@ -688,6 +693,14 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                     say("cache", f"[strata] filling the GPU's expert cache ({n}) ...")
                 elif "session is up" in line:
                     say("up", "[strata] almost ready ...")
+                elif "of VRAM free with everything loaded - LOW" in line:
+                    # #10201: the engine says this only in its own log, which a person has to dig out; the reporter ran for hours
+                    # at 226 MiB free and found the line when asked.  Said here, once, in the window people read.
+                    m = LOW_VRAM_LINE.search(line)
+                    if m:
+                        say("low_vram", f"[strata] WARNING: only {m['free']} MiB of video memory are free with the model loaded. The engine says "
+                                        "requests may stall at this level (Windows moves GPU memory to system RAM when a card is this full). "
+                                        f"Leave room: add --vram-reserve-mib {m['want']} to this model's options, or lower the context.")
         if time.time() - last > heartbeat:
             last = time.time()
             print(f"[strata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
@@ -904,11 +917,10 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, nemochonk: bool = False):
+                 inkling: bool = False):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
-        nemochonk = bool(nemochonk) or getattr(self, "_shape_nemochonk", False)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -919,16 +931,15 @@ class StrataEngine:
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
-        self.nemochonk_engine = nemochonk or nemochonk_kind.is_nemochonk_exe(exe)
-        self._shape_nemochonk = nemochonk
-        self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
+        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
+        self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
-        ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--ctx" if "--ctx" in args else "--context"
+        ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -941,7 +952,6 @@ class StrataEngine:
         self.terminal_stage_sample: dict | None = None
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
-        self.img_progress = None         # (encoded, total) pictures before the read starts, from IMG lines (NemoChonk)
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
@@ -1452,7 +1462,7 @@ class StrataEngine:
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+                     "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
@@ -1463,6 +1473,8 @@ class StrataEngine:
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
             self.last.update(offloaded=int(f[15]))
+        if getattr(self, "nemochonk_engine", False) and len(f) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
+            self.last.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
@@ -1547,29 +1559,29 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False) -> str:
         if nemochonk:
+            # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
+            # is temperature 1.0, top_p 1.0, min_p 0.005 (the card's contract, applied by model_card_sampling), penalties are refused before this (nemochonk_kind.refuse)
             keys = ""
             t = sampling.get("temperature")
-            if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= 0.0:
+            if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
             tp = sampling.get("top_p")
-            if isinstance(tp, (int, float)) and not isinstance(tp, bool) and float(tp) < 1.0:
+            if isinstance(tp, (int, float)) and float(tp) < 1.0:
                 keys += f" top_p={float(tp)!r}"
-            mp = sampling.get("min_p")
-            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and float(mp) >= 0.0:
-                keys += f" min_p={float(mp)!r}"
             tk = sampling.get("top_k")
-            if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
+            if isinstance(tk, int) and not isinstance(tk, bool) and 1 <= tk:
                 keys += f" top_k={tk}"
+            mp = sampling.get("min_p")
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
+                keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
-            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+            if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
-            for p in sampling.get("strata_hy4_images") or []:
+            predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
+            if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
+                keys += " predict=" + ",".join(str(t) for t in predict)
+            for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
-            hold = sampling.get(HOLD_KEY)
-            if (isinstance(hold, tuple) and len(hold) == 2
-                    and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
-                    and hold[0] > 0 and hold[1] >= 0):
-                keys += f" hold={hold[0]}:{hold[1]}"
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -1840,14 +1852,6 @@ class StrataEngine:
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
-                    send_stop()
-                    stopped = True
-                yield None
-            elif line.startswith("IMG "):             # NemoChonk: <encoded> <of> <ms>, pictures encoded before the read
-                f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.img_progress = (int(f[1]), int(f[2]))
-                if not stopped and cancel.is_set():
                     send_stop()
                     stopped = True
                 yield None
@@ -2332,15 +2336,14 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
-        self.img_progress = None
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
-                                   split=getattr(self, "split_engine", False),
-                                   nemochonk=getattr(self, "nemochonk_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   nemochonk=getattr(self, "nemochonk_engine", False),
+                                   split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2949,7 +2952,6 @@ class StrataEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
-        self.img_progress = None
         self.prefill_tok_s_mean = None
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
         lines_q, stop_line = self.lines, "STOP\n"
@@ -2961,8 +2963,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3052,20 +3054,13 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
-                elif line.startswith("IMG "):             # NemoChonk: <encoded> <of> <ms>, pictures encoded before the read
-                    f = line.split()
-                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self.img_progress = (int(f[1]), int(f[2]))
-                    if cancel.is_set():
-                        return
-                    yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("STAT "):             # Ling-3.2-Air: the lookahead hit rate, bytes per token, tok/s of the request (ling32_kind.parse_stat)
-                    self.stat = ling32_kind.parse_stat(line)
+                    self.stat = (nemochonk_kind if getattr(self, "nemochonk_engine", False) else ling32_kind).parse_stat(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -3111,7 +3106,7 @@ class StrataEngine:
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("STAT "):
-                        self.stat = ling32_kind.parse_stat(line)
+                        self.stat = (nemochonk_kind if getattr(self, "nemochonk_engine", False) else ling32_kind).parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break
@@ -3345,7 +3340,6 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
-                self.img_progress = None
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -3914,7 +3908,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         return None
     if qwen4_kind.is_qwen4(cfg):                 # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
         return None
-    if cfg.get("arch") == "hy4-flash" or nemochonk_kind.is_nemochonk(cfg):  # no trailing effort turn
+    if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -3989,10 +3983,10 @@ def apply_ready_timeout(cfg: dict) -> None:
     global ENGINE_READY_S
     v = cfg.get("engine_ready_s")
     if v is None:
+        if nemochonk_kind.is_nemochonk(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
+            ENGINE_READY_S = max(ENGINE_READY_S, nemochonk_kind.READY_WINDOW_S)     # a tiered NemoChonk start fills its expert store before READY (a 47 GiB pack off a slow disk takes minutes)
         if ling32_kind.is_ling32(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
             ENGINE_READY_S = max(ENGINE_READY_S, ling32_kind.READY_WINDOW_S)     # a tiered Ling start fills its expert store before READY (1-2 minutes in Mode A, longer in B and C)
-        elif nemochonk_kind.is_nemochonk(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
-            ENGINE_READY_S = max(ENGINE_READY_S, nemochonk_kind.READY_WINDOW_S)
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
@@ -4086,7 +4080,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
-    if nemochonk_kind.is_nemochonk(cfg):         # the Mistral 5 NemoChonk engine takes its own flags (serve/nemochonk_kind.py)
+    if nemochonk_kind.is_nemochonk(cfg):         # the NemoChonk-Nano-95B-A7B engine takes its own flags (serve/nemochonk_kind.py)
         return nemochonk_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
@@ -4820,12 +4814,12 @@ class Service:
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
-        self.nemochonk = getattr(engine, "nemochonk_engine", False) is True  # Mistral 5 NemoChonk (serve/nemochonk_kind.py)
         if self.ling32:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
+        self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
         if self.nemochonk:
-            self.stop_ids |= nemochonk_kind.end_ids(tokenizer)
+            self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
@@ -4836,10 +4830,8 @@ class Service:
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
-        self.parser_cls = NemochonkOutputParser if self.nemochonk else parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls)
-        self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
-        if self.nemochonk:
-            self._force_text = nemochonk_dialect.to_nemochonk_force
+        self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
+        self.think_end = THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -4877,10 +4869,6 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
-        if family == "nemochonk":
-            self.parser_cls = NemochonkOutputParser
-            self.think_end = nemochonk_dialect.THINK_CLOSE
-            self._force_text = nemochonk_dialect.to_nemochonk_force
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -4954,12 +4942,16 @@ class Service:
             self.admission_reserved -= 1
             self.admission_changed.notify_all()
 
-    def note_client_disconnect(self, cancel: threading.Event) -> None:
-        """Cancel once; count only work that was still queued or active when the client left."""
+    def note_client_disconnect(self, cancel: threading.Event, why: str = "the client closed its connection") -> None:
+        """Cancel once; count only work that was still queued or active when the client left.  `why` is kept on the
+        event: the request's `done:` line says who ended it (#10201: "cancel=True" alone did not tell a client that hung
+        up from a write that failed, and the reporter could not tell which of his requests the client had given up)."""
         with self.status_lock:
             if not cancel.is_set():
                 request_id = getattr(cancel, "_strata_request_id", None)
                 active = request_id in self.terminal_requests
+                if getattr(cancel, "_strata_cancel_why", None) is None:
+                    cancel._strata_cancel_why = why
                 cancel.set()
                 if active:
                     self.client_disconnect_cancels += 1
@@ -5141,7 +5133,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l == "nemochonk"):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -5174,11 +5166,10 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / NemoChonk / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False))
-                    and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5735,7 +5726,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False))
         if self.shared_path:
             try:
                 if self.shared:
@@ -5755,6 +5746,7 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        check_service_tier(req)                                  # a service_tier this server has no word for is a 400; the ones it knows change nothing (one tier, reported as standard)
         s = self.shared
         effort = self.effort_default()
         if not s and not effort:
@@ -5911,9 +5903,6 @@ class Service:
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
-        img = getattr(self.engine, "img_progress", None)
-        if state == "reading" and img and not progress:     # NemoChonk: pictures are encoded before the read starts
-            live["images_encoded"], live["images_total"] = img
         par = int(getattr(self.engine, "batch", 0) or 0)
         if par:                                         # #465: the requests running together, slot by slot
             with self.status_lock:
@@ -5939,6 +5928,8 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {})}
         if getattr(self.engine, "ling32_engine", False) is True:     # Ling-3.2-Air: the memory tier, experts per tier, the lookahead hit rate, tok/s (serve/ling32_kind.py)
             engine["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])
+        if getattr(self.engine, "nemochonk_engine", False) is True:   # NemoChonk-Nano-95B-A7B: the memory tier, experts per tier, tok/s (serve/nemochonk_kind.py)
+            engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
@@ -6038,6 +6029,8 @@ class Service:
             "last_timings": last_t,
             **({"ling32": ling32_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals, args=(getattr(self.engine, "spawn", None) or (None, []))[1])}
                if getattr(self.engine, "ling32_engine", False) is True else {}),
+            **({"nemochonk": nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)}
+               if getattr(self.engine, "nemochonk_engine", False) is True else {}),
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
             "machine": {
@@ -6057,14 +6050,8 @@ class Service:
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
-        if getattr(self, "nemochonk", False):         # Mistral 5 NemoChonk: Tekken v15 prompt format (serve/nemochonk_dialect.py)
-            effort = "none" if kwargs.get("enable_thinking") is False else (kwargs.get("reasoning_effort") or "low")
-            return nemochonk_dialect.render_v15_prompt(
-                messages,
-                tools=tools,
-                reasoning_effort=str(effort),
-                json_schema=kwargs.get("json_schema"),
-            )
+        if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
+            return self.template.render(messages, tools=tools, **kwargs)
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
@@ -6099,13 +6086,14 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        render_kw = kwargs
-        if getattr(self, "nemochonk", False) and kwargs.get("json_schema") is not None:
-            marked_schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
-            if schema_changed:
-                render_kw = {**kwargs, "json_schema": marked_schema}
-                changed = True
-        prompt = self.render_prompt(marked, marked_tools, render_kw)
+        if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
+            marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
+            changed = changed or keys_changed
+            if kwargs.get("json_schema") is not None:
+                schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
+                if schema_changed:
+                    kwargs, changed = {**kwargs, "json_schema": schema}, True
+        prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -6217,9 +6205,8 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / NemoChonk / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
-            kind_mod = (inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False)
-                        else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind)
+        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
+            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -6260,6 +6247,8 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "nemochonk", False) and nemochonk_images.expands_in_serve(getattr(self.engine, "info", None)):
+                    ids = nemochonk_images.expand(ids, written)     # ncx: every grid cell's [IMG] with [IMG_BREAK] / [IMG_END], the template writes one per picture
             images = []
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -6446,27 +6435,12 @@ class Service:
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                   if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
             kw["add_generation_prompt"] = False
-            if getattr(self, "nemochonk", False):
-                if kw.get("json_schema") is not None:
-                    marked_schema, schema_changed = mark_json_literals(kw["json_schema"], self.literals)
-                    if schema_changed:
-                        kw = {**kw, "json_schema": marked_schema}
-                        changed = True
-                eff = "none" if kw.get("enable_thinking") is False else (kw.get("reasoning_effort") or "low")
-                text = nemochonk_dialect.render_v15_prompt(
-                    marked,
-                    tools=marked_tools,
-                    reasoning_effort=str(eff),
-                    json_schema=kw.get("json_schema"),
-                    add_generation_prompt=False,
-                )
-            else:
-                if self.inkling:
-                    marked = inkling_dialect.prepare_messages(marked)
-                    kw = inkling_dialect.template_kwargs(kw)
-                elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
-                    kw = qwen4_dialect.template_kwargs(kw)
-                text = self.template.render(marked, tools=marked_tools, **kw)
+            if self.inkling:
+                marked = inkling_dialect.prepare_messages(marked)
+                kw = inkling_dialect.template_kwargs(kw)
+            elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
+                kw = qwen4_dialect.template_kwargs(kw)
+            text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
@@ -6561,10 +6535,6 @@ class Service:
         el = now - s.get("started", now)
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            img = getattr(self.engine, "img_progress", None)
-            if img and not pr and img[0] < img[1]:
-                print(f"[strata] encoding images: {img[0]} of {img[1]}, {el:.0f} s so far", flush=True)
-                return now
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
@@ -6816,6 +6786,10 @@ class Service:
                             queued_counted = False
                             self.terminal_requests[request_id].update(state="admitted", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
+                            waited_s = time.perf_counter() - waiting
+                            if waited_s >= 2.0:                  # #10201: a request that stood behind others says so (a clock and its id)
+                                print(f"[strata] request {request_id}: {len(ids):,} prompt tokens, waited {waited_s:.0f} s for the engine "
+                                      f"({self.status['queued']} still waiting) [{time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                     # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
                     # (parallel requests do not hold the fifo: one of them starts it, the others wait for that).
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
@@ -6850,7 +6824,7 @@ class Service:
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(self.think_end, parse_special=True)
+                        te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
@@ -6904,7 +6878,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == self.think_end:
+                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
@@ -6940,8 +6914,7 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count
-                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
@@ -6963,8 +6936,7 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif (parser.state == "content" and not getattr(parser, "reasoning_now", False)
-                                          and parser.clean and not detok.pending()):
+                                    elif parser.state == "content" and parser.clean and not detok.pending() and not getattr(parser, "reasoning_now", False):    # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -7063,22 +7035,20 @@ class Service:
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens
-                                and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
-                                and parser.buf != self.think_end         # #537: not after a held </think>, the end
+                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            close_text = getattr(parser, "close_think", None) or REASONING_CLOSE.replace(THINK_END, self.think_end)
-                            extra = self.tok.encode(close_text, parse_special=True)
+                            extra = self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end), parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
-                                    thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                    thinking_n += parser.state in ("reasoning", "rcall")
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
@@ -7171,7 +7141,7 @@ class Service:
                                 budget = st["thinking_budget"] = None
                             text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
                         else:
-                            text = force if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = ("" if self.nemochonk else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force      # NemoChonk writes [TOOL_CALLS] straight after [/THINK]: no Qwen-style blank line
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
@@ -7232,15 +7202,9 @@ class Service:
                             routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
-                            # Inkling's, Ling-3.2-Air's and NemoChonk's pictures are one placeholder id each in `ids`; the
-                            # engine's DONE counts the prompt with the pictures' tokens, and so do its reused tokens
-                            # (NemoChonk reuses a prefix through pictures): the record counts the same prompt, or the
-                            # Monitor shows more tokens reused than the prompt has.
-                            expanded_images = bool(inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False))))
-                            prompt_base = max(len(ids), int(last.get("prompt_tokens") or 0)) if expanded_images else len(ids)
-                            seen = 0 if admission_rejected else prompt_tokens_seen(prompt_base, last)   # #471: < the prompt when cancelled mid-read; #3040
-                            if expanded_images and not admission_rejected and finish != "cancel":
-                                # Inkling's, Ling-3.2-Air's, and NemoChonk's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
+                            seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
+                            if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "nemochonk", False)))) and not admission_rejected and finish != "cancel":
+                                # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
                             record = ({
@@ -7252,7 +7216,7 @@ class Service:
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
-                                "prompt_total": prompt_base, "prompt_read": last.get("prompt_read"),
+                                "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
@@ -7266,6 +7230,8 @@ class Service:
                                 "drafts_accepted": last.get("drafts_accepted")})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                            if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
+                                record["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
@@ -7293,9 +7259,14 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                            # #10201: who ended it, which request it was and when - the reporter's log had no clock and no
+                            # way to tell a client that hung up from a request the server ended
+                            why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
+                            why_msg = f": {why}" if why else ""
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                            if finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)):   # #530
+                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                  f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
+                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -7653,7 +7624,12 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              # the part of the prompt the conversation cache already held (OpenAI's field)
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
                              # the tokens written while thinking (OpenAI's field): Inkling's hidden thinking counts too
-                             "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0}}
+                             "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0},
+                             "service_tier": SERVICE_TIER_REPORTED}
+            if req.get("strata_predict"):               # a predicted output: what the engine says of it in DONE (pred_drafted, pred_accepted); nothing when its DONE has no such fields
+                got = getattr(svc.engine, "last", None) or {}
+                if got.get("pred_drafted") and "pred_accepted" in got:       # (drafted 0: the request was sampled, or the engine found nothing to propose: nothing to say)
+                    last["usage"]["completion_tokens_details"].update(accepted_prediction_tokens=got["pred_accepted"], rejected_prediction_tokens=max(0, got["pred_drafted"] - got["pred_accepted"]))
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -7727,7 +7703,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
-        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
+        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0, "service_tier": SERVICE_TIER_REPORTED}}}
     index, open_kind, used_tool = -1, None, False
 
     def close():
@@ -7789,7 +7765,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             read_now = whole - reused
             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                            "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
-                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
+                                     "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"], "service_tier": SERVICE_TIER_REPORTED}}
             if x.get("rejected_tool_calls"):
                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
             if x.get("unread_tool_markup"):
@@ -8012,7 +7988,7 @@ def make_handler(svc: Service):
                         return
                     if gone and not done.is_set():
                         self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
@@ -9041,6 +9017,9 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
+            if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
+                raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
@@ -9048,15 +9027,10 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            native_schema = getattr(svc, "nemochonk", False)
-            messages, validator = prepare_format(
-                req.get("response_format"),
-                messages,
-                with_tools=bool(tools),
-                inject_prompt=not native_schema,
-            )
-            if validator is not None and native_schema:
-                kw = {**kw, "json_schema": schema_of(validator)}
+            native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))     # NemoChonk: the schema goes into [MODEL_SETTINGS], no directive in the prompt
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools), inject_prompt=not native_format)
+            if validator is not None and native_format:
+                kw = {**kw, "json_schema": format_schema(req.get("response_format"))}
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -9098,6 +9072,10 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; the ids go to the engine as `predict=` (greedy requests; serve/nemochonk_kind.py)
+                predict = nemochonk_kind.predict_ids(svc.tok, req)
+                if predict:
+                    req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -9133,9 +9111,9 @@ def make_handler(svc: Service):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")   # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 self._chat_failed(died_note(e))
@@ -9280,9 +9258,9 @@ def make_handler(svc: Service):
                         send(e)
                         last = time.monotonic()
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")   # client went away: stop the engine
                 items.close()
             except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
                 self._responses_failed(asm, died_note(e), "server_error", send)
@@ -9312,6 +9290,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -9320,18 +9299,13 @@ def make_handler(svc: Service):
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
-            native_schema = getattr(svc, "nemochonk", False)
+            native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))
             try:
-                messages, validator = prepare_format(
-                    responses_api.text_format(req),
-                    messages,
-                    with_tools=bool(tools),
-                    inject_prompt=not native_schema,
-                )
+                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools), inject_prompt=not native_format)
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            if validator is not None and native_schema:
-                kw = {**kw, "json_schema": schema_of(validator)}
+            if validator is not None and native_format:
+                kw = {**kw, "json_schema": format_schema(responses_api.text_format(req))}
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
@@ -9349,6 +9323,10 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "stop") from None
             try:
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
+                if getattr(svc, "nemochonk", False):              # a predicted output (OpenAI `prediction`): a malformed one is a 400; the ids go to the engine as `predict=` (greedy requests; serve/nemochonk_kind.py)
+                    predict = nemochonk_kind.predict_ids(svc.tok, req)
+                    if predict:
+                        req = {**req, "strata_predict": predict}
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
@@ -9403,6 +9381,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
+            req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -9452,9 +9431,9 @@ def make_handler(svc: Service):
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
@@ -9682,7 +9661,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
-                            inkling=inkling_kind.is_inkling(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg))
+                            inkling=inkling_kind.is_inkling(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -9712,7 +9691,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
-                          inkling=inkling_kind.is_inkling(cfg2), nemochonk=nemochonk_kind.is_nemochonk(cfg2))
+                          inkling=inkling_kind.is_inkling(cfg2))
     engine.info["split_fallback"] = True
     return engine
 
@@ -9741,7 +9720,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc), nemochonk=nemochonk_kind.is_nemochonk(rc))
+                                      inkling=inkling_kind.is_inkling(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -9809,8 +9788,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc),
-                                         nemochonk=nemochonk_kind.is_nemochonk(rc))
+                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -9958,16 +9936,18 @@ def _autocorrect_shape_config(cfg: dict) -> None:
 
 
 def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
-    """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, or NemoChonk
-    (`.strata`/`.gguf`) models before failing with 'the model's tokenizer is missing'. Local-only (zero network calls)."""
+    """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash or Inkling-2-Mini (`.strata`/`.gguf`) models
+    before failing with 'the model's tokenizer is missing'. Local-only (zero network calls on the start path)."""
+    if (tpath / "vocab.json").exists():
+        return True
     if not isinstance(cfg, dict):
-        return (tpath / "vocab.json").exists()
+        return False
     is_hy4 = hy4_kind.is_hy4(cfg)
     is_ink = inkling_kind.is_inkling(cfg)
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
-    is_nemo = nemochonk_kind.is_nemochonk(cfg)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
+    is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     if not is_hy4 and not is_ink and not is_ling and not is_nemo:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
@@ -9978,11 +9958,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
-            return (tpath / "vocab.json").exists()
-    # NemoChonk dirs extracted before PR #48 have vocab.json without tokenizer.json, which would make
-    # server.py fall back to pre="qwen35". Regenerate when tokenizer.json is missing.
-    if (tpath / "vocab.json").exists() and (not is_nemo or (tpath / "tokenizer.json").exists()):
-        return True
+            return False
     cwd = Path(str(cfg.get("cwd") or "."))
     model_path = None
     if model_raw:
@@ -9992,36 +9968,9 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     try:
-        tok_name = ("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling
-                    else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
-        tok_mod = __import__(tok_name)
+        tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
-    # 0. Direct GGUF metadata extraction for standalone NemoChonk GGUFs
-    if is_nemo and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
-        try:
-            tok_mod.convert_gguf(model_path, tpath)
-            if (tpath / "vocab.json").exists() and (tpath / "tokenizer.json").exists():
-                print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
-                return True
-        except Exception:                               # noqa: BLE001
-            pass
-    # 0b. Native Mistral tekken.json extraction for NemoChonk safetensors directories
-    if is_nemo:
-        tk_cands: list[Path] = []
-        if model_path is not None:
-            base_dir = model_path if model_path.is_dir() else model_path.parent
-            tk_cands.extend([base_dir / "tekken.json", base_dir / "tokenizer" / "tekken.json"])
-        tk_cands.extend([tpath / "tekken.json", tpath.parent / "tekken.json"])
-        for tk_path in tk_cands:
-            if tk_path.is_file():
-                try:
-                    tok_mod.convert_tekken(tk_path, tpath)
-                    if (tpath / "vocab.json").exists() and (tpath / "tokenizer.json").exists():
-                        print(f"[strata] generated missing tokenizer from {tk_path} -> {tpath}", flush=True)
-                        return True
-                except Exception:                       # noqa: BLE001
-                    pass
     # 1. Direct Python Section 0 read from `.strata`
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
@@ -10034,16 +9983,22 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     # 2. Companion tokenizer.json / tokenizer.hf.json + chat_template.jinja
     search_dirs: list[Path] = []
     if model_path is not None:
-        search_dirs.append(model_path.parent)
-    for d in (tpath, tpath.parent):
+        home = model_path if (is_nemo and model_path.is_dir()) else model_path.parent       # NemoChonk: the model is a folder (the original safetensors: params.json + tekken.json) or a pack / GGUF file in one
+        if is_nemo and home.name.lower() != "tokenizer":
+            search_dirs.append(home / "tokenizer")                  # the pack's folder: tokenizer.json (Hugging Face) + chat_template.jinja
+        search_dirs.append(home)
+    for d in (tpath, tpath.parent) + ((tpath.parent / "tokenizer",) if is_nemo else ()):       # NemoChonk: serve's own folder (tokenizer-serve) beside the downloaded tokenizer/ (an own pack folder elsewhere, --model-path)
         if d not in search_dirs:
             search_dirs.append(d)
+    bundled = Path(__file__).resolve().parents[1] / "data" / "nemochonk-chat_template.jinja"      # the template of the pack, for a folder that has the tokenizer but not the template
     for base in search_dirs:
         if not base.is_dir():
             continue
         for tok_name in ("tokenizer.json", "tokenizer.hf.json"):
             tj = base / tok_name
             ct = base / "chat_template.jinja"
+            if is_nemo and not ct.is_file() and bundled.is_file():
+                ct = bundled
             if tj.is_file() and ct.is_file():
                 try:
                     tok_mod.convert_files(tj, ct, tpath)
@@ -10052,6 +10007,20 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                         return True
                 except Exception:                       # noqa: BLE001
                     pass
+    # 2b. NemoChonk: Mistral's own tekken.json alone (the original model folder has no tokenizer.json); the template beside it or the pack's bundled one (tools/nemochonk_tokenizer.convert_tekken)
+    if is_nemo:
+        for base in search_dirs:
+            tk = base / "tekken.json"
+            if not tk.is_file():
+                continue
+            try:
+                ct = base / "chat_template.jinja"
+                tok_mod.convert_tekken(tk, tpath, ct.read_text(encoding="utf-8") if ct.is_file() else None)
+                if (tpath / "vocab.json").exists():
+                    print(f"[strata] generated missing tokenizer from {tk} -> {tpath}", flush=True)
+                    return True
+            except Exception:                           # noqa: BLE001
+                pass
     # 3. Export via the shape engine binary (`--export-tokenizer`)
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
@@ -10076,7 +10045,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                         return True
         except Exception:                               # noqa: BLE001
             pass
-    return (tpath / "vocab.json").exists() and (not is_nemo or (tpath / "tokenizer.json").exists())
+    return (tpath / "vocab.json").exists()
 
 
 def thinking_level_line(config_effort: str | None, inkling: bool, source: str | None = None) -> str | None:
@@ -10318,11 +10287,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and (
-        not (tpath / "vocab.json").exists()
-        or (nemochonk_kind.is_nemochonk(cfg) and not (tpath / "tokenizer.json").exists())
-    ):
+    if a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
+    if a.engine == "strata" and not (tpath / "vocab.json").exists() and str(cfg.get("arch") or "").lower() == "nemochonk":
+        from strata_control import nemochonk_family
+        alt = nemochonk_family.serve_tokenizer_dir(tpath, data_dir=Path(a.config).parent if a.config else None)
+        if alt != tpath and _ensure_shape_tokenizer(cfg, alt) and (alt / "vocab.json").exists():
+            tpath = alt
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
@@ -10331,15 +10302,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]
+        merges = [m for m in (tpath / "merges.txt").read_text(encoding="utf-8").split("\n") if m]       # (a blank line is no merge)
         types = json.loads((tpath / "token_type.json").read_text())
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-        default_pre = "tekken-num3" if nemochonk_kind.is_nemochonk(cfg) else "qwen35"
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or default_pre, tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
+            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
@@ -10499,6 +10469,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins
             print(f"[strata] Ling-3.2-Air: thinking is {ling32_kind.thinking_default(cfg)} for requests that name none", flush=True)
+        elif svc.nemochonk:
+            svc._force_text = nemochonk_dialect.force_text
+            nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))   # the run config's `reasoning_effort` (low / high / max / none), high by default; a request's own wins
+            print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
@@ -10562,7 +10536,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg)).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
@@ -10690,10 +10664,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
-    if recovery == "recover" and svc.nemochonk:
-        print("[strata] reasoning_loop_recovery \"recover\" is not supported for nemochonk; using \"stop\" instead",
-              flush=True)
-        recovery = "stop"
     svc.reasoning_loop_recovery = recovery
     monitor_env = env if a.engine == "strata" else None
     telemetry_backend = monitor_backend(cfg, monitor_env)

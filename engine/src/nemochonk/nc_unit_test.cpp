@@ -761,6 +761,28 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
                 std::memcpy(p + 80, &d, 2);
                 std::memcpy(p + 82, &dm, 2);
             }
+        } else if (qt == NcQuantType::IQ2_XXS || qt == NcQuantType::IQ2_XS || qt == NcQuantType::IQ2_S ||
+                   qt == NcQuantType::IQ3_XXS || qt == NcQuantType::IQ3_S || qt == NcQuantType::IQ4_XS ||
+                   qt == NcQuantType::IQ1_S || qt == NcQuantType::IQ4_NL) {
+            const int blk_elems = nc_qtype_block_elems(qt);
+            const size_t bb = nc_qtype_block_bytes(qt);
+            for (int b = 0; b < K / blk_elems; ++b) {
+                uint8_t* p = row + (size_t)b * bb;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                std::memcpy(p + 0, &d, 2);
+            }
+        } else if (qt == NcQuantType::IQ1_M) {
+            for (int sb = 0; sb < K / 256; ++sb) {
+                uint8_t* p = row + (size_t)sb * 56u;
+                uint16_t d = ut_f32_to_f16(sd(rng));
+                uint16_t sc[4];
+                std::memcpy(sc, p + 48, 8);
+                sc[0] = (uint16_t)((sc[0] & 0x0FFFu) | ((d & 0x000Fu) << 12));
+                sc[1] = (uint16_t)((sc[1] & 0x0FFFu) | ((d & 0x00F0u) << 8));
+                sc[2] = (uint16_t)((sc[2] & 0x0FFFu) | ((d & 0x0F00u) << 4));
+                sc[3] = (uint16_t)((sc[3] & 0x0FFFu) | (d & 0xF000u));
+                std::memcpy(p + 48, sc, 8);
+            }
         }
     }
 }
@@ -3562,7 +3584,7 @@ static bool test_gpu_filtered_spec_sampling() {
     auto check_case = [&](const char* label, const std::vector<float>& h_logits,
                           const NcSamplingParams& sp, double tol) -> bool {
         cudaMemcpy(d_logits, h_logits.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
-        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr);
+        nc_filter_logits_f32(d_logits, V, sp.temp, sp.min_p, d_max_val, d_cand_cnt, d_cand_val, d_cand_id, 1024, nullptr, sp.top_k);
         int32_t cnt = 0;
         cudaMemcpy(&cnt, d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
         NcSamplingDist d_ref, d_gpu;
@@ -3616,10 +3638,16 @@ static bool test_gpu_filtered_spec_sampling() {
         for (int i = 0; i < 2000; ++i) lg[i] = 5.0f - 0.001f * i;
         ok &= check_case("overflow_topk20", lg, NcSamplingParams{1.0f, 0.95f, 0.0f, 20}, 1e-12);
     }
+    // Case 5 (P0-11): min_p=0, top_k=0, top_p=1 must preserve tail probability mass (no 1e-6f cut)
+    {
+        std::vector<float> lg(V, -14.0f);
+        lg[0] = 0.0f;
+        ok &= check_case("p0_11_minp0_tail", lg, NcSamplingParams{1.0f, 1.0f, 0.0f, 0}, 1e-12);
+    }
 
     cudaFree(d_logits); cudaFree(d_max_val);
     cudaFree(d_cand_cnt); cudaFree(d_cand_val); cudaFree(d_cand_id);
-    std::printf("[%s] GPU-filtered MTP speculative sampling parity (4 cases, V=%d): %s\n",
+    std::printf("[%s] GPU-filtered MTP speculative sampling parity (5 cases, V=%d): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", V, ok ? "OK" : "FAIL");
     return ok;
 }
@@ -4850,7 +4878,7 @@ static bool test_image_disk_cache() {
         d.open(root.string(), 0x1111, 2 * entry + 16, 30, dim);
         ok &= d.on();
 #ifndef _WIN32
-        ok &= (fs::status(root).permissions() & fs::perms::all) == fs::perms::owner_all;   // POSIX dir bits; Windows maps ACLs, not these
+        ok &= (fs::status(d.dir).permissions() & fs::perms::all) == fs::perms::owner_all;   // POSIX dir bits; Windows maps ACLs, not these
 #endif
         d.put(1, pic(1), toks);
         d.put(2, pic(2), toks);
@@ -4883,9 +4911,12 @@ static bool test_image_disk_cache() {
         d.put(5, pic(5), toks);
     }
     {
-        NcImageDiskCache d;                                        // another projector: the old folder goes
+        const fs::path unrelated = root / NcImageDiskCache::hex16(0xdeadbeef01234567ull);
+        fs::create_directories(unrelated, ec);
+        NcImageDiskCache d;                                        // another projector: the old marked folder goes, unrelated stays
         const std::string line = d.open(root.string(), 0x2222, 2 * entry + 16, 30, dim);
         ok &= d.index.empty() && !fs::exists(root / NcImageDiskCache::hex16(0x1111)) &&
+              fs::exists(unrelated) &&
               line.find("1 folder(s) of another projector") != std::string::npos;
     }
     fs::remove_all(root, ec);

@@ -8,7 +8,7 @@ cmake line, the manifest's archs, the driver floor, the files) is computed in ON
     python tools/packaging/nemochonk/build.py --backend cuda --variant cuda13 --dry-run            # print the plan (JSON) and stop: no compiler is started
     python tools/packaging/nemochonk/build.py --backend cuda --variant cuda13                      # Linux x86_64 / Windows x86_64 / DGX Spark (linux-aarch64, by the host)
     python tools/packaging/nemochonk/build.py --backend cuda --variant cuda12                      # the Pascal / Volta package (CUDA 12.x, STRATA_EXPERIMENTAL_SM60=ON)
-    python tools/packaging/nemochonk/build.py --backend hip --hip-archs "gfx1100;gfx1151;gfx1201"
+    python tools/packaging/nemochonk/build.py --backend hip --hip-archs "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
     python tools/packaging/nemochonk/build.py --backend hip --variant rx9070 --rocm <ROCm root>    # Linux: one package per card family (HIP_VARIANTS), from engine/src/nemochonk/hip
     python tools/packaging/nemochonk/build.py --backend sycl                                       # Intel Arc (oneAPI icx / icpx)
     python tools/packaging/nemochonk/build.py --backend metal                                      # on an Apple Silicon Mac (calls engine/src/nemochonk/metal/build_mac.sh)
@@ -67,9 +67,9 @@ PLATFORMS = ("linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64")
 CUDA_ARCHS = {"cuda13": "75;86;89;90a;120a", "cuda12": "60;61;70;75", "spark": "121a"}
 MIN_DRIVER = {"cuda13": "580.65", "cuda12": "575.51"}
 TOOLKIT_MAJOR = {"cuda13": "13", "cuda12": "12"}
-HIP_ARCHS = "gfx1030;gfx1100;gfx1151;gfx1201"
-#: the Linux HIP packages, one per card family: the variant names and archs of tools/packaging/build_hip_linux.sh
-HIP_VARIANTS = {"rx9070": "gfx1200;gfx1201", "rx7900": "gfx1100;gfx1101;gfx1102", "rx6000": "gfx1030;gfx1031;gfx1032"}
+HIP_ARCHS = "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
+#: the Linux HIP packages, one per card family: the variant names and archs of tools/packaging/build_hip_linux.sh (PR #10368 + gfx1151 Strix Halo)
+HIP_VARIANTS = {"rx9070": "gfx1200;gfx1201", "rx7900": "gfx1100;gfx1101;gfx1102", "rx6000": "gfx1030;gfx1031;gfx1032", "halo": "gfx1151", "gfx1151": "gfx1151"}
 #: the HIP build of the ncx runtime is its own CMake project (as NCSY_DIR is for SYCL): the root CMake's ncx target does not compile as HIP
 HIP_DIR = "hip"
 SYCL_TARGETS = "spir64,intel_gpu_bmg_g31"
@@ -360,7 +360,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
     cfg += list(extra_cmake or [])
     target = target or cmake_target(src)
     build_cmd = ["cmake", "--build", str(build), "--target", target, "-j", str(jobs or os.cpu_count() or 4)] if backend != "metal" else []
-    # the file the build makes: ncsy sets OUTPUT_NAME strata-nemochonk (an older ncsy tree without it makes ncsy[.exe]: execute() looks for both)
+    # the file the build makes: ncsy/hip set OUTPUT_NAME strata-nemochonk (an older tree without it makes ncsy/ncx[.exe]: execute() looks for both)
     built = [PROGRAM, target] if dialect in ("ncsy", "hip") else [target]
     commit = commit or source_commit(repo)
     build_id = make_build_id(commit, platform, backend, variant, toolkit_version)
@@ -514,13 +514,18 @@ def execute(plan: Plan, args) -> int:
                 shutil.copy2(k, stage / k.name)
             os.chmod(stage / plan["program"], 0o755)
         elif plat.startswith("linux"):
-            libsearch = [os.environ.get("CUDA_HOME", "/usr/local/cuda") + "/lib64"] if backend == "cuda" else [(os.environ.get("ROCM_PATH") or "/opt/rocm") + "/lib"] if backend == "hip" else \
-                        [str(Path(args.oneapi or "/opt/intel/oneapi") / "compiler" / "latest" / "lib")]
+            if backend == "cuda":
+                libsearch = [os.environ.get("CUDA_HOME", "/usr/local/cuda") + "/lib64"]
+            elif backend == "hip":
+                libsearch = [(os.environ.get("ROCM_PATH") or "/opt/rocm") + "/lib"]
+            else:
+                oneapi_root = Path(args.oneapi or "/opt/intel/oneapi")
+                libsearch = [str(oneapi_root / sub) for sub in ("compiler/latest/lib", "tcm/latest/lib", "umf/latest/lib", "mkl/latest/lib") if (oneapi_root / sub).is_dir()] or [str(oneapi_root / "compiler" / "latest" / "lib")]
             cmd = [sys.executable, str(PACK / "collect_libs.py"), "--binary", str(exe), "--out", str(stage)] + [x for d in libsearch for x in ("--search", d)]
             if plan["spark"]:
                 cmd += ["--also", "libcublasLt.so*"]
             if backend == "sycl":
-                cmd += ["--also", "libur_adapter_level_zero*.so*", "--bundle-system", "libz.so.1"]
+                cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
             if plan["dialect"] == "hip":      # as build_hip_linux.sh: the dlopened compiler libraries and the rocBLAS / hipBLASLt kernels of these archs
                 cmd += [x for d in ("llvm/lib", "rocm_sysdeps/lib") if (rocm / "lib" / d).is_dir() for x in ("--search", str(rocm / "lib" / d))]
                 cmd += ["--also", "libamd_comgr.so*", "--also", "libhiprtc*.so*", "--data-arch", ",".join(plan["manifest_archs"])]
@@ -570,7 +575,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=BACKENDS, required=True)
     ap.add_argument("--platform", default=None, help="default: this machine (a dry run may name another)")
-    ap.add_argument("--variant", default=None, choices=("cuda13", "cuda12", *HIP_VARIANTS), help="CUDA: cuda13 (default) or cuda12; HIP on Linux: the card family (rx9070, rx7900, rx6000)")
+    ap.add_argument("--variant", default=None, choices=("cuda13", "cuda12", *HIP_VARIANTS), help="CUDA: cuda13 (default) or cuda12; HIP on Linux: the card family (rx9070, rx7900, rx6000, halo, gfx1151)")
     ap.add_argument("--version", default="", help="not needed: the shared engine version; if given it must equal it")
     ap.add_argument("--cuda-archs", default="", help='CMake list; default "75;86;89;90a;120a" (cuda13), "60;61;70;75" (cuda12), "121a" (Spark)')
     ap.add_argument("--hip-archs", default="", help=f'default "{HIP_ARCHS}"')

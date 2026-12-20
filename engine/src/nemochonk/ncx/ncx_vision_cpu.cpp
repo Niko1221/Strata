@@ -1,4 +1,4 @@
-// ncx_vision_cpu.cpp - CPU path of the Pixtral vision encoder (see ncx_vision.hpp).
+// ncx_vision_cpu.cpp - CPU (RAM + all cores) path of the Pixtral vision encoder (see ncx_vision.hpp).
 // Numerics follow encode_images() of nemochonk_engine_v31.py: activations are rounded to bf16 at every point where
 // the reference stores a bf16 tensor; matmuls accumulate in fp32.
 #include "ncx_vision_cpu.hpp"

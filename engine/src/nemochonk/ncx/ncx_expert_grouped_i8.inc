@@ -95,8 +95,9 @@ __device__ __forceinline__ void i8_sb(const uint8_t* __restrict__ base, int rows
                     const float fa = i8_wscale<C>(ra[r]), fb = i8_wscale<C>(rb[r]);
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int iv = X16 ? ch[n][j] * 256 + cl[n][j] : ch[n][j];
-                        blk[n][j] = fmaf((float)iv, j < 2 ? fa : fb, blk[n][j]);
+                        const float fv = X16 ? fmaf(sm86q::i2f_fast(ch[n][j]), 256.0f, sm86q::i2f_fast(cl[n][j]))
+                                             : sm86q::i2f_fast(ch[n][j]);
+                        blk[n][j] = fmaf(fv, j < 2 ? fa : fb, blk[n][j]);
                     }
                 }
             }
@@ -122,13 +123,15 @@ __device__ __forceinline__ void i8_sb(const uint8_t* __restrict__ base, int rows
 constexpr int NCX_I8_XS1 = 768 + 32;    // row stride (bytes) of the staged latent: = 32 mod 128, so a half-warp's int2 loads (4 rows x 32 B) hit 32 distinct banks
 constexpr int NCX_I8_XS2 = 1024 + 32;   // the same for one 1024-wide tile of the second matrix's input
 
-// W1: h[p][r] = dot(row r of w1 (4096 x 768), z_p), grid (4096 / 128, work items), 256 threads (8 warps x 16 rows). Dynamic smem: planes + scales.
+// W1 with fused relu^2 (+ optional FWHT128) + int8 quantize epilogue -> aq[p][plane][4096], asc[p][32] (zero FP32 h DRAM round-trip!).
+// 1D expert-major grid: (4096 / 128) * need2 blocks, 256 threads (8 warps x 16 rows). Dynamic smem: planes + scales (reused for fused epilogue).
 template <bool X16, int NT>
 __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                 const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ zq, const float* __restrict__ zs,
-                                                const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
+                                                const uint8_t* __restrict__ e8p, int K10, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
     constexpr int ROWS = 4096, COLS = 768, PLANE = (8 * NT) * NCX_I8_XS1;
-    const int it = blockIdx.y;
+    const int rtile = blockIdx.x & 31;
+    const int it = blockIdx.x >> 5;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm1[];
     __shared__ __align__(16) uint32_t lut[4096];
@@ -159,7 +162,7 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
         }
     }
     __syncthreads();
-    const int row0 = blockIdx.x * 128 + warp * 16 + g;
+    const int row0 = rtile * 128 + warp * 16 + g;
     const int ntl = (cnt + 7) >> 3;
     float acc[NT][4];
     #pragma unroll
@@ -172,18 +175,37 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
         else if (d.c1 == DC_E8P) i8_sb<DC_E8P, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
         else i8_sb<DC_S3, X16, NT>(d.base, ROWS, COLS, row0, sbi, g, t, lut, e8p, xh, xl, NCX_I8_XS1, sbi * 256, xsc, sbi * 2, ntl, acc);
     }
-    // c0,c1 = row g, tokens 2t, 2t+1; c2,c3 = row g + 8
-    #pragma unroll
+    // Fused epilogue: transpose 8 tokens x 128 rows in sm1 (now free), apply clamped relu^2 + optional FWHT128 + quant128 -> aq, asc
+    float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 bytes
+    const int rA = warp * 16 + g, rB = rA + 8;
+    #pragma unroll 1
     for (int n = 0; n < NT; ++n) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int q = n * 8 + 2 * t + (j & 1);
-            if (q < cnt) h[(size_t)order[s0 + q] * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
+        if (n * 8 >= cnt) break;
+        __syncthreads();
+        sh[(2 * t + 0) * 128 + rA] = acc[n][0];
+        sh[(2 * t + 1) * 128 + rA] = acc[n][1];
+        sh[(2 * t + 0) * 128 + rB] = acc[n][2];
+        sh[(2 * t + 1) * 128 + rB] = acc[n][3];
+        __syncthreads();
+        const int q = n * 8 + warp;
+        if (q < cnt) {
+            const int p = order[s0 + q];
+            const float4 hv = *reinterpret_cast<const float4*>(sh + warp * 128 + lane * 4);
+            float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+            if (d.flags & 2) warp_fwht128(v, lane);
+            float sc;
+            uint32_t wh, wl;
+            sm86q::quant128<X16>(v, sc, wh, wl);
+            int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+            *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = wh;
+            if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + rtile * 128 + lane * 4) = wl;
+            if (lane == 0) asc[(size_t)p * 32 + rtile] = sc;
         }
     }
 }
 
 // relu^2 of the w1 outputs, H-transform when the second matrix is rotated, quantisation per 128 -> aq[p][plane][4096], as[p][32]; grid (4096 / 512, pairs), 128 threads
+// Retained for Pascal DP4A grouped experts (ncx_expert_grouped_dp4a.inc); Ampere+ INT8 MMA uses the fused epilogue in k_i8_w1 above.
 template <bool X16>
 __global__ void __launch_bounds__(128) k_expert_act_q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, const float* __restrict__ h,
                                                        float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
@@ -198,19 +220,20 @@ __global__ void __launch_bounds__(128) k_expert_act_q(const ExpDesc* __restrict_
     float sc;
     uint32_t wh, wl;
     sm86q::quant128<X16>(v, sc, wh, wl);
-    int8_t* ap = aq + (size_t)p * 8192;
+    int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
     *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
     if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
     if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
 }
 
-// W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p); grid (768 / 128, work items), 256 threads; the input is staged in tiles of 1024
+// W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p); 1D expert-major grid (768 / 128) * need2, 256 threads; input staged in tiles of 1024
 template <bool X16, int NT>
 __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                 const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ aq, const float* __restrict__ asc,
                                                 const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096, PLANE = (8 * NT) * NCX_I8_XS2;
-    const int it = blockIdx.y;
+    const int it = blockIdx.x / 6;
+    const int rtile = blockIdx.x - it * 6;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm2[];
     __shared__ __align__(16) uint32_t lut[4096];
@@ -223,7 +246,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     const uint8_t* base = d.base + d.w2off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (d.c2 == DC_S3) sm86q::init_s3_lut(lut);
-    const int row0 = blockIdx.x * 128 + warp * 16 + g;
+    const int row0 = rtile * 128 + warp * 16 + g;
     const int ntl = (cnt + 7) >> 3;
     float acc[NT][4];
     #pragma unroll
@@ -237,7 +260,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
             const int q = i >> 6, c16 = i & 63;
             uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
             if (q < cnt) {
-                const int8_t* ap = aq + (size_t)order[s0 + q] * 8192 + kt * 1024 + c16 * 16;
+                const int8_t* ap = aq + (size_t)order[s0 + q] * (X16 ? 8192 : 4096) + kt * 1024 + c16 * 16;
                 vh = *reinterpret_cast<const uint4*>(ap);
                 if constexpr (X16) vl = *reinterpret_cast<const uint4*>(ap + 4096);
             }
@@ -288,9 +311,9 @@ __global__ void __launch_bounds__(192) k_zq(const __nv_bfloat16* __restrict__ zb
         if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
     }
 }
-static int8_t* g_zq_dev[16] = {};
-static float* g_zs_dev[16] = {};
-static int g_zq_cap_dev[16] = {};
+static int8_t* g_zq[16] = {};
+static float* g_zs[16] = {};
+static int g_zq_cap[16] = {};
 
 static int g_grouped_i8 = 0;  // 0 = TF32 grouped experts, 1 = int8 activation plane, 2 = two planes (hi * 256 + lo); arch table / NCX_GROUPED_I8
 
@@ -299,28 +322,23 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
                             const int* order, const int* wl_e, const int* wl_s, const int* wl_c, const int* ng, int need2, cudaStream_t st) {
     const size_t smem1 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS1 + (8 * NT) * 8 * sizeof(float);
     const size_t smem2 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS2 + (8 * NT) * 8 * sizeof(float);
-    static bool attr_set_dev[16] = {};
-    int gdev8 = 0;
-    (void)cudaGetDevice(&gdev8);
-    if (gdev8 < 0 || gdev8 >= 16) gdev8 = 0;
-    int8_t*& g_zq = g_zq_dev[gdev8];
-    float*& g_zs = g_zs_dev[gdev8];
-    int& g_zq_cap = g_zq_cap_dev[gdev8];
-    bool& attr_set = attr_set_dev[gdev8];   // per-device: cudaFuncSetAttribute is per device context
-    if (!attr_set) {
-        attr_set = true;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 15;
+    static bool attr_set[16] = {};
+    if (!attr_set[dev]) {
+        attr_set[dev] = true;
         cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_i8_w2<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
     }
-    if (g_cur_T > g_zq_cap) {
-        if (g_zq) { cudaFree(g_zq); cudaFree(g_zs); }
-        g_zq_cap = std::max(g_cur_T, 1024);
-        if (cudaMalloc(&g_zq, (size_t)g_zq_cap * 3072) != cudaSuccess || cudaMalloc(&g_zs, (size_t)g_zq_cap * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
+    if (g_cur_T > g_zq_cap[dev]) {
+        if (g_zq[dev]) { cudaFree(g_zq[dev]); cudaFree(g_zs[dev]); }
+        g_zq_cap[dev] = std::max(g_cur_T, 1024);
+        if (cudaMalloc(&g_zq[dev], (size_t)g_zq_cap[dev] * 3072) != cudaSuccess || cudaMalloc(&g_zs[dev], (size_t)g_zq_cap[dev] * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
     }
-    k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq, g_zs);
-    k_i8_w1<X16, NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq, g_zs, e8p, K10, sc.h);
+    k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq[dev], g_zs[dev]);
+    k_i8_w1<X16, NT><<<32 * need2, 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq[dev], g_zs[dev], e8p, K10, clamp_scale, sc.aq, sc.as);
     if (g_probe) g_probe("x_w1");
-    k_expert_act_q<X16><<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-    k_i8_w2<X16, NT><<<dim3(768 / 128, need2), 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
+    k_i8_w2<X16, NT><<<6 * need2, 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
     if (g_probe) g_probe("x_w2");
 }

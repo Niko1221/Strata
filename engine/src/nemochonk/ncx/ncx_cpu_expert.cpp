@@ -540,3 +540,18 @@ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
 }
 
 }  // namespace ncx
+
+#if defined(NCX_CPUX_HAVE_X86)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC target("avx,sse4.2,ssse3")
+#elif defined(__clang__)
+#pragma clang attribute push (__attribute__((target("avx,sse4.2,ssse3"))), apply_to = function)
+#endif
+#include "ncx_cpu_expert_avx1.inc"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#elif defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif

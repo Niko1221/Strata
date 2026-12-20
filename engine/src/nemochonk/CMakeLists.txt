@@ -266,10 +266,16 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+if(NEMOCHONK_HIP)
+  # HIP: ncx_peer.cu is NVIDIA PTX, so the HIP build uses the one-card stub.
+  add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer_hip_stub.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+  set_source_files_properties(ncx/ncx_main.cu ncx/ncx_kernels.cu ncx/ncx_vision.cu PROPERTIES LANGUAGE HIP)
+else()
+  add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+endif()
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
-target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo> $<$<COMPILE_LANGUAGE:HIP>:-O3>)
 # `--version` prints the shared engine version (engine/CMakeLists.txt), as build.py and verify_pkg.py check
 target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
 # NCX_FLEET_RPATH: the fleet tarball layout (CUDA libs in lib/ next to the binary, DT_RPATH $ORIGIN:$ORIGIN/lib).  Off for release packages:
@@ -282,11 +288,19 @@ if(_nc_target_cuda_archs)
   set_target_properties(ncx PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
 
-# ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
+# ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS/hipBLAS, CPU via AVX2 threads) ----
 add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+if(NEMOCHONK_HIP)
+  # ncx_vision_test.cpp has no device code. Compiling it as HIP links through the HIP driver, which puts the ROCm runtime directory on the rpath.
+  set_source_files_properties(ncx/ncx_vision.cu ncx/ncx_kernels.cu ncx/ncx_vision_test.cpp PROPERTIES LANGUAGE HIP)
+endif()
 target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${_engine_root}/third_party/stb)
-target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
-target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
+if(NEMOCHONK_HIP)
+  target_link_libraries(ncx_vision PUBLIC nemochonk_core ncx_zstd Threads::Threads)
+else()
+  target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
+endif()
+target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo> $<$<COMPILE_LANGUAGE:HIP>:-O3>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
 add_executable(ncx_vision_test ncx/ncx_vision_test.cpp)
 target_link_libraries(ncx_vision_test PRIVATE ncx_vision)
@@ -304,10 +318,10 @@ if(_nc_target_cuda_archs)
 endif()
 
 # ---- ncx CPU routed experts (nc-cuda lane): compute VRAM-pool misses in place on the CPU from RAM slabs ----
-# Baseline TU (pool, scalar kernels, dispatch) + AVX1 / AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
+# Baseline TU (pool, scalar kernels, AVX1, dispatch) + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime.
 set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
-  list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx1.cpp ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
+  list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
        ncx/ncx_cpu_expert_avx512vnni.cpp)
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
@@ -317,14 +331,12 @@ target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
   if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
     target_compile_options(ncx_cpuexp PRIVATE -O3)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
@@ -335,9 +347,16 @@ endif()
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
 
 add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+if(NEMOCHONK_HIP)
+  set_source_files_properties(ncx/ncx_kernels.cu PROPERTIES LANGUAGE HIP)
+endif()
 target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
-target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
+if(NEMOCHONK_HIP)
+  target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd nemochonk_core)
+else()
+  target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
+endif()
+target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr> $<$<COMPILE_LANGUAGE:HIP>:-O3>
                        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")

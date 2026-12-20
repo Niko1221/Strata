@@ -50,10 +50,14 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
                 "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp")
 # Tier-scoped namespace prefixes whose non-weak entry points are compiled in a dedicated wide-ISA TU and reached
 # strictly behind a runtime CPU feature check (e.g. sk_dispatch.cpp / nc_sk_dispatch.cpp).
-WIDE_NS_MARKERS = (
-    "strata::quant::sk::avx512::",
-    "@avx512@sk@quant@strata@@",
-)
+def _matches_wide_ns(name: str) -> bool:
+    if name.startswith("strata::quant::sk::avx512::"):
+        return True
+    if name.startswith("?"):
+        q = name.find("@")
+        if q > 1 and name[q:].startswith("@avx512@sk@quant@strata@@"):
+            return True
+    return False
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
@@ -85,7 +89,7 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
     if obj is not None and not any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS):
         return "wide-ISA code outside the wide-ISA translation units (object %s)" % obj
-    if anon or base in WIDE_PUBLIC or any(m in name for m in WIDE_NS_MARKERS):
+    if anon or base in WIDE_PUBLIC or _matches_wide_ns(name):
         return None
     return "wide-ISA code in an unlisted public function"
 

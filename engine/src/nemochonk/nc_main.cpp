@@ -2,8 +2,9 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_strata.hpp"
-#ifndef STRATA_USE_HIP
+#if !defined(STRATA_USE_HIP) && __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>   // NC_PROF_LAST_TG (CUDA only)
+#define NC_HAVE_CUDA_PROFILER_API 1
 #endif
 #include "nc_tekken.hpp"
 #include "nc_image_ids.hpp"
@@ -17,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -257,9 +259,14 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
+#if defined(STRATA_USE_HIP)
+    const char* backend_name = "hip";
+#else
+    const char* backend_name = "cuda";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=%s gpus=%d blocks=%d vocab=%d chunk=%d "
                 "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d conversation_cache_mib=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
+                backend_name, pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
                 (int)pl.mtp_loaded, (int)eng.has_mmproj(), eng.conversation_cache_mib());
@@ -915,6 +922,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     return 0;
 }
 
+volatile std::sig_atomic_t g_nc_http_stop = 0;
+void nc_http_signal_handler(int) { g_nc_http_stop = 1; }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1107,7 +1117,12 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
-        return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+        g_nc_http_stop = 0;
+        std::signal(SIGINT, nc_http_signal_handler);
+        std::signal(SIGTERM, nc_http_signal_handler);
+        const int rc = run_openai_http_server(eng, tok, opts, http_cfg, sample_logits, &g_nc_http_stop);
+        eng.unload();
+        return rc;
     }
 
     // NC_KL_DUMP=OUT with NC_BENCH_PROMPT_FILE and --bench: teacher-forced decode for KL comparisons between weight
@@ -1205,8 +1220,10 @@ int main(int argc, char** argv) {
 
                 eng.reset_stats();
                 const bool prof_tg = std::getenv("NC_PROF_LAST_TG") && rep == bench_repeats - 1;   // nsys --capture-range=cudaProfilerApi
-#ifndef STRATA_USE_HIP
+#ifdef NC_HAVE_CUDA_PROFILER_API
                 if (prof_tg) cudaProfilerStart();
+#else
+                (void)prof_tg;
 #endif
                 auto tg0 = std::chrono::steady_clock::now();
                 int generated = 0;
@@ -1229,7 +1246,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 auto tg1 = std::chrono::steady_clock::now();
-#ifndef STRATA_USE_HIP
+#ifdef NC_HAVE_CUDA_PROFILER_API
                 if (prof_tg) cudaProfilerStop();
 #endif
                 double tg_s = std::chrono::duration<double>(tg1 - tg0).count();

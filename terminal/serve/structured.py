@@ -18,9 +18,6 @@ class StructuredOutputError(RuntimeError):
 class _ObjectOnly:
     """The validator for json_object, and for json_schema without jsonschema: one JSON object."""
 
-    def __init__(self, schema: dict | None = None):
-        self.schema = schema if isinstance(schema, dict) else {"type": "object"}
-
     def iter_errors(self, value):
         if not isinstance(value, dict):
             yield _ObjectError()
@@ -123,17 +120,25 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def schema_of(validator) -> dict | None:
-    """Return the normalized JSON Schema attached to a validator built by `prepare_format`."""
-    if validator is None:
+def format_schema(response_format):
+    """The schema a model that takes its response schema natively (NemoChonk's `[MODEL_SETTINGS]` `json_schema`) is given, as mistral_common's Tekken v15 builds it: the request's
+    own `json_schema.schema` UNCHANGED (name, description and strict are not part of it), or for `json_object` {"anyOf": [{"type": "object"}, {"type": "array"}]}.  None for no format or
+    text.  Call it after prepare_format has accepted the format."""
+    if not isinstance(response_format, dict):
         return None
-    if isinstance(validator, _Repairing):
-        return schema_of(validator.inner)
-    schema = getattr(validator, "schema", None)
-    return schema if isinstance(schema, dict) else None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        return schema if isinstance(schema, dict) else None
+    return None
 
 
 def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
+    """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
+    format_schema): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -171,7 +176,7 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
                 check_refs(value)
     check_refs(schema)
     if modules is None:
-        validator = _ObjectOnly(schema)
+        validator = _ObjectOnly()
     else:
         validators, SchemaError, Registry, NoSuchResource = modules
 
@@ -184,9 +189,9 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
-    if response_format.get("repair_latex_escapes") is True:
-        validator = _Repairing(validator)
     if not inject_prompt:
+        if response_format.get("repair_latex_escapes") is True:
+            validator = _Repairing(validator)
         return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
@@ -197,6 +202,8 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                       "what you write once you are done with the tools.")
+    if response_format.get("repair_latex_escapes") is True:
+        validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""

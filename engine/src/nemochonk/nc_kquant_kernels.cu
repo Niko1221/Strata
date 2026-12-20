@@ -2214,15 +2214,14 @@ void nc_kquant_linear(cublasHandle_t handle,
     // Safety net: types without a native launch_dequant_t kernel must not fall through to the
     // no-op dequant + cublasGemmEx path; chunk M into <=6-row GEMV tiles instead.
     if (M > 6 && !nc_dequant_t_supports(W.qtype)) {
-        const uint8_t* img = A_act_img;
-        if (img == nullptr) {
-            nc_quant_bf16_to_act_img(A, act_scratch, M, K, stream);
-            img = act_scratch;
-        }
         const size_t cs = nc_act_img_col_bytes(K);
         for (int m = 0; m < M; m += 6) {
             const int mc = (M - m < 6) ? (M - m) : 6;
-            launch_kquant_gemv_any<__nv_bfloat16>(W.qtype, W.raw, img + (size_t)m * cs,
+            const uint8_t* img = A_act_img ? (A_act_img + (size_t)m * cs) : act_scratch;
+            if (A_act_img == nullptr) {
+                nc_quant_bf16_to_act_img(A + (int64_t)m * K, act_scratch, mc, K, stream);
+            }
+            launch_kquant_gemv_any<__nv_bfloat16>(W.qtype, W.raw, img,
                                                   C + (int64_t)m * N, mc, N, K, stream);
         }
         return;

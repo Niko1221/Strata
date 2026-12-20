@@ -298,7 +298,8 @@ class Plan(unittest.TestCase):
 
     def test_the_card_gives_all_but_the_engines_margin(self):
         p = N.plan("Ultra", [24.0], 64.0, profile="performance")
-        per_fixed = N.fixed_gib(1, p["dmtp5"]) + N.kv_gib(p["ctx"], p["kv"], p["dmtp5"]) + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
+        kv_now = N.kv_gib(min(p["ctx"], N.ELASTIC_KV_INIT_CTX) if p["elastic"] else p["ctx"], p["kv"], p["dmtp5"])
+        per_fixed = N.fixed_gib(1, p["dmtp5"], 24.0) + kv_now + (F.gib_of(F.VISION_FILE) if p["vision_device"] == "gpu" else 0.0)
         self.assertAlmostEqual(p["experts_vram_gib"], round(24.0 - per_fixed - F.ENGINE_VRAM_MARGIN_GIB, 2), delta=0.01)
 
     def test_the_persons_gpu_number_shrinks_the_card_only_then(self):
@@ -335,10 +336,14 @@ class Plan(unittest.TestCase):
         self.assertAlmostEqual(float(value(p["memory_args"], "--ram-gib")), EXPERTS, delta=0.01)
         self.assertNotIn("--vram-gib", p["memory_args"])
         self.assertNotIn("--ram-gib", p["args"])                                  # the run config carries none: serve makes it at every start
-        p = N.launch_plan("Ultra", [card(0, 24.0), card(1, 16.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        p = N.launch_plan("Compact", [card(0, 24.0), card(1, 24.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
         self.assertEqual(float(value(p["memory_args"], "--vram-gib")), 22.0)
-        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 14.0)
+        self.assertEqual(float(value(p["memory_args"], "--vram-gib1")), 22.0)
         self.assertEqual(p["profile"], "work")
+        # Non-peer pair (2x12 GB Compact): single-GPU pool+RAM, no --vram-gib1
+        p2 = N.launch_plan("Compact", [card(0, 12.0), card(1, 12.0)], 64.0, profile="work", ram_available_gib=60.0, vram_reserve_mib=2048)
+        self.assertEqual(float(value(p2["memory_args"], "--vram-gib")), 10.0)
+        self.assertNotIn("--vram-gib1", p2["memory_args"])
 
 
 class HostPin(unittest.TestCase):

@@ -30,6 +30,22 @@
 Recomendamos **primeiro a ISTA-DASLab**, depois a **Unsloth** e outros provedores, quando um modelo compatível cabe na memória.
 
 <details>
+<summary><b>NemoChonk-Nano-95B-A7B</b> · Mistral 5 Nano</summary>
+
+| Pacote | Tamanho | Feito para |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | Qualidade máxima (47 GiB VRAM + RAM) |
+| **Strata Compact** | 35.53 GiB | Configurações menores (40 GiB VRAM + RAM) |
+
+Arquivos opcionais: **rascunhador DMTP-5** (1.00 GiB) e **Vision** (1.62 GiB).
+
+Inicia a partir de uma placa de vídeo de 8 GiB com transbordo para RAM ou SSD e roda mais rápido com mais memória.
+
+[Pacotes do Strata no Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Guia do motor](../NEMOCHONK.md)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
 
 | Pacote | Tamanho | Feito para |
@@ -76,6 +92,21 @@ O número no nome indica a memória RAM para a qual o pacote foi feito.
 </details>
 
 <details>
+<summary><b>Ling-3.2-Air</b> · inclusionAI</summary>
+
+| Pacote | Tamanho | Feito para |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB+ de RAM ou 128 GiB de memória unificada |
+
+Arquivos opcionais: **rascunhador MTP** (0.92 GiB) e **Vision** (0.81 GiB).
+
+Um único pacote roda em todos os computadores compatíveis, distribuindo os especialistas entre a placa de vídeo, a RAM ou o SSD conforme necessário.
+
+[Pacotes do Ling-3.2-Air no Hugging Face](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
+
+</details>
+
+<details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. Esses são os pacotes documentados atualmente para este modelo.
@@ -115,7 +146,7 @@ Não sabe o que cabe? [Escolha um modelo para o seu computador](../MODELS.md#pic
 
 Instale o aplicativo, escolha um modelo e comece a conversar. Há um instalador por sistema. Na primeira vez que abre, o aplicativo baixa o motor da sua placa de vídeo. [Ajuda com o instalador](../INSTALL.md#the-app).
 
-<sub>Arquivos: `Strata-0.2.35-windows-x64-setup.exe` · `Strata-0.2.35-linux-x86_64.AppImage` · `Strata-0.2.35-macos-arm64.dmg`</sub>
+<sub>Arquivos: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicativo de desktop do Strata com um chat e uma prévia do código ao vivo lado a lado">
@@ -168,13 +199,14 @@ Siga as instruções para baixar e iniciar um modelo. [Guia do Terminal](../TERM
 
 | Hardware compatível | Guia |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** | [Instalação para NVIDIA](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [Instalação para AMD](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [Instalação para RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Instalação para Intel](../INTEL_ARC.md) |
-| **Apple Silicon · M1 ou mais novo** | [Instalação para Mac](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Instalação para Strix Halo](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [Instalação para DGX Spark](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** · Windows e Linux | [Instalação para NVIDIA](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows e Linux | [GPUs NVIDIA mais antigas](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 e AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows e Linux | [Instalação para AMD](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows e Linux | [Instalação para RX 6000](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows e Linux | [Instalação para Strix Halo](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / Série B** · Windows e Linux | [Instalação para Intel](../INTEL_ARC.md) |
+| **Apple Silicon · M1 ou mais novo** · macOS | [Instalação para Mac](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [Instalação para DGX Spark](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
