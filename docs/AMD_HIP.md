@@ -603,10 +603,11 @@ On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP nu
 ## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
-host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
-must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
-PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
-default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards and to the
+RX 6800 XT (gfx1030, [below](#rx-6800-xt-gfx1030)), which takes the RX 6700 XT's RDNA2 path: the card must name itself
+"RX 7900 XT", "RX 6700 XT" or "RX 6800 XT" (an XTX, a GRE, an RX 6750 XT, an RX 6800, an RX 6900 XT or a laptop chip with the same
+PCI ID is refused; the PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one
+refusal line and runs the default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
 keeps the default CPU code.
 
 It changes the answers in the last bits. `STRATA_RDNA23_EXACT=1` (with `STRATA_RDNA23=1`) keeps the parts that are meant to give
@@ -650,6 +651,33 @@ The other switches act only when `STRATA_RDNA23=1` took the card:
 Two existing settings change with it: `STRATA_Q4_OPT` (the qwen4-opt kernels of a HIP q4_lite build run only on these cards with
 `STRATA_RDNA23=1`; `STRATA_Q4_OPT=0` turns them off) and `STRATA_KQ512_MIN` (the token floor of the AVX-512 CPU expert rows is 1
 instead of 8).
+
+### RX 6800 XT (gfx1030)
+
+The RX 6800 XT (Navi 21: 72 CUs, which HIP counts as 36 on Windows, and 16 GB) takes the RX 6700 XT's path: the guard gives it the
+same card value, so the engine's lines still name an RX 6700 XT. Its PCI ID (0x73BF) is also the RX 6800 and the RX 6900 XT, which
+are not measured and stay refused. Only the shared guard (`rdna23_opt.hpp`, the `strata` binary) takes it; the guard of
+`strata-q4-lite` (`q4_rdna23.cu`) was not measured on it and is unchanged.
+
+Measured on one RX 6800 XT, Windows 11, a Ryzen 7 5700X (AVX2: the AVX-512 parts stay off), PCIe 4.0 x16, 32 GB DDR4; engine
+0.1.76 hip-rdna2 (`strata`, guard patched to the rule above), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, `--kv int8 --max-context 29696
+--vram-reserve-mib 1280 --expert-cache auto`, MTP `--spec 3`, about 8,650 of the 10,240 experts in VRAM. Each start: nine 512-token
+answers at temperature 0.6, three 7,301-token prompts, four 256-token greedy answers; starts interleaved, means of the starts:
+
+| Run config `env` | Starts | Decode, sampled (tok/s) | Prompt, 7.3K tokens (tok/s) | Decode, greedy (tok/s) |
+| --- | --- | --- | --- | --- |
+| none | 8 | 119.9 (108.9-125.7) | 1,126 (1,091-1,159) | 105.0 (93.8-114.7) |
+| `STRATA_RDNA23=1` | 7 | 124.8 (118.7-130.0) | 1,241 (1,200-1,273) | 102.2 (95.3-114.1) |
+| `STRATA_RDNA23=1 STRATA_RDNA23_EXACT=1` | 6 | 130.9 (125.0-137.8) | 1,084 (1,060-1,121) | 110.5 (98.6-125.7) |
+
+On this AVX2 host the two settings trade: `STRATA_RDNA23=1` reads prompts 10% faster (exact permutation test on the start means,
+p < 0.001) and its decode gain (+4%, p = 0.10) is not established; with `STRATA_RDNA23_EXACT=1` decode is 9% faster (p = 0.003)
+and prompts 4% slower (p = 0.01). Under EXACT the engine keeps the default expert placement (the same resident pairs and pinned
+ranges as without the switch), so the decode gain comes from the kernels; without EXACT the placement changes (`--pcie-frac 0`,
+the CPU share), which is where the prompt gain and the decode cost would come from. `STRATA_RDNA23_KEEP_PCIE=1` (1 start) and
+`STRATA_RDNA23_NO_MTP_SUB=1` with it (2 starts) did not change this picture. Greedy answers already differ between two starts of
+the unchanged engine (from the 25th character on), so they cannot show whether the path changes the answers; they read the same.
+No start failed and no refusal line was printed.
 
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 

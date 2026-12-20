@@ -1,6 +1,6 @@
-// src/core/rdna23_match_test.cpp - which cards STRATA_RDNA23 takes (rdna23_match_props, header only, no GPU): the RX 7900 XT and the RX 6700 XT, by
-// name; the PCI ID only when the runtime gives no model name.  The other parts that share the PCI IDs (0x73DF: RX 6750 XT, RX 6800M, RX 6850M XT;
-// 0x744C: RX 7900 XTX, RX 7900 GRE) are refused.
+// src/core/rdna23_match_test.cpp - which cards STRATA_RDNA23 takes (rdna23_match_props, header only, no GPU): the RX 7900 XT, the RX 6700 XT and
+// the RX 6800 XT, by name; the PCI ID only when the runtime gives no model name.  The other parts that share the PCI IDs (0x73DF: RX 6750 XT,
+// RX 6800M, RX 6850M XT; 0x744C: RX 7900 XTX, RX 7900 GRE; 0x73BF: RX 6800, RX 6900 XT) are refused.
 #include "strata/core/rdna23_opt.hpp"
 
 #include <cstdio>
@@ -19,6 +19,18 @@ static Rdna23Props navi22(const char* name, uint16_t pci, int cus = 40, unsigned
     p.gcnArchName = "gfx1031";
     p.multiProcessorCount = cus;
     p.totalGlobalMem = gib << 30;
+    p.name = name;
+    p.pci_device_id = pci;
+    return p;
+}
+
+static Rdna23Props navi21(const char* name, uint16_t pci, int cus, unsigned long long bytes) {
+    Rdna23Props p{};
+    p.integrated = 0;
+    p.warpSize = 32;
+    p.gcnArchName = "gfx1030";
+    p.multiProcessorCount = cus;
+    p.totalGlobalMem = bytes;
     p.name = name;
     p.pci_device_id = pci;
     return p;
@@ -48,6 +60,24 @@ int main() {
     CHECK(rdna23_match_props(navi22("", 0x73df)) == Rdna23Card::Rx6700Xt);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x0000)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x73ff)) == Rdna23Card::None);   // RX 6600 XT's ID
+    // Navi 21, PCI 0x73BF: only the 6800 XT, on the RDNA2 path; 17163091968 B is what HIP reports on Windows (36 WGPs), 72 is the CU count
+    const unsigned long long navi21_16g = 17163091968ull;
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6800 XT", 0x73bf, 36, navi21_16g)) == Rdna23Card::Rx6700Xt);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6800 XT", 0x73bf, 72, navi21_16g)) == Rdna23Card::Rx6700Xt);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6800", 0x73bf, 30, navi21_16g)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6800", 0x73bf, 60, navi21_16g)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6900 XT", 0x73bf, 40, navi21_16g)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6900 XT", 0x73bf, 36, navi21_16g)) == Rdna23Card::None);   // by name, whatever the counts
+    CHECK(rdna23_match_props(navi21("AMD Radeon", 0x73bf, 36, navi21_16g)) == Rdna23Card::Rx6700Xt);
+    CHECK(rdna23_match_props(navi21("AMD Radeon", 0x73bf, 40, navi21_16g)) == Rdna23Card::None);   // the 6900 XT's counts
+    CHECK(rdna23_match_props(navi21("AMD Radeon", 0x0000, 36, navi21_16g)) == Rdna23Card::None);
+    CHECK(rdna23_match_props(navi21("AMD Radeon RX 6800 XT", 0x73bf, 36, 12ull << 30)) == Rdna23Card::None);   // not its memory
+    // the 6800 XT's name on another arch is not enough
+    Rdna23Props q = navi21("AMD Radeon RX 6800 XT", 0x73bf, 36, navi21_16g);
+    q.gcnArchName = "gfx1031";
+    CHECK(rdna23_match_props(q) == Rdna23Card::None);
+    q.gcnArchName = "gfx1030:xnack-";
+    CHECK(rdna23_match_props(q) == Rdna23Card::Rx6700Xt);
     // Navi 31, PCI 0x744C: only the 7900 XT
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XT", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 96, 24)) == Rdna23Card::None);
