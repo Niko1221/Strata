@@ -308,6 +308,41 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;
+        if (line.rfind("IMG ", 0) == 0) {
+            if (!engine.has_mmproj()) {
+                std::printf("ERR no_mmproj\n");
+                std::fflush(stdout);
+                continue;
+            }
+            // IMG <pos0> <n_tokens> <raw_f32_path>
+            std::istringstream iss(line.substr(4));
+            int pos0 = 0, n_tok = 0;
+            std::string fpath;
+            if (!(iss >> pos0 >> n_tok >> fpath) || pos0 < 0 || n_tok <= 0) {
+                std::printf("ERR IMG requires <pos0> <n_tokens> <f32_path>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const size_t n_floats = static_cast<size_t>(n_tok) * cfg.n_embd;
+            FILE* f = std::fopen(fpath.c_str(), "rb");
+            if (!f) {
+                std::printf("ERR cannot open image embedding file\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<float> buf(n_floats);
+            const size_t got = std::fread(buf.data(), sizeof(float), n_floats, f);
+            std::fclose(f);
+            if (got != n_floats) {
+                std::printf("ERR short read on image embedding file\n");
+                std::fflush(stdout);
+                continue;
+            }
+            engine.ingest_embeddings(buf.data(), n_tok, pos0);
+            std::printf("IMG_OK %d\n", n_tok);
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) {
             std::printf("ERR this engine serves GEN, STOP and QUIT only (got: %.64s)\n", line.c_str());
             std::fflush(stdout);
@@ -428,6 +463,7 @@ void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--gpus 1|2] [--capacity N]\n"
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N]\n"
+              << "                 [--mmproj PATH] [--mmproj-ram 0|1]\n"
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
@@ -446,6 +482,8 @@ int main(int argc, char** argv) {
         std::string kv_arg = "fp16";
         bool elastic = false;
         int kv_init_tokens = 4096;
+        std::string mmproj_path;
+        bool mmproj_keep_ram = true;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
 
@@ -463,6 +501,8 @@ int main(int argc, char** argv) {
                 elastic = (v == "1" || v == "on" || v == "true");
             }
             else if (a == "--kv-init" && i + 1 < argc) kv_init_tokens = std::max(256, std::stoi(argv[++i]));
+            else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
+            else if (a == "--mmproj-ram" && i + 1 < argc) mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
@@ -496,7 +536,8 @@ int main(int argc, char** argv) {
             return 2;
         }
 
-        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens);
+        GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
+                             mmproj_path, mmproj_keep_ram);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));

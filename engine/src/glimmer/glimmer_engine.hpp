@@ -35,12 +35,19 @@ class GlimmerEngine {
 public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                   int gpus, int max_context, KvMode kv_mode = KvMode::Fp16,
-                  bool elastic = false, int kv_init_tokens = 4096);
+                  bool elastic = false, int kv_init_tokens = 4096,
+                  const std::string& mmproj_path = "", bool mmproj_keep_ram = true);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
     size_t device_bytes(int dev) const;
+    bool has_mmproj() const;
+    const std::string& mmproj_path() const;
+
+    // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
+    // directly into the target KV cache starting at pos0.
+    void ingest_embeddings(const float* emb_f32, int T, int pos0);
 
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
     // returning false from on_delta stops generation early.

@@ -267,6 +267,8 @@ struct GlimmerEngine::Impl {
     bool elastic = false;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
+    std::string mmproj_path;
+    bool mmproj_keep_ram = true;
     static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
@@ -288,9 +290,10 @@ struct GlimmerEngine::Impl {
     bool graph_draft_tried = false;
 
     Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context,
-         KvMode kv, bool use_elastic, int init_tokens)
+         KvMode kv, bool use_elastic, int init_tokens, const std::string& mmproj, bool mmproj_ram)
         : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
-          kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))) {
+          kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
+          mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
         model.load(target_gguf, draft_gguf, gpus);
 
         const auto& cfg = model.cfg;
@@ -830,6 +833,19 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    void forward_target_embeddings(const float* emb_f32, int T, int pos0, bool compute_logits, bool capture_taps) {
+        const int H = model.cfg.n_embd;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, emb_f32,
+                                           static_cast<size_t>(T) * H * sizeof(float),
+                                           cudaMemcpyHostToDevice, ws[0].stream));
+        forward_target_body(T, compute_logits, capture_taps);
+    }
+
     void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps) {
         const int H = model.cfg.n_embd;
         model.dequant_embeddings_to_f32(token_ids, T, h_emb.data());
@@ -1090,8 +1106,10 @@ struct GlimmerEngine::Impl {
 
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                              int gpus, int max_context, KvMode kv_mode,
-                             bool elastic, int kv_init_tokens)
-    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode, elastic, kv_init_tokens)) {}
+                             bool elastic, int kv_init_tokens,
+                             const std::string& mmproj_path, bool mmproj_keep_ram)
+    : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
+                                   elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram)) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
@@ -1099,6 +1117,25 @@ const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }
 size_t GlimmerEngine::device_bytes(int dev) const {
     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+}
+bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+
+void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
+    if (T <= 0 || !emb_f32) return;
+    if (pos0 + T > impl_->max_ctx) {
+        throw std::runtime_error("ingest_embeddings exceeds max_context");
+    }
+    impl_->ensure_kv_mapped(pos0 + T);
+    for (int off = 0; off < T; off += Impl::kMaxChunk) {
+        const int chunk = std::min(Impl::kMaxChunk, T - off);
+        impl_->forward_target_embeddings(
+            emb_f32 + static_cast<size_t>(off) * impl_->model.cfg.n_embd,
+            chunk, pos0 + off, false, impl_->model.df_cfg.enabled);
+        if (impl_->model.df_cfg.enabled) {
+            impl_->ingest_draft_taps(chunk, pos0 + off);
+        }
+    }
 }
 
 std::vector<int32_t> GlimmerEngine::generate(
