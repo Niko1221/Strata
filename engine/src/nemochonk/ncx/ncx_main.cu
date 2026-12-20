@@ -415,7 +415,9 @@ struct Engine {
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
     int peer_dev = -1;
-    bool peer_staged = false;
+    bool peer_staged = false, peer_pool = false;
+    std::vector<uint8_t> peer_own1;
+    int peer_expert_count = 0;
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     int cpu_threads = -1, cpu_admit = 3;
@@ -1283,7 +1285,10 @@ void Engine::alloc_row_scratch(size_t T) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
-    if (peer_dev >= 0) { setup_experts_peer(); return; }
+    if (peer_dev >= 0) {
+        setup_experts_peer();
+        if (!peer_pool) return;
+    }
     const double t0 = now_s();
     const size_t total_experts = pack.experts.size();
     const uint64_t n4 = pack.sec_len[4];
@@ -1297,7 +1302,7 @@ void Engine::setup_experts() {
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
-    tier.full = (n4 + (64ull << 20) <= avail);
+    tier.full = !peer && (n4 + (64ull << 20) <= avail);
     // the table of every slab
     std::vector<ncx::ExpDesc> tab(total_experts);
     auto fix_flags = [&](const ncx::Expert& x) {
@@ -1364,12 +1369,15 @@ void Engine::setup_experts() {
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[(size_t)a].p_hit > pack.experts[(size_t)b].p_hit; });
+    // One filtered order drives slot sizing, RAM pinning, calibration and seeding.
+    if (peer) order.erase(std::remove_if(order.begin(), order.end(), [&](int g) { return peer_own1[g]; }), order.end());
     const size_t hot_bytes = pool_bytes - (size_t)tier.nscratch * tier.slot_bytes;
     {
         size_t off = 0;
         int nh = 0;
         for (int g : order) {
-            const uint32_t b = pack.experts[(size_t)g].bytes;
+            // A peer can take every large hot slab. Keep one slot able to admit any decode miss.
+            const uint32_t b = peer && nh == 0 ? max_slab : pack.experts[(size_t)g].bytes;
             if (off + b > hot_bytes) break;
             tier.slot_off.push_back(off);
             tier.slot_cap.push_back(b);
@@ -1568,6 +1576,12 @@ void Engine::setup_experts() {
         for (size_t sl = 0; sl < total_experts / NEXP; ++sl) tab_build_layer((int)sl);
         CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
     }
+    if (peer) {
+        std::fprintf(stderr, "[ncx] experts: PEER-POOL (%s), GPU%d %.2f GiB (%d experts) + GPU0 POOL %.2f GiB (%d hot + %d scratch) + pinned RAM %.2f GiB\n",
+                     peer->p2p() ? "P2P" : "host-staged", peer_dev, peer->shard_bytes(1) / 1073741824.0, peer_expert_count,
+                     pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, tier.pin_bytes / 1073741824.0);
+        return;
+    }
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM), pinned RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, tier.pin_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
                  now_s() - t0);
@@ -1724,7 +1738,9 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     // sp-moe: a decode step (T <= 8) stages the table and the pair list in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
     // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
-    const bool ring = (T <= 8) && h_tab_ring != nullptr;
+    // A filtered pool may have just one slot large enough for a miss. Multi-row
+    // decode can then issue more groups than the 16 entries of the pinned ring.
+    const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1);
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
     ncx::ExpDesc* tab = nullptr;
@@ -1815,7 +1831,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (by_e.empty()) by_e.resize(NEXP);
     for (int e : pp.touched) by_e[(size_t)e].clear();
     pp.touched.clear();
-    for (int p = 0; p < P; ++p) { auto& v = by_e[(size_t)h_ids[p]]; if (v.empty()) pp.touched.push_back(h_ids[p]); v.push_back(p); }
+    for (int p = 0; p < P; ++p) {
+        const int e = h_ids[p];
+        if (peer && peer_own1[base_g + e]) continue;
+        auto& v = by_e[(size_t)e];
+        if (v.empty()) pp.touched.push_back(e);
+        v.push_back(p);
+    }
     if (T > 1 && T <= 8) { w_pairs += P; w_uniq += (long)pp.touched.size(); }
     std::vector<int> resident, missing, cpu_list;
     for (int e = 0; e < NEXP; ++e) {
@@ -2024,7 +2046,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         pp.redo = !cjobs.empty() || !missing.empty();
         if (!pp.redo) return;  // nothing missed: the combine queued in phase 4 is the result
     }
-    ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+    // Peer mode uses phase 0 only. forward() joins both sets of rows after the shared expert.
+    if (!peer) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
 }
 
 void Engine::reset() {
@@ -2291,7 +2314,8 @@ void Engine::forward(const int* ids, int T) {
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
-                peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                if (!tier.full) run_moe_pool(l, T);
+                else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
             } else if (tier.full) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1))
@@ -2322,10 +2346,10 @@ void Engine::forward(const int* ids, int T) {
             }
             if (!defer_pool) {
                 pmark("moe_experts");
-                if (sub_cb) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
+                if (sub_cb && !peer_pool) { sub_cb("latent", d_latent, (size_t)T * LAT * 2); sub_cb("zroute", d_zroute, (size_t)T * LAT * 2); }
                 if (!peer && !spec_tail) moe_tail(l, fr);  // peer mode joins GPU1 after the mixer and the shared expert (below) so the two overlap
                 pmark("moe_norm_up");
-                if (sub_cb) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
+                if (sub_cb && !peer_pool) sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
             }
         }
         if (ov) tl(l, 2);
@@ -2362,6 +2386,11 @@ void Engine::forward(const int* ids, int T) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (sub_cb && peer_pool) {
+                    sub_cb("latent", d_latent, (size_t)T * LAT * 2);
+                    sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);
+                    sub_cb("routed_out", d_routed_out, (size_t)T * H * 2);
+                }
             }
             if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
         }
@@ -2664,6 +2693,10 @@ int main(int argc, char** argv) {
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
+#if !defined(STRATA_USE_HIP)
+    const char* pool_env = std::getenv("NCX_PEER_POOL");
+    bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
+#endif
     for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -2698,6 +2731,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-pred") no_pred_arg = true;
         else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_dev_arg = -2;
+#if !defined(STRATA_USE_HIP)
+        else if (a == "--peer-pool") peer_pool_arg = true;
+#endif
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
@@ -2743,6 +2779,9 @@ int main(int argc, char** argv) {
     e.vram_cap_gib = vram_cap;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
     e.peer_staged = peer_staged_arg;
+#if !defined(STRATA_USE_HIP)
+    e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
+#endif
     e.peer_share0 = peer_share0_arg;
     e.vram_cap1_gib = vram_cap1;
     e.ram_gib = ram_gib_arg;
@@ -2762,7 +2801,7 @@ int main(int argc, char** argv) {
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides
-        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch) / (double)std::max<size_t>(1, e.pack.experts.size());
+        const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);

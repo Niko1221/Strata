@@ -266,7 +266,7 @@ struct BwBigScratch {
     int* lists = nullptr;  // bl_e | bl_s | bl_c | sl_e | sl_s | sl_c, each cap2 ints; then nb, ns
     int cap2 = 0;
 };
-static BwBigScratch g_bwb;
+static BwBigScratch big_scratch[16];
 static int g_bw_big_env = -1;  // NCX_BW_BIG: 0 off (default on)
 static bool g_bw_big_attr[16] = {};
 
@@ -285,6 +285,8 @@ static bool ncx_bw_big_prepare(const int* d_ids, const int* d_pairs, int np, int
     if (g_bw_big_env < 0) { const char* v = std::getenv("NCX_BW_BIG"); g_bw_big_env = (v && std::atoi(v) == 0) ? 0 : 1; }
     if (!g_bw_big_env || np < 2 * NCX_BIG_MIN) return false;
     const int cap2 = 512 + (np + 15) / 16;
+    const int bbdev = grouped_device();
+    auto& g_bwb = big_scratch[bbdev];
     if (cap2 > g_bwb.cap2) {
         if (g_bwb.lists) cudaFree(g_bwb.lists);
         g_bwb = BwBigScratch{};
@@ -292,9 +294,6 @@ static bool ncx_bw_big_prepare(const int* d_ids, const int* d_pairs, int np, int
         if (cudaMalloc(&g_bwb.lists, ((size_t)6 * c2 + 2) * 4) != cudaSuccess) { (void)cudaGetLastError(); g_bwb = BwBigScratch{}; return false; }
         g_bwb.cap2 = c2;
     }
-    int bbdev = 0;
-    cudaGetDevice(&bbdev);
-    bbdev &= 15;
     if (!g_bw_big_attr[bbdev]) {
         bw_big_set_attr<false>();
         bw_big_set_attr<true>();
@@ -308,6 +307,7 @@ static bool ncx_bw_big_prepare(const int* d_ids, const int* d_pairs, int np, int
 
 template <bool W2, bool X2>
 static void bw_big_launch(const ExpDesc* tab, const int* order, const dim3& gb, const uint8_t* aq8, const uint8_t* as8, float* out, cudaStream_t st) {
+    const auto& g_bwb = big_scratch[grouped_device()];
     const int c2 = g_bwb.cap2;
     const int* L = g_bwb.lists;
     const int* bn = L + 6 * c2;
@@ -322,6 +322,7 @@ static void ncx_bw_mm_all(bool big, bool W2, const ExpDesc* tab, const int* orde
     const int rows = W2 ? 768 : 4096;
     const int* se = wl_e; const int* ss = wl_s; const int* sc = wl_c; const int* sn = ng;
     if (big) {
+        const auto& g_bwb = big_scratch[grouped_device()];
         const int c2 = g_bwb.cap2;
         const int* L = g_bwb.lists;
         se = L + 3 * c2; ss = L + 4 * c2; sc = L + 5 * c2; sn = L + 6 * c2 + 1;

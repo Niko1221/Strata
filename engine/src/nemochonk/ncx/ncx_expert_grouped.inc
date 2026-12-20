@@ -17,6 +17,15 @@
 #define NCX_GPC 16  // pairs per work item = the M of the mma
 
 #if !defined(STRATA_USE_HIP)
+// Peer dispatch changes the current device on the same host thread.
+static int grouped_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || (unsigned)dev >= 16) {
+        std::fprintf(stderr, "ncx: grouped experts require a CUDA device ordinal below 16\n");
+        std::abort();
+    }
+    return dev;
+}
 #include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
 #include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
@@ -113,6 +122,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (!d.base) return;  // owned by the other GPU
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., false>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (warp < COLS / 128) {  // warp w owns latent chunk w of every token row
@@ -173,6 +183,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (!d.base) return;  // owned by the other GPU
     const uint8_t* base = d.base + d.w2off;
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., true>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;

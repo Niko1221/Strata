@@ -188,6 +188,7 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
     const int tid = threadIdx.x;
 
+    if (!tab[ids[p]].base) return;  // owned by the other GPU
     if (skip_mx && ncx_bw_ok(tab[ids[p]])) return;  // sp-pp-bw: that expert's activation is made by k_bw_act
     const bool fw = (tab[ids[p]].flags & 2) != 0;
     {

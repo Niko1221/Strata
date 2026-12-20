@@ -164,6 +164,24 @@ __global__ void k_pm_inc(uint32_t* c) { *c += 1; }
 // ---------------------------------------------------------------------------------------------
 // planner
 // ---------------------------------------------------------------------------------------------
+bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string& err) {
+    out = PeerPlan{};
+    out.n_moe = (int)pack.moe_ids.size();
+    out.n_exp = pack.n_experts;
+    out.owner.resize(pack.experts.size());
+    std::vector<int> order(pack.experts.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pack.experts[a].p_hit > pack.experts[b].p_hit; });
+    for (int g : order) {
+        const uint64_t bytes = (pack.experts[g].bytes + 255ull) & ~255ull;
+        if (bytes > cap1 - out.bytes[1]) continue;
+        out.owner[g] = 1;
+        out.bytes[1] += bytes;
+    }
+    if (!out.bytes[1]) { err = "no expert fits in the peer VRAM budget"; return false; }
+    return true;
+}
+
 bool peer_plan_owner(const Pack& pack, const uint64_t cap[2], double s0, PeerPlan& out, std::string& err) {
     const int n_moe = (int)pack.moe_ids.size(), n_exp = pack.n_experts;
     out.n_moe = n_moe;
@@ -281,7 +299,7 @@ PeerExperts::~PeerExperts() {
     cudaStreamDestroy(s0c_);
 }
 
-bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err) {
+bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool) {
     dev0_ = dev0;
     dev1_ = dev1;
     tmax_ = tmax;
@@ -333,7 +351,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
     }
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
-    direct_ = true;
+    direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
@@ -389,6 +407,16 @@ size_t PeerExperts::peer_free_bytes() const {
 }
 
 bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err) {
+    if (!upload(pack, plan, 0, err)) return false;
+    d_tab0_out = d_tab0_;
+    return true;
+}
+
+bool PeerExperts::load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err) {
+    return upload(pack, plan, 1, err);
+}
+
+bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err) {
     const size_t total = pack.experts.size();
     // MXFP4 slabs are the untouched native checkpoint experts: the pack sets flags=3 on every slab but only the S*_K / S2_E8P
     // sides are rotated (same fix as Engine::setup_experts)
@@ -402,13 +430,14 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
     uint64_t bytes[2] = {0, 0};
     for (size_t g = 0; g < total; ++g) {
         const int r = plan.owner[g];
+        if (r < first_rank) continue;
         loff[g] = (int64_t)bytes[r];
         bytes[r] += (pack.experts[g].bytes + 255u) & ~255u;  // 256-byte aligned slabs
     }
     shard_bytes_[0] = bytes[0];
     shard_bytes_[1] = bytes[1];
     uint8_t* d_sec[2] = {nullptr, nullptr};
-    for (int r = 0; r < 2; ++r) {
+    for (int r = first_rank; r < 2; ++r) {
         PCK(cudaSetDevice(r == 0 ? dev0_ : dev1_));
         PCK(cudaMalloc(&d_sec[r], std::max<uint64_t>(bytes[r], 256)));
     }
@@ -417,7 +446,7 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
     // upload: blocks of ~64 MiB of local bytes per card, read with pread into pinned buffers by 4 threads per card
     struct Blk { int r; size_t first, last; uint64_t lo, hi; };
     std::vector<Blk> blks;
-    for (int r = 0; r < 2; ++r) {
+    for (int r = first_rank; r < 2; ++r) {
         size_t first = 0;
         bool open = false;
         uint64_t lo = 0;
@@ -443,7 +472,7 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
             uint8_t* hb[2] = {nullptr, nullptr};
             cudaStream_t s[2] = {nullptr, nullptr};
             const size_t HB = 192ull << 20;
-            for (int r = 0; r < 2; ++r) {
+            for (int r = first_rank; r < 2; ++r) {
                 cudaSetDevice(r == 0 ? dev0_ : dev1_);
                 if (cudaMallocHost(&hb[r], HB) != cudaSuccess) { failed = true; return; }
                 cudaStreamCreateWithFlags(&s[r], cudaStreamNonBlocking);
@@ -462,7 +491,7 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
                 cudaMemcpyAsync(d_sec[b.r] + b.lo, hb[b.r], b.hi - b.lo, cudaMemcpyHostToDevice, s[b.r]);
                 cudaStreamSynchronize(s[b.r]);
             }
-            for (int r = 0; r < 2; ++r) {
+            for (int r = first_rank; r < 2; ++r) {
                 cudaSetDevice(r == 0 ? dev0_ : dev1_);
                 cudaStreamDestroy(s[r]);
                 cudaFreeHost(hb[r]);
@@ -472,11 +501,12 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
     if (failed) { err = "peer: expert upload failed"; return false; }
     // descriptor tables (index = moe_slot * n_exp + e; nullptr base = owned by the other card)
     std::vector<ExpDesc> tab[2];
-    tab[0].assign(total, ExpDesc{nullptr, 0, 0, 0, 0});
+    if (!first_rank) tab[0].assign(total, ExpDesc{nullptr, 0, 0, 0, 0});
     tab[1].assign(total, ExpDesc{nullptr, 0, 0, 0, 0});
     for (size_t g = 0; g < total; ++g) {
         const Expert& x = pack.experts[g];
         const int r = plan.owner[g];
+        if (r < first_rank) continue;
         ExpDesc d;
         d.base = d_sec[r] + loff[g];
         d.w2off = x.w2off;
@@ -486,15 +516,16 @@ bool PeerExperts::load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& 
         tab[r][g] = d;
     }
     PCK(cudaSetDevice(dev0_));
-    PCK(cudaMalloc(&d_tab0_, total * sizeof(ExpDesc)));
-    PCK(cudaMemcpy(d_tab0_, tab[0].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
+    if (!first_rank) {
+        PCK(cudaMalloc(&d_tab0_, total * sizeof(ExpDesc)));
+        PCK(cudaMemcpy(d_tab0_, tab[0].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
+    }
     PCK(cudaMalloc(&d_own1_, total));
     PCK(cudaMemcpy(d_own1_, plan.owner.data(), total, cudaMemcpyHostToDevice));
     PCK(cudaSetDevice(dev1_));
     PCK(cudaMalloc(&d_tab1_, total * sizeof(ExpDesc)));
     PCK(cudaMemcpy(d_tab1_, tab[1].data(), total * sizeof(ExpDesc), cudaMemcpyHostToDevice));
     PCK(cudaSetDevice(dev0_));
-    d_tab0_out = d_tab0_;
     return true;
 }
 
