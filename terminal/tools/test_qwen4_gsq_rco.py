@@ -587,7 +587,7 @@ class RunEnv(unittest.TestCase):
         gguf = text[text.index("def install_qwen4_gguf("):text.index("def install_qwen4(")]
         self.assertIn("run_env = qwen4_family.gguf_run_env(model)", gguf)
         self.assertIn('cfg["env"] = {**(cfg.get("env") or {}), **run_env}', gguf)
-        self.assertLess(gguf.index("run_env = qwen4_family.gguf_run_env(model)"), gguf.index("write_setup_config(cfg_path, cfg"))
+        self.assertLess(gguf.index("run_env = qwen4_family.gguf_run_env(model)"), gguf.index("write_qwen4_setup_config(a, tag, cfg"))
 
     def test_a_setup_run_again_keeps_the_persons_own_value(self):
         new = {"model_name": "qwen4-35b-a3b-gsq-rco-iq2_s", "env": {"STRATA_SPEC_COST": "1"}}
