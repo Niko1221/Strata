@@ -53,12 +53,13 @@ def main():
     # pc_setup compiles its libraries with the prelude main derives from the model's down experts.
     prelude = re.search(r"std::string kq_down_prelude\(const gguf::File& f\) \{.*?\n\}\n", window, re.S).group(0)
 
-    # Enumerate actual members, independently of the fix's ownership vector.
-    declaration = re.search(r"mtl::Buffer\s+([^;]+);", buffers)
-    if declaration is None:
+    # Enumerate actual members, independently of the fix's ownership vector: every mtl::Buffer declaration of the struct
+    # (a member declared on its own line after the main list is a workspace buffer too).
+    declarations = re.findall(r"^\s*mtl::Buffer\s+([^;]+);", buffers, re.M)
+    if not declarations:
         raise RuntimeError("PromptBufs no longer has the expected buffer declaration")
     names = []
-    for field in declaration.group(1).split(","):
+    for field in ",".join(declarations).split(","):
         match = re.fullmatch(r"\s*(\w+)(?:\[(\d+)\])?\s*", field)
         if match is None:
             raise RuntimeError(f"unrecognized buffer member: {field!r}")

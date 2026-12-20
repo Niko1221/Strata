@@ -182,6 +182,8 @@ bool Window::pc_setup(int C) {
     b.qids = alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * G_QH * (G_QD + 2)); b.XQ = F32(4 * MT * G_QOUT + MT * G_QOUT / 16);
     b.xqh = F16(MT * G_QOUT);
     b.logits = F32(MT * nexp_); b.ids = alloc(4 * MT * TOPK); b.wts = F32(MT * TOPK);
+    b.tk_smax = std::max(1, (MB + 4095) / 4096);   // qsa_prompt.metal TOPK_TG_MAX blocks a slice at most
+    b.tkcand = alloc(4 * MT * (size_t) b.tk_smax * kTopkSlot); b.tkcnt = alloc(4 * MT * (size_t) b.tk_smax);
     b.bcnt = alloc(4 * (size_t) nblk_max * nexp_); b.boff = alloc(4 * (size_t) nblk_max * nexp_);
     b.eoff = alloc(4 * nexp_); b.tiles = alloc(8 * (size_t) (b.maxrows / b.tm + 1)); b.meta = alloc(64);
     b.stok = alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = alloc(4 * MT * TOPK);
@@ -483,7 +485,19 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                               mtl::Arg::B(b.scores), mtl::Arg::V(a)},
                       (uint32_t) (((pos0 + nT) / 4 + 1 + 7) / 8), nT, 256);
             }
-            D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            // the selection split over the context, each slice of scores read once (qsa_prompt.metal
+            // qsa_topk_part_p + qsa_topk_merge_p, bitwise qsa_topk's ids): STRATA_PROMPT_TOPK_SPLIT=0 keeps qsa_topk
+            static const bool tsplit = !(std::getenv("STRATA_PROMPT_TOPK_SPLIT") && std::string(std::getenv("STRATA_PROMPT_TOPK_SPLIT")) == "0");
+            if (tsplit && pos0 + nT > PC_QB) {
+                struct { uint32_t nsplit, stride; } sp{(uint32_t) std::max(1, (int) (((pos0 + nT) / 4 + 1 + 4095) / 4096)),
+                                                       (uint32_t) (b.tk_smax * kTopkSlot)};
+                D(P_(b.lqsa, "qsa_topk_part_p"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.tkcand), mtl::Arg::B(b.tkcnt), mtl::Arg::V(a), mtl::Arg::V(sp)},
+                  sp.nsplit, nT, 1024);
+                D(P_(b.lqsa, "qsa_topk_merge_p"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.tkcand), mtl::Arg::B(b.tkcnt), mtl::Arg::B(b.qids),
+                                                   mtl::Arg::V(a), mtl::Arg::V(sp)}, nT, 1, 1024);
+            } else {
+                D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
+            }
             if (b.k4) {
                 const uint32_t nq = (uint32_t) nT * G_QOUT;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);

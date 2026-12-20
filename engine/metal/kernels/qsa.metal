@@ -242,6 +242,40 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     if (lane == 0) scores[uint(t) * (a.max_cells / 4 + 2) + b] = s;
 }
 
+// qsa_score for a window's rows at once: a simdgroup per block reads the block's key ONCE and scores it for
+// every row of the window (qsa_score read the whole pooled table once a row).  Each (row, block) score is qsa_score's own
+// arithmetic in the same order, so the scores are bitwise the same.  grid (ceil(max blocks / 8), 1), 256 threads.  Not for
+// the batch rows (rinfo: a slot's own pooled table per row): those keep qsa_score.
+kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+                        device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
+                        constant QsaArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg.x * 8 + sg;
+    const uint nt = a.n_tok, last_bid = (a.pos0 + nt) >> 2;   // the last row's n_bid: no row scores a block past it
+    if (b > last_bid) return;
+    float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
+    if (b < last_bid)   // some row reads block b from the pooled table
+        for (int i = 0; i < 4; ++i) kp[i] = pooled[b * ID + lane + 32 * i];
+    if (b >= ((a.pos0 + 1) >> 2))   // some row's tail block (the dead key): only the last few blocks
+        for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
+    const uint stride = a.max_cells / 4 + 2;
+    for (uint t = 0; t < nt; ++t) {
+        const uint n_kv = a.pos0 + t + 1, n_bid = n_kv >> 2;
+        if (b > n_bid) continue;
+        const bool tail = b == n_bid;
+        float s = 0.0f;
+        for (int h = 0; h < IH; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 4; ++i) d = fma(qidx[(t * IH + h) * ID + lane + 32 * i], tail ? kd[i] : kp[i], d);
+            d = simd_sum(d);
+            s += max(d, 0.0f);
+        }
+        if (tail && (n_kv & 3) != 0) s += 1e9f;
+        if (lane == 0) scores[t * stride + b] = s;
+    }
+}
+
 // ids [n_tok][QBUDGET], ascending.  One threadgroup of 1024 threads per token.  Order key of a float: larger score =
 // larger key; a radix select (4 passes of 8 bits) over the blocks with weights = their cell counts finds the
 // threshold key T and how many cells with key == T to take (the lowest cells first).

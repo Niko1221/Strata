@@ -153,6 +153,7 @@ constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS
               G_ZV = geo::ZV, G_GDNF = geo::GDN_FUSED, G_QH = geo::QH, G_QKV = geo::QKV, G_QD = geo::QD, G_IH = geo::IH, G_ID = geo::ID,
               G_BUD = geo::BUD, G_QCHUNKS = geo::QCHUNKS, G_QCHUNKS2 = geo::QCHUNKS2, G_QPREP = geo::QPREP, G_HCD = geo::HCD, G_QFULL = geo::QFULL, G_QOUT = geo::QOUT,
               G_KV = geo::KV, G_IQR = geo::IQR;
+constexpr int kTopkSplit = 32, kTopkSlot = (G_BUD + 3) / 4 + 8;   // qsa2.metal TOPK_SPLIT / TOPK_SLOT
 // bytes of the running state of one sequence, per layer
 constexpr size_t GST_B = (size_t) 4 * G_SS * G_HV * G_SS;                       // GDN recurrence
 constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              // GDN conv history
@@ -266,6 +267,8 @@ struct PromptBufs {
         gwy_U, gwy_W, gwy_lg, gwy_M;
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
+    mtl::Buffer tkcand, tkcnt;      // qsa_topk_part_p / _merge_p: [C][tk_smax][slot] candidates, [C][tk_smax] counts
+    int tk_smax = 0;
 };
 
 // The vision path (--vision, GENI requests), from the shared host code: the image rows of the prompt being read
@@ -517,9 +520,10 @@ private:
     float eps_ = 1e-6f;
     // buffers
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
-        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, part_, cs_, lm_, apv_, api_, tokout_,
+        ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
+    bool tk_split_now_ = false;   // this window's selection takes qsa_topk_part + qsa_topk_merge (run() sets it; part of the window key)
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
     // STRATA_KQP_METAL=1 (opt-in, OFF by default): Apple Silicon M-series kquant MoE & wide batch optimizations.
     bool kqp_metal_on_ = false;
@@ -1018,7 +1022,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
-    scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD); part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
+    scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD);
+    part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
+    tkcand_ = A(4 * (size_t) MAXT * kTopkSplit * kTopkSlot); tkcnt_ = A(4 * (size_t) MAXT * kTopkSplit);   // qsa_topk_part / _merge
     cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
@@ -1558,12 +1564,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch s;
-        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
+        // qsa_score_t: the key read once for all the window's rows (bitwise qsa_score's scores);
+        // STRATA_METAL_QSA_SCORE_T=0 keeps qsa_score (a grid row per token)
+        static const bool score_t = !(std::getenv("STRATA_METAL_QSA_SCORE_T") && std::string(std::getenv("STRATA_METAL_QSA_SCORE_T")) == "0");
+        const bool st1 = score_t && !rw && ntok >= 2;   // (one row: qsa_score is as fast)
+        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : st1 ? P(lqsa_, "qsa_score_t", {}, "qsa_score_t") : P(lqsa_, "qsa_score", {}, "qsa_score");
         s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(PL), mtl::Arg::B(DD), mtl::Arg::B(scores_),
                   mtl::Arg::V(a)};
         if (rw) s.args.push_back(mtl::Arg::B(rinfo_));
         s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
-        s.grid[1] = ntok;
+        s.grid[1] = st1 ? 1 : ntok;
         s.tg[0] = 256;
         const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
         if (sel) {
@@ -1576,7 +1586,24 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
         k.grid[0] = ntok;
         k.tg[0] = 1024;
-        if (sel) {
+        // the selection split over the context (qsa2.metal qsa_topk_part + qsa_topk_merge, bitwise qsa_topk2's ids):
+        // STRATA_METAL_TOPK_SPLIT=0 keeps qsa_topk2 (one threadgroup a row)
+        if (sel && tk_split_now_ && !rw) {
+            mtl::Dispatch k1, k2;
+            k1.p = P(lqsa_, "qsa_topk_part", {}, "qsa_topk_part");
+            k1.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::V(a)};
+            k1.grid[0] = kTopkSplit;
+            k1.grid[1] = ntok;
+            k1.tg[0] = 1024;
+            push(ds, k1);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            k2.p = P(lqsa_, "qsa_topk_merge", {}, "qsa_topk_merge");
+            k2.args = {mtl::Arg::B(scores_), mtl::Arg::B(tkcand_), mtl::Arg::B(tkcnt_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
+            k2.grid[0] = ntok;
+            k2.tg[0] = 1024;
+            push(ds, k2);
+            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+        } else if (sel) {
             push(ds, k);
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
@@ -2016,6 +2043,12 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     tp_pre_ = now_ms();
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
+    {   // the split selection pays past ~256K cells (qsa_select_bench: 116K 0.041 -> 0.10 ms, 915K 0.25 -> 0.18 a row);
+        // STRATA_METAL_TOPK_SPLIT=0 never, STRATA_METAL_TOPK_SPLIT_MIN=cells the threshold.  Part of the cached window's key.
+        static const bool on = !(std::getenv("STRATA_METAL_TOPK_SPLIT") && std::string(std::getenv("STRATA_METAL_TOPK_SPLIT")) == "0");
+        static const int64_t min_cells = std::getenv("STRATA_METAL_TOPK_SPLIT_MIN") ? std::atoll(std::getenv("STRATA_METAL_TOPK_SPLIT_MIN")) : 262144;
+        tk_split_now_ = on && sel && !rows_ && pos0 + Tn > min_cells;
+    }
     if (sel) qdirty_ = true;
     else if (qdirty_) {
         for (int t = 0; t < MAXT; ++t)
@@ -2024,8 +2057,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     }
     const int key = rows_ ? 1000000 + (((Tn * 2 + (head ? 1 : 0)) * 2 + (sel ? 1 : 0)) * 2 + (rows_multi_ ? 1 : 0)) * 65
                                 + (rows_multi_ ? rows_ng_ : 0) + (int) (pend_fold_ * 100000)
-                          : (((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
-                                (mrope_on() ? 1 : 0);
+                          : ((((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
+                                (mrope_on() ? 1 : 0)) * 2 + (tk_split_now_ ? 1 : 0);
     mrope_sync(pos0, Tn);
     const int fold_n = pend_fold_;
     pend_fold_ = 0;
