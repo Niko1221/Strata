@@ -331,6 +331,13 @@ public:
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
+    bool run_slot_rows_nohead(const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    void zero_slot(int b);
+    bool metal_mtp_ready() const;
+    bool metal_mtp_draft_slots(int A, const int* slots, const int* first_row, const int* keep, const int32_t* tok_rows,
+                               const int64_t* pos0, int max_steps, int32_t* out_drafts, float* out_probs, float min_p,
+                               int* out_n, std::string& err);
+    void metal_mtp_reset_slot(int b);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -618,6 +625,8 @@ private:
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
+    int32_t* slot_hist_h_ = nullptr;                     ///< persistent pinned host staging for batch penalty-history rectangle
+    size_t slot_hist_h_cap_ = 0;
     bool sample_rows(int S, std::string& err);
     int slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
@@ -976,7 +985,8 @@ private:
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
-    static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
+    int64_t staging_blobs_ = kStagingBlobs;                       // 64 under STRATA_KQP_SPILL=1 + STRATA_KQP_SPILL_EXACT=1
+    static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (striding over all)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr

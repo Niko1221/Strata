@@ -1,5 +1,5 @@
-"""Qwen4-35B-A3B offers a build only where its engine program exists.  ONE ENGINE (owner decision 2026-12-14, release 0.2.32): the cuda, sycl and metal packages hold `strata` alone and every .strata tier runs on it; only
-the hip package holds `strata-q4-lite`.  The lists show the tiers wherever the package holds the program they run on (the PACKAGE_PROGRAMS table, which this test pins to the packaging scripts and to package_engine.py's
+"""Qwen4-35B-A3B offers a build only where its engine program exists.  ONE ENGINE (owner decision 2026-12-14, release 0.2.32): the cuda, sycl and metal packages hold `strata` alone and every .strata tier runs on it;
+AMD too since 0.2.34 (owner 2026-12-16): no package holds `strata-q4-lite`.  The lists show the tiers wherever the package holds the program they run on (the PACKAGE_PROGRAMS table, which this test pins to the packaging scripts and to package_engine.py's
 Q4LITE_PACKAGE_BACKENDS), and open on UD-Q4_K_XL on Intel Arc, Compact elsewhere.
 
     python -m pytest tools/test_qwen4_offered_builds.py
@@ -84,40 +84,35 @@ class OfferedBuilds(unittest.TestCase):
         for backend in ("cuda", "hip", "metal"):
             self.assertEqual(F.default_build_for(backend), "Compact", backend)
 
-    def test_the_tiers_run_on_strata_wherever_the_package_has_no_q4_lite_and_follow_the_package_on_amd(self):
-        # one engine (owner 2026-12-14): cuda / sycl / metal list the tiers because `strata` is in every package; only hip lists them for the program strata-q4-lite
-        with mock.patch.object(F, "installed_engine_version", lambda components=None: None), \
-                mock.patch.dict(F.PACKAGE_PROGRAMS, {"hip": (F.GGUF_PROGRAM,)}):          # an AMD package without strata-q4-lite: no tier is offered (the old rule, kept where q4-lite still exists)
-            self.assertEqual(tuple(b for b in F.offered_builds("hip") if b in F.BUILDS), ())
-            self.assertEqual(tuple(b for b in F.offered_builds("cuda") if b in F.BUILDS), tuple(F.BUILDS))
-        with mock.patch.object(F, "engine_has_program", return_value=True), mock.patch.object(F, "installed_engine_version", lambda components=None: None):   # an installed engine that holds it: AMD lists the tiers; a cuda / sycl / metal engine folder that still holds an old strata-q4-lite changes nothing
-            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
-            self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, "sycl"))
-            self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, "cuda"))
-        with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on hip keeps the tiers listed (the page says it needs a newer engine)
-            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
-            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
+    def test_the_tiers_run_on_strata_wherever_the_package_has_no_q4_lite(self):
+        # one engine (owner 2026-12-14; AMD 2026-12-16): every backend lists the tiers because `strata` is in every package; an old engine folder that still holds strata-q4-lite changes nothing
+        expected = tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL"))
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
+            for backend in ("cuda", "hip"):
+                self.assertEqual(tuple(b for b in F.offered_builds(backend) if b in F.BUILDS), tuple(F.BUILDS), backend)
+        for holds in (True, False):
+            with mock.patch.object(F, "engine_has_program", return_value=holds), mock.patch.object(F, "installed_engine_version", lambda components=None: None):
+                self.assertEqual(F.offered_builds("hip"), expected, holds)
+                self.assertEqual(F.offered_builds("cuda"), expected, holds)
+                for backend in ("cuda", "hip", "sycl"):
+                    self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, backend), (holds, backend))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):
-        # THE packaging switch of the one-engine decision (owner 2026-12-14): package_engine.Q4LITE_PACKAGE_BACKENDS, the Control's Q4LITE_BACKENDS and PACKAGE_PROGRAMS name the same backends (hip), and a script of another backend
-        # builds the host only behind its lab switch (the package step then refuses it).
+        # THE packaging switch of the one-engine decision (owner 2026-12-14, AMD 2026-12-16): package_engine.Q4LITE_PACKAGE_BACKENDS, the Control's Q4LITE_BACKENDS and PACKAGE_PROGRAMS name the same backends (none),
+        # and no packaging script builds the host any more.
         sys.path.insert(0, str(REPO / "tools" / "packaging"))
         import package_engine as PE  # noqa: E402
         with_host = tuple(b for b in BACKENDS if F.STRATA_PROGRAM in F.PACKAGE_PROGRAMS[b])
-        self.assertEqual(with_host, ("hip",))
+        self.assertEqual(with_host, ())
         self.assertEqual(tuple(PE.Q4LITE_PACKAGE_BACKENDS), with_host)
         self.assertEqual(tuple(F.Q4LITE_BACKENDS), with_host)
         self.assertEqual(PE.Q4LITE_PROGRAM, F.STRATA_PROGRAM)
         for backend, names in SCRIPTS.items():
             for n in names:
                 text = (REPO / "tools" / "packaging" / n).read_text(encoding="utf-8")
-                if backend in with_host:
-                    self.assertTrue(BUILDS_HOST.search(text), f"{n}: the AMD package builds strata-q4-lite")
-                    self.assertNotIn("Q4LITE_IN_CUDA_PACKAGE", text)
-                elif BUILDS_HOST.search(text):
-                    self.assertIn("Q4LITE_IN_CUDA_PACKAGE", text, f"{n}: a {backend} script may build strata-q4-lite only behind the lab switch")
-        for retired in ("build_sycl_port_linux.sh", "build_sycl_port_windows.py"):
-            self.assertIn("retired", (REPO / "tools" / "packaging" / retired).read_text(encoding="utf-8"), retired)
+                self.assertIsNone(BUILDS_HOST.search(text), f"{n}: a {backend} script builds strata-q4-lite")
+        for gone in ("build_sycl_port_linux.sh", "build_sycl_port_windows.py"):          # deleted in 0.2.34 (git keeps them)
+            self.assertFalse((REPO / "tools" / "packaging" / gone).exists(), gone)
         self.assertEqual(F.PACKAGE_PROGRAMS["metal"], (F.GGUF_PROGRAM,))                                  # a Mac runs the tiers on `strata` (converted at install)
         self.assertEqual(F.PACKAGE_PROGRAMS["cuda"], (F.GGUF_PROGRAM,))
         self.assertEqual(F.PACKAGE_PROGRAMS["sycl"], (F.GGUF_PROGRAM,))

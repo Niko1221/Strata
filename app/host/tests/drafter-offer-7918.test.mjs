@@ -217,8 +217,9 @@ test('0.2.33 (QA 0232): a DFlash2 drafter downloaded on a loaded model offers "R
   assert.match(server, /const kind=drafts\.mtp_needed===true\?'mtp':'dflash2';/);
   assert.match(server, /instance\.drafterReady=true;instance\.drafterReadyKind=kind;/);
   assert.match(server, /const what=kind==='dflash2'\?'DFlash2 drafter':'Draft layer';/);
-  assert.match(server, /return loadEngine\(job,\{model,firstLoad:true,[^]*?\.\.\.\(args\.drafting==='dflash2'\?\{downloadDrafter:true\}:\{\}\),multiple:/,
-    'the first load after the install carries downloadDrafter when DFlash2 was chosen, so prepareDrafter fetches it');
+  assert.match(server, /return loadEngine\(job,\{model,firstLoad:true,[^]*?downloadDrafter:true,multiple:/,
+    '0.2.34 "fetch at install": the load that belongs to an install always carries downloadDrafter, so the plan\'s drafter (Auto included) is fetched with the download');
+  assert.ok(!/\.\.\.\(args\.drafting==='dflash2'\?\{downloadDrafter:true\}:\{\}\),multiple:/.test(server), 'no longer only when DFlash2 was named');
   const models = readFileSync(join(import.meta.dirname, '../src/components/NativeModels.tsx'), 'utf8');
   assert.match(models, /loadedSelected\?\.drafterReadyKind === 'dflash2' \? <div className="native-drafter-offer" role="status">/);
   assert.match(models, /onClick=\{\(\) => load\(\)\}>\{tr\("Reload to use DFlash2"\)\}<\/Btn>/);

@@ -576,6 +576,58 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok > 8) {
+        if (n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+            w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+            throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
+        const dpct::queue_ptr st = strata::q_of(stream);
+        const unsigned t_tiles = (unsigned) ((n_tok + 7) / 8);
+        const int ni = (int) n_in, no = (int) n_out;
+        const bool use_rows = n_out >= 64;
+        auto launch_w = [&]<int B>() {
+            auto exp_props = sycl::ext::oneapi::experimental::properties{};
+            if (use_rows) {
+                constexpr int RPB = 4;
+                const unsigned nb = (unsigned) ((no + RPB - 1) / RPB);
+                strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
+                    dpct_kernel_name<class bf16_f32_mmvf_rows_wide_k, dpct_kernel_scalar<B>>>(
+                    sycl::nd_range<3>(sycl::range(1, t_tiles, nb) * sycl::range(1, 1, B),
+                                      sycl::range(1, 1, B)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int t0 = (int) item_ct1.get_group(1) * 8;
+                        const int cn = t0 + 8 <= n_tok ? 8 : (n_tok - t0);
+                        bf16_f32_mmvf_rows_kernel<B, 8, RPB>(
+                            x + (size_t) t0 * (size_t) ldx, ldx, w,
+                            y + (size_t) t0 * (size_t) ldy, ldy, ni, no, cn);
+                    });
+            } else {
+                strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<
+                    dpct_kernel_name<class bf16_f32_mmvf_multi_wide_k, dpct_kernel_scalar<B>>>(
+                    sycl::nd_range<3>(sycl::range(1, t_tiles, (unsigned) no) * sycl::range(1, 1, B),
+                                      sycl::range(1, 1, B)),
+                    exp_props,
+                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                        const int t0 = (int) item_ct1.get_group(1) * 8;
+                        const int cn = t0 + 8 <= n_tok ? 8 : (n_tok - t0);
+                        bf16_f32_mmvf_multi_kernel<B, 8, false>(
+                            x + (size_t) t0 * (size_t) ldx, ldx, w,
+                            y + (size_t) t0 * (size_t) ldy, ldy, ni, cn);
+                    });
+            }
+        };
+        switch (mmvf_block_size(n_in)) {
+            case 32: launch_w.template operator()<32>(); break;
+            case 64: launch_w.template operator()<64>(); break;
+            case 96: launch_w.template operator()<96>(); break;
+            case 128: launch_w.template operator()<128>(); break;
+            case 160: launch_w.template operator()<160>(); break;
+            case 192: launch_w.template operator()<192>(); break;
+            case 224: launch_w.template operator()<224>(); break;
+            default: launch_w.template operator()<256>(); break;
+        }
+        return;
+    }
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");

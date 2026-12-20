@@ -62,7 +62,7 @@ class ReadPicturesBox(unittest.TestCase):
 
     def test_main_applies_it_before_the_engine_arguments_are_made(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\(cfg\)\)\)")
+        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\((?:qwen4_kind\.amd_main_cpu_reader\(cfg\)|cfg)\)\)\)")      # 0.2.34: the AMD main route reads pictures on the CPU (amd_main_cpu_reader) before the rest
 
 
 class ReaderFromTheEngineInUse(unittest.TestCase):

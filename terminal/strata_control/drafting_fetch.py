@@ -75,12 +75,11 @@ def plan(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, 
     the graphics memory DFlash2 alone takes on this computer (0.72 with the Q4_0 selector, which the engine reads and setup makes, else 0.89) and ``selq4`` says which.
     For a set with a tuned drafter (drafting.SET_DEFAULTS) the download is that 0.34 GB file, and it counts as missing until it is here."""
     if drafting.is_qwen4_model(model_name, args=args):
-        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
-        ready = drafting.qwen4_pack_ready(data_dir, engine, strata_tier=tier)
+        ready = drafting.qwen4_pack_ready(data_dir, engine)
         gb = 0.0 if ready else drafting.QWEN4_DOWNLOAD_GB
-        vram = drafting.qwen4_vram_gb(data_dir, engine, strata_tier=tier)
-        selq4 = drafting.qwen4_engine_reads_selq4(engine, strata_tier=tier)
-        pack = str(drafting.qwen4_pack_path(data_dir, engine, strata_tier=tier))
+        vram = drafting.qwen4_vram_gb(data_dir, engine)
+        selq4 = drafting.qwen4_engine_reads_selq4(engine)
+        pack = str(drafting.qwen4_pack_path(data_dir, engine))
         if ready:
             text = "The DFlash2 drafter is already on this computer."
         else:
@@ -429,18 +428,17 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
 
 
 def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, cancel: threading.Event | None = None,
-                 base_url: str | None = None, files=None, engine: str | os.PathLike[str] | None = None,
-                 strata_tier: bool = False) -> Path:
+                 base_url: str | None = None, files=None, engine: str | os.PathLike[str] | None = None) -> Path:
     """Download, SHA-256 verify, pack, and selq4-convert `RadixArk/Qwen4-35B-A3B-Dflash2` under `data_dir`."""
     report = progress or (lambda *_: None)
-    wants_selq4 = drafting.qwen4_engine_reads_selq4(engine, strata_tier=strata_tier)
+    wants_selq4 = drafting.qwen4_engine_reads_selq4(engine)
     out = drafting.qwen4_target_path(data_dir)
-    if drafting.qwen4_pack_ready(data_dir, engine, strata_tier=strata_tier):
+    if drafting.qwen4_pack_ready(data_dir, engine):
         drafting.provide_vocab(data_dir)
         if files is None and wants_selq4 and not drafting.qwen4_converted_ok(data_dir):
             convert_qwen4_selector(data_dir, progress=report)
         report("The DFlash2 drafter is ready.", 1, 1)
-        return drafting.qwen4_pack_path(data_dir, engine, strata_tier=strata_tier)
+        return drafting.qwen4_pack_path(data_dir, engine)
     acquisition.require("the DFlash2 drafter", "strata drafting fetch")
     folder = out.parent
     src = folder / "src-qwen4"
@@ -513,9 +511,8 @@ def ensure_for(data_dir: str | Path, *, model_name: str | None, backend: str | N
     stock drafter (ensure). For such a set: None when nothing could be fetched because the network did not answer (the MTP runs: silent for the caller); DraftingError for a
     real fault (a safety check that failed, an interrupted download). A set with no tuned entry gets ensure() unchanged."""
     if drafting.is_qwen4_model(model_name, args=args):
-        tier = drafting.is_qwen4_strata_tier(model_name, args=args, backend=backend)
         exe = drafting.installed_qwen4_engine_exe(model_name, backend)
-        return ensure_qwen4(data_dir, progress=progress, cancel=cancel, engine=exe, strata_tier=tier)
+        return ensure_qwen4(data_dir, progress=progress, cancel=cancel, engine=exe)
     if drafting.tuned_applies(backend, model_name, archs, args=args, vram_mib=vram_mib):
         tuned_error: DraftingError | None = None
         try:
