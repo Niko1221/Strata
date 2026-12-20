@@ -36,7 +36,11 @@ public:
     GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                   int gpus, int max_context, KvMode kv_mode = KvMode::Fp16,
                   bool elastic = false, int kv_init_tokens = 4096,
-                  const std::string& mmproj_path = "", bool mmproj_keep_ram = true);
+                  const std::string& mmproj_path = "", bool mmproj_keep_ram = true,
+                  int image_cache_mib = 512,
+                  const std::string& image_cache_dir = "",
+                  int image_cache_disk_mib = 2048,
+                  int image_cache_disk_days = 30);
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;

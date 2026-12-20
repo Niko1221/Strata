@@ -4,6 +4,7 @@
 #include "glimmer_kernels.cuh"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
+#include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -271,6 +272,7 @@ struct GlimmerEngine::Impl {
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
+    NcImageCache image_cache;
     static constexpr int kMaxChunk = 1024;
     static constexpr int kMaxDraft = 16;
 
@@ -293,10 +295,15 @@ struct GlimmerEngine::Impl {
     bool graph_draft_tried = false;
 
     Impl(const std::string& target_gguf, const std::string& draft_gguf, int gpus, int max_context,
-         KvMode kv, bool use_elastic, int init_tokens, const std::string& mmproj, bool mmproj_ram)
+         KvMode kv, bool use_elastic, int init_tokens, const std::string& mmproj, bool mmproj_ram,
+         int image_cache_mib, const std::string& image_cache_dir,
+         int image_cache_disk_mib, int image_cache_disk_days)
         : max_ctx(std::max(64, max_context)), kv_mode(kv), elastic(use_elastic),
           kv_init_tokens(std::max(256, std::min(max_ctx, init_tokens))),
           mmproj_path(mmproj), mmproj_keep_ram(mmproj_ram) {
+        if (image_cache_mib > 0) {
+            image_cache.budget = static_cast<size_t>(image_cache_mib) * 1024ULL * 1024ULL;
+        }
         if (!mmproj_path.empty()) {
             vision = std::make_unique<GlimmerVision>();
             std::string verr;
@@ -305,6 +312,15 @@ struct GlimmerEngine::Impl {
             }
             std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
+            if (!image_cache_dir.empty() && image_cache_disk_mib > 0) {
+                const uint64_t ident = NcImageDiskCache::identity(
+                    mmproj_path, vision->image_size(), 16, 2, vision->proj_dim());
+                const std::string log_line = nc_image_disk().open(
+                    image_cache_dir, ident,
+                    static_cast<size_t>(image_cache_disk_mib) * 1024ULL * 1024ULL,
+                    image_cache_disk_days, vision->proj_dim());
+                std::fprintf(stderr, "[glimmer] %s\n", log_line.c_str());
+            }
         }
         model.load(target_gguf, draft_gguf, gpus);
 
@@ -1156,9 +1172,13 @@ struct GlimmerEngine::Impl {
 GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& draft_gguf,
                              int gpus, int max_context, KvMode kv_mode,
                              bool elastic, int kv_init_tokens,
-                             const std::string& mmproj_path, bool mmproj_keep_ram)
+                             const std::string& mmproj_path, bool mmproj_keep_ram,
+                             int image_cache_mib, const std::string& image_cache_dir,
+                             int image_cache_disk_mib, int image_cache_disk_days)
     : impl_(std::make_unique<Impl>(target_gguf, draft_gguf, gpus, max_context, kv_mode,
-                                   elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram)) {}
+                                   elastic, kv_init_tokens, mmproj_path, mmproj_keep_ram,
+                                   image_cache_mib, image_cache_dir,
+                                   image_cache_disk_mib, image_cache_disk_days)) {}
 
 GlimmerEngine::~GlimmerEngine() = default;
 
@@ -1176,12 +1196,44 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         err = "no_mmproj";
         return false;
     }
+    uint64_t hash = 0;
+    const bool have_hash = nc_file_hash(image_path, hash);
+    const int dim = impl_->vision->proj_dim();
+    if (have_hash) {
+        const int dh0 = impl_->image_cache.disk_hits;
+        if (const auto* hit = impl_->image_cache.get(hash)) {
+            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
+                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
+                std::vector<float> emb(hit->bf16.size());
+                for (size_t i = 0; i < hit->bf16.size(); ++i) {
+                    uint32_t bits = static_cast<uint32_t>(hit->bf16[i]) << 16;
+                    std::memcpy(&emb[i], &bits, sizeof(float));
+                }
+                const bool from_disk = (impl_->image_cache.disk_hits > dh0);
+                std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
+                             from_disk ? "disk" : "ram",
+                             static_cast<unsigned long long>(hash), hit->tokens);
+                ingest_embeddings(emb.data(), hit->tokens, pos0);
+                out_tokens = hit->tokens;
+                return true;
+            }
+        }
+    }
     VisionImageResult res;
     if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);
         return false;
+    }
+    if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
+        std::vector<uint16_t> bf16(res.emb.size());
+        for (size_t i = 0; i < res.emb.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &res.emb[i], sizeof(float));
+            bf16[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        }
+        impl_->image_cache.put(hash, bf16, res.n_tokens, true);
     }
     ingest_embeddings(res.emb.data(), res.n_tokens, pos0);
     out_tokens = res.n_tokens;
