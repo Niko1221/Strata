@@ -147,8 +147,12 @@ constexpr int ATT_HEADS = 16, ATT_HD = 256, IDX_HEADS = 4, IDX_HD = 128, DSA_TOP
 constexpr float EPS = 1e-5f, DSA_EPS = 1e-6f, CLAMP = 16.0f, MAX_FORGET = 0.1f, ROUTED_SCALE = 3.16f;
 
 static bool pp_dp4a_requested() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
     const char* value = std::getenv("NCX_PP_DP4A");
     return value && std::strcmp(value, "1") == 0;
+#endif
 }
 
 static bool pp_x16_requested() {
