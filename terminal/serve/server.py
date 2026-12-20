@@ -2116,7 +2116,9 @@ class StrataEngine:
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
+        # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
+        parked = after_epoch is not None
+        entry = [plen, time.monotonic(), new, prompt, cancel, parked]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2346,9 +2348,12 @@ class StrataEngine:
             return 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
+            free = not all(self.slot_busy)
+            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
+                       for length, _, _, _, request, parked in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
