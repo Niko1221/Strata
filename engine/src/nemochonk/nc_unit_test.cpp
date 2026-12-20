@@ -390,6 +390,75 @@ static bool test_fp8_f32_scale_validation() {
     return ok;
 }
 
+static bool test_gpu_e8m0_255_scale() {
+    // Verify GPU d_e8m0_to_f32(255) decodes as 0.0f (matching CPU nc_cpu_mxfp4*.cpp), never +inf/NaN.
+    const int L = 256, I = 256;
+    std::vector<uint8_t> h_w1p((size_t)I * (L / 2), 0x33u);
+    std::vector<uint8_t> h_w1s((size_t)I * (L / 32), 255u);
+    std::vector<uint8_t> h_w2p((size_t)L * (I / 2), 0x33u);
+    std::vector<uint8_t> h_w2s((size_t)L * (I / 32), 255u);
+    std::vector<uint16_t> h_lat((size_t)L, f32_to_bf16(1.0f));
+    int32_t h_tok = 0;
+    float h_wt = 1.0f;
+
+    uint8_t *d_w1p = nullptr, *d_w1s = nullptr, *d_w2p = nullptr, *d_w2s = nullptr;
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    float *d_acc = nullptr, *d_wt = nullptr;
+    int32_t *d_tok = nullptr;
+    const uint8_t **d_w1p_arr = nullptr, **d_w1s_arr = nullptr, **d_w2p_arr = nullptr, **d_w2s_arr = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+
+    cudaMalloc(&d_w1p, h_w1p.size()); cudaMalloc(&d_w1s, h_w1s.size());
+    cudaMalloc(&d_w2p, h_w2p.size()); cudaMalloc(&d_w2s, h_w2s.size());
+    cudaMalloc(&d_lat, (size_t)L * 2); cudaMalloc(&d_inter, (size_t)I * 2);
+    cudaMalloc(&d_acc, (size_t)L * 4); cudaMalloc(&d_tok, 4); cudaMalloc(&d_wt, 4);
+    cudaMalloc(&d_w1p_arr, sizeof(void*)); cudaMalloc(&d_w1s_arr, sizeof(void*));
+    cudaMalloc(&d_w2p_arr, sizeof(void*)); cudaMalloc(&d_w2s_arr, sizeof(void*));
+    cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
+
+    cudaMemcpy(d_w1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2p, h_w2p.data(), h_w2p.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2s, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lat, h_lat.data(), (size_t)L * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tok, &h_tok, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wt, &h_wt, 4, cudaMemcpyHostToDevice);
+    const uint8_t* p1 = d_w1p; const uint8_t* s1 = d_w1s;
+    const uint8_t* p2 = d_w2p; const uint8_t* s2 = d_w2s;
+    cudaMemcpy(d_w1p_arr, &p1, sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1s_arr, &s1, sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2p_arr, &p2, sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2s_arr, &s2, sizeof(void*), cudaMemcpyHostToDevice);
+    GpuExpertGroup grp{d_w1p, d_w1s, d_w2p, d_w2s, 0, 1};
+    cudaMemcpy(d_grp, &grp, sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+
+    std::vector<float> h_out(L);
+    int bad = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+        cudaMemset(d_acc, 0, (size_t)L * 4);
+        if (mode == 0) {
+            nc_mxfp4_experts_gpu_batched(d_lat, d_w1p_arr, d_w1s_arr, d_w2p_arr, d_w2s_arr,
+                                         d_tok, d_wt, d_inter, d_acc, 1, L, I, 7.0f, nullptr);
+        } else {
+            nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_tok, d_wt, d_inter, d_acc, L, I, 7.0f, nullptr, false);
+        }
+        cudaDeviceSynchronize();
+        cudaMemcpy(h_out.data(), d_acc, (size_t)L * 4, cudaMemcpyDeviceToHost);
+        for (float v : h_out) {
+            if (!std::isfinite(v) || v != 0.0f) ++bad;
+        }
+    }
+
+    cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s);
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc); cudaFree(d_tok); cudaFree(d_wt);
+    cudaFree(d_w1p_arr); cudaFree(d_w1s_arr); cudaFree(d_w2p_arr); cudaFree(d_w2s_arr); cudaFree(d_grp);
+
+    const bool ok = (bad == 0);
+    std::printf("[%s] GPU UE8M0 scale=255 -> 0.0f parity (batched+grouped): bad=%d\n",
+                ok ? "PASS/CHECK" : "FAIL", bad);
+    return ok;
+}
+
 static bool test_grouped_cpu_mxfp4() {
     // Verify grouped 5-token AVX2 MXFP4 matches 5 independent single-token calls bit-for-bit!
     std::mt19937 rng(31415);
@@ -4816,6 +4885,7 @@ int main() {
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();
     ok &= test_fp8_f32_scale_validation();
+    ok &= test_gpu_e8m0_255_scale();
     ok &= test_prefill_bf16_f16_linear();
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
