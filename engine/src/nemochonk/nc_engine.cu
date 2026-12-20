@@ -7283,6 +7283,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     const int saved_pos = cur_pos_;
     const int saved_mtp_pos = m.pos;
+    static const bool df2_prof = std::getenv("STRATA_NC_DF2_PROF") != nullptr;
+    static cudaEvent_t df2_ev[8] = {};
+    if (df2_prof && !df2_ev[0]) { for (int i = 0; i < 8; ++i) cudaEventCreate(&df2_ev[i]); }
+    double pf_draft_wall = 0, pf_hidden = 0, pf_lm = 0, pf_sel = 0;
+    double pf_vcall = 0, pf_vgpu = 0, pf_head_gpu = 0, pf_head_wall = 0, pf_rb = 0;
+    auto pf_rb0 = std::chrono::steady_clock::now();
 
     std::vector<int> draft_ids;
     bool used_lookup = false;
@@ -7310,6 +7316,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             {
                 // Single-pass 5-layer DFlash2 block-diffusion draft (block_size=16: [last_token, mask x15])
                 const auto df2_t0 = std::chrono::steady_clock::now();
+                if (df2_prof) cudaEventRecord(df2_ev[0], gl.stream);
                 const int T = impl_->dflash2.block_size;
                 int blk_ids[16];
                 blk_ids[0] = last_token;
@@ -7324,6 +7331,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 NC_CUDA_CHECK(cudaMemcpyAsync(impl_->dflash2.d_x, emb_ptr, (size_t)T * H * 2,
                                               cudaMemcpyHostToDevice, gl.stream));
                 impl_->dflash2.draft_hidden(saved_pos, gl.stream);
+                if (df2_prof) cudaEventRecord(df2_ev[1], gl.stream);
 
                 // Score slots 1..req_depth through target lm_head (exact full vocab or 32k shortlist)
                 static const bool use_draft32k_df2 = []() {
@@ -7344,6 +7352,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 } else {
                     nc_linear_f32(gl.cublas, impl_->dflash2.d_h_out + H, gl.output_w, gl.d_logits,
                                   req_depth, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                    if (df2_prof) cudaEventRecord(df2_ev[2], gl.stream);
                     if (impl_->dflash2.has_selector) {
                         impl_->dflash2.gemm_bf16(impl_->dflash2.sel_hproj, impl_->dflash2.d_h_out + H,
                                                  impl_->dflash2.d_sel_g, impl_->dflash2.selector_rank, req_depth, H, gl.stream);
@@ -7367,6 +7376,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                         }
                     }
                 }
+                if (df2_prof) cudaEventRecord(df2_ev[3], gl.stream);
                 NC_CUDA_CHECK(cudaMemcpyAsync(draft_ids.data(), gl.d_argmax_id, (size_t)req_depth * sizeof(int32_t),
                                               cudaMemcpyDeviceToHost, gl.stream));
                 if (use_prob) {
@@ -7377,6 +7387,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 {
                     const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_t0).count();
                     impl_->df2_draft_ms = impl_->df2_draft_ms > 0 ? 0.8 * impl_->df2_draft_ms + 0.2 * dms : dms;
+                    if (df2_prof) {
+                        pf_draft_wall = dms;
+                        float t0 = 0, t1 = 0, t2 = 0;
+                        cudaEventElapsedTime(&t0, df2_ev[0], df2_ev[1]);
+                        cudaEventElapsedTime(&t1, df2_ev[1], df2_ev[2]);
+                        cudaEventElapsedTime(&t2, df2_ev[2], df2_ev[3]);
+                        pf_hidden = t0; pf_lm = t1; pf_sel = t2;
+                    }
                 }
                 // The first draft has no measured verify cost yet, so it keeps the full requested depth; the
                 // verify that follows measures it and the next drafts pick their depth from real costs.
@@ -7448,7 +7466,10 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     // Pass out_greedy_id=nullptr to skip redundant lm_head read inside forward_tokens!
     const auto df2_v0 = impl_->dflash2.loaded ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     impl_->defer_final_sync = true;   // the lm_head + argmax below go on the same stream and end in one sync
+    if (df2_prof) cudaEventRecord(df2_ev[4], gl.stream);
     bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
+    const auto pf_v1 = std::chrono::steady_clock::now();
+    if (df2_prof) cudaEventRecord(df2_ev[5], gl.stream);
     impl_->defer_final_sync = false;
     impl_->record_gdp_hist = false;
     m.loaded = old_mtp_flag;
@@ -7456,6 +7477,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
     // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+    const auto pf_h1 = std::chrono::steady_clock::now();
     const bool v_s8k_head = (Vlen <= 6 && Vlen <= opts_.max_chunk && gl.output_w.qtype == NcQuantType::S8_K &&
                              cfg_.num_residuals == 3 && H <= 6144 && (H & 127) == 0 && gl.d_act_q8 != nullptr);
     const uint8_t* v_head_q8 = ((Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) || v_s8k_head)
@@ -7469,12 +7491,22 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
         std::vector<int> target_ids((size_t)Vlen);
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
+        if (df2_prof) cudaEventRecord(df2_ev[6], gl.stream);
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         if (impl_->dflash2.loaded && Vlen <= 7) {
             const double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - df2_v0).count();
             double& c = impl_->df2_vcost[Vlen];
             c = c > 0 ? 0.8 * c + 0.2 * vms : vms;
+        }
+        if (df2_prof) {
+            pf_vcall = std::chrono::duration<double, std::milli>(pf_v1 - df2_v0).count();
+            pf_head_wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_h1).count();
+            float vg = 0, hg = 0;
+            cudaEventElapsedTime(&vg, df2_ev[4], df2_ev[5]);
+            cudaEventElapsedTime(&hg, df2_ev[5], df2_ev[6]);
+            pf_vgpu = vg; pf_head_gpu = hg;
+            pf_rb0 = std::chrono::steady_clock::now();
         }
         if (!impl_->check_peer_wait(err)) return false;
 
@@ -7624,6 +7656,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if (ran_post_verify_mtp && impl_->peer.active()) {
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
         if (!impl_->check_peer_wait(err)) return false;
+    }
+    if (df2_prof) {
+        pf_rb = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf_rb0).count();
+        std::fprintf(stderr, "[nc] DF2PROF V=%d acc=%d draft_wall=%.2f hidden=%.2f lm=%.2f sel=%.2f vcall=%.2f vgpu=%.2f head_gpu=%.2f head_wall=%.2f rb=%.2f\n",
+                     Vlen, accepted, pf_draft_wall, pf_hidden, pf_lm, pf_sel, pf_vcall, pf_vgpu, pf_head_gpu, pf_head_wall, pf_rb);
     }
     return true;
 }
