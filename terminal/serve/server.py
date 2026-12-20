@@ -3846,6 +3846,76 @@ class Vision:
         return data
 
     @staticmethod
+    def _jpeg_exif_rotated_fast(data: bytes) -> bool | None:
+        """Pure-byte JPEG APP1/EXIF Orientation check (#1229): returns True/False when conclusive, or None on
+        malformed/unusual headers or XMP metadata so callers fall back to Pillow's _exif_rotated."""
+        n = len(data)
+        if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+            return None
+        pos = 2
+        saw_exif = False
+        saw_xmp = False
+        while pos < n:
+            if data[pos] != 0xFF:
+                return None
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                return None
+            marker = data[pos]
+            pos += 1
+            if marker in (0xDA, 0xD9):                   # SOS / EOI: if XMP was seen without EXIF Orientation, fall back to Pillow
+                return None if saw_xmp else False
+            if marker == 0x00:                           # byte-stuffing outside entropy stream: malformed
+                return None
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                continue
+            if pos + 2 > n:
+                return None
+            seg_len = (data[pos] << 8) | data[pos + 1]
+            if seg_len < 2 or pos + seg_len > n:
+                return None
+            seg_start = pos + 2
+            seg_end = pos + seg_len
+            pos = seg_end
+            if marker == 0xE1:
+                seg_size = seg_end - seg_start
+                if seg_size >= 6 and data[seg_start:seg_start + 6] == b"Exif\x00\x00":
+                    if saw_exif:                         # Pillow keeps only the first Exif APP1 segment
+                        continue
+                    saw_exif = True
+                    tiff_start = seg_start + 6
+                    tiff_len = seg_end - tiff_start
+                    if tiff_len < 8:
+                        return None
+                    endian_bytes = data[tiff_start:tiff_start + 2]
+                    if endian_bytes == b"II":
+                        endian = "<"
+                    elif endian_bytes == b"MM":
+                        endian = ">"
+                    else:
+                        return None
+                    magic, ifd0_off = struct.unpack_from(endian + "HI", data, tiff_start + 2)
+                    if magic != 42 or ifd0_off < 8 or ifd0_off + 2 > tiff_len:
+                        return None
+                    ifd_pos = tiff_start + ifd0_off
+                    (count,) = struct.unpack_from(endian + "H", data, ifd_pos)
+                    entries_start = ifd_pos + 2
+                    if count > 256 or entries_start + count * 12 > seg_end:
+                        return None
+                    for idx in range(count):
+                        entry_off = entries_start + idx * 12
+                        tag, typ, cnt = struct.unpack_from(endian + "HHI", data, entry_off)
+                        if tag == 0x0112:                # EXIF Orientation (TIFF SHORT, count 1); takes precedence over XMP
+                            if typ != 3 or cnt != 1:
+                                return None
+                            (val,) = struct.unpack_from(endian + "H", data, entry_off + 8)
+                            return val not in (0, 1)
+                elif seg_size >= 29 and data[seg_start:seg_start + 29] == b"http://ns.adobe.com/xap/1.0/\x00":
+                    saw_xmp = True
+        return None
+
+    @staticmethod
     def _exif_rotated(data: bytes) -> bool:
         """A JPEG whose EXIF Orientation says it is stored turned (phones do this for portrait photos): the decoder
         (stb_image) ignores the tag.  False without Pillow, or when the tag is missing, 1 or unreadable (#1229)."""
@@ -3862,13 +3932,19 @@ class Vision:
         """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG.
         A JPEG with an EXIF Orientation other than 1 is turned upright first (needs Pillow)."""
         jpeg = data[:3] == b"\xff\xd8\xff"
-        if not force and ((jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
+        if not force and jpeg:
+            fast_rot = Vision._jpeg_exif_rotated_fast(data)
+            if fast_rot is False or (fast_rot is None and not Vision._exif_rotated(data)):
+                return data
+        elif not force and (data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or
                 data[:6] in (b"GIF87a", b"GIF89a")):
             return data
         try:
             import io
             from PIL import Image
         except ImportError:
+            if jpeg and not force:
+                return data
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
