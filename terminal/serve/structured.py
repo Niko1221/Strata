@@ -8,6 +8,7 @@ json_schema is checked against its schema when the package is installed - withou
 JSON object, and the server says so once.
 """
 import json
+import re
 import threading
 
 
@@ -226,9 +227,11 @@ def extract_json(text: str) -> str:
     if s.startswith("```"):
         first = s.find("\n")
         if first != -1:
-            end = s.find("```", first + 1)
-            if end != -1:
-                s = s[first + 1:end].strip()
+            # Backticks inside a JSON string are data. A closing fence starts its own line.
+            body = s[first + 1:]
+            end = re.search(r"^[ \t]*```", body, re.MULTILINE)
+            if end:
+                s = body[:end.start()].strip()
     start = s.find("{")
     if start == -1:
         return s
