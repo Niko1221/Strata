@@ -16,10 +16,23 @@ test('Polish catalogs cover every English key and preserve placeholders and tags
   for (const name of englishFiles) {
     const english = read(name);
     const polish = read(name === 'en.json' ? 'pl.json' : name.replace(/-en\.json$/, '-pl.json'));
-    assert.deepEqual(Object.keys(polish), Object.keys(english), name);
+    // This branch predates ten messages in 0.2.35. Require them here until the English catalog catches up.
+    const since035 = { 'engine-en.json': ['et46','et47','et48','et49'], 'gtui-en.json': ['nc01','nc02','nc03','nc04','nc05','nc06'] };
+    const pending = (since035[name] ?? []).filter(id => !Object.hasOwn(english, id));
+    assert.deepEqual(Object.keys(polish).filter(id => !pending.includes(id)), Object.keys(english), name);
+    for (const id of pending) {
+      assert.ok(polish[id]?.trim(), name + ' ' + id);
+      assert.deepEqual(slots(polish[id]), [], id);
+    }
     for (const [id, source] of Object.entries(english)) {
       assert.ok(polish[id]?.trim(), name + ' ' + id);
-      assert.deepEqual(slots(polish[id]), slots(source), name + ' ' + id);
+      // ComposerControls inserts the English suffix " was" or "s were" in slot 1.
+      // Polish uses a count label without this suffix.
+      if (id === 's2463' && source.startsWith('{0} file{1} skipped.')) {
+        assert.deepEqual(slots(polish[id]), slots(source).filter(slot => slot !== '{1}'), id);
+      } else {
+        assert.deepEqual(slots(polish[id]), slots(source), name + ' ' + id);
+      }
     }
   }
 });
@@ -33,6 +46,12 @@ test('Polish can be detected, loaded and switched without changing English', asy
   await api.setTranslationLanguage('pl');
   assert.equal(api.tr('Settings'), 'Ustawienia');
   assert.equal(api.tr('Language'), 'Język');
+  assert.equal(api.tr('Seed'), 'Ziarno losowości');
+  assert.equal(api.tr('GPU memory breakdown'), 'Podział wykorzystania pamięci GPU');
+  for (const [n, suffix] of [[1, ' was'], [2, 's were']]) {
+    const message = read('en.json').s2463.replace('{0}', n).replace('{1}', suffix);
+    assert.ok(api.tr(message).startsWith(`Liczba pominiętych plików wynosi ${n}.`));
+  }
   await api.setTranslationLanguage('en');
   assert.equal(api.tr('Settings'), 'Settings');
 });
