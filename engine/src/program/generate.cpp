@@ -207,6 +207,9 @@
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+#include "strata/museglimmer/engine.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4288,6 +4291,9 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+        if (family == strata::ModelFamily::MuseGlimmer) return strata::museglimmer::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);

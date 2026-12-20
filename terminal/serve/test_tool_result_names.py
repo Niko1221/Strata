@@ -107,6 +107,23 @@ class ToolResultNames(unittest.TestCase):
         self.assertEqual(headers(self.render(messages, [t["function"] for t in TOOLS])),
                          [("get_weather", "sunny"), ("get_time", "12:00")])
 
+    def test_muse_resolves_tool_results_before_removing_ids(self):
+        frontend.use_family("muse")
+        calls = [("a", "get_weather"), ("b", "get_time")]
+        results = [("b", "12:00"), ("a", "sunny")]
+        for convert, request in [(anthropic_to_messages, self.anthropic), (openai_to_messages, self.openai)]:
+            messages, _, _ = convert(request(calls, results))
+            self.assertEqual([m for m in messages if m["role"] == "tool"], [
+                {"role": "tool", "name": "get_weather", "content": "sunny"},
+                {"role": "tool", "name": "get_time", "content": "12:00"},
+            ])
+            messages, _, _ = convert(request(calls, [("unknown", "?")]))
+            self.assertNotIn("name", messages[-1])
+        messages = responses.input_messages({"input": [
+            {"type": "function_call", "call_id": "a", "name": "get_weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": "sunny"}]})
+        self.assertEqual(messages[-1]["name"], "get_weather")
+
     def test_other_families_get_no_name(self):
         for family in (None, "hy4"):
             frontend.use_family(family)

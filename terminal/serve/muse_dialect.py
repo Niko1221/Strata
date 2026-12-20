@@ -1,0 +1,308 @@
+"""Muse Glimmer's channel spelling (Meta's Llama-4-style chat format as the pack's template writes it), translated for serve's OutputParser.
+
+The generation prompt ends at `<|start|>assistant`, so the reply starts in a channel header of its own:
+
+     to=self<|message|>reasoning<|eom|> to=user<|message|>answer<|eot|>
+     to=self<|message|>reasoning<|eom|> to=commentary<|message|>body<|eom|> to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eot|>
+
+`to=self` is the reasoning channel, `to=user` / `to=commentary` are the answer, any other recipient is a tool call whose name is the recipient.  A turn's end is `<|eot|>` (the tokenizer's eot
+token, a stop for serve); `<|eom|>` is one channel's end and the next channel follows.  A tool call is Meta's own ATEM spelling, `<atem:invoke name="F"><atem:parameter name="K">V</atem:parameter></atem:invoke>`
+(parameters: scalars as written, booleans true/false, lists and objects as JSON).
+
+`MuseDialect.feed_channels()` turns the stream into typed chunks, ("reasoning", text) and ("content", text); a whole tool call is a content chunk in the XML form OutputParser reads,
+`<tool_call>\\n<function=NAME>\\n<arguments>{json}</arguments>\\n</function>\\n</tool_call>`, and the chunks of one call are held until `</atem:function_calls>` (a half-written call is never run).
+The model also writes calls inside the answer channel, as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (or `<parameter=K>V</parameter>`
+children), with or without a channel header at all; the content pass translates those too, so a client declaring tools sees them wherever the pack spells them.
+A literal ` to=...<|message|>` that is not at a channel boundary is text: the dialect only reads a header after the start of the reply or after a `<|eom|>`.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+MSG = "<|message|>"
+EOM, EOT = "<|eom|>", "<|eot|>"
+LEAD = " to="
+_START = "<|start|>assistant"
+CALLS_OPEN, CALLS_CLOSE = "<atem:function_calls>", "</atem:function_calls>"
+TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
+MAX_HEADER = 256             # a "recipient" longer than this is not one: the header was prose
+_INVOKE = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:invoke>', re.S)
+_PARAM = re.compile(r'<atem:parameter\s+name="?([^"\s>]+)"?\s*>(.*?)</atem:parameter>', re.S)
+_OPEN = re.compile(r'<function(?:=([^>\s]+)|\s+name="?([^"\s>]+)"?)\s*>', re.S)
+_ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
+_XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
+
+
+def flat_tool_template(source: str) -> str | None:
+    """Adapt the pack's two namespaced examples for requests with only flat tools.
+
+    Otherwise even a correct `to=Bash` can turn into `invoke name="Bash.Bash"`.
+    Change only the known examples in the template source, never rendered client text.
+    """
+    note = ("(If the tool namespace is not specified, invoke the function directly as "
+            "`example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)")
+    if source.count(note) != 1:
+        return None
+    source = source.replace(note, "(These tools have no namespace. Use each function name exactly as declared.)")
+    for i in (1, 2):
+        name = f"example_function_name_{i}"
+        qualified = f"example_tool_name_{i}.{name}"
+        for prefix in ("to=", '<atem:invoke name="'):
+            if source.count(prefix + qualified) != 1:
+                return None
+            source = source.replace(prefix + qualified, prefix + name)
+    return source
+
+
+def flat_tools(tools: list[dict]) -> bool:
+    for tool in tools:
+        if tool.get("type") == "namespace":
+            return False
+        name = tool.get("function", tool).get("name")
+        if not isinstance(name, str) or not name or "." in name:
+            return False
+    return bool(tools)
+
+
+def _typed(value: str):
+    """A parameter's text as the value it means: true / false / null literal, JSON for a list or object, else the text itself."""
+    s = value.strip()
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if s == "null":
+        return None
+    if s[:1] in ("[", "{"):
+        try:
+            return json.loads(s)
+        except ValueError:
+            pass
+    return value
+
+
+def call_text(name: str, args: str) -> str:
+    """One whole call in the form OutputParser reads."""
+    return f"<tool_call>\n<function={name.strip()}>\n<arguments>{args}</arguments>\n</function>\n</tool_call>"
+
+
+_OPENS = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>|<function=([^>\s]+)\s*>|'
+                    r'<function\s+name="?([^"\s>]+)"?\s*>', re.S)
+
+
+def _params(inner: str) -> dict:
+    m = _ARGS.search(inner)
+    if m:
+        try:
+            params = json.loads(m.group(1))
+        except ValueError:
+            params = {"input": m.group(1).strip()}
+        return params if isinstance(params, dict) else {"input": params}
+    return {k: _typed(v) for k, v in (_XPARAM.findall(inner) or _PARAM.findall(inner))}
+
+
+def calls_in(block: str) -> list[str]:
+    """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke name="F">`,
+    `<function=F>`, `<function name=F>`) takes the text up to the next opener, so whichever spelling of parameters follows is
+    read by `_params` (JSON in `<arguments>`, or `<parameter=K>`, or `<atem:parameter name=K>`)."""
+    out: list[str] = []
+    ms = list(_OPENS.finditer(block))
+    for i, m in enumerate(ms):
+        name = next(g for g in m.groups() if g)
+        inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
+        out.append(call_text(name, json.dumps(_params(inner), ensure_ascii=False)))
+    return out
+
+
+calls_of = calls_xml = calls_in
+
+
+def _earliest(buf: str, tags: tuple[str, ...]) -> tuple[int, str | None]:
+    best, which = -1, None
+    for t in tags:
+        i = buf.find(t)
+        if i >= 0 and (best < 0 or i < best):
+            best, which = i, t
+    return best, which
+
+
+def _hold(buf: str, tags: tuple[str, ...]) -> int:
+    """The index where a proper prefix of one of `tags` starts at the end of `buf` (-1: none): that tail waits for more text."""
+    longest = max(len(t) for t in tags)
+    for i in range(max(0, len(buf) - longest + 1), len(buf)):
+        tail = buf[i:]
+        if any(t.startswith(tail) and t != tail for t in tags):
+            return i
+    return -1
+
+
+def _header_ok(b: str) -> bool:
+    """`b` can still become a channel header (`<|start|>assistant to=NAME<|message|>`, sometimes without the `<|start|>assistant` part)."""
+    if _START.startswith(b):
+        return True
+    h = (b[len(_START):] if b.startswith(_START) else b).lstrip()
+    return h == "" or "to=".startswith(h) or h.startswith("to=") or "assistant".startswith(h) or h.startswith("assistant")
+
+
+class MuseDialect:
+    """Stateful: one per reply."""
+
+    def __init__(self):
+        self.state = "lead"          # lead | reasoning | content | tool | end
+        self.buf = ""
+        self.recipient = ""
+
+    @property
+    def in_reasoning(self) -> bool:
+        return self.state == "reasoning"
+
+    def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
+        self.buf += text
+        out: list[tuple[str, str]] = []
+        while self._step(out):
+            pass
+        if final:
+            self._flush(out)
+        return [(k, t) for k, t in out if t]
+
+    # ------------------------------------------------------------------ the stream
+    def _pass(self, out: list, kind: str, tags: tuple[str, ...]) -> bool:
+        """Emit `buf` up to the next tag (its unclosed tail waits): True when something moved."""
+        i, tag = _earliest(self.buf, tags)
+        if tag is None:
+            cut = _hold(self.buf, tags)
+            if cut < 0:
+                if self.buf:
+                    out.append((kind, self.buf))
+                    self.buf = ""
+                    return True
+                return False
+            if cut:
+                out.append((kind, self.buf[:cut]))
+                self.buf = self.buf[cut:]
+                return True
+            return False
+        if i:
+            out.append((kind, self.buf[:i]))
+        self.buf = self.buf[i + len(tag):]
+        if tag in (EOM, EOT):
+            self.state = "lead" if tag == EOM else "end"
+        return True
+
+    def _step(self, out: list) -> bool:
+        if self.state == "end":
+            self.buf = ""
+            return False
+        if self.state == "lead":
+            if not self.buf:
+                return False
+            i = self.buf.find(MSG)
+            if i >= 0:
+                head = self.buf[:i]
+                self.buf = self.buf[i + len(MSG):]
+                k = head.rfind("to=")
+                self.recipient = head[k + 3:].strip() if k >= 0 else ""
+                if k > 0:                                    # prose before the header stays text (only the reply's own opener goes)
+                    lead = head[:k][len(_START):] if head[:k].startswith(_START) else head[:k]
+                    if lead.strip():
+                        out.append(("content", lead))
+                self.state = ("reasoning" if self.recipient == "self" else
+                              "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
+                return True
+            if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
+                return False                                     # the header is still arriving
+            if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
+                self.state = "content"                           # no header but a call: the content pass reads it
+                return True
+            out.append(("content", self.buf))                    # no header: the reply is plain content
+            self.buf = ""
+            self.state = "content"
+            return True
+        if self.state == "reasoning":
+            return self._pass(out, "reasoning", (EOM, EOT))
+        if self.state == "content":
+            return self._pass_content(out)
+        if self.state == "tool":
+            i = self.buf.find(CALLS_OPEN)
+            m = _OPENS.search(self.buf)
+            if m is not None and (i < 0 or m.start() < i):        # a bare call in the tool channel, no wrapper
+                if m.start():
+                    out.append(("content", self.buf[:m.start()]))   # prose before the call is content
+                    self.buf = self.buf[m.start():]
+                    return True
+                k, tag = _earliest(self.buf, (EOM, EOT))
+                if tag is None:
+                    return False                                  # the call runs to the channel's end
+                block = self.buf[:k]
+                self.buf = self.buf[k + len(tag):]
+                self.state = "lead" if tag == EOM else "end"
+                for c in calls_in(block) or [block]:
+                    out.append(("content", c))
+                return True
+            _, tag = _earliest(self.buf, (EOM, EOT))
+            if tag is not None and (i < 0 or self.buf.find(tag) < i):        # prose before any call block: it is content
+                return self._pass(out, "content", (EOM, EOT))
+            if i < 0:
+                return False
+            if i:
+                self.buf = self.buf[i:]
+            j = self.buf.find(CALLS_CLOSE)
+            if j < 0:
+                return False
+            body = self.buf[:j + len(CALLS_CLOSE)]
+            self.buf = self.buf[j + len(CALLS_CLOSE):]
+            calls = calls_of(body)
+            for c in calls:
+                out.append(("content", c))
+            if not calls:
+                out.append(("content", body))                    # a call block nothing could read: text, as written
+            return True
+        return False
+
+    def _pass_content(self, out: list) -> bool:
+        """Content up to the next tag; a call block in either spelling becomes the XML call texts OutputParser reads."""
+        tags = (EOM, EOT, TOOL_OPEN, CALLS_OPEN)
+        i, tag = _earliest(self.buf, tags)
+        if tag is None:
+            cut = _hold(self.buf, tags)
+            if cut < 0:
+                if self.buf:
+                    out.append(("content", self.buf))
+                    self.buf = ""
+                    return True
+                return False
+            if cut:
+                out.append(("content", self.buf[:cut]))
+                self.buf = self.buf[cut:]
+                return True
+            return False
+        if i:
+            out.append(("content", self.buf[:i]))
+        self.buf = self.buf[i:]
+        if tag in (EOM, EOT):
+            self.buf = self.buf[len(tag):]
+            self.state = "lead" if tag == EOM else "end"
+            return True
+        close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
+        j = self.buf.find(close)
+        if j < 0:
+            return False                                     # half-written: it waits for the rest
+        block = self.buf[:j + len(close)]
+        self.buf = self.buf[j + len(close):]
+        calls = calls_in(block)
+        for c in calls:
+            out.append(("content", c))
+        if not calls:
+            out.append(("content", block))                   # nothing could read it: text, as written
+        return True
+
+    def _flush(self, out: list) -> None:
+        if not self.buf or self.state == "end":
+            self.buf = ""
+            return
+        if self.state == "reasoning":
+            out.append(("reasoning", self.buf))
+        else:
+            out.append(("content", self.buf))
+        self.buf = ""
