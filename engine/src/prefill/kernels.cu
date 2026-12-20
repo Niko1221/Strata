@@ -1565,14 +1565,16 @@ __global__ void __launch_bounds__(128, 8) gdn_conv_l2_reg_kernel(const float* __
 constexpr int CONVW_TOK = 32;
 __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
-                                                         float eps) {
+                                                         float eps,
+                                                         int head_off = 0) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t by = (int64_t) (gridDim.y - 1 - blockIdx.y);
     const int64_t tb = (by * 4 + warp) * CONVW_TOK;
     if (tb >= T) return;
     const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
-    const int c0 = blockIdx.x * 128 + lane * 4;
-    const bool norm = blockIdx.x < 2 * HK;   // q / k heads
+    const int head = (int) blockIdx.x + head_off;
+    const int c0 = head * 128 + lane * 4;
+    const bool norm = head < 2 * HK;   // q / k heads
     float wr[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -2707,9 +2709,17 @@ struct GdnTcNorm {
     uint16_t* y16;
     int64_t ld16;
 };
+struct GdnTcFusedQk {
+    float* history;
+    const float* qkv;
+    const float* conv_w;
+    float* hbuf;
+    float l2eps;
+};
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
-                       float* hist=nullptr, const float* qkv=nullptr, const float* weights=nullptr, float* values=nullptr) {
+                       float* hist=nullptr, const float* qkv=nullptr, const float* weights=nullptr, float* values=nullptr,
+                       const GdnTcFusedQk* fqk = nullptr) {
     if (T <= 0) return cudaSuccess;
     // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
     // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
@@ -2786,6 +2796,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         if (st_attr < 0) return cudaErrorNotSupported;
     }
+    if (fqk != nullptr) {
+        // V-only conv + SiLU (leaves old history intact for gdn_tc_prep_fused_qk_kernel's fused Q/K conv)
+        gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
+            fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
+    }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     if (hist) {
@@ -2798,9 +2813,15 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
             hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
-        else if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        else if (fqk != nullptr) {
+            if (np == 1) gdn_tc_prep_fused_qk_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+            else if (np == 2) gdn_tc_prep_fused_qk_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+            else gdn_tc_prep_fused_qk_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, fqk->qkv, fqk->conv_w, fqk->history, fqk->l2eps);
+        } else {
+            if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+            else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+            else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        }
         if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
             gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
@@ -2823,6 +2844,9 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+    }
+    if (fqk != nullptr) {
+        gdn_conv_hist_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
     }
     static std::atomic<bool> announced[64] = {};
     if (hist) gdn_conv_hist_kernel<<<C/128,128,0,s>>>(hist,qkv,T);
@@ -6191,67 +6215,116 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #else
     const auto& schedule = cuda_provider::active_schedule;
-    if ((!schedule.gdn_inline && !schedule.gdn_inline_double_stage) || !y16) return false;
-    static const bool eligible=[]{
-        const auto* tc=std::getenv("STRATA_GDN_TC");
-        const auto* mode=std::getenv("STRATA_GDN_CONVL2");
-        const auto* np=std::getenv("STRATA_GDN_TC_NP");
-        return tc && std::atoi(tc)!=0 && mode && std::atoi(mode)==2 && (!np || std::atoi(np)==3)
-            && !std::getenv("STRATA_GDN_CONV_SERIAL") && !std::getenv("STRATA_GDN_REC_HEADS");
-    }();
-    if (eligible && T>=2048 && T<=32768 && !qkv_ld && !z_ld && !qkv_bf16 && !z_bf16 && eps==1e-6f &&
-        l2eps==eps && !gdn_probe_get() && gdn_tc_tiles()==4) {
-        const auto cs=(cudaStream_t)stream;
-        int dev=0, major=0, minor=0;
-        if (cudaGetDevice(&dev)!=cudaSuccess ||
-            cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)!=cudaSuccess ||
-            cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)!=cudaSuccess ||
-            major!=12 || minor!=0) return false;
-        if (schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
-            qkv!=y && ((uintptr_t)y & 7u)==0) {
-            static thread_local const bool enabled=[] {
-                cudaFuncAttributes attributes{};
-                if (cudaFuncGetAttributes(&attributes, gdn_scan_double<4,3>) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
+    if ((schedule.gdn_inline || schedule.gdn_inline_double_stage) && y16) {
+        static const bool eligible=[]{
+            const auto* tc=std::getenv("STRATA_GDN_TC");
+            const auto* mode=std::getenv("STRATA_GDN_CONVL2");
+            const auto* np=std::getenv("STRATA_GDN_TC_NP");
+            return tc && std::atoi(tc)!=0 && mode && std::atoi(mode)==2 && (!np || std::atoi(np)==3)
+                && !std::getenv("STRATA_GDN_CONV_SERIAL") && !std::getenv("STRATA_GDN_REC_HEADS");
+        }();
+        if (eligible && T>=2048 && T<=32768 && !qkv_ld && !z_ld && !qkv_bf16 && !z_bf16 && eps==1e-6f &&
+            l2eps==eps && !gdn_probe_get() && gdn_tc_tiles()==4) {
+            const auto cs=(cudaStream_t)stream;
+            int dev=0, major=0, minor=0;
+            if (cudaGetDevice(&dev)==cudaSuccess &&
+                cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess &&
+                cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)==cudaSuccess &&
+                major==12 && minor==0) {
+                if (schedule.gdn_inline_double_stage && C==8192 && HV==32 && S==128 &&
+                    qkv!=y && ((uintptr_t)y & 7u)==0) {
+                    static thread_local const bool enabled=[] {
+                        cudaFuncAttributes attributes{};
+                        if (cudaFuncGetAttributes(&attributes, gdn_scan_double<4,3>) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            return false;
+                        }
+                        if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return false;
+                        auto e=cudaFuncSetAttribute(gdn_scan_double<4,3>,cudaFuncAttributeMaxDynamicSharedMemorySize,100464);
+                        if(e!=cudaSuccess)cudaGetLastError();
+                        return e==cudaSuccess;
+                    }();
+                    auto sc=gdn_tc_scratch();
+                    if(enabled && sc.ti){
+                        const auto stride=ld16>0?ld16:HV*S;
+                        for(int i=0;i<T;i+=2048){
+                            const int t=(int)std::min<int64_t>(2048,T-i), count=(t+31)/32;
+                            range_values<<<dim3(HV,(t+127)/128),128,0,cs>>>(history,qkv,conv_w,hbuf,T,eps,i);
+                            conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
+                            gdn_scan_double<4,3><<<HV*4,128,100464,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
+                            gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y+i*HV*S,y16+i*stride,stride);
+                        }
+                        gdn_conv_hist_kernel<<<C/128,128,0,cs>>>(history,qkv,T);
+                        check("ordered double-stage GDN");
+                        strata::dispatch::Stats::get().note("gdn_qk_prep");
+                        strata::dispatch::Stats::get().note("gdn_double_stage");
+                        if(out_bf16)*out_bf16=false;
+                        return true;
+                    }
                 }
-                if (attributes.binaryVersion < 80 || attributes.ptxVersion < 80) return false;
-                auto e=cudaFuncSetAttribute(gdn_scan_double<4,3>,cudaFuncAttributeMaxDynamicSharedMemorySize,100464);
-                if(e!=cudaSuccess)cudaGetLastError();
-                return e==cudaSuccess;
-            }();
-            auto sc=gdn_tc_scratch();
-            if(enabled && sc.ti){
-                const auto stride=ld16>0?ld16:HV*S;
-                for(int i=0;i<T;i+=2048){
-                    const int t=(int)std::min<int64_t>(2048,T-i), count=(t+31)/32;
-                    range_values<<<dim3(HV,(t+127)/128),128,0,cs>>>(history,qkv,conv_w,hbuf,T,eps,i);
-                    conv_prep<3><<<dim3(count,HK),256,kTcPrepSmem,cs>>>(history,qkv,conv_w,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,i,T);
-                    gdn_scan_double<4,3><<<HV*4,128,100464,cs>>>(state,hbuf,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,y,i,count,T);
-                    gdn_out_norm_kernel<<<dim3(t,HV),S,0,cs>>>(z+i*HV*S,gamma,eps,y+i*HV*S,y16+i*stride,stride);
+                // Inline preparation copies the values first. With aliased storage,
+                // the scan can overwrite only QKV rows consumed by earlier blocks.
+                if (schedule.gdn_inline && C == 2 * HV * S && GSB >= 8 &&
+                    gdn_rec_tc(state,hbuf,gate,beta,y,T,cs,true,3,nullptr,4,history,qkv,conv_w,hbuf)==cudaSuccess) {
+                    check("inline GDN");
+                    strata::dispatch::Stats::get().note("gdn_inline");
+                    strata::dispatch::Stats::get().note("gdn_qk_prep");
+                    gdn_out_norm_kernel<<<dim3((unsigned)T,HV),S,0,cs>>>(z,gamma,eps,y,y16,ld16>0?ld16:HV*S);
+                    check("GDN with inline QK convolution");
+                    if (out_bf16) *out_bf16=false;
+                    return true;
                 }
-                gdn_conv_hist_kernel<<<C/128,128,0,cs>>>(history,qkv,T);
-                check("ordered double-stage GDN");
-                strata::dispatch::Stats::get().note("gdn_qk_prep");
-                strata::dispatch::Stats::get().note("gdn_double_stage");
-                if(out_bf16)*out_bf16=false;
-                return true;
             }
         }
-        // Inline preparation copies the values first. With aliased storage,
-        // the scan can overwrite only QKV rows consumed by earlier blocks.
-        if (!schedule.gdn_inline || C != 2 * HV * S || GSB < 8) return false;
-        if (gdn_rec_tc(state,hbuf,gate,beta,y,T,cs,true,3,nullptr,4,history,qkv,conv_w,hbuf)!=cudaSuccess) return false;
-        check("inline GDN");
-        strata::dispatch::Stats::get().note("gdn_inline");
-        strata::dispatch::Stats::get().note("gdn_qk_prep");
-        gdn_out_norm_kernel<<<dim3((unsigned)T,HV),S,0,cs>>>(z,gamma,eps,y,y16,ld16>0?ld16:HV*S);
-        check("GDN with inline QK convolution");
-        if (out_bf16) *out_bf16=false;
-        return true;
     }
-    (void) history; (void) qkv; (void) conv_w; (void) hbuf; (void) state; (void) gate; (void) beta; (void) z; (void) gamma; (void) eps;
-    (void) l2eps; (void) y; (void) y16; (void) T; (void) stream; (void) ld16;
+    (void) out_bf16;
+    static const bool fuse_qk = [] {
+        const char* v = std::getenv("STRATA_GDN_FUSE_QK");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool tc_off = [] {
+        const char* v = std::getenv("STRATA_GDN_TC");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    static const bool serial_conv = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    static const bool serial_rec = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    if (serial_conv || serial_rec || gdn_probe_get() != nullptr) return false;
+    if (qkv_bf16 || z_bf16 || (qkv_ld > 0 && qkv_ld != C) || (z_ld > 0 && z_ld != (int64_t) HV * S)) return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t eff_ld16 = ld16 > 0 ? ld16 : (int64_t) HV * S;
+    if (fuse_qk && !tc_off && T >= kGdnTcMin &&
+        history != nullptr && qkv != nullptr && conv_w != nullptr && hbuf != nullptr &&
+        z != nullptr && gamma != nullptr && y16 != nullptr &&
+        (((uintptr_t) qkv & 15u) == 0) && (((uintptr_t) hbuf & 15u) == 0)) {
+        static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
+#ifdef STRATA_RTX30_CUDA
+        static const int tc_np_env = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); return (v && v[0]) ? std::atoi(v) : 0; }();
+        const int tc_np = tc_np_env > 0 ? (tc_np_env == 1 || tc_np_env == 2 ? tc_np_env : 3)
+                                        : (strata::prefill::rtx30_q4_pf_exp() ? 1 : 3);
+#else
+        static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+#endif
+        const GdnTcNorm tcn = {z, gamma, eps, y16, eff_ld16};
+        const int tcl = gdn_tc_tiles();
+        const GdnTcNorm* tcnp = tc_fuse && tcl == 1 ? &tcn : nullptr;
+        const GdnTcFusedQk fqk = {history, qkv, conv_w, hbuf, l2eps};
+        cudaError_t e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, nullptr, nullptr, nullptr, nullptr, &fqk);
+        bool normed = false;
+        if (e != cudaSuccess) {
+            e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, nullptr, nullptr, nullptr, nullptr, &fqk);
+            if (e == cudaSuccess) normed = (tcnp != nullptr);
+        }
+        if (e == cudaSuccess) {
+            if (!normed) {
+                if (gdn_norm_warp_ok())
+                    gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16);
+                else
+                    gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, eff_ld16);
+            }
+            check("gdn_conv_recurrence_fused(tc)");
+            return true;
+        }
+    }
     return false;
 #endif
 }
