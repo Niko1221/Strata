@@ -6334,7 +6334,9 @@ class SilentEngine(unittest.TestCase):
             engine.proc.poll.return_value = -6
             self.assertIn("a hang it caught", engine.death_note())
 
+    @mock.patch("serve.server.rttime_limit_note", lambda: "")
     def test_death_note_names_a_full_graphics_card_on_an_abort(self):
+        self._as_a_posix_pc()
         # #5078: exit -6 after "cudaMalloc ... out of memory" is the card, not RAM: no "check dmesg" for it; the same abort without that line keeps the RAM hint
         import tempfile
         engine = self.bare(0.3)
@@ -6463,6 +6465,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("Event Viewer", win)
             self.assertIn("running out of RAM", engine.death_note() if sys.platform != "win32" else "running out of RAM")   # Linux keeps its hint
 
+    @mock.patch("serve.server.rttime_limit_note", lambda: "")
     def test_ram_is_still_named_when_the_log_or_the_kill_says_so(self):
         self._as_a_posix_pc()
         import tempfile
