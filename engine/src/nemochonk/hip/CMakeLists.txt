@@ -140,3 +140,26 @@ target_link_libraries(ncx PRIVATE ncx_cpuexp)
 set_target_properties(ncx PROPERTIES OUTPUT_NAME strata-nemochonk)
 set_target_properties(strata-nemochonk PROPERTIES OUTPUT_NAME strata-nemochonk-pr)
 target_compile_definitions(ncx PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
+
+# ---- ncx_vision + ncx_vision_test: the Pixtral encoder on one picture, and the picture-size cap ----
+# The same sources as the CUDA build (../CMakeLists.txt). ncx itself is unchanged: its copy of these files is compiled into
+# the executable, this library is the test's. The test ran only in the CUDA build, so a change to the picture path could be
+# compiled for HIP but not tested there.
+#   ctest -R '^ncx_image_cap$'
+#   ncx_vision_test --pack NemoChonk-Nano-95B-A7B-Vision.strata --image picture.png --cpu
+set(_ncx_vis_cu ${_nc_dir}/ncx/ncx_vision.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set_source_files_properties(${_ncx_vis_cu} PROPERTIES LANGUAGE HIP)
+add_library(ncx_vision STATIC ${_ncx_vis_cu} ${_nc_dir}/ncx/ncx_vision_cpu.cpp ${_nc_dir}/ncx/ncx_vision_img.cpp ${_nc_dir}/ncx/ncx_pack.cpp)
+target_include_directories(ncx_vision PUBLIC ${_nc_dir}/ncx ${_nc_dir} PRIVATE ${_engine_root}/third_party/stb)
+target_link_libraries(ncx_vision PUBLIC nemochonk_core ncx_zstd)
+if(WIN32)
+  target_link_libraries(ncx_vision PRIVATE ws2_32)
+endif()
+add_executable(ncx_vision_test ${_nc_dir}/ncx/ncx_vision_test.cpp)
+target_link_libraries(ncx_vision_test PRIVATE ncx_vision)
+# The HIP driver links ncx with --hip-link, which puts the ROCm library directory into the executable's RUNPATH. This executable has no
+# HIP source of its own, so it is linked without --hip-link and the static libraries do not bring the directory along: where ROCm is not
+# on the loader's default path the test would fail to start (libhipblas.so.3 not found). The build-tree RPATH closes that for the test.
+set_property(TARGET ncx_vision_test APPEND PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:roc::hipblas>")
+enable_testing()
+add_test(NAME ncx_image_cap COMMAND ncx_vision_test --cap-test)
