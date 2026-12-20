@@ -4979,14 +4979,18 @@ __global__ void k_filter_logits_f32(const float* __restrict__ logits, int V,
     }
 }
 
+__global__ void k_filter_set_overflow_i32(int32_t* __restrict__ d_cand_cnt, int32_t val) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *d_cand_cnt = val;
+}
+
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_max_val, int32_t* d_cand_cnt,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
                           cudaStream_t stream, int top_k) {
-    nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
-    cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
     const bool has_min_p = (min_p > 0.0f && min_p < 1.0f);
     if (top_k > 0 && top_k <= max_cands && max_cands >= 256) {
+        nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
+        cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
         // Reuse d_cand_id[0..255] as temporary 256-bin histogram and d_max_val[1] as resolved cut (zero extra VRAM)
         uint32_t* d_hist = reinterpret_cast<uint32_t*>(d_cand_id);
         float* d_cut = d_max_val + 1;
@@ -4998,8 +5002,16 @@ void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
             logits, V, d_cut, 0.0f, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
         return;
     }
-    const float eff_min_p = has_min_p ? min_p : 1e-6f;
-    const float min_off = temp * logf(eff_min_p);
+    if (!has_min_p) {
+        // P0-11: when min_p is disabled (<= 0 or >= 1) and no top_k histogram applies, do not
+        // substitute an artificial 1e-6f floor that drops valid tail mass. Signal overflow so
+        // callers fall back to exact full-vocabulary sampling (nc_sampling_dist).
+        k_filter_set_overflow_i32<<<1, 1, 0, stream>>>(d_cand_cnt, max_cands + 1);
+        return;
+    }
+    nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
+    cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
+    const float min_off = temp * logf(min_p);
     k_filter_logits_f32<<<32, 256, 0, stream>>>(
         logits, V, d_max_val, min_off, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
 }
