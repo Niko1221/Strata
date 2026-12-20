@@ -57,7 +57,14 @@ def clean_env(extra: dict | None = None) -> dict:
 class Hy4Serve(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
+        # stop() hard-terminates serve (TerminateProcess, the manager's kill shape); serve's kill-on-close
+        # job (serve/winjob.py) then ends the whole engine tree - cmd.exe and the python mock that holds
+        # the --record file (hy4_mock_engine.py:74 opens it at start and never closes) - a few milliseconds
+        # later, but TemporaryDirectory's rmtree starts the instant stop() returns and loses that kernel
+        # handle-close race on every Windows run (WinError 32 on gens.txt). The mock tree is gone in ~5 ms
+        # (measured) and the dir is a throwaway temp dir, so ignore_cleanup_errors skips the briefly-locked
+        # file instead of failing the class (the same tolerance the repo's existing ignore_cleanup_errors sites give engine.log for the AV hold).
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         d = Path(cls.tmp.name)
         cls.dir = d
         tokdir = d / "tokenizer"
