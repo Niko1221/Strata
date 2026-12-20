@@ -1309,14 +1309,20 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                 err = ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel";
                 return false;
             }
-            // the shapes the forward assumes: a bad one is an error here, not a wrong answer (or an overrun) later
-            if (ti.name == "token_embd.weight" && (w.shape.size() != 2 || w.shape[1] < (int64_t) m.n_vocab)) {
+            // the shapes the forward assumes: a bad one is an error here, not a wrong answer (or an overrun) later.
+            // Some exporters write rank 4 with trailing 1s ([n_embd, n_vocab, 1, 1]); the kernels only see the first two.
+            const auto nd = [](const std::vector<int64_t>& sh) {
+                size_t n = sh.size();
+                while (n > 2 && sh[n - 1] == 1) --n;
+                return n;
+            };
+            if (ti.name == "token_embd.weight" && (nd(w.shape) != 2 || w.shape[1] < (int64_t) m.n_vocab)) {
                 err = "token_embd.weight: " +
                       (w.shape.size() > 1 ? std::to_string((long long) w.shape[1]) + " rows" : std::string("a non-2-D shape")) +
                       " for a vocabulary of " + std::to_string((long long) m.n_vocab);
                 return false;
             }
-            if (ti.name.rfind("blk.", 0) == 0 && w.shape.size() == 2) {
+            if (ti.name.rfind("blk.", 0) == 0 && nd(w.shape) == 2) {
                 const size_t dot = ti.name.find('.', 4);
                 const std::string proj = dot == std::string::npos ? std::string() : ti.name.substr(dot + 1);
                 bool projection = false;
@@ -1325,13 +1331,13 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
                     projection = projection || proj == nm;
                 if (projection) {
                     const int64_t n_in = w.shape[0], n_out = w.shape[1];
-                    const bool in_ok = n_in == m.n_embd || n_in == m.n_ff;
+                    const bool in_ok = n_in == m.n_embd || n_in == m.n_ff || n_in == q_dim || n_in == kv_dim;
                     const bool out_ok = n_out == m.n_embd || n_out == q_dim || n_out == kv_dim || n_out == m.n_ff;
                     if (!in_ok || !out_ok) {
                         err = ti.name + ": shape [" + std::to_string((long long) n_in) + ", " +
                               std::to_string((long long) n_out) + "] is not a projection of this model (input " +
-                              std::to_string((long long) m.n_embd) + " or " + std::to_string((long long) m.n_ff) +
-                              "; output " + std::to_string((long long) m.n_embd) + ", " +
+                              std::to_string((long long) m.n_embd) + ", " + std::to_string((long long) m.n_ff) + ", " +
+                              std::to_string((long long) q_dim) + " or " + std::to_string((long long) kv_dim) + "; output " + std::to_string((long long) m.n_embd) + ", " +
                               std::to_string((long long) q_dim) + ", " + std::to_string((long long) kv_dim) + " or " +
                               std::to_string((long long) m.n_ff) + ")";
                         return false;
