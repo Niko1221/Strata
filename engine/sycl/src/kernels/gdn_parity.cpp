@@ -181,8 +181,27 @@ int prefill_case(int T, int seed, int repeats) {
     compare(refst, gotst, state_bad);
     compare(refy, goty, y_bad);
     for (size_t i = 0; i < ref16.size(); ++i) half_bad += ref16[i] != got16[i];
-    std::printf("prefill T=%d seed=%d heads=%d: state=%zu y=%zu fp16=%zu mismatches; max_abs=%.9g max_rel=%.9g; baseline=%.3f ms xe=%.3f ms\n",
-                T, seed, HV, state_bad, y_bad, half_bad, max_abs, max_rel, base_ms, xe_ms);
+    // STRATA_KQP_B70: also verify paired 2-head SG16 (variant 7) and register QK pair (variant 8) at HV=32.
+    double p2_ms = 0.0, rq_ms = 0.0;
+    size_t p2_bad = 0, rq_bad = 0;
+    if constexpr (S == 128 && HK == 16 && HV == 32) {
+        std::vector<float> p2st(st.size()), p2y(z.size());
+        std::vector<uint16_t> p216(z.size());
+        p2_ms = run(7, p2st, p2y, p216);
+        compare(refst, p2st, p2_bad);
+        compare(refy, p2y, p2_bad);
+        for (size_t i = 0; i < ref16.size(); ++i) p2_bad += ref16[i] != p216[i];
+
+        std::vector<float> rqst(st.size()), rqy(z.size());
+        std::vector<uint16_t> rq16(z.size());
+        rq_ms = run(8, rqst, rqy, rq16);
+        compare(refst, rqst, rq_bad);
+        compare(refy, rqy, rq_bad);
+        for (size_t i = 0; i < ref16.size(); ++i) rq_bad += ref16[i] != rq16[i];
+        state_bad += p2_bad + rq_bad;
+    }
+    std::printf("prefill T=%d seed=%d heads=%d: state=%zu y=%zu fp16=%zu (p2=%zu rq=%zu) mismatches; max_abs=%.9g max_rel=%.9g; baseline=%.3f ms xe=%.3f ms p2=%.3f ms rq=%.3f ms\n",
+                T, seed, HV, state_bad, y_bad, half_bad, p2_bad, rq_bad, max_abs, max_rel, base_ms, xe_ms, p2_ms, rq_ms);
     // Exercise production prefill at both sides of the 128-token Battlemage threshold. The seven-token case also checks T=0.
     int extra_bad = 0;
     if (T == 7 || T == 127 || T == 128) {

@@ -122,6 +122,37 @@ class Feed(unittest.TestCase):
                 self.assertTrue((home / ".local" / "bin" / "strata").exists())
                 v = subprocess.run([str(home / ".local" / "bin" / "strata"), "--version"], capture_output=True, text=True, env=env, timeout=60)
                 self.assertEqual(v.returncode, 0, v.stderr)
+                # #9456: another program called `strata` in ~/.local/bin (a file, a link elsewhere, a folder) is moved aside with a note, not overwritten
+                for kind in ("file", "broken link", "directory"):
+                    with self.subTest(existing_command=kind):
+                        other_home = work / ("other-" + kind.replace(" ", "-"))
+                        other_bin = other_home / ".local" / "bin"
+                        other_bin.mkdir(parents=True)
+                        command = other_bin / "strata"
+                        if kind == "file":
+                            command.write_text("#!/bin/sh\nexit 0\n")
+                        elif kind == "broken link":
+                            command.symlink_to(other_bin / "elsewhere")
+                        else:
+                            command.mkdir()
+                            (command / "keep.txt").write_text("mine")
+                        r2 = subprocess.run(["sh", str(feed / "install.sh")], capture_output=True, text=True, env={**env, "HOME": str(other_home)}, timeout=240)
+                        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+                        self.assertIn("It is kept as", r2.stdout)
+                        kept = other_bin / "strata.before-strata"
+                        if kind == "file":
+                            self.assertEqual(kept.read_text(), "#!/bin/sh\nexit 0\n")
+                        elif kind == "broken link":
+                            self.assertEqual(os.readlink(kept), str(other_bin / "elsewhere"))
+                        else:
+                            self.assertEqual((kept / "keep.txt").read_text(), "mine")
+                        self.assertTrue(command.is_symlink())
+                        self.assertTrue(os.readlink(command).endswith("/terminal/current/bin/strata"))
+                # Strata's own link from an earlier install is replaced without a note
+                again = subprocess.run(["sh", str(feed / "install.sh")], capture_output=True, text=True, env=env, timeout=240)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertNotIn("It is kept as", again.stdout)
+                self.assertFalse((home / ".local" / "bin" / "strata.before-strata").exists())
                 # an archive with one top folder (a terminal archive, not the feed's control package) installs too
                 data = archive.read_bytes()
                 (feed / "top.tar.gz").write_bytes(data)

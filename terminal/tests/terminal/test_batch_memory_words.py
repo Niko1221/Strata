@@ -49,6 +49,15 @@ class BatchMemoryWords(unittest.TestCase):
             _, nxt = R.explain_engine_exit(FAILED, cfg)
         self.assertTrue(nxt.startswith("Run it again; if it repeats, report the log."), nxt)
 
+    def test_a_moved_models_folder_says_set_up_and_load(self):
+        """QA0234 (QA-WIN-NV): the prepared files name the .strata by absolute path; after the folder moved the engine says "Failed to open .strata file <old path>"."""
+        with Home() as h:
+            cfg = self.config(h, ["strata generate: Failed to open .strata file C:\\old\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Compact.strata"])
+            text, nxt = R.explain_engine_exit(FAILED, cfg)
+        self.assertIn("Failed to open .strata file", text)
+        self.assertTrue(nxt.startswith("This model's files were moved. Use Set up & load once to fix it"), nxt)
+        self.assertNotIn("Run it again", nxt)
+
     def test_the_new_cause_is_the_last_entry(self):
         self.assertIn("requests at once do not fit", KNOWN_PATTERN_LAST())
 
