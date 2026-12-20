@@ -422,5 +422,112 @@ class OnDemandByDefault(unittest.TestCase):
         self.assertEqual(apply_vision_defaults(c)["args"], self.BASE["args"])   # already asked for: untouched
 
 
+class StandbyAndImmediateRelease(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.tok = ByteTokenizer()
+        self.engine = VramEngine(self.tok)
+        self.engine.loaded = True
+        self.vision = ElasticVision(d)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.vision)
+        self.svc.free_vram_mib = lambda: None
+        self.addCleanup(self.drop_embeddings)
+
+    def drop_embeddings(self):
+        path = getattr(getattr(self.svc, "embeddings", None), "path", None)
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+    def test_immediate_release_when_elastic_idle_s_is_zero(self):
+        self.vision.elastic_idle_s = 0.0
+        self.svc.prepare([{"role": "user", "content": [{"type": "text", "text": "what is it"}, IMAGE]}], None, {})
+        self.assertFalse(self.vision.up)
+        self.assertFalse(self.svc.vision_held)
+        self.assertEqual(self.vision.starts, 1)
+        self.assertEqual(self.vision.unloads, 1)
+        self.assertEqual(self.engine.calls, [2048, 0])
+
+    def test_standby_attach_and_detach_reset_keep_process_alive(self):
+        class FakeProc:
+            def __init__(self, responses):
+                self.written = []
+                self._responses = list(responses)
+                self.killed = False
+                self.stdin = self
+                self.stdout = self
+
+            def write(self, s):
+                self.written.append(s)
+
+            def flush(self):
+                pass
+
+            def readline(self):
+                return self._responses.pop(0) if self._responses else ""
+
+            def poll(self):
+                return 1 if self.killed else None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def close(self):
+                pass
+
+        fake = FakeProc(["READY_STANDBY 2048 own\n", "OK\n", "OK\n"])
+        with mock.patch("serve.server.popen", return_value=fake):
+            v = Vision({"exe": "strata-vision", "mmproj": "mm.gguf", "model": "m.gguf", "gpu": True, "elastic": True}, lazy=True)
+            self.addCleanup(v.shutdown)
+            v._try_start_standby()
+            self.assertTrue(v.standby_mode)
+            self.assertFalse(v.vram_attached)
+            self.assertFalse(v.alive())
+            v.restart()
+            self.assertTrue(v.vram_attached)
+            self.assertTrue(v.alive())
+            self.assertEqual(fake.written, ["ATTACH\n"])
+            v.unload()
+            self.assertTrue(v.standby_mode)
+            self.assertFalse(v.vram_attached)
+            self.assertFalse(v.alive())
+            self.assertFalse(fake.killed)
+            self.assertEqual(fake.written, ["ATTACH\n", "DETACH_RESET\n"])
+
+    def test_standby_falls_back_to_cold_start_when_unsupported(self):
+        class RejectProc:
+            def __init__(self):
+                self.killed = False
+                self.stdout = io.StringIO("ERR unknown argument --standby\n")
+                self.stdin = io.StringIO()
+
+            def poll(self):
+                return 1 if self.killed else None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def close(self):
+                pass
+
+        reject = RejectProc()
+        with mock.patch("serve.server.popen", return_value=reject):
+            v = Vision({"exe": "strata-vision", "mmproj": "mm.gguf", "model": "m.gguf", "gpu": True, "elastic": True}, lazy=True)
+            self.addCleanup(v.shutdown)
+            v._try_start_standby()
+            self.assertFalse(v.standby_mode)
+            self.assertFalse(v.vram_attached)
+            self.assertIsNone(v.proc)
+            self.assertTrue(v.stopped)
+            with mock.patch.object(v, "_start") as start_mock:
+                v.restart()
+                start_mock.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
