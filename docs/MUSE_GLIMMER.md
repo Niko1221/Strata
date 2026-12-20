@@ -1,7 +1,10 @@
 # Muse Glimmer 30B: host-RAM FFN tiering and the sliding-window KV ring
 
-`strata-muse` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA) runs the dense 52-layer Muse
-Glimmer pack (`muse-glimmer`). The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
+`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA) runs the dense 52-layer Muse
+Glimmer pack (`muse-glimmer`) in-process: one binary serves it through `strata serve`, the
+generation flags below, and `strata --families` lists `muse-glimmer`. `strata-muse` is the same
+entry point built standalone, and `strata-muse-ref` is the exactness checker; neither is a second
+engine. The commands below work with `strata` or `strata-muse`. The whole model at IQ4_XS is 14.16 GiB, which on a 16 GiB card
 leaves barely a gibibyte for K / V. Two things buy that headroom back without changing a single
 number in the forward:
 
