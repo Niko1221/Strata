@@ -209,8 +209,12 @@ class InklingDialect:
         if self.buf:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
+        # #10106: close think_end/text_end on non-whitespace, leaving separator whitespace absorbed
+        if self.state in ("think_end", "text_end") and piece.strip():
+            self._close_channel_typed(out)
+            self.state = "idle"
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            if piece in self._tags_for() or self.state in ("think", "text"):
                 self._handle_tag_typed(piece, out)
             else:
                 self._emit_typed(piece, out)
