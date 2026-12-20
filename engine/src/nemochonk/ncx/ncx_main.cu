@@ -877,6 +877,10 @@ struct Engine {
         CK(cudaMalloc(&d_stage, n));
         stage_cap = n;
     }
+    // hand the seed staging buffer back before a late allocation (the lazy vision encoder on a 24 GB card): ensure_stage() grows it again on demand
+    void release_stage() {
+        if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
+    }
 
     // tensor -> BF16 [N,K] on the GPU (decoding + inverse FWHT128 when the pack says so)
     bf16* up_bf16(const std::string& name, int64_t N, int64_t K) {
@@ -4720,7 +4724,7 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
-        if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
+        if (!vision_pack.empty() && cmd == "image") {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
@@ -4734,9 +4738,9 @@ int main(int argc, char** argv) {
                 const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
                 e.vision_gib_plan = (double)vused / 1073741824.0;
             }
-            if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
+            // serve: the encoder loads lazily on the first picture (LazyVision, ncx_serve.inc), so nothing is resident here;
+            // the plan still reserves it and setup_experts() leaves the room (vision_res = vision_gib_plan while not loaded).
             e.vision_gib_plan = 1.9;
         }
     }
@@ -4765,7 +4769,14 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+        // The vision encoder is loaded LAZILY, on the first request that carries an image: on a 24 GB card the trunk + the expert
+        // pool leave little free, and an eager load at startup died with "vision load: CUDA out of memory" before a single token
+        // was generated. The plan still reserves the encoder (vision_gib_plan), and the seed staging buffer is released first.
+        LazyVision lzv;
+        lzv.pack = vision_pack;
+        lzv.gpu = vision_gpu;
+        lzv.engine = &e;
+        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, &lzv,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
     if (cmd == "image") {

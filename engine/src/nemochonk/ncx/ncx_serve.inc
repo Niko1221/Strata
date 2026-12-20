@@ -311,7 +311,29 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+// The vision encoder of serve, loaded on the FIRST request that carries an image (see ncx_main.cu): an eager load at startup
+// died with "vision load: CUDA out of memory" on 24 GB cards, where the trunk + the expert pool leave no room for it.
+// ensure() releases the seed staging buffer first; a failed load is reported per request (ERR vision_load) and the server stays up.
+struct LazyVision {
+    NcxVision enc;
+    std::string pack;
+    bool gpu = false;
+    Engine* engine = nullptr;
+    bool loaded = false;
+    bool ensure(std::string& err) {
+        if (loaded) return true;
+        if (pack.empty()) { err = "no vision pack"; return false; }
+        if (engine) engine->release_stage();
+        const double tl = now_s();
+        if (!enc.load(pack, gpu, err)) return false;
+        loaded = true;
+        std::fprintf(stderr, "[ncx] vision encoder (lazy) on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n",
+                     enc.on_gpu() ? "GPU" : "CPU", enc.vram_bytes() / 1073741824.0, enc.ram_bytes() / 1073741824.0, now_s() - tl);
+        return true;
+    }
+};
+
+static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, LazyVision* lz,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     struct Q {
         std::mutex mu;
@@ -340,10 +362,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
+    // images: 1 when a vision pack was given, even though the encoder itself now loads lazily (serve/nemochonk_kind.py gates picture support on this field)
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0);
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, (lz && !lz->pack.empty()) ? 1 : 0, prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
 
@@ -526,7 +549,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
         if (has_img) {
-            if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+            if (!lz || lz->pack.empty()) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             req_img_h.resize(image_paths.size(), 0);
             req_img_b.resize(image_paths.size(), 0);
             for (size_t k = 0; k < image_paths.size(); ++k) {
@@ -576,7 +600,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
                 std::vector<uint16_t> emb;
-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                {   // the encoder loads here, on the first picture that needs encoding, not at startup (24 GB cards: the pool leaves no room before the first token)
+                    std::string lverr;
+                    if (!lz->ensure(lverr)) { std::printf("ERR vision_load %s\n", lverr.c_str()); bad = true; break; }
+                }
+                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !lz->enc.encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
                     std::printf("ERR image_failed %s\n", verr.c_str());
                     bad = true;
                     break;
