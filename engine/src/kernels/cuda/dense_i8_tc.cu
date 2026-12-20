@@ -6478,7 +6478,7 @@ bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void*
 
 // ---- Coalesced cp.async SMEM-staged K-256 (Q4_K / Q5_K / IQ4_XS) INT8 TC Kernel (BM=16, KW=8, TW=1, T<=16) ----
 // Fixes the 75% GDDR6 cache-line waste of strided ld32_b2 reads on Q4_K (144B = 9x16B), Q5_K (176B = 11x16B), and
-// IQ4_XS (136B = 17x8B) — 88% of dense weights in Qwen4 GSQ-RCO-IQ3_XXS. All 8 warps stage 16 rows x 1 superblock
+// IQ4_XS (136B = 17x8B) - 88% of dense weights in Qwen4 GSQ-RCO-IQ3_XXS. All 8 warps stage 16 rows x 1 superblock
 // via coalesced cp.async into double-buffered SMEM, then warp b (0..7) executes mma.m16n8k32 on sub-block b over
 // all T <= 16 tokens in one pass (computing exact dx * sum(qs) in registers via __dp4a + warp shuffle for Q4_K/Q5_K parity).
 template <int GTYPE, int NTILES>

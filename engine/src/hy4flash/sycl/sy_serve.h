@@ -535,7 +535,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         // enabled; GpuExperts::wait_all() drains its copy + compute queues; vcache.wait_copy() drains
         // the promotion copy queue. release()/wait_copy() run unconditionally: a half-initialized
         // peer (active()==false but a queue exists) must not keep its commands alive until _exit.
-        // This only waits/frees — nothing new is enqueued afterwards.
+        // This only waits/frees - nothing new is enqueued afterwards.
         try { Q().wait(); } catch (...) {}
         if (r.gx) try { r.gx->wait_all(); } catch (...) {}
         try { vcache.wait_copy(); } catch (...) {}

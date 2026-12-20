@@ -53,7 +53,7 @@ class ClockedThinkingEngine(ThinkingEngine):
 
 class NonFiniteOnceEngine(ThinkingEngine):
     """#879: the first pass ends on non-finite logits before a token, the engine drops its cache, and the same
-    request is sent again from token 0 — so the retry's segment replaces the first pass's one."""
+    request is sent again from token 0 - so the retry's segment replaces the first pass's one."""
 
     def __init__(self, tok):
         super().__init__(tok)

@@ -43,7 +43,7 @@ else
 fi
 
 INC="-I$SCRIPT_DIR -I$REPO_ROOT/engine/include -I$REPO_ROOT/engine/src/hy4flash/run -I$REPO_ROOT/engine/third_party/zstd-dec -I$REPO_ROOT/engine/third_party/zstd-dec/common -I$REPO_ROOT/engine/third_party/zstd-dec/decompress"
-# #6618: host code must NOT be compiled with AVX2/FMA as the baseline — hot host loops
+# #6618: host code must NOT be compiled with AVX2/FMA as the baseline - hot host loops
 # dispatch at runtime into ink_host_avx2.cpp / ink_host_avx512.cpp behind
 # strata::quant::caps() (mirroring the CMakeLists in this directory, which uses
 # -mno-avx2/-mno-fma/-mno-f16c for the backend TU). A blanket -mavx2 here would
