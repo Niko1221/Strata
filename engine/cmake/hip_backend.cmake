@@ -43,6 +43,34 @@ endif()
 string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
 
 enable_language(HIP)
+# Opt-in parallel fatbinary LTO codegen (#9971): without it, each kernel TU's per-architecture fatbinary is
+# linked by ld.lld at -O3 on one core (the longest TUs take many minutes), while the file-level Ninja
+# parallelism is already used. -flto-partitions=N splits that codegen over N ld.lld partitions; Clang takes
+# only an integer here (no "auto"/0), so "auto" is resolved from ProcessorCount. Measured on an RX 9060 XT
+# (gfx1200): native_mmvq 7.2 -> 4.1 min with =8. Off by default; Clang only (the flag is ld.lld's), and the
+# link needs -fuse-ld=lld with it or the HIP compiler test itself stops ("LTO requires -fuse-ld=lld").
+set(STRATA_HIP_LTO_PARTITIONS "0" CACHE STRING "Parallel HIP fatbinary LTO partitions: 0/off (default), auto (ProcessorCount), or an integer >= 1")
+if(NOT STRATA_HIP_LTO_PARTITIONS STREQUAL "0" AND NOT STRATA_HIP_LTO_PARTITIONS MATCHES "^[Oo][Ff][Ff]$")
+  if(STRATA_HIP_LTO_PARTITIONS STREQUAL "auto")
+    include(ProcessorCount)
+    ProcessorCount(_strata_lto_partitions)
+    if(_strata_lto_partitions LESS 1)
+      set(_strata_lto_partitions 4)
+    endif()
+  elseif(STRATA_HIP_LTO_PARTITIONS MATCHES "^[0-9]+$" AND NOT STRATA_HIP_LTO_PARTITIONS STREQUAL "0")
+    set(_strata_lto_partitions "${STRATA_HIP_LTO_PARTITIONS}")
+  else()
+    message(FATAL_ERROR "STRATA_HIP_LTO_PARTITIONS is '${STRATA_HIP_LTO_PARTITIONS}': use 0 (off), auto, or an integer >= 1")
+  endif()
+  if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+    if(NOT CMAKE_HIP_FLAGS MATCHES "flto-partitions")
+      string(APPEND CMAKE_HIP_FLAGS " -flto -flto-partitions=${_strata_lto_partitions} -fuse-ld=lld")
+    endif()
+    message(STATUS "Strata HIP: parallel fatbinary LTO with ${_strata_lto_partitions} partitions (STRATA_HIP_LTO_PARTITIONS=${STRATA_HIP_LTO_PARTITIONS})")
+  else()
+    message(WARNING "Strata HIP: STRATA_HIP_LTO_PARTITIONS needs a Clang HIP compiler (got ${CMAKE_HIP_COMPILER_ID}); ignoring it")
+  endif()
+endif()
 # The Windows HIP build uses clang's GNU-style driver, so the MSVC-only manifest helper does not run.
 # Embed the Windows settings in every HIP executable, including the tests. Tensile opens its kernel files
 # with ordinary paths; without longPathAware it fails above MAX_PATH even when Windows long paths are on.
