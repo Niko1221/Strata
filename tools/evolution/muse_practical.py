@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 from muse_compare import DENSE_SHA, digest, execute
 from muse_kl import compare
 
-COMPACT_SHA = "3fb2915a8cefb313d3e67237a4522e4a6cd8fc06959c53c93e3b6b772b7a0ff3"
+COMPACT_SHA = "1b0eab75402a573023e402fba294f933d89f4032950377987d74ab2260816dd2"
 QSA_SHA = "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba"
 
 SOURCE = "https://artificialanalysis.ai/microevals/pagoda-bench-1788018029907"
