@@ -1071,7 +1071,7 @@ struct Engine {
         ncx::Pack pack;
         Layer l;  // the MTP block: dsa (no indexer), attn_norm, sc_norm, ffn_norm, gate, router_bias, down, up, shared experts
         bf16 *norm_e = nullptr, *norm_h = nullptr, *norm_out = nullptr;
-        QLin linear;
+        QLin lin_e, lin_h;  // Split mtp_linear [H, 2H] -> W_e [H, H] + W_h [H, H]
         uint8_t* d_sec4 = nullptr;
         ncx::ExpDesc* d_exp = nullptr;
         uint8_t* d_res_mask = nullptr;  // [NEXP] 1 = resident hot expert, 0 = omitted cold expert (null = all 512 resident)
@@ -1079,14 +1079,11 @@ struct Engine {
         int topk = 6;                   // NCX_MTP_TOPK (default 6 for fast MTP)
         int router_mode = 0;            // NCX_MTP_ROUTER_MODE: 0 = resident-masked top-k, 1 = true top-k drop-cold
         int W_mtp = 8192;               // NCX_MTP_WINDOW (power-of-2 bounded INT8 NoPE KV ring)
-        int scratch_rows = 256;         // MTP chunk cap for scratch buffers
+        int scratch_rows = 128;         // MTP chunk cap for scratch buffers
         int8_t *kc_i8 = nullptr, *vc_i8 = nullptr;
         float *ks_f32 = nullptr, *vs_f32 = nullptr;
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
-        bf16 *slot_pos = nullptr, *lora_A = nullptr, *lora_B = nullptr, *w_tree = nullptr;
-        std::vector<float> conf_w;
-        float conf_b = 0.f;
         // 2-Bit Unshrunk Proxy Draft Head (16,384 base + 512 dynamic context = 16,896 rows, ~15.5 MiB L2-resident)
         static constexpr int PROXY_BASE = 16384;
         static constexpr int PROXY_CTX = 512;
@@ -1110,21 +1107,27 @@ struct Engine {
         int mpos = 0;
         int mpos_lo = 0;
         int ring_max_written = 0;
-        bf16 *pe = nullptr, *ph = nullptr, *pair = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr, *h_prev = nullptr, *hid4 = nullptr,
-             *slot_off = nullptr, *pair1 = nullptr, *hlow = nullptr, *delta = nullptr, *qbuf = nullptr, *cproj = nullptr, *pall = nullptr;
-        float dcut = 0.22f;
+        bool anchor_ready = false;            // true when u0_anchor + x_attn_anchor hold precomputed anchor row a
+        bf16 *pe = nullptr, *ph = nullptr, *u0_e = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr;
+        bf16 *h_prev = nullptr, *out_b = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
+        cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
+        bool mtp_graphs_on = true;
+        bool mtp_dual_stream = true;
+        float dcut = 0.35f;
         uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
         double t_draft = 0, t_verify = 0, t_post = 0;
         NcRollbackDesc* d_rb = nullptr;
         int n_rb = 0;
         size_t rb_max = 0;
-        void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; }
+        void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; anchor_ready = false; }
     } mtp;
     bool load_dmtp(const std::string& path);
     void mtp_begin_request(const int* prompt, int n);
     void mtp_note_tokens(const int* toks, int n);
     void mtp_flush_ctx();
     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
+    void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
+    ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
@@ -3608,9 +3611,9 @@ int main(int argc, char** argv) {
     }
     if (!dmtp_path.empty()) {
         const int hot_req = std::getenv("NCX_MTP_HOT_EXPERTS") ? std::atoi(std::getenv("NCX_MTP_HOT_EXPERTS")) : 64;
-        // Fast Partial-MTP (~0.29 GiB: 80 MiB trunk + 204 MiB Hot-64 + 15.5 MiB 2-bit proxy + 4-8 MiB INT8 KV ring)
+        // Fast Partial-MTP (~0.284 GiB: 63 MiB trunk + 204 MiB Hot-64 + 15.5 MiB 2-bit proxy + 4-8 MiB INT8 KV ring)
         // plus ~0.23 GiB GDP verify-window history allocated inside load_dmtp.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.56 : 1.30;
+        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.52 : 1.25;
     }
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;

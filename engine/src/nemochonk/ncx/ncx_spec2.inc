@@ -93,11 +93,12 @@ struct Spec2 {
     int cn[9] = {0};
     char seen[9] = {0};
     int64_t last[9] = {0}, tick = 0;
-    double mtp_draft_ms = 1.5;
+    double mtp_draft_ms = 0.25;
+    double mtp_step_ms = 0.20;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
     struct Bin { double acc = 0, dr = 0; };
-    Bin pb[3], lb[4], mb[6], m1[5];  // m1: acceptance of the FIRST MTP draft by the drafter's own top-1 probability bin
-    int last_b1 = 0;
+    Bin pb[3], lb[4], mp[3][5];  // mp[depth][prob_bin]: empirical acceptance by draft depth (0..2) and calibrated proxy prob bin (0..4)
+    int last_b[4] = {0, 0, 0, 0};
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
     struct Stats {
@@ -168,7 +169,15 @@ struct Spec2 {
 
     static double bin_q(const Bin& b, double prior, double n0 = 6.0) { return (b.acc + prior * n0) / (b.dr + n0); }
     int pred_bin() const { return prun < 3 ? 0 : (prun < 10 ? 1 : 2); }
-    static double m1_prior(int b) { static const double pr[5] = {0.15, 0.32, 0.5, 0.7, 0.88}; return pr[b]; }
+    static int prob_bin(float p) { return p < 0.25f ? 0 : (p < 0.45f ? 1 : (p < 0.65f ? 2 : (p < 0.85f ? 3 : 4))); }
+    static double mp_prior(int d, int b) {
+        static const double pr[3][5] = {
+            {0.15, 0.35, 0.55, 0.72, 0.88},  // depth 0 (trunk hidden)
+            {0.10, 0.25, 0.42, 0.62, 0.78},  // depth 1 (chained MTP hidden 1)
+            {0.08, 0.20, 0.35, 0.52, 0.68},  // depth 2 (chained MTP hidden 2)
+        };
+        return pr[std::max(0, std::min(2, d))][std::max(0, std::min(4, b))];
+    }
     static int look_bin(int L) { return L < 4 ? 0 : (L < 6 ? 1 : (L < 12 ? 2 : 3)); }
 
     // cost of a verify window of t rows (ms)
@@ -177,14 +186,15 @@ struct Spec2 {
         if (cn[t] >= 2 && tick - last[t] < 96) return cw[t];  // a size not measured for a while is priced from the model again, so it gets tried
         double c1 = cn[1] >= 1 ? cw[1] : 7.5, rho = cfg.rho0;
         int hi = 0;
-        for (int u = 8; u >= 2; --u) if (cn[u] >= 2) { hi = u; break; }
+        for (int u = 8; u >= 2; --u) if (cn[u] >= 2 && tick - last[u] < 96) { hi = u; break; }
         if (hi) rho = std::max(0.05, (cw[hi] / c1 - 1.0) / (hi - 1));
         return c1 * (1.0 + rho * (t - 1));
     }
     void measured(int t, double ms) {
         t = std::max(1, std::min(8, t));
         if (seen[t] < (t == 1 ? 2 : 1)) { ++seen[t]; return; }  // the first window of a size (two for plain steps) runs cold: not a measurement
-        cw[t] = cn[t] == 0 ? ms : 0.8 * cw[t] + 0.2 * ms;
+        const double alpha = (cn[t] == 0) ? 1.0 : ((tick - last[t] >= 96) ? 0.5 : 0.2);
+        cw[t] = (1.0 - alpha) * cw[t] + alpha * ms;
         ++cn[t];
         last[t] = tick;
     }
@@ -245,9 +255,10 @@ struct Spec2 {
     }
 };
 
-// ---- the MTP chain (the DMTP-5 passes of spec_generate, factored out) and its K/V-only catch-up ----
-// K/V-only MTP cells for N (token, trunk hidden) pairs: u0 -> attn_norm -> wk, wv -> INT8 KV ring; no indexer, no q, no attention, no MoE, no head
-static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
+// ---- the MTP chain (Fast Partial-MTP graph-captured depth 1..3) and its K/V-only catch-up ----
+// K/V-only MTP cells for N (token, trunk hidden) pairs: split W_e+W_h -> u0 -> attn_norm -> wk, wv -> INT8 KV ring.
+// When save_last_anchor=true, caches the last row's (u0, x_attn) into (u0_anchor, x_attn_anchor) so Pass 1 reuses it directly.
+static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false) {
     Engine::Mtp& m = e.mtp;
     Layer& l = m.l;
     Dsa& d = l.dsa;
@@ -257,16 +268,24 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N) {
         e.embed_rows(tok + off, n);
         nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
         nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
-        nc_concat_bf16(m.pe, m.ph, m.pair, n, H, e.st);
-        e.qlin(m.linear, m.pair, n, m.u0);
+        e.qlin(m.lin_e, m.pe, n, m.u0_e);
+        e.qlin(m.lin_h, m.ph, n, m.u0);
+        nc_add_bf16(m.u0, m.u0_e, m.u0, (int64_t)n * H, e.st);
         nc_rmsnorm_bf16(m.u0, l.attn_norm, e.d_normed, n, H, EPS, e.st);
         nc_bf16_linear(e.cb, e.d_normed, d.wk, e.d_dsa_k, n, ATT_HD, H, e.st);
         nc_bf16_linear(e.cb, e.d_normed, d.wv, e.d_dsa_v, n, ATT_HD, H, e.st);
         ncx::launch_mtp_kv_ring_append(e.d_dsa_k, e.d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
                                        nullptr, m.mpos, n, m.W_mtp, e.st);
         m.mpos += n;
+        m.mpos_lo = std::max(m.mpos_lo, m.mpos - m.W_mtp);
         m.ring_max_written = std::max(m.ring_max_written, m.mpos);
+        if (save_last_anchor && (off + n == N)) {
+            CK(cudaMemcpyAsync(m.u0_anchor, m.u0 + (size_t)(n - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            CK(cudaMemcpyAsync(m.x_attn_anchor, e.d_normed + (size_t)(n - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+            m.anchor_ready = true;
+        }
     }
+    if (!save_last_anchor) m.anchor_ready = false;
 }
 
 // Tail-only batched prefill catch-up for chunk [o, o + T) of a prompt of length Pn.
@@ -304,15 +323,54 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
     }
 }
 
-// Pass 1 of the Fast Partial-MTP draft via 2-bit unshrunk proxy head + <=64 exact S8_K rescore.
-// Commits the MTP cell of (h_prev, y_cur). Returns the chain; p1_out = calibrated top-1 probability.
-static void mtp_chain(Engine& e, int y_cur, int rem, std::vector<int>& chain, float& p1_out) {
-    (void)rem;
+// Chained autoregressive Fast Partial-MTP drafting (depth 1..3) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
+// Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2 & 3 write tentative ring slots at mpos / mpos+1 without advancing mpos.
+static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
+    Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
-    e.mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
-    const ncx::MtpProxyResult pr = e.mtp_score_head(m.out);
-    p1_out = pr.prob;
-    chain.assign(1, pr.tok);
+    const int EOS = 2;
+    chain.clear();
+    probs.clear();
+
+    const double ts1 = now_s();
+    ncx::MtpProxyResult pr1;
+    if (m.anchor_ready) {
+        pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
+        m.anchor_ready = false;
+    } else {
+        const int p0 = m.mpos;
+        pr1 = e.mtp_draft_step(&y_cur, p0, 0);
+        m.mpos = p0 + 1;
+    }
+    S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts1));
+    chain.push_back(pr1.tok);
+    probs.push_back(pr1.prob);
+
+    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 3}));
+    const int b0 = Spec2::prob_bin(pr1.prob);
+    double run_cur = Spec2::bin_q(S.mp[0][b0], Spec2::mp_prior(0, b0));
+    double E_cur = 1.0 + run_cur;
+
+    for (int d = 1; d < max_d; ++d) {
+        if (chain.back() == EOS || probs.back() < m.dcut) break;
+        // Adaptive cost gate once verify window cost cw[d+2] has a fresh measurement:
+        // skip drafting depth d+1 if even an optimistic high-confidence next draft cannot beat depth d's tokens/ms.
+        if (S.cn[d + 2] >= 2 && S.tick - S.last[d + 2] < 96) {
+            const double r_cur = E_cur / S.cost(d + 1);
+            const double q_hi = Spec2::mp_prior(d, 4);
+            const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + S.mtp_step_ms);
+            if (r_next <= r_cur) break;
+        }
+        const double ts = now_s();
+        const int prev_tok = chain.back();
+        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        chain.push_back(pr.tok);
+        probs.push_back(pr.prob);
+        const int bd = Spec2::prob_bin(pr.prob);
+        run_cur *= Spec2::bin_q(S.mp[d][bd], Spec2::mp_prior(d, bd));
+        E_cur += run_cur;
+    }
 }
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
@@ -345,27 +403,37 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
             std::vector<int> ch;
-            float p1 = 0;
+            std::vector<float> pr;
             const double t0 = now_s();
-            mtp_chain(e, y_cur, budget, ch, p1);
-            S.last_b1 = p1 < 0.25f ? 0 : (p1 < 0.45f ? 1 : (p1 < 0.65f ? 2 : (p1 < 0.85f ? 3 : 4)));
+            mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
-            // keep the drafts whose expected tokens per ms still beat a plain step (positions have their own acceptance rates)
+            // keep the drafts whose expected tokens per ms beat a plain step (depth- and confidence-conditioned bins)
             double E = 1.0, run = 1.0, best = 0;
             int k_best = 0;
             for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
-                run *= (k == 1) ? Spec2::bin_q(S.m1[S.last_b1], Spec2::m1_prior(S.last_b1)) : Spec2::bin_q(S.mb[std::min(k - 1, 5)], 0.35);
+                const int d = std::min(k - 1, 2);
+                const int b = Spec2::prob_bin(pr[(size_t)(k - 1)]);
+                S.last_b[k - 1] = b;
+                run *= Spec2::bin_q(S.mp[d][b], Spec2::mp_prior(d, b));
                 E += run;
-                const double r = E / S.cost(k + 1);
+                // Before cw[k+1] has a fresh measurement, use a realistic dampened marginal row slope so T=3,4 get measured on pool GPUs
+                const bool fresh_k = (S.cn[k + 1] >= 2 && S.tick - S.last[k + 1] < 96);
+                const double ck = fresh_k ? S.cost(k + 1)
+                                          : (k == 1 ? S.cost(2) : S.cost(k) * 1.15);
+                const double r = E / ck;
                 if (r > best) { best = r; k_best = k; }
             }
             if (k_best > 0 && best > plain_rate * (1.0 + S.cfg.mtp_margin)) { chain.assign(ch.begin(), ch.begin() + k_best); src = 2; }
         }
     }
     if (have_mtp && !mtp_cell_done) {  // keep the MTP cache in step even when no MTP draft is made this cycle (K/V only)
-        mtp_kv_only(e, &y_cur, m.h_prev, 1);
+        if (m.anchor_ready) {
+            m.anchor_ready = false;  // anchor KV for (y_cur, h_prev) was already appended in the previous batched catch-up!
+        } else {
+            mtp_kv_only(e, &y_cur, m.h_prev, 1, false);
+        }
     }
     S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
@@ -423,7 +491,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         else {
             for (int k = 0; k < K; ++k) {
                 if (k > n_acc) break;
-                Spec2::Bin& b = (k == 0) ? S.m1[S.last_b1] : S.mb[std::min(k, 5)];
+                Spec2::Bin& b = S.mp[std::min(k, 2)][S.last_b[k]];
                 b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
             }
@@ -437,10 +505,20 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); }
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
-    // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev
+    // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.
+    // When n_acc > 0 and decoding continues, batch [chain[0..n_acc-1], bonus] into ONE mtp_kv_only call with save_last_anchor=true
+    // so Pass 1 of the next cycle reuses (u0_anchor, x_attn_anchor) via g_reuse with zero redundant W_e/W_h/wk/wv work!
     if (have_mtp) {
-        if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc);
         CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
+            int kt[8];
+            for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
+            kt[n_acc] = am[n_acc];
+            mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);
+        } else {
+            if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
+            m.anchor_ready = false;
+        }
     }
     return (int)emitted.size();
 }

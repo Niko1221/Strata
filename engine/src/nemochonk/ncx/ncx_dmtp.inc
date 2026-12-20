@@ -42,7 +42,24 @@ bool Engine::load_dmtp(const std::string& path) {
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
     m.norm_out = up_bf16("mtp_norm.weight", 1, H);
-    m.linear = up_q("mtp_linear.weight", H, 2 * H);
+    // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
+    {
+        QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
+        if (!lin_full.q || !lin_full.sc) {
+            std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
+            return false;
+        }
+        m.lin_e.N = H; m.lin_e.K = H; m.lin_e.fwht = lin_full.fwht;
+        m.lin_h.N = H; m.lin_h.K = H; m.lin_h.fwht = lin_full.fwht;
+        m.lin_e.q = dalloc<int8_t>((size_t)H * H);
+        m.lin_e.sc = dalloc<float>((size_t)H * (H / 64));
+        m.lin_h.q = dalloc<int8_t>((size_t)H * H);
+        m.lin_h.sc = dalloc<float>((size_t)H * (H / 64));
+        ncx::launch_split_q8_cols(lin_full.q, lin_full.sc, m.lin_e.q, m.lin_e.sc, m.lin_h.q, m.lin_h.sc, H, H, st);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFree(lin_full.q));
+        CK(cudaFree(lin_full.sc));
+    }
     Layer& l = m.l;
     const std::string p = "mtp_layers.0.";
     l.mixer = 2;
@@ -69,17 +86,7 @@ bool Engine::load_dmtp(const std::string& path) {
     l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
-    // adapter
-    m.slot_pos = up_bf16("dmtp5.slot_pos_emb", 4, H);
-    m.lora_A = up_bf16("dmtp5.lora_A", 4 * 64, 2 * H);
-    m.lora_B = up_bf16("dmtp5.lora_B", 4 * H, 64);
-    m.w_tree = up_bf16("dmtp5.W_tree", 4 * 64, H);
-    {
-        const ncx::Tensor* cw = need("dmtp5.conf_head.weight");
-        const ncx::Tensor* cb2 = need("dmtp5.conf_head.bias");
-        m.conf_w.assign((const float*)P->ptr(*cw), (const float*)P->ptr(*cw) + H);
-        m.conf_b = *(const float*)P->ptr(*cb2);
-    }
+    // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
     // Hot-64 MXFP4-only MTP experts (~204 MiB instead of 939 MiB, zero S2_E8P / FWHT in MTP)
     int n_loaded_exp = 0;
     size_t mtp_exp_bytes = 0;
@@ -219,23 +226,26 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaFree(d_base_toks));
     }
     m.pack.release_sec1();
-    m.scratch_rows = std::max(8, std::min(Tmax, 256));
+    m.scratch_rows = std::max(8, std::min(Tmax, 128));
     const size_t T = (size_t)m.scratch_rows;
     m.pe = dalloc<bf16>(T * H);
     m.ph = dalloc<bf16>(T * H);
-    m.pair = dalloc<bf16>(T * 2 * H);
+    m.u0_e = dalloc<bf16>(T * H);
     m.u0 = dalloc<bf16>(T * H);
     m.u1 = dalloc<bf16>(T * H);
     m.out = dalloc<bf16>(T * H);
     m.h_prev = dalloc<bf16>(H);
-    m.hid4 = dalloc<bf16>(4 * H);
-    m.slot_off = dalloc<bf16>(4 * H);
-    m.pair1 = dalloc<bf16>(2 * H);
-    m.hlow = dalloc<bf16>(4 * 64);
-    m.delta = dalloc<bf16>(4 * H);
-    m.qbuf = dalloc<bf16>(4 * 64 + 64);
-    m.cproj = dalloc<bf16>(64 * 64);
-    m.pall = dalloc<bf16>(4 * 64 * 64);
+    m.out_b = dalloc<bf16>(H);
+    m.u0_anchor = dalloc<bf16>(H);
+    m.x_attn_anchor = dalloc<bf16>(H);
+#if defined(STRATA_USE_HIP)
+    // On HIP, keep MTP graphs & dual-stream opt-in until measured on ROCm/WDDM; the eager single-stream path uses the same Fast Partial-MTP kernels.
+    m.mtp_graphs_on = (std::getenv("NCX_MTP_GRAPH") && std::atoi(std::getenv("NCX_MTP_GRAPH")) != 0);
+    m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
+#else
+    m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
+    m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
+#endif
     // GDP state history + rollback descriptors
     std::vector<NcRollbackDesc> desc;
     for (auto& L2 : L) {
@@ -334,7 +344,139 @@ ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
     return *m.h_proxy_out;
 }
 
-// MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072]
+// Single-row (N=1) CUDA-Graph-capturable MTP body:
+//   - Split W_e / W_h parallel on (st, st2) with explicit u0 += u0_e (skipped when reuse_row=true)
+//   - Dual-stream ShortcutMoE: st runs Attention + Shared Expert while st2 runs Hot-64 MXFP4 Routed Experts
+//   - Fused 3-way residual + norm_out + 2-bit unshrunk proxy draft head + <=64 exact S8_K rescore
+void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) {
+    Mtp& m = mtp;
+    Layer& l = m.l;
+    Dsa& d = l.dsa;
+    const bool dual = m.mtp_dual_stream && (st2 != nullptr);
+    const bool qlin_dual_ok = dual && (ncx::gemv_dm_supported(H) || (use_fused && ncx::gemv_fused_supported(H)));
+
+    if (!reuse_row) {
+        if (qlin_dual_ok) {
+            CK(cudaEventRecord(ev_fork, st));
+            std::swap(st, st2);
+            CK(cudaStreamWaitEvent(st, ev_fork, 0));
+            nc_rmsnorm_bf16(h_in, m.norm_h, m.ph, 1, H, EPS, st);
+            qlin(m.lin_h, m.ph, 1, m.u0);
+            CK(cudaEventRecord(ev_join, st));
+            std::swap(st, st2);
+            nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, 1, H, EPS, st);
+            qlin(m.lin_e, m.pe, 1, m.u0_e);
+            CK(cudaStreamWaitEvent(st, ev_join, 0));
+        } else {
+            nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, 1, H, EPS, st);
+            nc_rmsnorm_bf16(h_in, m.norm_h, m.ph, 1, H, EPS, st);
+            qlin(m.lin_e, m.pe, 1, m.u0_e);
+            qlin(m.lin_h, m.ph, 1, m.u0);
+        }
+        nc_add_bf16(m.u0, m.u0_e, m.u0, H, st);
+    }
+
+    const bf16* u0_ptr = reuse_row ? m.u0_anchor : m.u0;
+    const bf16* x_attn_ptr = reuse_row ? m.x_attn_anchor : d_normed;
+
+    // Dual-stream ShortcutMoE: fork st2 for routed experts (reads u0_ptr -> sc_norm -> Hot-64 MXFP4)
+    // concurrently with st (attn_norm -> INT8 NoPE MQA ring -> wo -> u1 -> ffn_norm -> shared expert).
+    if (dual) {
+        CK(cudaEventRecord(ev_fork, st));
+        CK(cudaStreamWaitEvent(st2, ev_fork, 0));
+        nc_rmsnorm_bf16(u0_ptr, l.sc_norm, d_shortcut, 1, H, EPS, st2);
+        nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st2);
+        ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
+                                    1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
+        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
+        ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
+        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
+        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
+        CK(cudaEventRecord(ev_join, st2));
+    }
+
+    if (!reuse_row) {
+        nc_rmsnorm_bf16(u0_ptr, l.attn_norm, d_normed, 1, H, EPS, st);
+        nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
+        ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
+                                       m.d_ring_meta, 0, 1, m.W_mtp, st);
+    }
+    qlin(d.wq, x_attn_ptr, 1, d_dsa_q);
+    ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
+                             m.d_ring_meta, 0, 0, 1, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
+    qlin(d.wo, d_dsa_o, 1, d_mixer);
+    nc_add_bf16(u0_ptr, d_mixer, m.u1, H, st);
+    nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, 1, H, EPS, st);
+    qlin(l.sh_w1, d_ffn_in, 1, d_shared_inter);
+    qlin_act(l.sh_w2, d_shared_inter, 1, d_shared_out);
+
+    if (dual) {
+        CK(cudaStreamWaitEvent(st, ev_join, 0));
+    } else {
+        nc_rmsnorm_bf16(u0_ptr, l.sc_norm, d_shortcut, 1, H, EPS, st);
+        nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st);
+        ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
+                                    1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
+        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
+        ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
+        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
+    }
+
+    ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
+    ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, lm_head.q, lm_head.sc,
+                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
+                               m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
+                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+}
+
+// Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
+//   step_kind 0: Pass 1 from (tok, h_prev) -> out
+//   step_kind 1: Pass 1 reusing precomputed anchor (u0_anchor, x_attn_anchor) -> out
+//   step_kind 2: Depth 2 chained from (d1, out) -> out_b
+//   step_kind 3: Depth 3 chained from (d2, out_b) -> out
+ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind) {
+    Mtp& m = mtp;
+    if (pp_on) pp_end();
+    mtp_flush_ctx();
+    const bool reuse_row = (step_kind == 1);
+    const bf16* h_in = (step_kind == 0) ? m.h_prev : ((step_kind == 2) ? m.out : ((step_kind == 3) ? m.out_b : nullptr));
+    bf16* h_out = (step_kind == 2) ? m.out_b : m.out;
+    cudaGraphExec_t* ge = (step_kind == 0) ? &m.g_step0
+                        : (step_kind == 1) ? &m.g_reuse
+                        : (step_kind == 2) ? &m.g_chain_ab
+                                           : &m.g_chain_ba;
+    if (!reuse_row) {
+        embed_rows(tok_or_null, 1);
+        m.mpos_lo = std::max(m.mpos_lo, cell_pos + 1 - m.W_mtp);
+        m.ring_max_written = std::max(m.ring_max_written, cell_pos + 1);
+    }
+    m.h_ring_meta->pos = cell_pos;
+    m.h_ring_meta->pos_lo = m.mpos_lo;
+    m.h_ring_meta->n_tiles = Mtp::PROXY_TILES;
+    m.h_ring_meta->pad = 0;
+    CK(cudaMemcpyAsync(m.d_ring_meta, m.h_ring_meta, sizeof(ncx::MtpRingMeta), cudaMemcpyHostToDevice, st));
+    if (m.mtp_graphs_on) {
+        if (!*ge) {
+            CK(cudaStreamSynchronize(st));
+            cudaGraph_t g = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            mtp_step_graph_body(h_in, h_out, reuse_row);
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(ge, g, 0));
+            CK(cudaGraphDestroy(g));
+        }
+        CK(cudaGraphLaunch(*ge, st));
+    } else {
+        mtp_step_graph_body(h_in, h_out, reuse_row);
+    }
+    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return *m.h_proxy_out;
+}
+
+// MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)
 void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit) {
     Mtp& m = mtp;
     Layer& l = m.l;
@@ -343,8 +485,9 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     embed_rows(tok, N);  // d_emb [N, H]
     nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
     nc_rmsnorm_bf16(hidden, m.norm_h, m.ph, N, H, EPS, st);
-    nc_concat_bf16(m.pe, m.ph, m.pair, N, H, st);
-    qlin(m.linear, m.pair, N, m.u0);
+    qlin(m.lin_e, m.pe, N, m.u0_e);
+    qlin(m.lin_h, m.ph, N, m.u0);
+    nc_add_bf16(m.u0, m.u0_e, m.u0, NH, st);
     if (slot_off) nc_add_bf16(m.u0, slot_off, m.u0, NH, st);
     nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
     // Indexer-free bounded INT8 NoPE dense 16:1 MQA ring
@@ -358,6 +501,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
                              n_splits, d_split_o, d_split_ml, d_dsa_o, st);
     qlin(d.wo, d_dsa_o, N, d_mixer);
     m.ring_max_written = std::max(m.ring_max_written, m.mpos + N);
+    m.mpos_lo = std::max(m.mpos_lo, (m.mpos + N) - m.W_mtp);
 
     nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st);
     nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
@@ -445,11 +589,20 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     while ((int)out.size() < max_new && y_cur != EOS) {
         ++m.cycles;
         const double tc0 = now_s();
-        // ---- Pass 1 via 2-bit unshrunk proxy draft head + <=64 exact S8_K rescore ----
-        mtp_forward(&y_cur, m.h_prev, 1, nullptr, true);
-        const ncx::MtpProxyResult pr = mtp_score_head(m.out);
-        const int d0 = pr.tok;
-        std::vector<int> chain{d0};
+        // ---- Chained Fast Partial-MTP depth 1..3 via CUDA Graph + 2-bit proxy head ----
+        const int max_d = std::max(1, std::min({acfg.mtp_max_depth, 3, max_new - (int)out.size()}));
+        const int p0 = m.mpos;
+        const ncx::MtpProxyResult pr1 = mtp_draft_step(&y_cur, p0, 0);
+        m.mpos = p0 + 1;
+        std::vector<int> chain{pr1.tok};
+        if (max_d >= 2 && pr1.tok != EOS && pr1.prob >= m.dcut) {
+            const ncx::MtpProxyResult pr2 = mtp_draft_step(&pr1.tok, p0 + 1, 2);
+            chain.push_back(pr2.tok);
+            if (max_d >= 3 && pr2.tok != EOS && pr2.prob >= m.dcut) {
+                const ncx::MtpProxyResult pr3 = mtp_draft_step(&pr2.tok, p0 + 2, 3);
+                chain.push_back(pr3.tok);
+            }
+        }
         const int K = (int)chain.size();
         m.drafted += (uint64_t)K;
         const double tcv = now_s(); m.t_draft += tcv - tc0;

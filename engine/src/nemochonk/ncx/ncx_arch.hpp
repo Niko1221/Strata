@@ -75,7 +75,8 @@ struct ArchConfig {
     int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
     double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
-    float dcut = 0.22f;
+    float dcut = 0.35f;
+    int mtp_max_depth = 3;       // Fast Partial-MTP chained autoregressive draft depth (1..3); NCX_MTP_DEPTH
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
     float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
@@ -166,8 +167,9 @@ inline ArchConfig arch_table(ArchClass c) {
             // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
             k.spec_mtp = true;
             k.spec_gate = 0.0;
-            k.dcut = 1.01f;
-            k.source = "RTX PRO 6000 Blackwell (188 SMs, 128 MB L2) 12-18: kbench + bench; sp-moe 12-19: dp4a experts; sp-draft 12-19: one MTP draft per cycle";
+            k.dcut = 0.35f;
+            k.mtp_max_depth = 3;
+            k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Fast Partial-MTP (Hot-64, 2b proxy, dual-stream CUDA graph, depth 2-3)";
             break;
         case ArchClass::BW_SMALL:
             // RTX 5080 / 5070 Ti / 5070 / 5060 Ti (Vast, nc-vast 12-18), Compact, bench 4096 prefill + 128 decode. Pool mode (16 GiB cards hold ~30% of the
@@ -193,7 +195,11 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_i8 = 1;  // sp-pp 12-19: INT8 mma.sync m16n8k32 grouped experts (ncx_expert_grouped_i8.inc), golden within noise of TF32
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
-            k.source = "RTX 4090/4070 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links";
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 0.40f;
+            k.mtp_max_depth = 3;
+            k.source = "RTX 4090/4070 Ti (Ada): dp4a experts + Fast Partial-MTP (Hot-64, 2b proxy, dual-stream CUDA graph, adaptive depth 1-3)";
             break;
         case ArchClass::AMPERE:
             // RTX 3090 (Vast, EPYC 7B12, PCIe4 x16), Compact + Ultra, 12-18: kbench layer-call 103-144 us -> 53-58 us with the dp4a expert path (16-bit activations,
@@ -309,6 +315,7 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_DRAFT")) k.drafting_default_on = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_OVERLAP")) k.shortcut_overlap = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DCUT")) k.dcut = (float)std::atof(v);
+    k.mtp_max_depth = std::max(1, std::min(3, env_int("NCX_MTP_DEPTH", k.mtp_max_depth)));
     if (const char* v = std::getenv("NCX_SPEC_MTP")) k.spec_mtp = std::atoi(v) != 0;
     k.spec_max_t = env_int("NCX_SPEC_MAXT", k.spec_max_t);
     if (k.spec_max_t < 1) k.spec_max_t = 1;
