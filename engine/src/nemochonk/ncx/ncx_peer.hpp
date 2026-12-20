@@ -38,15 +38,19 @@ struct PeerPlan {
 // cap_bytes: expert bytes each card can hold. target_share0: heat share the primary should serve (0 < s < 1).
 bool peer_plan_owner(const Pack& pack, const uint64_t cap_bytes[2], double target_share0, PeerPlan& out, std::string& err);
 
+// Fill only the peer by descending prior. The primary keeps its dynamic pool.
+bool peer_plan_pool(const Pack& pack, uint64_t cap1, PeerPlan& out, std::string& err);
+
 class PeerExperts {
 public:
     ~PeerExperts();
     // dev0/dev1: CUDA device ids; st0: the engine's stream on dev0; xs0: the engine's expert scratch on dev0.
     // Allocates the peer-side scratch only; shards are uploaded by load_shards().
-    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err);
+    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool = false);
     // free bytes on dev1 after init() (what the peer shard may use)
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
+    bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
@@ -72,6 +76,7 @@ public:
     static constexpr int kDirectMaxT = 8;
 
 private:
+    bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
     bool direct_ = true, timing_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
