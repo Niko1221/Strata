@@ -251,6 +251,7 @@ struct PromptBufs {
     bool v3e = false;
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     int ms = 1;
+    int v7gu = 0, v7dn = 0;      // Q6_K experts: mm_gu7 / mm_down7 row-split tiles of this width (0 = v6's kernel)
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
     bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
     bool sxmm = false;           // the .strata experts of a chunk as matmul2d GEMMs on S_K weights (q4m_mm.metal); else the pair kernels

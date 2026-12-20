@@ -1457,6 +1457,7 @@ kernel void mm_scan6(device const uint* bcnt [[buffer(0)]], device uint* boff [[
     }
 }
 
+
 template <int F, int MS, int TN, int TK, int SG>
 kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
@@ -1487,6 +1488,14 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
     auto accu2 = MM6_DST;
     auto accg3 = MM6_DST;
     auto accu3 = MM6_DST;
+    auto accg4 = MM6_DST;   // (MS 5..8: one tile covers an expert's 65..128 rows, its weights decoded once)
+    auto accu4 = MM6_DST;
+    auto accg5 = MM6_DST;
+    auto accu5 = MM6_DST;
+    auto accg6 = MM6_DST;
+    auto accu6 = MM6_DST;
+    auto accg7 = MM6_DST;
+    auto accu7 = MM6_DST;
 #undef MM6_DST
     for (uint16_t i = 0; i < accg0.get_capacity(); ++i)
         if (accg0.is_valid_element(i)) {
@@ -1494,6 +1503,10 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             if (MS > 1) { accg1[i] = 0.0f; accu1[i] = 0.0f; }
             if (MS > 2) { accg2[i] = 0.0f; accu2[i] = 0.0f; }
             if (MS > 3) { accg3[i] = 0.0f; accu3[i] = 0.0f; }
+            if (MS > 4) { accg4[i] = 0.0f; accu4[i] = 0.0f; }
+            if (MS > 5) { accg5[i] = 0.0f; accu5[i] = 0.0f; }
+            if (MS > 6) { accg6[i] = 0.0f; accu6[i] = 0.0f; }
+            if (MS > 7) { accg7[i] = 0.0f; accu7[i] = 0.0f; }
         }
     for (int k0 = 0; k0 < int(a.n_embd); k0 += TK) {
         const uint16_t cap = rg.get_capacity(), half_cap = cap / 2;
@@ -1502,14 +1515,19 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             const auto ix = rg.get_multidimensional_index(i);
             const int k = k0 + ix[0], n = ix[1];
             half4 wg, wu, wg2, wu2;
-            W8<F>::run(g0 + ulong(n) * a.gu_row, k, tab, wg, wg2);
-            W8<F>::run(u0 + ulong(n) * a.gu_row, k, tab, wu, wu2);
+            if (mm_probe == 1) {   // bench probe: the weights not decoded (wrong values)
+                wg = wu = wg2 = wu2 = half4(half(k & 7) * 0.01h, half(n & 7) * 0.01h, 0.01h, 0.02h);
+            } else {
+                W8<F>::run(g0 + ulong(n) * a.gu_row, k, tab, wg, wg2);
+                W8<F>::run(u0 + ulong(n) * a.gu_row, k, tab, wu, wu2);
+            }
             rg[i] = wg.x; rg[i + 1] = wg.y; rg[i + 2] = wg.z; rg[i + 3] = wg.w;
             ru[i] = wu.x; ru[i + 1] = wu.y; ru[i + 2] = wu.z; ru[i + 3] = wu.w;
             const uint16_t j = i + half_cap;
             rg[j] = wg2.x; rg[j + 1] = wg2.y; rg[j + 2] = wg2.z; rg[j + 3] = wg2.w;
             ru[j] = wu2.x; ru[j + 1] = wu2.y; ru[j + 2] = wu2.z; ru[j + 3] = wu2.w;
         }
+        if (mm_probe == 2) continue;   // bench probe: no matrix multiply
         tA = tX.template slice<TK, TM>(k0, row0);
         op.run(tA, rg, accg0);
         op.run(tA, ru, accu0);
@@ -1528,6 +1546,13 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
             op.run(tA, rg, accg3);
             op.run(tA, ru, accu3);
         }
+#define MM6_GUN(S, AG, AU) \
+        if (MS > S && nsub > S) { tA = tX.template slice<TK, TM>(k0, row0 + 16 * S); op.run(tA, rg, AG); op.run(tA, ru, AU); }
+        MM6_GUN(4, accg4, accu4)
+        MM6_GUN(5, accg5, accu5)
+        MM6_GUN(6, accg6, accu6)
+        MM6_GUN(7, accg7, accu7)
+#undef MM6_GUN
     }
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO(ot[sg], dextents<int32_t, 2>(TN, TM));
 #define MM6_OUT(S, AG, AU) \
@@ -1546,6 +1571,10 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
     MM6_OUT(1, accg1, accu1)
     MM6_OUT(2, accg2, accu2)
     MM6_OUT(3, accg3, accu3)
+    MM6_OUT(4, accg4, accu4)
+    MM6_OUT(5, accg5, accu5)
+    MM6_OUT(6, accg6, accu6)
+    MM6_OUT(7, accg7, accu7)
 #undef MM6_OUT
 }
 
@@ -1571,6 +1600,10 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
     auto acc1 = MM6_DST;
     auto acc2 = MM6_DST;
     auto acc3 = MM6_DST;
+    auto acc4 = MM6_DST;
+    auto acc5 = MM6_DST;
+    auto acc6 = MM6_DST;
+    auto acc7 = MM6_DST;
 #undef MM6_DST
     for (uint16_t i = 0; i < acc0.get_capacity(); ++i)
         if (acc0.is_valid_element(i)) {
@@ -1578,6 +1611,10 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
             if (MS > 1) acc1[i] = 0.0f;
             if (MS > 2) acc2[i] = 0.0f;
             if (MS > 3) acc3[i] = 0.0f;
+            if (MS > 4) acc4[i] = 0.0f;
+            if (MS > 5) acc5[i] = 0.0f;
+            if (MS > 6) acc6[i] = 0.0f;
+            if (MS > 7) acc7[i] = 0.0f;
         }
     for (int k0 = 0; k0 < int(a.n_ff); k0 += TK) {
         const uint16_t half_cap = rw.get_capacity() / 2;
@@ -1585,22 +1622,32 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
         for (uint16_t i = 0; i < half_cap; i += 4) {
             const auto ix = rw.get_multidimensional_index(i);
             half4 w, w2;
-            W8<F>::run(w0 + ulong(ix[1]) * a.d_row, k0 + ix[0], tab, w, w2);
+            if (mm_probe == 1) w = w2 = half4(half(ix[0] & 7) * 0.01h, 0.01h, 0.02h, 0.03h);   // bench probe: not decoded
+            else W8<F>::run(w0 + ulong(ix[1]) * a.d_row, k0 + ix[0], tab, w, w2);
             rw[i] = w.x; rw[i + 1] = w.y; rw[i + 2] = w.z; rw[i + 3] = w.w;
             const uint16_t j = i + half_cap;
             rw[j] = w2.x; rw[j + 1] = w2.y; rw[j + 2] = w2.z; rw[j + 3] = w2.w;
         }
+        if (mm_probe == 2) continue;   // bench probe: no matrix multiply
         tA = tH.template slice<TK, TM>(k0, row0);
         op.run(tA, rw, acc0);
         if (MS > 1 && nsub > 1) { tA = tH.template slice<TK, TM>(k0, row0 + 16); op.run(tA, rw, acc1); }
         if (MS > 2 && nsub > 2) { tA = tH.template slice<TK, TM>(k0, row0 + 32); op.run(tA, rw, acc2); }
         if (MS > 3 && nsub > 3) { tA = tH.template slice<TK, TM>(k0, row0 + 48); op.run(tA, rw, acc3); }
+        if (MS > 4 && nsub > 4) { tA = tH.template slice<TK, TM>(k0, row0 + 64); op.run(tA, rw, acc4); }
+        if (MS > 5 && nsub > 5) { tA = tH.template slice<TK, TM>(k0, row0 + 80); op.run(tA, rw, acc5); }
+        if (MS > 6 && nsub > 6) { tA = tH.template slice<TK, TM>(k0, row0 + 96); op.run(tA, rw, acc6); }
+        if (MS > 7 && nsub > 7) { tA = tH.template slice<TK, TM>(k0, row0 + 112); op.run(tA, rw, acc7); }
     }
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(YE, dextents<int32_t, 2>(a.n_embd, 1 << 30));
     acc0.store(tY.slice(n0, row0));
     if (MS > 1 && nsub > 1) acc1.store(tY.slice(n0, row0 + 16));
     if (MS > 2 && nsub > 2) acc2.store(tY.slice(n0, row0 + 32));
     if (MS > 3 && nsub > 3) acc3.store(tY.slice(n0, row0 + 48));
+    if (MS > 4 && nsub > 4) acc4.store(tY.slice(n0, row0 + 64));
+    if (MS > 5 && nsub > 5) acc5.store(tY.slice(n0, row0 + 80));
+    if (MS > 6 && nsub > 6) acc6.store(tY.slice(n0, row0 + 96));
+    if (MS > 7 && nsub > 7) acc7.store(tY.slice(n0, row0 + 112));
 }
 
 #define MMGU6_(F, M, N, K, S) template [[host_name("mm_gu6_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu6<F, M, N, K, S>) mm_gu6<F, M, N, K, S>;
@@ -1614,9 +1661,140 @@ MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
 // the other sets' types (UD-IQ4_XS-v31, IQ3_S): the one tile shape the engine uses (MS 4; gate/up TN 16, down TN 32, SG 4)
 #define MM6_GU1(F) MMGU6(F, 4, 16, 32, 4)
 #define MM6_DN1(F) MMDN6(F, 4, 32, 32, 4)
+// Q6_K (for example Qwen4 UD-Q6_K_XL experts): larger groups, an expert's 65..128 rows in one tile (STRATA_PROMPT_V6=5..8)
+MMGU6(T_Q6_K, 2, 16, 32, 4) MMGU6(T_Q6_K, 5, 16, 32, 4) MMGU6(T_Q6_K, 6, 16, 32, 4) MMGU6(T_Q6_K, 8, 16, 32, 4)
 MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_NVFP4)
 MM6_GU1(T_Q2_0)   // the kquants' Q2_0 gate/up layers (GSQ-RCO-Q3_K / Q3_K_XXS): without it one such layer sent the whole prompt chain to the v3 tiles
 MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_NVFP4)
 #ifdef STRATA_KQ_DOWN
 MM6_DN1(T_Q2_K) MM6_DN1(T_Q4_K) MM6_DN1(T_Q5_K) MM6_DN1(T_Q6_K) MM6_DN1(T_Q3_K) MM6_DN1(T_IQ4_XS) MM6_DN1(T_IQ3_S)
+MMDN6(T_Q6_K, 2, 32, 32, 4) MMDN6(T_Q6_K, 5, 32, 32, 4) MMDN6(T_Q6_K, 6, 32, 32, 4) MMDN6(T_Q6_K, 8, 32, 32, 4)
+#endif
+
+// ---- v7 (Q6_K experts): the v6 plan (groups of MS 16-row subtiles of one expert), but the MS simdgroups of a
+// threadgroup split the group's ROWS: simdgroup s owns subtile s (one gate + one up accumulator instead of MS of each), and the
+// threadgroup decodes one TN x 32 right-input block a k step ONCE into threadgroup half (double-buffered, one barrier a step),
+// every simdgroup multiplying it with its own rows.  Measured: the no-decode GEMM of MS 2 runs 831 us vs 1090 at MS 4 (fewer live
+// accumulators); v7 keeps MS 4's single decode per group.  The half values are W8<F>'s and each subtile's k order is v6's.
+template <int F, int MS, int TN>
+kernel void mm_gu7(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
+                   device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                   uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                   ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TM = 16, TK = 32, NT = MS * 32, UNITS = 2 * TN * TK / 8;
+    threadgroup half ws[2][2][TN * TK];
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, NT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int2 tl = tiles[tg.y];
+    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = int(tg.x) * TN;
+    const bool mine = int(sg) < nsub;
+    device const uchar* E = W + ulong(e) * a.gu_stride;
+    device const uchar* g0 = E + a.gate_off + ulong(n0) * a.gu_row;
+    device const uchar* u0 = E + a.up_off + ulong(n0) * a.gu_row;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)XS, dextents<int32_t, 2>(a.n_embd, 1 << 30));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tG0(ws[0][0], dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tU0(ws[0][1], dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tG1(ws[1][0], dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tU1(ws[1][1], dextents<int32_t, 2>(TK, TN));
+    auto tA = tX.template slice<TK, TM>(0, row0 + 16 * int(sg));
+    auto accg = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, __tensor_ops_detail::__remove_addrspace_t<decltype(tG0)>, float>();
+    auto accu = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, __tensor_ops_detail::__remove_addrspace_t<decltype(tG0)>, float>();
+    for (uint16_t i = 0; i < accg.get_capacity(); ++i)
+        if (accg.is_valid_element(i)) { accg[i] = 0.0f; accu[i] = 0.0f; }
+    int s = 0;
+    for (int k0 = 0; k0 < int(a.n_embd); k0 += TK, ++s) {
+        const int buf = s & 1;
+#pragma clang loop unroll(full)
+        for (int u0i = 0; u0i < UNITS; u0i += NT) {
+            const int id = u0i + int(tid);
+            if (UNITS % NT == 0 || id < UNITS) {
+                const int m = id / (TN * 4), r = id - m * (TN * 4), n = r >> 2, kq = (r & 3) * 4;
+                half4 w, w2;
+                if (mm_probe == 1) w = w2 = half4(half(kq & 7) * 0.01h, half(n & 7) * 0.01h, 0.01h, 0.02h);
+                else W8<F>::run((m ? u0 : g0) + ulong(n) * a.gu_row, k0 + kq, tab, w, w2);
+                threadgroup half* o = ws[buf][m] + n * TK + kq;
+                *(threadgroup half4*)o = w;
+                *(threadgroup half4*)(o + 16) = w2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (mine) {
+            tA = tX.template slice<TK, TM>(k0, row0 + 16 * int(sg));
+            if (buf == 0) { op.run(tA, tG0, accg); op.run(tA, tU0, accu); }
+            else { op.run(tA, tG1, accg); op.run(tA, tU1, accu); }
+        }
+    }
+    if (mine) {   // the epilogue straight from the accumulator elements (no threadgroup scratch: TN 64 fits)
+        for (uint16_t i = 0; i < accg.get_capacity(); ++i)
+            if (accg.is_valid_element(i)) {
+                const float g = accg[i];
+                const auto ix = accg.get_multidimensional_index(i);
+                HS[ulong(row0 + 16 * int(sg) + ix[1]) * a.n_ff + n0 + ix[0]] = hsat(g / (1.0f + exp(-g)) * accu[i]);
+            }
+    }
+}
+
+template <int F, int MS, int TN>
+kernel void mm_down7(device const uchar* W [[buffer(0)]], device const half* HS [[buffer(1)]],
+                     device float* YE [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TM = 16, TK = 32, NT = MS * 32, UNITS = TN * TK / 8;
+    threadgroup half ws[2][TN * TK];
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, NT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int2 tl = tiles[tg.y];
+    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = int(tg.x) * TN;
+    const bool mine = int(sg) < nsub;
+    device const uchar* w0 = W + ulong(e) * a.d_stride + a.down_off + ulong(n0) * a.d_row;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tH((device half*)HS, dextents<int32_t, 2>(a.n_ff, 1 << 30));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(ws[0], dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW1(ws[1], dextents<int32_t, 2>(TK, TN));
+    auto tA = tH.template slice<TK, TM>(0, row0 + 16 * int(sg));
+    auto acc = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>, __tensor_ops_detail::__remove_addrspace_t<decltype(tW0)>, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    int s = 0;
+    for (int k0 = 0; k0 < int(a.n_ff); k0 += TK, ++s) {
+        const int buf = s & 1;
+#pragma clang loop unroll(full)
+        for (int u0i = 0; u0i < UNITS; u0i += NT) {
+            const int id = u0i + int(tid);
+            if (UNITS % NT == 0 || id < UNITS) {
+                const int n = id >> 2, kq = (id & 3) * 4;
+                half4 w, w2;
+                if (mm_probe == 1) w = w2 = half4(half(kq & 7) * 0.01h, 0.01h, 0.02h, 0.03h);
+                else W8<F>::run(w0 + ulong(n) * a.d_row, k0 + kq, tab, w, w2);
+                threadgroup half* o = ws[buf] + n * TK + kq;
+                *(threadgroup half4*)o = w;
+                *(threadgroup half4*)(o + 16) = w2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (mine) {
+            tA = tH.template slice<TK, TM>(k0, row0 + 16 * int(sg));
+            if (buf == 0) op.run(tA, tW0, acc); else op.run(tA, tW1, acc);
+        }
+    }
+    if (mine) {
+        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(YE, dextents<int32_t, 2>(a.n_embd, 1 << 30));
+        acc.store(tY.slice(n0, row0 + 16 * int(sg)));
+    }
+}
+#define MMGU7_(F, M, N) template [[host_name("mm_gu7_" #F "_" #M "_" #N)]] kernel decltype(mm_gu7<F, M, N>) mm_gu7<F, M, N>;
+#define MMDN7_(F, M, N) template [[host_name("mm_down7_" #F "_" #M "_" #N)]] kernel decltype(mm_down7<F, M, N>) mm_down7<F, M, N>;
+#define MMGU7(F, M, N) MMGU7_(F, M, N)
+#define MMDN7(F, M, N) MMDN7_(F, M, N)
+// (all-Q6_K expert models only, whose Q6_K downs define STRATA_KQ_DOWN: a library for other experts goes without them)
+#ifdef STRATA_KQ_DOWN
+MMGU7(T_Q6_K, 4, 16) MMGU7(T_Q6_K, 4, 32) MMGU7(T_Q6_K, 8, 16) MMGU7(T_Q6_K, 8, 32)
+MMGU7(T_Q6_K, 4, 64) MMGU7(T_Q6_K, 6, 32) MMGU7(T_Q6_K, 6, 64) MMGU7(T_Q6_K, 8, 64)
+MMDN7(T_Q6_K, 4, 32) MMDN7(T_Q6_K, 4, 64) MMDN7(T_Q6_K, 8, 32) MMDN7(T_Q6_K, 8, 64)
+MMDN7(T_Q6_K, 4, 128) MMDN7(T_Q6_K, 6, 64) MMDN7(T_Q6_K, 6, 128) MMDN7(T_Q6_K, 8, 128)
 #endif
