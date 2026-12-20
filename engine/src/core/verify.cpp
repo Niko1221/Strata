@@ -32,6 +32,9 @@
 #include "strata/core/pf_alias.hpp"
 #if defined(STRATA_VERIFY_HGL)
 #include "strata/core/host_graph_launch.hpp"
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #endif
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/wide_lfuse_16.hpp"
@@ -6893,6 +6896,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         while (*seq < want) {
             strata_cpu_pause();
             if ((++spins & 1023u) != 0) continue;
+#if defined(STRATA_VERIFY_HGL) && defined(__linux__)
+            // STRATA_LAUNCH_YIELD=1: if the launch helper shares this thread's pinned CPU,
+            // yield while the graph launch is still pending so it does not wait behind the spin.
+            static const bool launch_yield = env_on("STRATA_LAUNCH_YIELD");
+            if (launch_yield && launch_o && launch_o->pending()) sched_yield();
+#endif
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
