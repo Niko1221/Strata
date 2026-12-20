@@ -255,6 +255,7 @@ struct ServeRequest {
     SampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    std::vector<std::string> images;
     std::vector<int32_t> ids;
 };
 
@@ -280,6 +281,7 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
         else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
+        else if (k == "image" && !v.empty()) r.images.push_back(v);
         else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
     }
     r.ids.clear();
@@ -302,6 +304,9 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
 
 int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
     const auto& cfg = engine.config();
+    if (engine.has_mmproj()) {
+        std::printf("INFO images=1 vision_reader=cpu\n");
+    }
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
     auto in = Lines::start();
@@ -310,6 +315,33 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;
+        if (line.rfind("PREFILL ", 0) == 0) {
+            std::istringstream iss(line.substr(8));
+            int pos0 = 0;
+            std::string csv;
+            if (!(iss >> pos0 >> csv) || pos0 < 0 || csv.empty()) {
+                std::printf("ERR PREFILL requires <pos0> <id,id,...>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<int32_t> pids;
+            for (std::size_t i = 0; i < csv.size();) {
+                const std::size_t c = csv.find(',', i);
+                const std::string t = csv.substr(i, c == std::string::npos ? std::string::npos : c - i);
+                if (!t.empty()) pids.push_back(static_cast<int32_t>(std::strtol(t.c_str(), nullptr, 10)));
+                if (c == std::string::npos) break;
+                i = c + 1;
+            }
+            if (pids.empty()) {
+                std::printf("ERR PREFILL had no ids\n");
+                std::fflush(stdout);
+                continue;
+            }
+            engine.prefill_tokens(pids.data(), static_cast<int>(pids.size()), pos0);
+            std::printf("PREFILL_OK %d\n", pos0 + static_cast<int>(pids.size()));
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("ENC_IMG ", 0) == 0) {
             std::istringstream iss(line.substr(8));
             int pos0 = 0;
@@ -408,7 +440,63 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         };
 
         RunStats stats;
-        engine.generate(r.ids, r.max_new, r.smp, r.cache_prompt, stats,
+        std::vector<int32_t> gen_ids = r.ids;
+        int gen_pos0 = r.pos0_override;
+        if (!r.images.empty()) {
+            if (!engine.has_mmproj()) {
+                std::printf("ERR no_mmproj\n");
+                std::fflush(stdout);
+                continue;
+            }
+            // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
+            // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
+            constexpr int32_t kPatchId = 200092;
+            constexpr int32_t kImgStartId = 200080;
+            constexpr int32_t kImgEndId = 200081;
+            int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
+            size_t img_idx = 0;
+            std::vector<int32_t> seg;
+            bool img_err = false;
+            for (size_t i = 0; i < r.ids.size(); ++i) {
+                if (r.ids[i] == kPatchId && img_idx < r.images.size()) {
+                    seg.push_back(kImgStartId);
+                    engine.prefill_tokens(seg.data(), static_cast<int>(seg.size()), cur_pos);
+                    cur_pos += static_cast<int>(seg.size());
+                    seg.clear();
+
+                    int n_img = 0;
+                    std::string verr;
+                    if (!engine.encode_and_ingest_image(r.images[img_idx++], cur_pos, n_img, verr)) {
+                        std::printf("ERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        img_err = true;
+                        break;
+                    }
+                    cur_pos += n_img;
+                    seg.push_back(kImgEndId);
+                } else {
+                    seg.push_back(r.ids[i]);
+                }
+            }
+            if (img_err) continue;
+            if (img_idx == 0) {
+                // Fallback if caller sent image=<path> without <|patch|> placeholder: prepend image before ids.
+                const int32_t is_tok = kImgStartId;
+                engine.prefill_tokens(&is_tok, 1, cur_pos++);
+                int n_img = 0;
+                std::string verr;
+                if (!engine.encode_and_ingest_image(r.images[0], cur_pos, n_img, verr)) {
+                    std::printf("ERR %s\n", verr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                cur_pos += n_img;
+                seg.insert(seg.begin(), kImgEndId);
+            }
+            gen_ids = std::move(seg);
+            gen_pos0 = cur_pos;
+        }
+        engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
             [&](const std::vector<int32_t>& delta) -> bool {
                 if (control()) return false;
                 for (int32_t id : delta) {
@@ -420,7 +508,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 }
                 std::fflush(stdout);
                 return !control();
-            }, r.pos0_override);
+            }, gen_pos0);
 
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
         const double prompt_ms = stats.pp_s * 1000.0;

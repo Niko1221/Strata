@@ -1150,6 +1150,21 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
     return true;
 }
 
+void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
+    if (T <= 0 || !token_ids) return;
+    if (pos0 + T > impl_->max_ctx) {
+        throw std::runtime_error("prefill_tokens exceeds max_context");
+    }
+    impl_->ensure_kv_mapped(pos0 + T);
+    for (int off = 0; off < T; off += Impl::kMaxChunk) {
+        const int chunk = std::min(Impl::kMaxChunk, T - off);
+        impl_->forward_target(token_ids + off, chunk, pos0 + off, false, impl_->model.df_cfg.enabled);
+        if (impl_->model.df_cfg.enabled) {
+            impl_->ingest_draft_taps(chunk, pos0 + off);
+        }
+    }
+}
+
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (T <= 0 || !emb_f32) return;
     if (pos0 + T > impl_->max_ctx) {

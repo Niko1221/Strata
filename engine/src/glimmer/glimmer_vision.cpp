@@ -57,8 +57,7 @@ inline float bf16_to_f32(uint16_t b) {
 }
 
 inline float gelu_f32(float x) {
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+    return 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752440f));
 }
 
 inline size_t ggml_row_bytes(int type, int n_in) {
@@ -613,6 +612,35 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         linear_batch(lw.k_w, reinterpret_cast<const float*>(lw.k_b.data), norm.data(), k.data(), n_patches, n_threads);
         linear_batch(lw.v_w, reinterpret_cast<const float*>(lw.v_b.data), norm.data(), v.data(), n_patches, n_threads);
 
+        // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
+        const int half_d = head_dim >> 1;
+        const int qtr_d = half_d >> 1;
+        auto apply_rope_2d = [&](float* buf) {
+            for (int t = 0; t < n_patches; ++t) {
+                const float pos_w = static_cast<float>((t % grid) + 1);
+                const float pos_h = static_cast<float>((t / grid) + 1);
+                for (int hd = 0; hd < n_head; ++hd) {
+                    float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
+                    for (int i = 0; i < qtr_d; ++i) {
+                        const float freq = std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
+                        const float aw = pos_w * freq;
+                        const float cw = std::cos(aw), sw = std::sin(aw);
+                        const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
+                        vptr[2 * i]     = x0 * cw - x1 * sw;
+                        vptr[2 * i + 1] = x0 * sw + x1 * cw;
+
+                        const float ah = pos_h * freq;
+                        const float ch = std::cos(ah), sh = std::sin(ah);
+                        const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
+                        vptr[half_d + 2 * i]     = y0 * ch - y1 * sh;
+                        vptr[half_d + 2 * i + 1] = y0 * sh + y1 * ch;
+                    }
+                }
+            }
+        };
+        apply_rope_2d(q.data());
+        apply_rope_2d(k.data());
+
         // Multi-head bidirectional self-attention
         std::vector<std::thread> pool;
         const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
@@ -671,21 +699,24 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
                      reinterpret_cast<const float*>(impl_->post_ln_b.data),
                      x.data(), n_patches, H, impl_->eps);
 
-    // 2x2 spatial merge -> [nx * ny, 4 * H]
+    // 2x2 pixel-shuffle downsample -> [nx * ny, H * 4] CHANNEL-OUTER: out[c*(ds*ds)+s]
     const int nx = grid / M;
     const int ny = grid / M;
     const int n_tok = nx * ny;
-    const int merged_dim = M * M * H;
+    const int mm = M * M;
+    const int merged_dim = mm * H;
     std::vector<float> merged(static_cast<size_t>(n_tok) * merged_dim);
     for (int my = 0; my < ny; ++my) {
         for (int mx = 0; mx < nx; ++mx) {
             float* dst = merged.data() + static_cast<size_t>(my * nx + mx) * merged_dim;
-            int idx = 0;
+            int s = 0;
             for (int dy = 0; dy < M; ++dy) {
                 for (int dx = 0; dx < M; ++dx) {
                     const float* src = x.data() + static_cast<size_t>((my * M + dy) * grid + (mx * M + dx)) * H;
-                    std::memcpy(dst + idx * H, src, H * sizeof(float));
-                    ++idx;
+                    for (int c = 0; c < H; ++c) {
+                        dst[c * mm + s] = src[c];
+                    }
+                    ++s;
                 }
             }
         }

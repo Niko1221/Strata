@@ -45,6 +45,9 @@ public:
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
 
+    // Prefill token IDs into the target KV cache starting at pos0 (no generation).
+    void prefill_tokens(const int32_t* token_ids, int T, int pos0);
+
     // Inject projected [T, n_embd] float32 embeddings (e.g. from an external mtmd CPU vision reader)
     // directly into the target KV cache starting at pos0.
     void ingest_embeddings(const float* emb_f32, int T, int pos0);

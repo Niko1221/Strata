@@ -99,3 +99,33 @@ def end_ids(tokenizer) -> set[int]:
         if len(got) == 1:
             ids.add(int(got[0]))
     return ids
+
+
+NO_IMAGES_REPLY = "this Muse Glimmer server was started without --mmproj, so it cannot read images"
+
+
+def encode_path(path: str) -> str:
+    return str(path)
+
+
+def write_images(sources, load, normalize, cancel=None) -> list[str]:
+    import os
+    import tempfile
+    out: list[str] = []
+    for src in sources:
+        if cancel is not None and cancel.is_set():
+            break
+        raw = load(src)
+        data = normalize(raw) if normalize is not None else raw
+        fd, path = tempfile.mkstemp(prefix="strata_muse_img_", suffix=".png")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        out.append(path)
+    return out
