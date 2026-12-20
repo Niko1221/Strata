@@ -184,7 +184,7 @@ test('the host installs and loads NemoChonk like the other native programs, with
   assert.match(control, /if\(cfg\.mtp===false\)delete cfg\[NEMOCHONK_DMTP5_KEY\]/, 'Drafting off leaves the shard out of the start, the file keeps it');
   assert.match(control, /isNemochonk\(cfg\)\?NEMOCHONK_ARCH:/, 'the instance says arch nemochonk');
   assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air':isNemochonk\(config\)\?'nemochonk'/, 'a missing picture shard is fetched');
-  assert.match(control, /!isNemochonk\(cfg\)&&packaged&&!isHy4\(cfg\)/, 'no Flash-Next parallel rule');
+  assert.match(control, /parallelChoice=packaged&&!deepSeek&&!isQ36&&!isNemochonk\(cfg\)&&!isHy4\(cfg\)&&!isLing32\(cfg\)&&!isQwen4\(cfg\)\?chooseParallel/, 'no Flash-Next parallel rule');
   assert.match(control, /isNemochonkFamily\(args\.family\)\|\|isLing32Family\(args\.family\)/, 'no Qwen draft pack is planned for it');
   assert.match(control, /const ling=isLing32Family\(args\.family\)\|\|isNemochonkFamily\(args\.family\)/, 'setup is told --mtp on|off, nothing else of the drafting choices');
   assert.match(control, /if\(isNemochonk\(c0\)\)return null;/);
