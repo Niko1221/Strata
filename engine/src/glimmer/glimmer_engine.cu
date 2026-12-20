@@ -31,6 +31,8 @@ struct DeviceWorkspace {
     int dev = 0;
     cudaStream_t stream = nullptr;
     cublasHandle_t cublas = nullptr;
+    cublasLtHandle_t lt = nullptr;
+    void* lt_ws = nullptr;
 
     float* res = nullptr;       // [max_t, H]
     float* x_norm = nullptr;    // [max_t, H]
@@ -56,6 +58,8 @@ struct DeviceWorkspace {
     bool q8_1_valid = false;
     bool nc_img_valid = false;
     bool pf_q8_valid = false;
+    bool nc_bf16_valid = false;
+    bool nc_fp8_valid = false;
 
     // DFlash-2 tap & scratch buffers (only on tail device when draft enabled)
     float* taps = nullptr;      // [max_t, 5 * H]
@@ -93,6 +97,7 @@ struct DeviceWorkspace {
         cudaSetDevice(dev);
         for (void* p : ptrs_) cudaFree(p);
         ptrs_.clear();
+        if (lt) { cublasLtDestroy(lt); lt = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -220,6 +225,10 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("cublasCreate failed");
             }
             cublasSetStream(w.cublas, w.stream);
+            if (cublasLtCreate(&w.lt) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("cublasLtCreate failed");
+            }
+            w.lt_ws = w.alloc<uint8_t>(4 * 1024 * 1024);
 
             w.d_pos     = w.alloc<int>(1);
 
@@ -303,6 +312,8 @@ struct GlimmerEngine::Impl {
             w.q8_1_valid = false;
             w.nc_img_valid = false;
             w.pf_q8_valid = false;
+            w.nc_bf16_valid = false;
+            w.nc_fp8_valid = false;
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
@@ -366,8 +377,9 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // Prefill T > 16: try dense_i8_tc_prefill_from_q8 with shared Q8_1 quantization
-        if (T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
+        // Prefill T > 16: BF16-TC dequant+cuBLAS is faster than dense_i8_tc_prefill_from_q8 (203ms vs 241ms on 5080)
+        static const bool force_int8_pf = (std::getenv("GLIMMER_INT8_PREFILL") != nullptr);
+        if (force_int8_pf && T > 16 && strata::kernels::dense_i8_tc_type_ok(mat.ggml_type)) {
             const size_t sc_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(
                 kMaxChunk, std::max(model.cfg.n_ff, model.cfg.n_embd * 5));
             if (!w.pf_q8_valid) {
@@ -388,19 +400,41 @@ struct GlimmerEngine::Impl {
         if (T > 16) {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
-                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN &&
-                static_cast<size_t>(N) * K <= w.nc_deq_elems) {
-                auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
-                strata::nemochonk::NcLinearWeight nc_w;
-                nc_w.qtype = nc_qt;
-                nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
-                nc_w.N     = N;
-                nc_w.K     = K;
-                kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
-                strata::nemochonk::nc_kquant_linear_f32(
-                    w.cublas, nc_bf16, nullptr, nc_w, y_f32, T,
-                    w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
-                return;
+                nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
+                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 11 || mat.ggml_type == 12 ||
+                                         mat.ggml_type == 13 || mat.ggml_type == 14 || mat.ggml_type == 17 ||
+                                         mat.ggml_type == 18 || mat.ggml_type == 21 || mat.ggml_type == 22);
+                if (!use_bf16_pf && fp8_deq_ok && (K & 15) == 0 && (N & 15) == 0 &&
+                    static_cast<size_t>(N) * K <= w.nc_deq_elems * 2) {
+                    auto* a_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.x_f16);
+                    auto* w_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(w.nc_deq_scratch);
+                    if (!w.nc_fp8_valid) {
+                        tc16::k_f32_to_fp8<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, a_fp8, T * K);
+                        w.nc_fp8_valid = true;
+                    }
+                    strata::nemochonk::nc_dequant_to_fp8(nc_qt, static_cast<const uint8_t*>(mat.d_ptr), w_fp8,
+                                                         static_cast<int64_t>(N) * K, w.stream);
+                    if (tc16::fp8_lt_gemm(w.lt, w.lt_ws, 4 * 1024 * 1024, w_fp8, a_fp8, y_f32, T, N, K, w.stream)) {
+                        return;
+                    }
+                }
+                if (static_cast<size_t>(N) * K <= w.nc_deq_elems) {
+                    auto* nc_bf16 = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+                    strata::nemochonk::NcLinearWeight nc_w;
+                    nc_w.qtype = nc_qt;
+                    nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
+                    nc_w.N     = N;
+                    nc_w.K     = K;
+                    if (!w.nc_bf16_valid) {
+                        kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
+                        w.nc_bf16_valid = true;
+                    }
+                    strata::nemochonk::nc_kquant_linear_f32(
+                        w.cublas, nc_bf16, nullptr, nc_w, y_f32, T,
+                        w.nc_deq_scratch, w.nc_act_img, w.stream, w.nc_deq_elems);
+                    return;
+                }
             }
         }
 

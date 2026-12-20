@@ -22,6 +22,7 @@ target_link_libraries(strata-glimmer PRIVATE
   strata_artifact
   CUDA::cudart
   CUDA::cublas
+  CUDA::cublasLt
   Threads::Threads
 )
 if(MSVC)

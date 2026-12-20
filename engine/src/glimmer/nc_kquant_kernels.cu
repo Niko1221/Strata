@@ -1401,6 +1401,7 @@ template <typename DstT>
 __device__ __forceinline__ DstT cvt_f32_dst(float v) {
     if constexpr (std::is_same<DstT, __nv_bfloat16>::value) return kq_f32_to_bf16(v);
     else if constexpr (std::is_same<DstT, float>::value) return v;
+    else if constexpr (std::is_same<DstT, __nv_fp8_e4m3>::value) return __nv_fp8_e4m3(v * 32.0f);
     else return __float2half(v);
 }
 
@@ -1533,11 +1534,23 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
 
 template <typename DstT>
 __device__ __forceinline__ void kq_store4_signed(DstT* y, uint32_t g, uint8_t signs4, float scale) {
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int v = (int)((g >> (8 * k)) & 0xFFu);
-        if (signs4 & (1u << k)) v = -v;
-        y[k] = cvt_f32_dst<DstT>(scale * (float)v);
+    if constexpr (std::is_same<DstT, __nv_fp8_e4m3>::value) {
+        uint32_t p = 0u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int v = (int)((g >> (8 * k)) & 0xFFu);
+            if (signs4 & (1u << k)) v = -v;
+            const __nv_fp8_e4m3 f8(scale * (float)v * 32.0f);
+            p |= (static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(&f8)) << (8 * k));
+        }
+        *reinterpret_cast<uint32_t*>(y) = p;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int v = (int)((g >> (8 * k)) & 0xFFu);
+            if (signs4 & (1u << k)) v = -v;
+            y[k] = cvt_f32_dst<DstT>(scale * (float)v);
+        }
     }
 }
 
@@ -2105,6 +2118,11 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream) {
     launch_dequant_t<__nv_bfloat16>(qt, src, dst, total_elems, stream);
+}
+
+void nc_dequant_to_fp8(NcQuantType qt, const uint8_t* src, __nv_fp8_e4m3* dst,
+                       int64_t total_elems, cudaStream_t stream) {
+    launch_dequant_t<__nv_fp8_e4m3>(qt, src, dst, total_elems, stream);
 }
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,

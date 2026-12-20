@@ -1,9 +1,12 @@
 #pragma once
 
 #include "nc_iq_tables.hpp"
+#include <cublasLt.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <unordered_map>
 
 namespace strata::glimmer::tc16 {
 
@@ -799,6 +802,67 @@ inline bool launch_tc_prefill_smem(int ggml_type, const void* weights, const voi
         return cudaGetLastError() == cudaSuccess;
     }
     return false;
+}
+
+__global__ void k_f32_to_fp8(const float* __restrict__ in, __nv_fp8_e4m3* __restrict__ out, int64_t n) {
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __nv_fp8_e4m3(in[i]);
+}
+
+inline bool fp8_lt_gemm(cublasLtHandle_t lt, void* ws_buf, size_t ws_bytes,
+                        const __nv_fp8_e4m3* W_fp8, const __nv_fp8_e4m3* A_fp8,
+                        float* Y_f32, int T, int N, int K, cudaStream_t s) {
+    struct CachedPlan {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t lW = nullptr, lA = nullptr, lY = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        bool ok = false;
+    };
+    struct Key {
+        uintptr_t lt;
+        int T, N, K;
+        bool operator==(const Key& o) const noexcept {
+            return lt == o.lt && T == o.T && N == o.N && K == o.K;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            return (k.lt * 1315423911u) ^ (static_cast<size_t>(k.T) << 32) ^
+                   (static_cast<size_t>(k.N) << 16) ^ static_cast<size_t>(k.K);
+        }
+    };
+    static thread_local std::unordered_map<Key, CachedPlan, KeyHash> cache;
+    const Key key{reinterpret_cast<uintptr_t>(lt), T, N, K};
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        CachedPlan plan;
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            cublasLtMatrixLayoutCreate(&plan.lW, CUDA_R_8F_E4M3, K, N, K);
+            cublasLtMatrixLayoutCreate(&plan.lA, CUDA_R_8F_E4M3, K, T, K);
+            cublasLtMatrixLayoutCreate(&plan.lY, CUDA_R_32F, N, T, N);
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            cublasLtMatmulHeuristicResult_t heur{};
+            int returned = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(lt, plan.desc, plan.lW, plan.lA, plan.lY, plan.lY,
+                                              pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                plan.algo = heur.algo;
+                plan.ok = true;
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+        it = cache.emplace(key, plan).first;
+    }
+    const CachedPlan& plan = it->second;
+    if (!plan.ok) return false;
+    const float alpha = 1.0f / 32.0f;
+    const float beta = 0.0f;
+    return cublasLtMatmul(lt, plan.desc, &alpha, W_fp8, plan.lW, A_fp8, plan.lA, &beta,
+                          Y_f32, plan.lY, Y_f32, plan.lY, &plan.algo, ws_buf, ws_bytes, s) == CUBLAS_STATUS_SUCCESS;
 }
 
 } // namespace strata::glimmer::tc16
