@@ -203,13 +203,13 @@ def quantize_sk_chunk(W_rot: torch.Tensor, bits: int) -> Tuple[bytes, float, flo
         best_clip = torch.where(better, cand, best_clip)
 
     # Stage B: 3-step alternating Lloyd-Max closed-form scale refinement
-    cur_s = torch.where(best_clip > 0.0, best_clip / half, torch.ones_like(best_clip))
+    cur_s = torch.where(best_clip > 0.0, best_clip / half, torch.zeros_like(best_clip))
     for _ in range(3):
         inv = torch.where(cur_s > 0.0, 1.0 / cur_s, torch.zeros_like(cur_s)).unsqueeze(-1)
         qf = torch.clamp(torch.floor(W_sb * inv + half + 0.5), 0.0, float(levels - 1)) - half
         num = (W_sb * qf).sum(dim=2)
         den = (qf * qf).sum(dim=2).clamp(min=1e-12)
-        s_new = torch.where(amax_sub > 0.0, (num / den).clamp(min=1e-12), cur_s)
+        s_new = torch.where(amax_sub > 0.0, (num / den).clamp(min=1e-12), torch.zeros_like(cur_s))
         cur_s = s_new
 
     # Project per-sub-block scales onto wire (FP16 D, uint8 u[4])
