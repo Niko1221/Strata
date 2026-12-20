@@ -357,7 +357,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled)
+                            tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -6673,7 +6673,11 @@ class Service:
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
-            through the tool-markup hold (a)."""
+            through the tool-markup hold (a).  A finished call's written values are kept for its return in the
+            history (frontend.WrittenCalls)."""
+            for ev in evs:
+                if ev.kind == "tool_call" and ev.call is not None:
+                    WRITTEN_CALLS.remember(ev.call)
             return hold.push(_cut(evs))
 
         def _cut(evs):

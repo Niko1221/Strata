@@ -610,6 +610,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
+- **A call sent back in the history is rendered as the model wrote it.** The parser reads a non-string argument into its
+  value (`True` and `true` are both true, #5979), and a template writes it back with `tojson`; when the model spelled it
+  otherwise (`True`, `1.50`, `+4`, `{"a":1}`, a pretty-printed object, `None`), the prompt of the next turn differs from what
+  the slot holds at that token, and a hybrid model (Qwen4) reads the whole conversation again. The server keeps the written
+  text of such values by the call's id (the last 4,096 calls) and, when the same call (id, name and arguments) comes back,
+  gives the template that text. Only for templates that write a string argument as it is (the XML form); a call the client
+  changed renders as before. `STRATA_TOOL_ARGS_AS_WRITTEN=0` in the environment turns it off.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
   work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained

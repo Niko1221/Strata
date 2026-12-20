@@ -31,7 +31,7 @@ import re
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -350,7 +350,10 @@ def _order_tool_results(messages):
     for m in messages:
         m.pop("_call_id", None)
         for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
+            fn = c.get("function") or {}
+            got = WRITTEN_CALLS.lookup_call(c.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
+            if got:
+                c["_written"], c["_order"] = got
 
 
 def _declare(tool, param, tools, names, namespace=None, ns_description=""):
