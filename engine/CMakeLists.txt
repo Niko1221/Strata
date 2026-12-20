@@ -1415,6 +1415,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(sycl_provider_test PRIVATE include src)
   target_compile_features(sycl_provider_test PRIVATE cxx_std_17)
   add_test(NAME sycl_provider_test COMMAND sycl_provider_test)
+  add_executable(engine_builder_test src/core/engine_builder_test.cpp)
+  target_include_directories(engine_builder_test PRIVATE include)
+  target_compile_features(engine_builder_test PRIVATE cxx_std_20)
+  add_test(NAME engine_builder_test COMMAND engine_builder_test)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
