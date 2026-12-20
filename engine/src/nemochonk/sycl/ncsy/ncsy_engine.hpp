@@ -7,6 +7,8 @@
 #include "ncsy_kernels.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
+#include "ncsy_cpu_moe.hpp"
+#include "ncsy_mtp.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -26,8 +28,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #else
@@ -99,6 +105,7 @@ struct MappedFile {
         fstat(fd, &st);
         size = static_cast<uint64_t>(st.st_size);
         void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
         if (m == MAP_FAILED) return false;
         p = static_cast<const uint8_t*>(m);
         return true;
@@ -107,14 +114,17 @@ struct MappedFile {
 };
 
 struct Opts {
-    std::string pack, idx;
+    std::string pack, idx, dmtp5;
     int max_ctx = 32768;
     int chunk = 1024;
-    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 7 GiB)
+    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
     double reserve_gib = 1.0;     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
+    bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
+    int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
+    float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
 };
 
 struct Prof {
@@ -208,12 +218,13 @@ public:
     Tile* tiles_h = nullptr;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (fp16 DPAS) for prefill chunks, the scalar kernels for decode and odd shapes
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (int8/fp16 DPAS) for prefill chunks, vectorized kernels for decode and verify
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
-            if (code == C_S8R && i8pf && K % 64 == 0 && K <= 12288) {  // int8 DPAS: the activations are quantized once per chunk and matrix, the int8 weights are used as they are
+            if ((code == C_S8R || code == C_S4R) && i8pf && K % 64 == 0 && K <= 12288) {
                 quant_rows64(q, X, xq8, sx8, M, K);
-                gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                if (code == C_S8R) gemm_i8(q, W, N, K, xq8, sx8, Y, M);
+                else gemm_i8_s4r(q, W, N, K, xq8, sx8, Y, M);
                 return;
             }
             to_half(q, X, xh, static_cast<size_t>(M) * K);
@@ -236,6 +247,8 @@ public:
     int scratch_next = 0;
     bool uniform_flags = false;
     MultiItem *items_d = nullptr, *items_h = nullptr;
+    BatchMultiItem *bitems_d = nullptr, *bitems_h = nullptr;
+    int32_t* d_nuniq = nullptr;
     float *xin10 = nullptr, *h10 = nullptr;
     long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
     // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
@@ -244,24 +257,131 @@ public:
     unsigned long long* cnt_d = nullptr;
     bool async_ok = false;
     void fold_counters();
-    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
-    int n_ram = 0;
-    std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
+    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0, page_bytes = 0;
+    int n_ram = 0, n_page = 0;
+    std::vector<uint8_t*> exp_host;  // Tier 1: pinned RAM copy or null
+    std::vector<uint8_t*> exp_page;  // Tier 2: pageable RAM copy or null
+    std::vector<uint8_t*> page_chunks;
     int n_resident = 0;
+
+    // Dynamic size-class LRU/freq VRAM cache + async promotion overlapped with lm_head
+    struct VramSlot {
+        uint8_t* ptr = nullptr;
+        int owner = -1;
+        uint64_t last_use = 0;
+        uint32_t hits = 0;
+    };
+    struct PromoReq {
+        int cand = -1;
+        uint32_t cls_key = 0;
+    };
+    struct ActivePromo {
+        int cand = -1;
+        int victim = -1;
+        uint32_t cls_key = 0;
+        int slot_idx = -1;
+        sycl::event ev;
+    };
+    std::unordered_map<uint32_t, std::vector<VramSlot>> vram_classes;
+    std::unordered_map<uint32_t, size_t> vram_clock;
+    std::vector<int> exp_slot_idx;
+    std::vector<uint32_t> exp_miss_cnt;
+    std::vector<uint8_t> exp_in_promo;
+    std::vector<PromoReq> pending_promos;
+    std::vector<ActivePromo> active_promos;
+    uint64_t cache_tick = 1;
+    bool dyn_cache = true;
+    long n_promotions = 0;
+    uint32_t slab_class(int i) const { return static_cast<uint32_t>((ents[i].body_bytes + 15u) & ~15u); }
+    const uint8_t* expert_host_ptr(int i, int* tier_out = nullptr) const {
+        if (exp_host[i]) { if (tier_out) *tier_out = 1; return exp_host[i]; }
+        if (exp_page[i]) { if (tier_out) *tier_out = 2; return exp_page[i]; }
+        if (tier_out) *tier_out = 3;
+        return sec4 + ents[i].body_off;
+    }
+    void touch_vram_expert(int i);
+    void record_miss_expert(int i);
+    void launch_pending_promos();
+    void complete_active_promos();
+
+    // Concurrent CPU miss compute + ring-buffered pinned host staging (zero q.wait() across verify/decode layers!)
+    CpuMoePool* cpu_moe = nullptr;
+    bool cpu_moe_on = true;
+    float* xsc = nullptr;           // [8 * D] device buffer for early ShortcutMoE norm output (T=1..8)
+    int32_t* idx_h = nullptr;       // pinned host [CH * 10]
+    float* zin_h = nullptr;         // pinned host [8 * 768]
+    static constexpr int kVring = 4;
+    MultiItem* items_ring_h[kVring] = {};        // 4-slot ring of pinned MultiItem[20] for T=1 zero-wait
+    BatchMultiItem* bitems_ring_h[kVring] = {};  // 4-slot ring of pinned BatchMultiItem[160]
+    uint8_t* rf1_ring_h[kVring] = {};            // 4-slot ring of pinned uint8_t[80]
+    uint8_t* rf2_ring_h[kVring] = {};            // 4-slot ring of pinned uint8_t[80]
+    float* eo_cpu_ring_h[kVring] = {};           // 4-slot ring of pinned float[32 * 768]
+    sycl::event vring_ev[kVring];
+    bool vring_used[kVring] = {};
+    int vring_idx = 0;
+    sycl::event vbank_ev[2];
+    bool vbank_used[2] = {};
+    int vbank_idx = 0;
+    int32_t* rows_h = nullptr;      // pinned host [CH * 10]
+    int32_t* pos_h = nullptr;       // pinned host [CH * 10]
+    uint8_t* rf1_h = nullptr;       // pinned host [CH * 10]
+    uint8_t* rf2_h = nullptr;       // pinned host [CH * 10]
+    int32_t* am_h = nullptr;        // pinned host [16]
+    ExpDev* ed_upd_h = nullptr;     // pinned host [8] for dynamic ed_d updates
+
+    // Early ShortcutMoE state for overlapped GPU/CPU miss compute during mixer+shared (T=1..8)
+    struct EarlyMoeState {
+        bool active = false;
+        int slot = 0;
+        int Tn = 1;
+        sycl::event ev_route;
+        CpuMoeJob jobs[32];
+        alignas(32) float z_rot[8][768]{};
+    } early_moe;
+    void moe_early_start(int lid, int Tn);
+    void moe_early_finish(int lid, int Tn);
 
     // state
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;
-    std::vector<float*> kc, vc, ikc;  // per DSA layer (index by order of appearance)
+    std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+
+    // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
+    MtpState mtp;
+    bool record_hist = false;
+    float* hfin_raw = nullptr;
+
+    // Host-resident tok_embeddings.weight gather buffers (reclaims ~786 MiB VRAM for hot experts!)
+    size_t emb_row_bytes = 0;
+    uint8_t* emb_raw_d = nullptr;
+    uint8_t* emb_raw_h = nullptr;  // pinned [CH * emb_row_bytes]
+    void gather_embed(const int32_t* ids, int n, float* dst_emb);
 
     // activation buffers
     int CH = 1024;
+    int scores_rows = 1;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
-    float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
+    float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
+    float *st_a, *st_b, *st_m, *st_m_base = nullptr, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
-    Engine() : q(sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order()}), qc(q.get_context(), q.get_device(), sycl::property_list{sycl::property::queue::in_order()}) {}
+    // Position-independent Target Trunk SYCL command_graph cache (captures GDP+MoE+readout+lm_head segments between DSA layers for T=1..8!)
+    struct TrunkGraphs;
+    std::unique_ptr<TrunkGraphs> tgraphs;
+    bool trunk_graph_on = true;
+    void run_block_pre_dsa(int bi, int Tn);
+    void run_block_post_dsa(int bi, int Tn);
+    void run_readout_logits(int n, int nlog);
+    bool prefill_chunk_graphed(const int32_t* ids, int n);
+
+    static sycl::property_list make_qprops() {
+        // NEVER enable_profiling() in production (PR #10207: ~7.3x launch overhead on oneAPI + Level Zero V2)
+        if (std::getenv("NCSY_NO_IMM_CL")) return sycl::property_list{sycl::property::queue::in_order()};
+        return sycl::property_list{sycl::property::queue::in_order(), sycl::ext::intel::property::queue::immediate_command_list()};
+    }
+    Engine();
+    ~Engine();
 
     template <class T>
     T* dalloc(size_t n) {
@@ -297,6 +417,7 @@ public:
     void reset();
     // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
     void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    void forward_prompt_mtp(const int32_t* ids, int n);  // prefill prompt + populate MTP 8K KV ring tail + 512 context arena
     int32_t next_token_greedy();  // argmax of the last logits row (device)
     int32_t next_token_greedy_from(const float* l) const {
         int b = 0;
