@@ -1,4 +1,5 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+#include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -194,35 +195,20 @@ bool mapped(size_t bytes, void** h, void** d) {
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
-// 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
-#if defined(_WIN32)
-#define STRATA_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))
-#define STRATA_FILE_TELL64(f) _ftelli64(f)
-#else
-#define STRATA_FILE_SEEK64(f, o, w) fseeko((f), (off_t) (o), (w))
-#define STRATA_FILE_TELL64(f) ftello(f)
-#endif
-
 bool read_file(const std::string& path, std::vector<uint8_t>& out, uint64_t max_bytes = 0) {
     // Loader fix (0.1.15+loaderfix.2): `ifstream::read` reaches the disk as 4095-byte reads on MSVC - the same
     // split `load_experts_ranges` had - so the drafter's 111 MiB dense blob paid 4 KiB per operation on a cold
     // start.  `fread` passes a request bigger than the stream buffer straight to `ReadFile()`.
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) return false;
-    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
-    struct Closer {
-        FILE* f;
-        ~Closer() { if (f != nullptr) std::fclose(f); }
-    } closer{f};
-    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
-    long long n = (long long) STRATA_FILE_TELL64(f);
-    if (n < 0 || STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) return false;
-    if (max_bytes > 0 && (uint64_t) n > max_bytes) n = (long long) max_bytes;
+    std::string err;
+    const auto f = strata::PackFile::open(path, err);
+    if (!f) { std::fprintf(stderr, "strata mtp: %s\n", err.c_str()); return false; }
+    uint64_t n = f->size();
+    if (max_bytes > 0 && n > max_bytes) n = max_bytes;
 #if !defined(_WIN32)
-    strata::platform::advise_willneed(fileno(f), 0, (uint64_t) n);
+    if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, n);
 #endif
     out.resize((size_t) n);
-    return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
+    return f->read_at(0, out.data(), n);
 }
 
 const char* mtp_ggml_type_name(int t) {
@@ -249,19 +235,7 @@ const char* mtp_ggml_type_name(int t) {
     }
 }
 
-bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) return false;
-    struct Closer {
-        FILE* f;
-        ~Closer() { if (f != nullptr) std::fclose(f); }
-    } closer{f};
-    if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0) return false;
-    const long long n = (long long) STRATA_FILE_TELL64(f);
-    if (n < 0) return false;
-    out_bytes = (uint64_t) n;
-    return true;
-}
+bool file_size_bytes(const std::string& path, uint64_t& out_bytes) { return strata::PackFile::size_of(path, out_bytes); }
 
 }  // namespace
 
@@ -702,20 +676,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
             // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
             // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
-            FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
-            if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
-            struct Closer {
-                FILE* f;
-                ~Closer() { if (f != nullptr) std::fclose(f); }
-            } closer{f};
+            const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
+            if (!f) { err = "mtp: " + err; return false; }
             if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
-            strata::platform::advise_willneed(fileno(f), 0, bytes);
+            if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
 #endif
             std::vector<uint8_t> chunk(64u << 20);
             for (uint64_t off = 0; off < bytes;) {
                 const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
                 cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
                 off += n;
             }
@@ -737,20 +707,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
-        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
-        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
-        struct Closer {
-            FILE* f;
-            ~Closer() { if (f != nullptr) std::fclose(f); }
-        } closer{f};
+        const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
+        if (!f) { err = "mtp: " + err; return false; }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
-        strata::platform::advise_willneed(fileno(f), 0, bytes);
+        if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
 #endif
         std::vector<uint8_t> chunk(64u << 20);
         for (uint64_t off = 0; off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+            if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
             off += n;
         }
