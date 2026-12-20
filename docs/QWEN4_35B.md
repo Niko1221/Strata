@@ -527,7 +527,8 @@ For a `q4_lite` build with `-DSTRATA_HALO_Q4_BUILD=ON`, set `STRATA_HALO_Q4=1` a
 This second switch defaults to off, independently of `STRATA_HALO_Q4_EXACT`. Unset it or use `0` to return to the usual path.
 
 The kernel follows the three-way reduction order observed with rocBLAS `5.5.0.cd957402` on the integrated
-40-CU Radeon 8060S. It only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
+40-CU Radeon 8060S. Every visible device must be a Strix Halo, even in builds that also include Strix Point (gfx1150).
+The kernel only handles a separate BF16 hyper-connection injection with 8,192 inputs, four outputs,
 1–4,096 rows and row stride 8,192 or 8,256. Other library versions, fused projections and supported hipBLASLt
 selections keep their existing paths.
 

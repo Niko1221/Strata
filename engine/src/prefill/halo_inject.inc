@@ -52,6 +52,17 @@ int Gemm::halo_inject_mode() {
         const char* e = std::getenv("STRATA_HALO_Q4_INJECT_EXACT");
         if (!e || (std::strcmp(e, "1") && std::strcmp(e, "2")) || !core::halo_q4_active()) return 0;
 #if defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(STRATA_HIP_GFX1150)
+        // A build that includes Strix Point lets gfx1150 pass halo_q4_active().
+        // This cached mode applies to every device. Only gfx1151 was measured.
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count < 1) { (void) hipGetLastError(); return 0; }
+        for (int d = 0; d < count; ++d) {
+            hipDeviceProp_t p{};
+            if (hipGetDeviceProperties(&p, d) != hipSuccess) { (void) hipGetLastError(); return 0; }
+            if (!strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) return 0;
+        }
+#endif
         char version[128] = {};
         if (rocblas_get_version_string(version, sizeof version) == rocblas_status_success &&
             std::strcmp(version, "5.5.0.cd957402") == 0) return e[0] - '0';
