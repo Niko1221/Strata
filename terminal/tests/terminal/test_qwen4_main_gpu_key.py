@@ -78,13 +78,13 @@ class BothInstallsWriteThem(unittest.TestCase):
     def test_the_main_route_install(self):
         body = self.body("install_qwen4_main")
         self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu))"), 1)
-        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_setup_config(cfg_path, cfg"))
+        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
         self.assertLess(body.index("qwen4_engine_result(a, gpu, hip, amd, cuda_tk)"), body.index("cfg.update(qwen4_card_keys(a, gpu))"))
 
     def test_the_gguf_install(self):
         body = self.body("install_qwen4_gguf")
         self.assertEqual(body.count("cfg.update(qwen4_card_keys(a, gpu))"), 1)
-        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_setup_config(cfg_path, cfg"))
+        self.assertLess(body.index("cfg.update(qwen4_card_keys(a, gpu))"), body.index("write_qwen4_setup_config(a, tag, cfg"))
         self.assertNotIn('cfg["gpu"] = gpu["index"]', body)                                     # one rule, not two copies
 
 

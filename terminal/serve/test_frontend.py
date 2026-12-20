@@ -398,6 +398,14 @@ class QuotedThinkEndPrefixed(unittest.TestCase):
                         self.assertIn(f"{pfx}{quote}</think>{quote}", r)
                         self.assertEqual(c, "Answer.")
 
+    def test_backtick_preceded_prefixed_quotes_stay_in_reasoning(self):
+        raw = 'Use `r"</think>"` in regex.\nDone.</think>\nAnswer.'
+        for chunk in (len(raw), 1):
+            with self.subTest(chunk=chunk):
+                r, c = self.run_parser(raw, chunk)
+                self.assertIn('`r"</think>"`', r)
+                self.assertEqual(c, "Answer.")
+
     def test_non_prefix_word_and_closed_empty_string_still_end_thinking(self):
         for raw, expected_c in (
             ('var"</think>Answer.', "Answer."),

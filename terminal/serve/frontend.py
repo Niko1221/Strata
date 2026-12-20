@@ -2594,7 +2594,7 @@ class OutputParser:
             for pfx in ("rb", "br", "fr", "rf", "r", "b", "u", "f"):
                 if low.endswith(pfx):
                     before_pfx = stem[-len(pfx) - 1] if len(stem) > len(pfx) else ""
-                    if not before_pfx or before_pfx.isspace() or before_pfx in "([{<=:,;":
+                    if not before_pfx or before_pfx.isspace() or before_pfx in "([{<=:,;`":
                         prev = before_pfx
                         break
         *done, last = head.split("\n")
@@ -2613,7 +2613,7 @@ class OutputParser:
                 ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
         pair_closed = before == '"' and last.count('"') % 2 == 0 and prev and not prev.isspace()
         code_closed = before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev and not prev.isspace()
-        if pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;"):
+        if pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;`"):
             return False
         return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
 
