@@ -34,12 +34,12 @@ Use the original GGUF or one complete converted GGUF. The unfinished part00, par
 
 ## Run from the source directory
 
-Use Python with the Terminal dependencies and a CUDA build of the Muse runner. Set the paths to existing files. Check device order with the runner before choosing a GPU.
+Use Python with the Terminal dependencies. Build the common CUDA target `strata` with `STRATA_BUILD_MUSE_GLIMMER=ON`. Check that `--families` includes `muse-glimmer`. The separate `strata-muse-glimmer` target remains available for diagnostics. Set the paths to existing files. Check device order with the runner before choosing a GPU.
 
 ```powershell
 $env:STRATA_MUSE_PYTHON = (Get-Command python.exe).Source
 $env:STRATA_MUSE_SCRIPT = (Resolve-Path terminal/strata_cli/muse_bench.py).Path
-$env:STRATA_MUSE_ENGINE = 'C:\verified\strata-muse-glimmer.exe'
+$env:STRATA_MUSE_ENGINE = 'C:\verified\strata.exe'
 $env:STRATA_MUSE_DENSE = 'C:\verified\dense\Muse-Glimmer-1.5-30B-INT4-Q4_K-uncensored.gguf'
 $env:STRATA_MUSE_MOE4 = 'C:\verified\moe4\Muse-Glimmer-1.5-30B-MoE4-Q4_K.gguf'
 & $env:STRATA_MUSE_ENGINE --list-devices

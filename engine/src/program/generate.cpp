@@ -4363,6 +4363,11 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+    // The Muse benchmark probes the engine before it supplies a GGUF path.
+    if (argc == 2 && std::strcmp(argv[1], "--list-devices") == 0)
+        return strata::muse_glimmer::run(argc, argv);
+#endif
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
