@@ -191,3 +191,101 @@ def launch_plan(
     if resolved_mm and resolved_mm.is_file():
         args += ["--mmproj", str(resolved_mm), "--vision-mode", vision_mode if vision_mode else "auto"]
     return args
+
+
+def memory_gb(build: str) -> float:
+    """Approximate model weight footprint in GB (decimal) for catalog fit display."""
+    b = fam.resolve_build(build) or fam.DEFAULT_BUILD
+    fname = fam.MODEL_FILES.get(b)
+    nbytes = fam.FILE_BYTES.get(fname, 0) if fname else 0
+    return round(nbytes / 1e9, 1)
+
+
+def fit_row(
+    build: str,
+    vram_gb: float,
+    ram_gb: float,
+    *,
+    context: int = fam.DEFAULT_CONTEXT,
+    parallel: int = fam.DEFAULT_PARALLEL,
+    is_uma: bool = False,
+    sm_major: int = 12,
+    gpus: int = 1,
+    vision: bool = True,
+    vision_mode: str | None = None,
+    draft: bool | None = None,
+    kv: str | None = None,
+    backend: str = "cuda",
+    feed=None,
+) -> dict:
+    """Catalog fit row for `strata_mcp.py` & `app/host/` (keys pinned by `GLIMMER_ROW_KEYS`)."""
+    b = fam.resolve_build(build) or fam.DEFAULT_BUILD
+    p = plan(
+        vram_gb,
+        ram_gb,
+        build=b,
+        context=context,
+        parallel=parallel,
+        is_uma=is_uma,
+        sm_major=sm_major,
+        gpus=gpus,
+        draft=draft,
+        vision_mode=vision_mode,
+        kv=kv,
+    )
+    rec = recommend(vram_gb, ram_gb, is_uma=is_uma, sm_major=sm_major, gpus=gpus)
+    fname = fam.MODEL_FILES[b]
+    model_gib = fam.FILE_BYTES.get(fname, 0) / (1024 ** 3)
+    draft_gib = fam.DFLASH_GIB if p.use_dflash else 0.0
+    vis_dev = p.vision_mode if p.vision_mode in ("cpu", "gpu") else fam.vision_device(vram_gb, unified=is_uma)
+    vis_vram = fam.VISION_GIB if (vision and vis_dev == "gpu") else 0.0
+    vis_ram = fam.VISION_GIB if (vision and vis_dev == "cpu") else 0.0
+    total_vram = max(0.0, float(vram_gb)) * max(1, int(gpus))
+    usable_vram = max(0.0, (float(ram_gb) - 6.0) if is_uma else (total_vram - 0.94))
+    need_vram = model_gib + draft_gib + vis_vram
+    if is_uma:
+        vram_use = round(need_vram, 1)
+        ram_use = round(vis_ram, 1)
+        hybrid = False
+        feasible = need_vram <= max(float(ram_gb) - 4.0, 0.0)
+    elif need_vram <= usable_vram:
+        vram_use = round(need_vram, 1)
+        ram_use = round(vis_ram + (0.2 if p.host_selector == "1" else 0.0), 1)
+        hybrid = False
+        feasible = True
+    else:
+        spill_ram = max(0.0, need_vram - usable_vram)
+        vram_use = round(usable_vram, 1)
+        ram_use = round(spill_ram + vis_ram + (0.2 if p.host_selector == "1" else 0.0), 1)
+        hybrid = True
+        feasible = (usable_vram + max(0.0, float(ram_gb) - 6.0)) >= need_vram
+    shipped = fam.engine_offered(backend, feed)
+    return {
+        "build": b,
+        "recommended": b == rec,
+        "recommended_build": rec,
+        "mode": "hybrid_cpu_ffn" if hybrid else ("unified" if is_uma else "resident"),
+        "words": p.note,
+        "placement": {"vram_gb": vram_use, "ram_gb": ram_use, "ssd_gb": 0.0},
+        "unified": bool(is_uma),
+        "context": p.context,
+        "contexts": list(fam.CONTEXTS),
+        "parallel": p.parallel,
+        "parallel_choices": list(fam.PARALLEL_CHOICES),
+        "parallel_max": fam.PARALLEL_MAX,
+        "kv": p.kv_global,
+        "kv_choices": list(fam.KV_FORMATS),
+        "dflash": p.use_dflash,
+        "suffix": p.use_suffix,
+        "host_selector": p.host_selector,
+        "vision": bool(vision),
+        "vision_device": vis_dev,
+        "vision_ram_gib": round(vis_ram, 2),
+        "effort_levels": list(fam.REASONING_LEVELS),
+        "default_effort": fam.DEFAULT_REASONING,
+        "feasible": feasible,
+        "backend": backend,
+        "shipped": shipped,
+        "backend_words": fam.not_offered_words(backend, feed),
+        "cards": p.gpus,
+    }

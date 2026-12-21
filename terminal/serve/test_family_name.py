@@ -19,11 +19,12 @@ class FamilyName(unittest.TestCase):
     def test_per_family(self):
         self.assertEqual(default_model_name({"arch": "qwen35moe"}), "qwen3.6-35b-a3b")
         self.assertEqual(default_model_name({"arch": "qwen4exp"}), "qwen3.8-flash-next")
+        self.assertEqual(default_model_name({"arch": "muse-glimmer"}), "muse-glimmer")
 
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.8-flash-next")
-        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "qwen4exp_q4_lite", "nemochonk"})   # nemochonk: NemoChonk-Nano-95B-A7B; hy4-flash: the Hy4-Flash GGUF engine's config names its model; qwen4exp_q4_lite: Qwen4-35B-A3B (qwen4_family.ARCH)
+        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "qwen4exp_q4_lite", "nemochonk", "muse-glimmer"})   # nemochonk: NemoChonk-Nano-95B-A7B; muse-glimmer: Meta Muse-Glimmer 1.5; hy4-flash: the Hy4-Flash GGUF engine's config names its model; qwen4exp_q4_lite: Qwen4-35B-A3B (qwen4_family.ARCH)
 
 
 if __name__ == "__main__":

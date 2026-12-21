@@ -656,7 +656,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
     const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
     const isNemoRoute = route.kind === 'local' && (/^nemochonk/i.test(String(route.modelId ?? '')) || route.arch === 'nemochonk');   // NemoChonk-Nano-95B-A7B: three levels (profile.mjs NEMOCHONK_LOCAL_EFFORTS), High is its own default
-    const rawLevel = effortOf(thinking ?? (isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
+    const isGlimmerRoute = route.kind === 'local' && (/^(?:muse-glimmer|glimmer-)/i.test(String(route.modelId ?? '')) || route.arch === 'muse-glimmer');   // Meta Muse-Glimmer 1.5: four levels (low/medium/high/xhigh), X-High is its own default
+    const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
     const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.

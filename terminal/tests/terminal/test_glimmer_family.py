@@ -107,3 +107,77 @@ def test_sources_release_gate_and_override(monkeypatch):
     assert fam.shown() is True
     monkeypatch.setenv("STRATA_GLIMMER_SOURCE", "https://example.invalid/glimmer")
     assert fam.sources("GSQ-RCO-2.5") == ["https://example.invalid/glimmer/2.5.gguf"]
+
+
+def test_primary_unsloth_quants_and_vision_device_rule():
+    # All 4 GSQ-RCO + base Unsloth quants are directly in primary BUILDS
+    for q in ("GSQ-RCO-2.5", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.25", "NVFP4", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"):
+        assert q in fam.BUILDS
+    assert fam.vision_device(12) == "cpu"
+    assert fam.vision_device(20) == "cpu"
+    assert fam.vision_device(22) == "cpu"
+    assert fam.vision_device(24) == "gpu"
+    assert fam.vision_device(16, unified=True) == "gpu"
+    assert fam.vision_device(12, choice="gpu") == "gpu"
+    assert fam.vision_device(32, choice="cpu") == "cpu"
+
+
+def test_mcp_catalog_pictures_and_cli_integration(tmp_path, monkeypatch):
+    import importlib.util
+    from strata_control import pictures
+    from strata_cli.launch import settings as LS
+
+    monkeypatch.setenv("STRATA_GLIMMER_SHOW", "1")
+    assert pictures.family_of({"arch": "muse-glimmer", "exe": "component:strata-glimmer"}, None) == "glimmer"
+    assert LS.max_parallel("glimmer") == 64
+    assert "nvfp4" in LS.KV_MODES and "q4_1" in LS.KV_MODES and "q5_0" in LS.KV_MODES
+
+    mcp_path = ROOT / "tools" / "strata_mcp.py"
+    spec = importlib.util.spec_from_file_location("strata_mcp_glimmer_test", mcp_path)
+    M = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(M)
+    s = M.Strata(tmp_path, ROOT)
+    assert s.glimmer_visible() is True
+    assert "glimmer" in s.own_families()
+    hw24 = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia", "arch": "89"}], "cpu": {"avx2": True}}
+    table = s.model_table(hw24)
+    g_fam = next((f for f in table if f["family"] == "glimmer"), None)
+    assert g_fam is not None
+    models = [x["model"] for x in g_fam["sizes"]]
+    for expected in ("GSQ-RCO-2.5", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.25", "NVFP4", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"):
+        assert expected in models
+    row_325 = next(x for x in g_fam["sizes"] if x["model"] == "GSQ-RCO-3.25")
+    assert row_325["glimmer"]["recommended"] is True
+    assert row_325["glimmer"]["vision_device"] == "gpu"
+    assert row_325["glimmer"]["default_effort"] == "xhigh"
+    assert row_325["glimmer"]["parallel_max"] == 64
+
+
+def test_packaging_glimmer_dry_run_all_platforms():
+    import importlib.util
+    repo_root = ROOT.parent
+    build_py = repo_root / "tools" / "packaging" / "glimmer" / "build.py"
+    spec = importlib.util.spec_from_file_location("glimmer_pkg_build", build_py)
+    B = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(B)
+
+    combos = [
+        ("cuda", "windows-x86_64", "cuda13"),
+        ("cuda", "windows-x86_64", "cuda12"),
+        ("cuda", "linux-x86_64", "cuda13"),
+        ("cuda", "linux-x86_64", "cuda12"),
+        ("cuda", "linux-aarch64", "cuda13"),
+        ("hip", "windows-x86_64", None),
+        ("hip", "linux-x86_64", "rx9070"),
+        ("sycl", "windows-x86_64", None),
+        ("sycl", "linux-x86_64", None),
+        ("metal", "macos-arm64", None),
+    ]
+    for backend, plat, variant in combos:
+        pl = B.make_plan(backend=backend, platform=plat, variant=variant, repo=repo_root, commit="a722845c7e00")
+        assert pl["backend"] == backend
+        assert pl["platform"] == plat
+        assert pl["build_json"]["shape"] == "glimmer"
+        assert pl["program"] == ("strata-glimmer.exe" if plat.startswith("windows") else "strata-glimmer")
+        assert "--shape" in pl["package"] and "glimmer" in pl["package"]
+        assert B.BUILD_ID_RE.match(pl["build_id"])

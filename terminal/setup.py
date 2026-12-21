@@ -1293,9 +1293,9 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
-    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
+    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32/strata-glimmer --export-tokenizer)
         argv = [str(c) for c in cmd]
-        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
+        hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe", "strata-glimmer", "strata-glimmer.exe") and argv[1] == "--export-tokenizer"
         if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
                 Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
@@ -9422,8 +9422,8 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
     vision = ch.get("vision")
     if vision in ("yes", "no", "none", "gpu", "cpu"):
         cmd += ["--vision", "no" if vision == "none" else str(vision)]
-    vis_mode = cfg.get("nemochonk_vision_device") or cfg.get("vision_device")
-    if vis_mode in ("cpu", "gpu") and ch.get("family") in NEMOCHONK_FAMILIES:
+    vis_mode = cfg.get("glimmer_vision_device") or cfg.get("nemochonk_vision_device") or cfg.get("vision_device")
+    if vis_mode in ("cpu", "gpu") and ch.get("family") in (*NEMOCHONK_FAMILIES, *GLIMMER_FAMILIES):
         cmd += ["--vision-mode", str(vis_mode)]
     if ch.get("host"):
         cmd += ["--host", str(ch["host"])]
@@ -16052,6 +16052,214 @@ GLIMMER_FAMILIES = {
 }
 
 
+def glimmer_folder(a) -> Path:
+    """Where Muse-Glimmer files live: --gguf-dir, else <models>/glimmer."""
+    if getattr(a, "gguf_dir", None):
+        p = Path(a.gguf_dir)
+        return p.parent if p.is_file() else p
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / glimmer_family.FAMILY
+
+
+def glimmer_offered(a=None) -> bool:
+    try:
+        asked = getattr(a, "backend", None) if a is not None else None
+        backend = {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}.get(str(asked or ""), asked) if asked not in (None, "auto") else None
+        if not (glimmer_family.backend_shipped(backend) if backend else any(glimmer_family.backend_shipped(b) for b in glimmer_family.BACKENDS)):
+            return False
+        return glimmer_family.shown(folder=glimmer_folder(a) if a is not None else None)
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def glimmer_have(a, dst: Path) -> bool:
+    if not dst.is_file():
+        return False
+    if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        return True
+    size = glimmer_family.size_of(dst.name)
+    return bool(size and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists())
+
+
+def glimmer_fetch(a, filename: str, folder: Path, own: bool) -> Path:
+    dst = folder / filename
+    if glimmer_have(a, dst):
+        ok(f"{filename} already downloaded")
+        return dst
+    if own:
+        fail(f"{dst} is missing", f"put {filename} in {dst.parent}, or drop --gguf-dir to download it")
+    urls = glimmer_family.urls_for(filename)
+    if not urls:
+        fail(f"no download source for {filename} is configured", f"put the file in {dst.parent} or set {glimmer_family.SOURCE_ENV}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    download(urls[0], dst, filename)
+    pin = glimmer_family.GSQ_FILES.get(filename)
+    if pin is not None:
+        verify_sha256(dst, pin[0], pin[1], own=own)
+    return dst
+
+
+def glimmer_fetch_optional(a, filename: str, folder: Path, own: bool, what: str) -> Path | None:
+    p = folder / filename
+    try:
+        if p.is_file() and (own or glimmer_have(a, p)):
+            return p
+    except OSError:
+        pass
+    if own:
+        warn(f"{filename} is not beside your file: {what} is off (put it in {folder} to use it)")
+        return None
+    try:
+        with fail_carries_on():
+            return glimmer_fetch(a, filename, folder, False)
+    except SystemExit:
+        warn(f"{filename} could not be fetched: {what} is off (run this again when a source has it, or put the file in {folder})")
+        return None
+
+
+def glimmer_tokenizer_dir(model: Path, dst: Path, engine: Path | None, folder: Path) -> Path:
+    """Export Muse-Glimmer's tokenizer + chat template directly from the GGUF via `strata-glimmer --export-tokenizer`."""
+    if (dst / "tokenizer.json").is_file() and (dst / "vocab.json").is_file():
+        return dst
+    if (folder / "tokenizer" / "tokenizer.json").is_file():
+        return folder / "tokenizer"
+    if engine is not None and engine.is_file():
+        dst.mkdir(parents=True, exist_ok=True)
+        try:
+            run([str(engine), "--export-tokenizer", str(model), str(dst)])
+            if (dst / "tokenizer.json").is_file():
+                return dst
+        except SystemExit:
+            pass
+    return dst
+
+
+def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Meta Muse-Glimmer 1.5 30B (GLIMMER_FAMILIES, shape `glimmer`, `strata-glimmer`)."""
+    fam = GLIMMER_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    backend = glimmer_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
+    if not glimmer_family.backend_shipped(backend):
+        fail(glimmer_family.not_shipped_words(backend), "choose another model or an NVIDIA CUDA PC")
+    g = gpu or {}
+    is_uma = bool(g.get("uma") or g.get("unified_gb"))
+    vram_gb = float(g.get("unified_gb") or g.get("vram_gb") or 0.0)
+    ram_gib = float(ram or 32.0)
+    sm_major = 12
+    try:
+        arch_s = str(g.get("arch") or "").replace("sm_", "")
+        if arch_s.isdigit():
+            sm_major = int(arch_s) // 10 if int(arch_s) >= 50 else int(arch_s)
+    except (TypeError, ValueError):
+        pass
+    n_gpus = 2 if (isinstance(multi, (list, tuple)) and len(multi) >= 2) else 1
+    folder = glimmer_folder(a)
+    own = bool(getattr(a, "gguf_dir", None))
+    local = glimmer_family.local_model_in(a.gguf_dir, a.model) if own else None
+    if own and local is None:
+        fail(f"no Muse-Glimmer GGUF file was found in {a.gguf_dir}", "name the target .gguf file or folder")
+    resolved_model = (glimmer_family.build_of_file(local) if local is not None else None) or glimmer_family.resolve_build(a.model)
+    model = resolved_model or glimmer_fit.recommend(vram_gb, ram_gib, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus)
+    if a.model and resolved_model is None:
+        fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(glimmer_family.BUILDS))
+    ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC)"))
+    tag = run_tag(a, family, fam, model)
+    ctx = a.context or glimmer_family.DEFAULT_CONTEXT
+    if not a.context:
+        ctxs = glimmer_family.CONTEXTS
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(glimmer_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    ok(f"context: {ctx} tokens")
+    parallel = max(1, min(int(getattr(a, "parallel", None) or glimmer_family.DEFAULT_PARALLEL), glimmer_family.PARALLEL_MAX))
+    kv_word = str(getattr(a, "kv", None) or glimmer_family.DEFAULT_KV).lower()
+    if kv_word not in glimmer_family.KV_FORMATS:
+        kv_word = glimmer_family.DEFAULT_KV
+    vision = getattr(a, "vision", None) not in ("no", "none")
+    vis_choice = getattr(a, "vision_mode", None) or (getattr(a, "vision", None) if getattr(a, "vision", None) in ("cpu", "gpu") else None)
+    mtp_arg = getattr(a, "mtp", None)
+    draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
+    pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
+                          draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
+    say(f"  memory plan: {pl.note}")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Muse-Glimmer engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = glimmer_family.SHAPE, fam["title"]
+    _llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    engine_program = None if meta.get("component") == "missing" else (Path(eng) / glimmer_family.EXE)
+    if engine_program is not None:
+        ok(f"engine: {engine_program}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    model_name = glimmer_family.build_file(model)
+    path = local if local is not None else glimmer_fetch(a, model_name, folder, own)
+    ok(f"model file: {path}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    tok_dst = data / "packs" / tag.lower() / "tokenizer"
+    tokdir = glimmer_tokenizer_dir(path, tok_dst, engine_program, folder)
+    ok(f"tokenizer: {tokdir}")
+
+    step(7, "writing the start script")
+    vis_path = (glimmer_family.mmproj_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.MMPROJ_FILE, folder, own, "pictures")) if vision else None
+    ok("pictures: " + (f"on ({vis_path.name}, {pl.vision_mode})" if vis_path is not None else "off"))
+    draft_path = (glimmer_family.dflash_sidecar(path, data) or glimmer_fetch_optional(a, glimmer_family.DFLASH_FILE, folder, own, "drafting (DFlash-2)")) if pl.use_dflash else None
+    ok("drafting (DFlash-2): " + (f"on ({draft_path.name})" if draft_path is not None else "off"))
+    args = glimmer_fit.launch_plan(
+        path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
+        draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
+    )
+    cfg = {
+        "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
+        "model_name": f"{glimmer_family.TAG}{model.lower()}", "arch": fam["arch"],
+        "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs,
+        "port": port, "drafting": "off", "family": family,
+    }
+    if backend != "cuda":
+        cfg["backend"] = backend
+    if vis_path is not None:
+        cfg[glimmer_family.VISION_CONFIG_KEY] = str(vis_path)
+        cfg[glimmer_family.VISION_DEVICE_KEY] = pl.vision_mode
+    if draft_path is not None:
+        cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(draft_path)
+    effort = getattr(a, "effort", None)
+    if effort:
+        cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)
+    cfg["sampling"] = dict(glimmer_family.SAMPLING_DEFAULTS)
+    if gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {glimmer_family.ARCH})")
+    return 0
+
+
+def mac_glimmer_setup(a) -> int:
+    fail(glimmer_family.not_shipped_words("metal"), "Meta Muse-Glimmer 1.5 runs on NVIDIA CUDA GPUs in this release")
+    return 1
+
+
+def glimmer_intel_setup(a, intel) -> int:
+    fail(glimmer_family.not_shipped_words("sycl"), "Meta Muse-Glimmer 1.5 runs on NVIDIA CUDA GPUs in this release")
+    return 1
+
+
 def nemochonk_folder(a) -> Path:
     """Where the NemoChonk files live: --gguf-dir (the person's own folder or file), else <models>/nemochonk."""
     if getattr(a, "gguf_dir", None):
@@ -16635,7 +16843,7 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor, finite and >= 1 (default: the final context over the trained "
                          "262144, at least 1 - 1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0", "auto", "q5_0", "q4_1", "nvfp4"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
@@ -16785,8 +16993,8 @@ def main() -> int:
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
     ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
                     help="Qwen4-35B-A3B only: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
-                    help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
+    ap.add_argument("--effort", choices=list(dict.fromkeys([*qwen4_family.EFFORTS, *glimmer_family.REASONING_LEVELS])), metavar="off|low|medium|high|xhigh",
+                    help="Reasoning effort level (Qwen4-35B-A3B, NemoChonk, Muse-Glimmer 1.5; default: " + qwen4_family.DEFAULT_EFFORT + " for Qwen4, " + glimmer_family.DEFAULT_REASONING + " for Glimmer)")
     ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS] + list(qwen4_family.PLE_CHOICES), metavar="q4|q8|default|bf16",
                     help="Qwen4-35B-A3B only: the PLE (word) table to download and use. Compact / Balanced / Ultra: q4 (default), or q8 (Q8_0, 21.8 GB) when the RAM holds it. "
                          "The kquants builds and GSQ-RCO-IQ3_S: default (their own Q8_0 table, 21.8 GB) or bf16 (full precision, 41.0 GB more download); the choice is kept for later runs")
@@ -16886,6 +17094,8 @@ def main() -> int:
             return mac_ling32_setup(a)
         if a.family in NEMOCHONK_FAMILIES:
             return mac_nemochonk_setup(a)
+        if a.family in GLIMMER_FAMILIES:
+            return mac_glimmer_setup(a)
         if a.family in QWEN4_FAMILIES or (not a.family and a.model in qwen4_family.BUILDS):
             return mac_qwen4_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
@@ -16898,6 +17108,10 @@ def main() -> int:
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return nemochonk_intel_setup(a, intel)
+    if a.family in GLIMMER_FAMILIES and a.backend in (None, "sycl"):
+        intel = ling32_intel_cards()
+        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+            return glimmer_intel_setup(a, intel)
     if a.family in QWEN4_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
@@ -16941,7 +17155,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -17291,9 +17505,10 @@ def main() -> int:
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
                 *(f for f in LING32_FAMILIES if ling32_offered(a)),
                 *(f for f in NEMOCHONK_FAMILIES if nemochonk_offered(a)),
-                *(f for f in QWEN4_FAMILIES if qwen4_offered(a))]
+                *(f for f in QWEN4_FAMILIES if qwen4_offered(a)),
+                *(f for f in GLIMMER_FAMILIES if glimmer_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -17315,6 +17530,8 @@ def main() -> int:
         return install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: the engine of the shape q4_lite (strata-q4-lite), the build by the PC, its own steps 2-7
         return install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in GLIMMER_FAMILIES:                     # Meta Muse-Glimmer 1.5 30B: its own engine program (strata-glimmer), GSQ-RCO + Unsloth + Meta GGUFs
+        return install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component (strata_control/shape_engine.py)

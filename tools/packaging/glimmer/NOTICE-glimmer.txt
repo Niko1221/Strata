@@ -1,0 +1,11 @@
+Strata engine for Meta Muse-Glimmer 1.5 30B (strata-glimmer)
+
+This program runs the Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (including DFlash-2 speculative drafting and ViT-G/14 vision projection) in Strata's cleanroom native runtime.
+
+Model: Meta Muse-Glimmer 1.5 30B by Meta Superintelligence Labs (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), distributed under Apache-2.0 and the Meta Muse Glimmer 1.5 USAGE_POLICY.md.
+GSQ-RCO quant packs by ISTA-DASLab (Apache-2.0); dynamic GGUF packs by Unsloth; official INT4-Q4_K, DFlash-2 drafter, and ViT-G/14 mmproj by Meta.
+
+Image decoding uses stb_image (public domain / MIT, Sean Barrett).
+
+Third-party runtime libraries bundled in this package (CUDA / ROCm / oneAPI runtime libraries, Microsoft Visual C++ runtime on Windows) retain their respective licenses:
+see the licenses/ folder of this package and the notices folder of the Strata release. Model weights, DFlash-2 drafters, mmproj vision projectors, and tokenizers are NOT part of this package and are downloaded separately.

@@ -99,7 +99,7 @@ def resolved_drafting(drafting: str | None, family: str | None, *, model_name: s
 def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     """The Drafting choice to keep when the model changes to `family`: DFlash2/MTP/Off belong to Qwen3.8-Flash-Next (qwen, gyro, unsloth);
     native .strata models (Inkling-2-Mini, Hy4-Flash) keep 'off' or 'auto'; any other model (Coder, Swift, NVFP4) goes back to Auto (None)."""
-    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
     return choice if (not family or family in _d.SUPPORTED_FAMILIES + _d.NAMED_ONLY_FAMILIES) else None
@@ -145,6 +145,9 @@ def mmproj_name(catalog, family: str | None) -> str:
     if family == "nemochonk":
         from strata_control import nemochonk_family
         return nemochonk_family.VISION_FILE
+    if family == "glimmer":
+        from strata_control import glimmer_family
+        return glimmer_family.VISION_FILE
     try:
         _m, families, _c, _s = catalog.tables()
         name = (families.get(family or "") or {}).get("mmproj")
@@ -177,13 +180,14 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
-            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
+            from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else glimmer_family if family == "glimmer" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
-                st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
+                vis_bytes = fam_mod.size_of(fam_mod.VISION_FILE) if family == "glimmer" else fam_mod.FILES[fam_mod.VISION_FILE][0]
+                st.parts.append(Part("mmproj", "the picture reader", round((vis_bytes or 0) / 1e9, 2)))
             if family == "nemochonk":
                 tok = nemochonk_tokenizer_part(own_dir, [data, *data_places(catalog, data)])
                 if tok is not None:
@@ -243,6 +247,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         elif family == "nemochonk":
             from strata_control import nemochonk_family
             v_gb = round(nemochonk_family.FILES[nemochonk_family.VISION_FILE][0] / 1e9, 2)
+        elif family == "glimmer":
+            from strata_control import glimmer_family
+            v_gb = round((glimmer_family.size_of(glimmer_family.VISION_FILE) or 0) / 1e9, 2)
         for m in fp.missing():
             if m.kind == "mtp" and mtp != "off":
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
@@ -258,7 +265,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                     st.parts.append(Part("mtp", "the draft layer", _q4.size_of(_q4.MTP_FILE) / 1e9))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
-            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
+            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
                 own_dir = fp.weights[0].parent if fp.weights else None
                 if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
                     st.parts.append(Part("mmproj", "the picture reader", v_gb))

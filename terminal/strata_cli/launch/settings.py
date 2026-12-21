@@ -49,7 +49,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0")      # bf16 and q8_0: NemoChonk-Nano-95B-A7B (its --kv takes bf16 | q8_0 | q4_0)
+KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0", "auto", "q5_0", "q4_1", "nvfp4")      # bf16/q8_0: NemoChonk; auto/q5_0/q4_1/nvfp4: Muse-Glimmer 1.5
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -341,7 +341,7 @@ QWEN_WINDOW_OTHER = 8
 
 def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
-    if family == "inkling-2-mini":
+    if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
     if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
         return 1
@@ -468,6 +468,10 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
             out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
+    if s.family == "glimmer":
+        if int(s.parallel) > INKLING_MAX_PARALLEL:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 supports up to {INKLING_MAX_PARALLEL} parallel slots; --parallel {s.parallel} will be capped to {INKLING_MAX_PARALLEL}.", ""))
+        return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     cap = max_parallel(s.family, vendor)
@@ -553,6 +557,37 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     return out
 
 
+def check_glimmer(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
+    """Meta Muse-Glimmer 1.5 30B: check backend availability and memory placement (never blocks)."""
+    out: list[Notice] = []
+    if s.family != "glimmer":
+        return out
+    try:
+        from strata_control import glimmer_family, glimmer_fit
+        backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+        if not glimmer_family.backend_shipped(backend):
+            out.append(Notice("warn", glimmer_family.not_shipped_words(backend), "It will not start on this computer in this release."))
+        build = glimmer_family.resolve_build(s.model) or glimmer_family.DEFAULT_BUILD
+        n_gpus = 2 if (cards and len([c for c in cards if c.get("usable", True)]) >= 2) else 1
+        row = glimmer_fit.fit_row(
+            build, float(vram_gb or 0.0), float(ram_gb or 32.0),
+            context=int(s.context or glimmer_family.DEFAULT_CONTEXT),
+            parallel=int(s.parallel or 1),
+            is_uma=bool(unified or backend == "metal"),
+            gpus=n_gpus,
+            vision=s.vision not in ("off", "no"),
+            vision_mode=s.vision if s.vision in ("cpu", "gpu") else None,
+            draft=(True if s.mtp == "on" else False if s.mtp == "off" else None),
+            kv=s.kv if s.kv in glimmer_family.KV_FORMATS else None,
+            backend=backend,
+        )
+        if not row["feasible"]:
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 {build}: may exceed available VRAM + RAM.", "Try GSQ-RCO-2.5 or a smaller context."))
+    except Exception:                                         # noqa: BLE001
+        return out
+    return out
+
+
 def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                  cards=None) -> list[Notice]:
     """Ling-3.2-Air: what the memory tier will be on this computer and what the person chose for it (strata_control/ling32_fit.py, the engine's planner): the tier and its
@@ -609,7 +644,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family != "nemochonk" else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family not in ("nemochonk", "glimmer") else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
