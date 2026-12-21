@@ -2987,7 +2987,7 @@ bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CU
         cudaFuncAttributes fa{};
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && ma == 8 && mi == 6 &&
-                        cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, attn_chunk_kernel_pre75<1, 8, false, false, 16>) == cudaSuccess &&
                         fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
         if (!ok) (void) cudaGetLastError();
         return ok;
