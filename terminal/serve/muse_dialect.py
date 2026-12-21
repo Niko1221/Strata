@@ -145,6 +145,23 @@ def tool_types(tools) -> dict:
     return out
 
 
+def _key(k: str) -> str:
+    return k.strip().lower().replace("-", "_")
+
+
+def _declares(types: dict | None, key: str):
+    """The declared type for `key`, matching case and hyphen/underscore aliases when the exact name is not declared."""
+    if not types:
+        return None
+    if key in types:
+        return types[key]
+    want = _key(key)
+    for k, v in types.items():
+        if _key(k) == want:
+            return v
+    return None
+
+
 def _coerced(value: str, want: str | None):
     """A parameter's value where the tool declares its type; text otherwise (`_typed`)."""
     text = value.strip()
@@ -171,18 +188,34 @@ def _scan(text: str):
     A value is text up to the last closing tag before the next parameter or the call's own close, so a literal
     `</atem:parameter>`, `</arguments>` or `</tool_call>` the model writes inside a value stays part of the value.  A block
     still arriving is part of the stream to the end of `text` (`closed` False): a close tag after its opener is its text, too."""
-    for m in _P_OPEN.finditer(text):
+    pos = 0
+    while True:
+        m = _P_OPEN.search(text, pos)
+        if m is None:
+            return
         name = next((g for g in m.groups() if g), None)
         close = ("</arguments>" if name is None else
                  "</atem:parameter>" if m.group(1) is not None else "</parameter>")
-        limit = _P_LIMIT.search(text, m.end())
-        j = text.rfind(close, m.end(), limit.start() if limit else len(text))
+        # The value ends at its close before the next parameter opener; an opener with no close before it sits
+        # inside this value, so the window extends past it and the search repeats.
+        limit_pos = len(text)
+        search = m.end()
+        while True:
+            lim = _P_LIMIT.search(text, search)
+            if lim is None:
+                break
+            if text.rfind(close, m.end(), lim.start()) >= 0:
+                limit_pos = lim.start()
+                break
+            search = lim.end()
+        j = text.rfind(close, m.end(), limit_pos)
         if j < 0:
             j = text.find(close, m.end())
             if j < 0:
                 yield m.start(), len(text), name, text[m.end():], False
-                continue
+                return
         yield m.start(), j + len(close), name, text[m.end():j], True
+        pos = j + len(close)          # an opener inside a value was consumed with it
 
 
 def _params(inner: str, types: dict | None = None) -> dict:
@@ -194,7 +227,7 @@ def _params(inner: str, types: dict | None = None) -> dict:
             except ValueError:
                 params = {"input": value.strip()}
             return params if isinstance(params, dict) else {"input": params}
-    return {k: _coerced(v, (types or {}).get(k)) for _, _, k, v, _ in scanned}
+    return {k: _coerced(v, _declares(types, k)) for _, _, k, v, _ in scanned}
 
 
 def calls_in(block: str, types: dict | None = None) -> list[str]:

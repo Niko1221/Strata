@@ -342,6 +342,21 @@ class DeclaredTypeAndNestedOpenerTest(unittest.TestCase):
                     '</atem:parameter></atem:invoke></atem:function_calls>')
             self.assertEqual(self._parse(body), [{"text": value}], value)
 
+    def test_a_nested_parameter_opener_inside_a_value_is_text(self):
+        opener = '<atem:invoke name="echo">'
+        inner = '<atem:parameter name="shadow">99</atem:parameter>'
+        body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">x ' + inner +
+                '</atem:parameter></atem:invoke></atem:function_calls>')
+        self.assertEqual(self._parse(body), [{"text": 'x ' + inner}])
+
+    def test_a_declared_key_matches_case_and_hyphen_aliases(self):
+        types = {"max_tokens": "integer", "Temperature": "number"}
+        self.assertEqual(D._declares(types, "Max-Tokens"), "integer")
+        self.assertEqual(D._declares(types, "temperature"), "number")
+        self.assertEqual(D._declares(types, "max_tokens"), "integer")
+        self.assertIsNone(D._declares(types, "other"))
+        self.assertIsNone(D._declares(None, "other"))
+
 
 class AdversarialStreamTest(unittest.TestCase):
     """The channel state machine and the call readers at every chunk edge: a held tag or opener never leaks as text,
