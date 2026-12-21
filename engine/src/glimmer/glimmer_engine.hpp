@@ -70,6 +70,9 @@ public:
     // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
 
+    // Invalidate cached prompt prefix and mark explicit-position continuation invalid until a fresh pos0=0 write.
+    void invalidate_cache();
+
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
     // returning false from on_delta stops generation early. If on_prefill is provided, called after each
     // prefill chunk with (done, total, elapsed_ms); returning false cancels prefill cleanly.
@@ -78,7 +81,8 @@ public:
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
                                   int pos0_override = -1,
-                                  const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr);
+                                  const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
+                                  const std::vector<int32_t>* penalty_prompt_override = nullptr);
 
 private:
     struct Impl;

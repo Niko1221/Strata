@@ -16,6 +16,7 @@
 #include <cuda.h>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -419,11 +420,20 @@ struct GlimmerEngine::Impl {
     int32_t* d_pen_rows = nullptr;
     int32_t* d_pen_ids = nullptr;
     int32_t* d_pen_cnts = nullptr;
-    int pen_cap = 0;
+    size_t pen_cap = 0;
     std::vector<int32_t> h_pen_rows;
     std::vector<int32_t> h_pen_ids;
     std::vector<int32_t> h_pen_cnts;
     std::vector<int32_t> cached_prompt;
+    bool kv_corrupted = false;
+
+    void invalidate_cache() {
+        cached_prompt.clear();
+        target_swa_oldest = 0;
+        draft_kv_oldest = 0;
+        draft_kv_valid_from = 0;
+        kv_corrupted = true;
+    }
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
@@ -1660,23 +1670,65 @@ struct GlimmerEngine::Impl {
         kv_mapped_tokens = target_tokens;
     }
 
-    void ensure_pen_buf(int td, int need) {
+    void ensure_pen_buf(int td, size_t need) {
+        constexpr size_t kMaxEntries = static_cast<size_t>(INT_MAX) - 255u;
+        if (need > kMaxEntries) {
+            throw std::overflow_error("penalty entry count exceeds launch range");
+        }
         if (need <= pen_cap) return;
+        const size_t doubled = (pen_cap == 0)
+                                   ? 1024u
+                                   : ((pen_cap <= kMaxEntries / 2u) ? (pen_cap * 2u) : kMaxEntries);
+        const size_t new_cap = std::max(need, doubled);
+        if (new_cap > kMaxEntries) {
+            throw std::overflow_error("penalty buffer capacity exceeds launch range");
+        }
+        const size_t bytes = new_cap * sizeof(int32_t);
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        int32_t* nr = nullptr;
+        int32_t* ni = nullptr;
+        int32_t* nc = nullptr;
+        auto cleanup_new = [&]() {
+            if (nr) cudaFree(nr);
+            if (ni) cudaFree(ni);
+            if (nc) cudaFree(nc);
+        };
+        cudaError_t e = cudaMalloc(&nr, bytes);
+        if (e != cudaSuccess) {
+            cleanup_new();
+            cuda_check(e, "cudaMalloc(d_pen_rows)", __LINE__);
+        }
+        e = cudaMalloc(&ni, bytes);
+        if (e != cudaSuccess) {
+            cleanup_new();
+            cuda_check(e, "cudaMalloc(d_pen_ids)", __LINE__);
+        }
+        e = cudaMalloc(&nc, bytes);
+        if (e != cudaSuccess) {
+            cleanup_new();
+            cuda_check(e, "cudaMalloc(d_pen_cnts)", __LINE__);
+        }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[td].stream));
-        if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
-        if (d_pen_ids) { cudaFree(d_pen_ids); d_pen_ids = nullptr; }
-        if (d_pen_cnts) { cudaFree(d_pen_cnts); d_pen_cnts = nullptr; }
-        const int new_cap = std::max(need, pen_cap > 0 ? pen_cap * 2 : 1024);
-        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_rows, static_cast<size_t>(new_cap) * sizeof(int32_t)));
-        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_ids, static_cast<size_t>(new_cap) * sizeof(int32_t)));
-        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pen_cnts, static_cast<size_t>(new_cap) * sizeof(int32_t)));
+        if (d_pen_rows) cudaFree(d_pen_rows);
+        if (d_pen_ids) cudaFree(d_pen_ids);
+        if (d_pen_cnts) cudaFree(d_pen_cnts);
+        d_pen_rows = nr;
+        d_pen_ids = ni;
+        d_pen_cnts = nc;
         pen_cap = new_cap;
+    }
+
+    static void validate_penalties(const SampleOptions& opts) {
+        if (!std::isfinite(opts.penalty_repeat) || opts.penalty_repeat <= 0.0f ||
+            !std::isfinite(opts.penalty_freq) || !std::isfinite(opts.penalty_present)) {
+            throw std::invalid_argument("Invalid penalty parameter");
+        }
     }
 
     void apply_penalties_gpu(int base_row, int n_rows, const std::vector<int32_t>& hist,
                              const int32_t* extra_draft, const SampleOptions& opts) {
         if (!opts.penalties_active() || n_rows <= 0) return;
+        validate_penalties(opts);
         const int vocab = model.cfg.vocab_size;
         const int last_n = opts.penalty_last_n;
         auto elem_at = [&](size_t idx) -> int32_t {
@@ -1719,18 +1771,19 @@ struct GlimmerEngine::Impl {
                 h_pen_cnts.push_back(kv.second);
             }
         }
-        const int n_entries = static_cast<int>(h_pen_ids.size());
-        if (n_entries <= 0) return;
+        const size_t n_entries = h_pen_ids.size();
+        if (n_entries == 0) return;
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         ensure_pen_buf(td, n_entries);
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        const size_t bytes = static_cast<size_t>(n_entries) * sizeof(int32_t);
+        const size_t bytes = n_entries * sizeof(int32_t);
+        const int n_entries_i = static_cast<int>(n_entries);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_rows, h_pen_rows.data(), bytes, cudaMemcpyHostToDevice, w.stream));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_ids, h_pen_ids.data(), bytes, cudaMemcpyHostToDevice, w.stream));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_cnts, h_pen_cnts.data(), bytes, cudaMemcpyHostToDevice, w.stream));
-        kernels::k_apply_penalties_sparse<<<(n_entries + 255) / 256, 256, 0, w.stream>>>(
-            w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries,
+        kernels::k_apply_penalties_sparse<<<(n_entries_i + 255) / 256, 256, 0, w.stream>>>(
+            w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries_i,
             opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
     }
 
@@ -2032,12 +2085,20 @@ size_t GlimmerEngine::device_bytes(int dev) const {
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
 
+void GlimmerEngine::invalidate_cache() {
+    impl_->invalidate_cache();
+}
+
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err) {
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
     }
+    if (impl_->kv_corrupted && pos0 > 0) {
+        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    }
+    if (pos0 == 0) impl_->kv_corrupted = false;
     uint64_t hash = 0;
     const bool have_hash = nc_file_hash(image_path, hash);
     const int dim = impl_->vision->proj_dim();
@@ -2084,11 +2145,15 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
 
 void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
     if (T <= 0 || !token_ids) return;
+    if (impl_->kv_corrupted && pos0 > 0) {
+        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    }
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens exceeds max_context");
     }
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
+        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2105,11 +2170,15 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
 
 void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (T <= 0 || !emb_f32) return;
+    if (impl_->kv_corrupted && pos0 > 0) {
+        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    }
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings exceeds max_context");
     }
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
+        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2131,7 +2200,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     const SampleOptions& opts, bool reuse_prefix,
     RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
     int pos0_override,
-    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill) {
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+    const std::vector<int32_t>* penalty_prompt_override) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -2140,11 +2210,17 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
+    if (opts.penalties_active()) {
+        Impl::validate_penalties(opts);
+    }
+    if (impl_->kv_corrupted && pos0_override > 0) {
+        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
+    }
     const bool use_dflash = impl_->model.df_cfg.enabled;
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
-    if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {
+    if (!impl_->kv_corrupted && pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {
         const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
         while (cached < lim && impl_->cached_prompt[cached] == prompt_ids[cached]) ++cached;
         // Rebuild prefix if target SWA history was evicted from the physical ring buffer.
@@ -2162,7 +2238,8 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (earliest_df < df_floor) cached = 0;
         }
     }
-    if (cached == 0 && pos0_override < 0) {
+    if (cached == 0 && start_pos == 0) {
+        impl_->kv_corrupted = false;
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -2218,10 +2295,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                impl_->cached_prompt.clear();
-                impl_->target_swa_oldest = 0;
-                impl_->draft_kv_oldest = 0;
-                impl_->draft_kv_valid_from = 0;
+                impl_->invalidate_cache();
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
@@ -2234,8 +2308,15 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (pen_on) {
         const char* ep = std::getenv("STRATA_PENALTY_PROMPT");
         const bool counts_prompt = (ep && std::strcmp(ep, "1") == 0);
-        if (counts_prompt || prompt_ids.empty()) pen_hist = prompt_ids;
-        else pen_hist.push_back(prompt_ids.back());
+        if (counts_prompt) {
+            if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
+                pen_hist = *penalty_prompt_override;
+            } else {
+                pen_hist = prompt_ids;
+            }
+        } else if (!prompt_ids.empty()) {
+            pen_hist.push_back(prompt_ids.back());
+        }
     }
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
@@ -2338,8 +2419,6 @@ std::vector<int32_t> GlimmerEngine::generate(
                 verified = impl_->verify_tokens_leviathan(
                     impl_->model.df_cfg.block_size, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
             }
-            stats.drafts_offered += (impl_->model.df_cfg.block_size - 1);
-            stats.drafts_accepted += accepted;
             if (from_suffix) suffix_accepted += accepted;
             const double t2 = prof ? now_sec() : 0.0;
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
@@ -2354,6 +2433,10 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             pos += commit_n;
 
+            const int prev_gen = static_cast<int>(generated.size());
+            const int offer_cap = std::min(impl_->model.df_cfg.block_size - 1,
+                                           std::max(0, max_tokens - prev_gen));
+            int retained_accepted = 0;
             std::vector<int32_t> step_tokens;
             bool hit_eos = false;
             for (int i = 0; i < commit_n; ++i) {
@@ -2361,11 +2444,14 @@ std::vector<int32_t> GlimmerEngine::generate(
                 if (static_cast<int>(generated.size()) < max_tokens) {
                     generated.push_back(t);
                     step_tokens.push_back(t);
+                    if (i < accepted) ++retained_accepted;
                     if (pen_on) pen_hist.push_back(t);
                 }
                 tok = t;
                 if (t == cfg.eos_id || t == cfg.eot_id) { hit_eos = true; break; }
             }
+            stats.drafts_offered += offer_cap;
+            stats.drafts_accepted += retained_accepted;
             if (suffix_active && !step_tokens.empty()) {
                 impl_->suffix.append_tokens(step_tokens.data(), static_cast<int>(step_tokens.size()),
                                             from_suffix, accepted);

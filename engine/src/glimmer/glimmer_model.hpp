@@ -283,12 +283,17 @@ public:
         const strata::TensorInfo* ti = gm.find(name, &shard_idx);
         if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
         if (ti->shape.size() != 2) throw std::runtime_error("Expected 2D matrix: " + name);
-        const int n_in = static_cast<int>(ti->shape[0]);
-        const int n_out = static_cast<int>(ti->shape[1]);
-        if (n_in != expected_in || n_out != expected_out) {
-            throw std::runtime_error("Unexpected shape for " + name + ": [" +
-                                     std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+        if (expected_in <= 0 || expected_out <= 0) {
+            throw std::runtime_error("Invalid expected selector dimensions for " + name);
         }
+        if (ti->shape[0] != static_cast<uint64_t>(expected_in) ||
+            ti->shape[1] != static_cast<uint64_t>(expected_out)) {
+            throw std::runtime_error("Unexpected shape for " + name + ": [" +
+                                     std::to_string(ti->shape[0]) + ", " +
+                                     std::to_string(ti->shape[1]) + "]");
+        }
+        const int n_in = expected_in;
+        const int n_out = expected_out;
         const uint32_t gt = ti->type;
         const size_t row_bytes = row_byte_size(gt, n_in);
         if (!gm.in_bounds(*ti, shard_idx)) {
@@ -331,11 +336,11 @@ public:
                 for (int c = 0; c < n_in; ++c) dst[c] = f32_to_bf16_rne(row_f32[c]);
             }
         } catch (const std::exception& e) {
-            throw std::runtime_error("Unsupported or malformed GGML type " + std::to_string(gt) +
+            throw std::runtime_error("Unsupported or malformed tensor type " + std::to_string(gt) +
                                      " for " + name + ": " + e.what());
         }
         m.d_ptr = gpu_alloc_upload(dev, bf16.data(), min_sel_bytes);
-        std::fprintf(stderr, "[glimmer] converted %s from ggml_type=%u to BF16 (%dx%d)\n",
+        std::fprintf(stderr, "[glimmer] converted %s from quant_type=%u to BF16 (%dx%d)\n",
                      name.c_str(), gt, n_in, n_out);
         return m;
     }
