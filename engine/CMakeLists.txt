@@ -1095,10 +1095,11 @@ if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeL
   add_subdirectory(src/ling32 ling32)
 endif()
 
-# ---- Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer), src/museglimmer, CUDA ----
+# ---- Muse Glimmer 30B / 1.5-30B (GGUF muse-glimmer), src/museglimmer, CUDA or HIP ----
 # OFF by default.  strata-muse-ref is the exactness path (one token at a time, plain kernels, checked against llama.cpp);
 # strata-muse is the serve engine (GEN / PP / T / DONE on the server's line protocol), and `strata` switches to it for a
-# muse-glimmer model.
+# muse-glimmer model.  The HIP build (#55, gfx1030 and friends) takes the same targets with STRATA_ENABLE_HIP=ON and
+# CMAKE_HIP_ARCHITECTURES; see docs/MUSE_GLIMMER.md for the 16 GiB RDNA2 flags.
 option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-ref and strata-muse: Muse Glimmer 30B (CUDA or HIP)" OFF)
 if(STRATA_BUILD_MUSE_GLIMMER)
   if(STRATA_ENABLE_CUDA)
@@ -1113,7 +1114,9 @@ if(STRATA_BUILD_MUSE_GLIMMER)
   strata_utf8_manifest(strata-muse-ref)
   target_include_directories(strata-muse-ref PRIVATE include)
   target_compile_options(strata-muse-ref PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(strata-muse-ref PRIVATE strata_artifact ${_muse_runtime})
+  # strata_kernels: the shared dense_i8_tc prefill path muse_impl.cuh calls (was an undefined-reference
+  # link failure on the standalone ref since that path landed; the #55 recipe builds this target)
+  target_link_libraries(strata-muse-ref PRIVATE strata_artifact strata_kernels ${_muse_runtime})
   add_library(strata_museglimmer STATIC src/museglimmer/muse_engine.cu)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/glimmer_vision.cpp" AND STRATA_ENABLE_CUDA)
     set_source_files_properties(src/glimmer/glimmer_vision.cpp PROPERTIES LANGUAGE CUDA)
@@ -1130,6 +1133,15 @@ if(STRATA_BUILD_MUSE_GLIMMER)
   target_include_directories(strata_museglimmer PUBLIC include)
   target_compile_options(strata_museglimmer PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   target_link_libraries(strata_museglimmer PRIVATE strata_artifact strata_kernels ${_muse_runtime})
+  option(STRATA_MUSE_CPU_FFN "Enable the AVX2/OpenMP Muse cold-FFN decode experiment, MUSE_CPU_FFN=1 (Linux x86-64; #55)" OFF)
+  if(STRATA_MUSE_CPU_FFN)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    add_library(strata_muse_cpu STATIC src/glimmer/hip/muse_cpu.cpp)
+    target_compile_options(strata_muse_cpu PRIVATE -mavx2 -mfma -mf16c)
+    target_link_libraries(strata_muse_cpu PRIVATE OpenMP::OpenMP_CXX)
+    target_link_libraries(strata_museglimmer PRIVATE strata_muse_cpu)
+    target_compile_definitions(strata_museglimmer PRIVATE STRATA_MUSE_CPU_FFN=1)
+  endif()
   add_executable(strata-muse src/museglimmer/muse_serve_main.cpp)
   strata_utf8_manifest(strata-muse)
   target_link_libraries(strata-muse PRIVATE strata_museglimmer ${_muse_runtime})

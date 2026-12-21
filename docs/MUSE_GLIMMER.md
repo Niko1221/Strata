@@ -1,6 +1,6 @@
 # Muse Glimmer 30B: host-RAM FFN tiering and the sliding-window KV ring
 
-`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA) runs the dense 52-layer Muse
+`strata` (built with `-DSTRATA_BUILD_MUSE_GLIMMER=ON`, CUDA or HIP) runs the dense 52-layer Muse
 Glimmer pack (`muse-glimmer`) in-process: one binary serves it through `strata serve`, the
 generation flags below, and `strata --families` lists `muse-glimmer`. `strata-muse` is the same
 entry point built standalone, and `strata-muse-ref` is the exactness checker; neither is a second
@@ -341,3 +341,76 @@ Only the reference converter fork has Muse-aware K-quant encoding, and it is not
 Why this matters on the reference card: the IQ4_XS target at 131k leaves 0.2 GiB free; a Q4_0 pack
 (~4.5 bpw) frees several GiB, which is the only lever that both fits the GPU projector and keeps
 decode speed (tiering target layers costs 28.5 -> 5.6 t/s, measured).
+
+## Linux HIP build for 16 GiB RDNA2 cards
+
+Ported from cobra91/Strata-DualGPU #55 by @aiordanescu ("[Engine] Run strata-muse on 16 GiB
+RDNA2 cards with HIP"), adapted to this tree's HIP layer: the CUDA-shaped sources build under
+hipcc through the `include/strata/hip_compat` shim, so no source forks and `CMAKE_HIP_ARCHITECTURES`
+selects the chip (gfx1100/gfx1201 are the validated wave32 targets of `cmake/hip_backend.cmake`;
+gfx1030 builds with a warning and is community-tested only). Set up ROCm per `docs/AMD_HIP.md`
+and use an empty build directory.
+
+```sh
+cmake -S engine -B build-muse -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1030 \
+  -DSTRATA_BUILD_MUSE_GLIMMER=ON
+cmake --build build-muse --target strata-muse strata-muse-ref -j 8
+```
+
+All of the 16 GiB fit measures are opt-in environment flags with the historical defaults when
+unset. Machine-specific numbers (hot-layer counts, chunk sizes, contexts) stay flags and
+per-run arguments, never constants.
+
+* `MUSE_HOST_EMBED=1` maps the input embedding in host memory and fetches only the selected
+  rows over PCIe. On the official 1.5 Q4_K pack this saves 756,467,712 device bytes.
+  `output.weight` stays on the GPU. (On Windows CUDA the process also needs the runtime's
+  mapped-host device flag; HIP's shim keeps its coherent-mapping behavior.)
+* `MUSE_INTERLEAVE=1` spreads the cold layers chosen by `--tier-hot` across the model instead
+  of keeping them as a contiguous tail, so the copy stream can move each FFN while resident
+  layers run. Both prompt and decode use the same order; the number of hot layers is unchanged.
+  Slot reuse follows the cold ordinal (`engine/src/museglimmer/muse_tier.hpp`), never the
+  physical layer index.
+* `MUSE_HIP_Q4=1` (HIP only) runs Q4_K projections through the wave32 signed integer dots of
+  `engine/src/glimmer/hip/muse_q4_hip.cuh`, with Q8 activations shared across the projections
+  that already quantize. This changes rounding compared with the generic floating-point
+  projection and is NOT quality-gated. Groups of four rows share weights during speculative
+  verification; larger prompts use a separate tiled kernel. Neither path requires WMMA.
+* `MUSE_CPU_FFN=1` (build with `-DSTRATA_MUSE_CPU_FFN=ON`) runs the cold Q4_K FFNs on the CPU
+  during ordinary single-token decode; only the activation and the result cross PCIe. Requires
+  AVX2/FMA/F16C and OpenMP. Set `OMP_NUM_THREADS` to tune it. Batched prompt and speculative
+  verification still stream the cold weights to the GPU. `MUSE_CPU_FFN_Q8=1` quantizes the
+  temporary activations for an AVX2 integer dot and can change outputs; unset keeps the
+  floating-point CPU path. The experiment is off unless the flag is set.
+* `MUSE_HIP_GRAPH=1` (HIP only) captures the six kernels of each resident Q4_K FFN after one
+  ordinary token. Copies, position-dependent attention, CPU work and batched prefill stay
+  outside capture; unsupported weights, debug timing (`MUSE_BTIME`, `MUSE_DUMP`) and failed
+  capture fall back to ordinary launches, and a replay error stops the engine rather than
+  repeating partially executed work. Off by default.
+* `MUSE_PREFILL_DUTY=N` (1..100) paces long prompts between chunks for thermally constrained
+  machines: each chunk sleeps (100-N)/N of its own wall time, included in the reported prefill
+  rates. Default 100 (no pacing). No clock or fan control is touched.
+
+The 16 GiB gfx1030 profile of the author's [fork tests](https://github.com/aiordanescu/Strata/blob/5bf50acc8b5b287b209564daaa0383bc770ccc10/docs/bench-results/muse-rdna2-128k/README.md)
+used 131072 positions, Q8 KV and 128-row chunks on Muse 1.5 Q4_K, 38 hot layers with four
+draft proposals or 46 without the assistant. Those short tests ran a different revision:
+allow VRAM for the desktop and adjust `--tier-hot` and `--draft-tokens` per workload.
+
+For greedy regression checks run
+`python3 engine/tests/muse_hip_greedy.py BIN MODEL DRAFT PROMPT_IDS --boundary`, which compares
+plain and DFlash runs token for token including a partial final block (it sets `MUSE_HOST_EMBED=1`
+and `MUSE_HIP_Q4=1`). `engine/tests/muse_rdna2/client.py` holds the bounded local serve probes
+(code, prose, multi-turn, tools, still-image recall) used on an idle test server. Monitor
+temperature and available VRAM throughout a run.
+
+Credits: the HIP/RDNA2 enablement, host embedding, layer interleave, wave32 Q4_K kernels, CPU
+FFN experiment and FFN graph capture come from @aiordanescu's #55 (itself built on
+TheArchitectit's Muse stack and the HIP work in aiordanescu/Strata). The DFlash-2 algorithm
+references include LeoStehlik/skeptikal-strata and Francesco Moca's MIT-licensed
+[Gufo extension](https://github.com/franzmoca/muse-glimmer-gufo-extension/tree/ba4ba6727473771e0e7956dd0dfa69ec6d1c5caf);
+see the notice in `engine/src/glimmer/hip/LICENSE.gufo`. The AVX2 Q4_K x Q8_K dot used by the
+CPU FFN path is the tree's cleanroom rewrite in `engine/src/glimmer/hip/muse_cpu_q8.hpp`.
+Not ported from #55: its separate GENI still-image reader (`muse_vision.cpp`) and server
+selection by executable — this engine feeds pictures through `--mmproj` / `img=` with the
+boundary tokens and span rules of the Vision section above, and a second image protocol would
+fork that path. No model files or external worker binaries are included.

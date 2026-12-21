@@ -66,6 +66,9 @@ private:
                 q_.push_back(line);
             }
             cv_.notify_one();
+            // The peer may wait for our exit with its end of stdin still open.
+            // A detached reader blocked in getline can deadlock stdio teardown. (#55)
+            if (line == "QUIT") return;
         }
         eof_ = true;
         cv_.notify_all();
@@ -268,75 +271,6 @@ int export_tokenizer(const std::string& path, const std::string& dir) {
     return 0;
 }
 
-/// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
-/// top-k / min-p / top-p over the first 64 candidates, drawn with the request's seed.
-int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
-    strata::qwen35::apply_penalties(lg, s, hist);
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
-    double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
-        cum += p[i] / sum;
-        if (cum >= s.top_p) { keep = i + 1; break; }
-    }
-    keep = std::max<size_t>(1, keep);
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
-    std::uniform_real_distribution<double> u(0.0, tot);
-    double r = u(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
-    }
-    return idx[keep - 1];
-}
-
-// ids[0] is an already emitted anchor and is included in history.
-// scores[j] predicts ids[j+1]. Each visited row samples from the target,
-// regardless of the draft distribution. A miss is the next anchor, not a
-// reason to sample that row again. Never consume RNG past a miss or EOS.
-struct VerifiedPrefix {
-    int keep = 1;
-    int pending = -1;
-};
-
-inline VerifiedPrefix verify_prefix(const std::vector<int>& ids, const float* scores, int vocab,
-                                    const Sampling& sampling, const std::vector<int32_t>& history,
-                                    std::mt19937_64& rng, int eos) {
-    VerifiedPrefix result;
-    std::vector<int32_t> hist;
-    if (sampling.last_n != 0) {
-        const size_t n = sampling.last_n < 0 ? history.size() :
-                         std::min(history.size(), (size_t) sampling.last_n);
-        hist.assign(history.end() - n, history.end());
-    }
-    std::vector<float> row;
-    for (size_t i = 1; i < ids.size(); ++i) {
-        const float* begin = scores + (i - 1) * vocab;
-        // Leave a bad row for the ordinary nonfinite check in the serve loop.
-        if (!std::all_of(begin, begin + vocab, [](float x) { return std::isfinite(x); })) break;
-        row.assign(begin, begin + vocab);
-        const int id = sample(row, sampling, hist, rng);
-        if (id != ids[i]) {
-            result.pending = id;
-            break;
-        }
-        ++result.keep;
-        if (id == eos) break;
-        if (sampling.last_n != 0) hist.push_back(id);
-    }
-    return result;
-}
-
 struct Request {
     int max_new = 1;
     Sampling smp;
@@ -493,6 +427,15 @@ bool encode_cached(const std::string& path, strata::glimmer::VisionImageResult& 
 }
 
 int serve(const Model& m, const State& state0, int chunk) {
+    // Optional pacing for thermally constrained machines (#55, MUSE_PREFILL_DUTY): sleep (100-duty)/duty of
+    // each prompt chunk's time between chunks. Include cooling time in reported prefill rates. Do not touch
+    // system clocks or fan controls.
+    const char* duty_env = std::getenv("MUSE_PREFILL_DUTY");
+    const int duty = duty_env ? std::atoi(duty_env) : 100;
+    if (duty < 1 || duty > 100) {
+        std::fprintf(stderr, "MUSE_PREFILL_DUTY must be 1..100 percent\n");
+        return 2;
+    }
     bool sampled_dflash = false;
     if (const char* flag = std::getenv("MUSE_DFLASH_SAMPLE"))
         sampled_dflash = g_dflash && std::strcmp(flag, "1") == 0;
@@ -650,7 +593,10 @@ int serve(const Model& m, const State& state0, int chunk) {
         while (done < r.ids.size()) {
             if (control()) { finish = "cancel"; break; }
             const std::size_t end = std::min(r.ids.size(), done + (std::size_t) chunk);
+            const auto chunk_start = std::chrono::steady_clock::now();
             forward_batch(m, s, r.ids.data() + done, (int) (end - done), end == r.ids.size());
+            if (duty < 100 && end < r.ids.size())
+                std::this_thread::sleep_for((std::chrono::steady_clock::now() - chunk_start) * (100 - duty) / duty);
             for (; done < end; ++done) cached.push_back(r.ids[done]);
             const double elapsed_ms = ms_since(t_prompt);
             std::printf("PP %zu %zu %.0f %.1f\n", done, r.ids.size(), elapsed_ms,
@@ -733,7 +679,9 @@ void free_model(Model& m) {
     (void) cudaDeviceSynchronize();
     for (auto& e : m.t) {
         Tensor& w = e.second;
-        if (w.d) (void) cudaFree((void*) w.d);
+        // a mapped host embedding (MUSE_HOST_EMBED, #55) holds both pointers into one host allocation:
+        // its device pointer is only the mapped alias and is never freed on its own
+        if (w.d && !w.h) (void) cudaFree((void*) w.d);
         if (w.h) (void) cudaFreeHost((void*) w.h);
     }
     m.t.clear();
@@ -757,7 +705,7 @@ void free_model(Model& m) {
     m.swa_layer.clear();
     m.scratch_bytes = 0;
     m.tiered_bytes = 0;
-    m.hot_ffn = -1;
+    m.tier = MuseTier();
 }
 
 /// Frees an init_state'd calibration state and the shared scratch init_state staged into the globals (run()
@@ -974,6 +922,13 @@ int run(int argc, char** argv) {
     if (const char* e = std::getenv("MUSE_IQ4_SPLIT")) g_iq4rp = *e && *e != '0';
     int tier_slots = 2;
     if (const char* e = std::getenv("MUSE_TIER_SLOTS")) tier_slots = std::atoi(e);
+    // MUSE_PREFILL_DUTY (#55): optional pacing for thermally constrained machines, 1..100 percent.
+    const char* duty_env = std::getenv("MUSE_PREFILL_DUTY");
+    const int duty = duty_env ? std::atoi(duty_env) : 100;
+    if (duty < 1 || duty > 100) {
+        std::fprintf(stderr, "MUSE_PREFILL_DUTY must be 1..100 percent\n");
+        return 2;
+    }
     std::string assistant;
     int draft_tokens = 4;
     std::string model_path, tokens_s, mmproj_path, image_path;
@@ -1303,7 +1258,10 @@ int run(int argc, char** argv) {
         std::size_t i = 0;
         while (i < ids.size() && s.pos < s.ctx) {
             const std::size_t n = std::min(ids.size() - i, std::min((std::size_t) chunk, (std::size_t) (s.ctx - s.pos)));
+            const auto start = std::chrono::steady_clock::now();
             forward_batch(m, s, ids.data() + i, (int) n, i + n == ids.size());
+            if (duty < 100 && i + n < ids.size())
+                std::this_thread::sleep_for((std::chrono::steady_clock::now() - start) * (100 - duty) / duty);
             i += n;
         }
     }
