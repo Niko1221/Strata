@@ -509,12 +509,18 @@ void PeerExperts::pc_init(const Pack& pack, const PeerPlan& plan) {
     pc_slot_g_.assign(sl.size(), -1);
     pc_g_slot_.assign(total, -1);
     pc_last_.assign(sl.size(), 0);
+    if (const char* v = std::getenv("NCX_PEER_PROMOTE_LFU")) pc_lfu_ = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_PEER_PROMOTE_ADMIT")) pc_admit_ = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("NCX_PEER_PROMOTE_MARGIN")) pc_margin_ = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("NCX_PEER_PROMOTE_HALF")) pc_half_ = std::max(64, std::atoi(v));
+    if (pc_lfu_) pc_freq_.assign(total, 0);
     if (const char* v = std::getenv("NCX_PEER_PROMOTE_AGE")) pc_min_age_ = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("NCX_PEER_PROMOTE_PER_TOKEN")) pc_per_token_ = std::max(1, std::min(kPcStage, std::atoi(v)));
     pc_on_ = true;
     pc_thread_ = std::thread([this]() { pc_loop(); });
     std::fprintf(stderr, "[ncx] peer hybrid: promotion cache on GPU0: %d slots of %.2f MiB (%d dedicated, the rest in the unused part of the context memory; lowest slot starts at row %d)\n",
                  pc_slots_, pc_slot_bytes_ / 1048576.0, ded, pc_minrow_.empty() ? 0 : pc_minrow_.back());
+    if (pc_lfu_) std::fprintf(stderr, "[ncx] peer hybrid: promotion cache keeps the most used experts (LFU: admit after %d uses, replace at %d more uses, halved every %d steps)\n", pc_admit_, pc_margin_, pc_half_);
 }
 
 // helper thread: copies requested slabs from the mapped pack into pinned staging
@@ -540,15 +546,26 @@ void PeerExperts::pc_loop() {
     }
 }
 
-// a slot for a new expert: a free one the context will not reach soon, else the least recently used one (not used for pc_min_age_ ticks); -1 = none
-int PeerExperts::pc_pick_slot(uint32_t tick) {
+// a slot for a new expert g: a free one the context will not reach soon, else (LRU) the least recently used one or (LFU) the least used one
+// whose expert g outnumbers by pc_margin_ uses; slots used in the last pc_min_age_ ticks are kept; -1 = none
+int PeerExperts::pc_pick_slot(uint32_t tick, int32_t g) {
     const int64_t lim = (int64_t)pc_frontier_ + pc_guard_rows_;
     int lru = -1;
     uint32_t oldest = tick;
+    const bool lfu = pc_lfu_ && g >= 0;
+    uint32_t low = UINT32_MAX;
     for (int s = 0; s < pc_slots_; ++s) {
         if ((int64_t)pc_minrow_[(size_t)s] < lim) break;  // sorted: the rest is lower still
         if (pc_slot_g_[(size_t)s] < 0) return s;
-        if (pc_last_[(size_t)s] < oldest) { oldest = pc_last_[(size_t)s]; lru = s; }
+        if (lfu) {
+            if (tick - pc_last_[(size_t)s] < (uint32_t)pc_min_age_) continue;
+            const uint32_t f = pc_freq_[(size_t)pc_slot_g_[(size_t)s]];
+            if (f < low || (f == low && pc_last_[(size_t)s] < oldest)) { low = f; oldest = pc_last_[(size_t)s]; lru = s; }
+        } else if (pc_last_[(size_t)s] < oldest) { oldest = pc_last_[(size_t)s]; lru = s; }
+    }
+    if (lfu) {
+        if (lru >= 0 && (uint32_t)pc_freq_[(size_t)g] >= low + (uint32_t)pc_margin_) return lru;
+        return -1;
     }
     if (lru >= 0 && tick - oldest >= (uint32_t)pc_min_age_) return lru;
     return -1;
@@ -595,6 +612,7 @@ void PeerExperts::pc_install(int slot, int32_t g, const uint8_t* h_src, cudaStre
 void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
     if (!pc_on_ || !st0) return;
     const uint32_t tick = ++pc_tick_;
+    if (pc_lfu_ && tick % (uint32_t)pc_half_ == 0) for (uint16_t& f : pc_freq_) f = (uint16_t)(f >> 1);
     // fast prefill queues table updates without waiting for them: the ring of pinned descriptors is reused only after a sync
     // (a decode step syncs once here, a prefill chunk keeps writing after the pending entries; pc_install / pc_demote sync at the wrap)
     if (pc_async_dirty_ && T <= kDirectMaxT) { PCK_FATAL(cudaStreamSynchronize(st0)); pc_async_dirty_ = false; }
@@ -613,8 +631,8 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
         if (pc_stage_state_[i].load() != 2) continue;
         const int32_t g = pc_stage_g_[i];
         if (pc_g_slot_[(size_t)g] >= 0 || h_owner_[(size_t)g] != 2) { pc_stage_state_[i] = 0; continue; }  // a prefill chunk installed it meanwhile
-        const int slot = pc_pick_slot(tick);
-        if (slot < 0) {  // every slot is in recent use: this expert stays on the CPU
+        const int slot = pc_pick_slot(tick, g);
+        if (slot < 0) {  // every slot is in recent use (LFU: or holds an expert used as often): this expert stays on the CPU
             pc_g_slot_[(size_t)g] = -1;
             pc_stage_state_[i] = 0;
             ++pc_dropped_;
@@ -983,7 +1001,9 @@ void PeerExperts::cpu_loop() {
                 if (pc_on_) {
                     const size_t gi = (size_t)slot * (size_t)n_exp_ + (size_t)e;
                     const int32_t cs = pc_g_slot_[gi];
+                    pc_count(gi, 1);
                     if (cs >= 0) pc_last_[(size_t)cs] = pc_tick_.load(std::memory_order_relaxed);
+                    else if (cs == -1 && own[e] == 2 && pc_lfu_ && pc_freq_[gi] < (uint16_t)pc_admit_) ++pc_skipped_;  // LFU: not used often enough yet
                     else if (cs == -1 && own[e] == 2) {
                         pc_g_slot_[gi] = -2;
                         std::lock_guard<std::mutex> lk(pc_mu_);
@@ -1023,9 +1043,9 @@ void PeerExperts::cpu_loop() {
         done = want;
         if (cpu_steps_ % (uint64_t)(n_moe_ * 400) == 0) {
             static uint64_t lc = 0, ls = 0;
-            std::fprintf(stderr, "[ncx] peer hybrid direct: %.2f CPU pairs per token (last 400 tokens: %.2f; cache %d of %d slots, promoted %llu + %llu in prefill, given back %llu, kept on the CPU %llu)\n", (double)cpu_calls_ * n_moe_ / (double)cpu_steps_,
+            std::fprintf(stderr, "[ncx] peer hybrid direct: %.2f CPU pairs per token (last 400 tokens: %.2f; cache %d of %d slots, promoted %llu + %llu in prefill, given back %llu, kept on the CPU %llu, not admitted yet %llu)\n", (double)cpu_calls_ * n_moe_ / (double)cpu_steps_,
                          (double)(cpu_calls_ - lc) * n_moe_ / (double)(cpu_steps_ - ls), pc_used(), pc_slots_, (unsigned long long)pc_promoted_, (unsigned long long)pc_bulk_,
-                         (unsigned long long)pc_evicted_, (unsigned long long)pc_dropped_);
+                         (unsigned long long)pc_evicted_, (unsigned long long)pc_dropped_, (unsigned long long)pc_skipped_);
             lc = cpu_calls_; ls = cpu_steps_;
             save_use();
             if (timing_) {  // NCX_PEER_TIME: mean of the last 64 layer handshakes (globaltimer stamps written by the kernels)
@@ -1062,9 +1082,11 @@ bool PeerExperts::run_staged(int slot, int T, const int32_t* d_ids0, ExpertScrat
     }
     if (pc_on_) {  // the cached experts this chunk uses stay
         const uint32_t tk = pc_tick_.load();
+        std::vector<char> seen((size_t)n_exp_, 0);
         for (size_t p = 0; p < np; ++p) {
             const int e = h_ids_[p];
             if (e < 0 || e >= n_exp_) continue;
+            if (!seen[(size_t)e]) { seen[(size_t)e] = 1; pc_count((size_t)slot * (size_t)n_exp_ + (size_t)e, 1); }  // LFU: one use per chunk
             const int32_t cs = pc_g_slot_[(size_t)slot * (size_t)n_exp_ + (size_t)e];
             if (cs >= 0) pc_last_[(size_t)cs] = tk;
         }
@@ -1089,7 +1111,7 @@ bool PeerExperts::run_staged(int slot, int T, const int32_t* d_ids0, ExpertScrat
             if (x.c1 == C_MXFP4) fl &= (uint16_t)~1u;
             if (x.c2 == C_MXFP4) fl &= (uint16_t)~2u;
             ExpDesc d;
-            const int cslot = pc_on_ ? pc_pick_slot(pc_tick_.load()) : -1;
+            const int cslot = pc_on_ ? pc_pick_slot(pc_tick_.load(), (int32_t)gi) : -1;
             if (cslot >= 0) {  // keep it on the card: the next chunks and the decode steps find it there
                 pc_install(cslot, (int32_t)gi, h_stage_ + used, st0);
                 ++pc_bulk_;
@@ -1238,9 +1260,11 @@ void PeerExperts::stage_finish(int slot, int T, const int32_t* d_ids0, ExpertScr
         for (size_t p = 0; p < np; ++p) {
             const int e = h_ids_[p];
             if (e < 0 || e >= n_exp_) continue;
+            if (pc_lfu_ && !fp_want_[(size_t)e]) { fp_want_[(size_t)e] = 1; pc_count(base + (size_t)e, 1); }  // LFU: one use per chunk
             const int32_t cs = pc_g_slot_[base + (size_t)e];
             if (cs >= 0) pc_last_[(size_t)cs] = tk;
         }
+        if (pc_lfu_) for (size_t p = 0; p < np; ++p) { const int e = h_ids_[p]; if (e >= 0 && e < n_exp_) fp_want_[(size_t)e] = 0; }
     }
     ++fp_chunks_;
     if (!fp_list_.empty()) {
@@ -1258,7 +1282,7 @@ void PeerExperts::stage_finish(int slot, int T, const int32_t* d_ids0, ExpertScr
                 const Expert& x = pack_->experts[gi];
                 const size_t sz = ((size_t)x.bytes + 255u) & ~(size_t)255u;
                 const uint8_t* src = h_ram_ + h_ram_off_[gi];
-                const int cslot = pc_on_ ? pc_pick_slot(pc_tick_.load()) : -1;
+                const int cslot = pc_on_ ? pc_pick_slot(pc_tick_.load(), (int32_t)gi) : -1;
                 ExpDesc d;
                 if (cslot >= 0) {  // keep it on the card: the next chunks and the decode steps find it there (copy + table update on st0, in order)
                     pc_install(cslot, (int32_t)gi, src, st0);
