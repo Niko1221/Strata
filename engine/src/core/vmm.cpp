@@ -189,9 +189,42 @@ const Api& api() {
     static Api& a = *new Api;   // never destroyed: the K/V pools and the cache release their chunks from static destructors
     static std::once_flag once;
     std::call_once(once, [] {
-        const char* off = std::getenv("STRATA_HIP_VMM");
-        if (off != nullptr && off[0] == '0') return;
+        const char* env = std::getenv("STRATA_HIP_VMM");
+#if defined(_WIN32)
+        // Windows HIP (WDDM) reports hipDeviceAttributeVirtualMemoryManagementSupported=1
+        // on gfx1201, but hipMemMap/hipMemSetAccess ranges silently corrupt GPU memory
+        // (divergent tokens on elastic K/V and non-finite logits on the elastic expert pool).
+        // Keep HIP VMM off by default on Windows unless explicitly opted in via STRATA_HIP_VMM=1.
+        if (env == nullptr || env[0] != '1') return;
+#else
+        if (env != nullptr && env[0] == '0') return;
+#endif
         if (hipGetDevice(&a.dev) != hipSuccess) { (void) hipGetLastError(); return; }
+        hipDeviceProp_t dev_prop{};
+        const char* arch = nullptr;
+        if (hipGetDeviceProperties(&dev_prop, a.dev) == hipSuccess) arch = dev_prop.gcnArchName;
+        else (void) hipGetLastError();
+#if defined(__linux__)
+        constexpr bool kLinuxHost = true;
+#else
+        constexpr bool kLinuxHost = false;
+#endif
+#if defined(_WIN32)
+        constexpr bool kWinHost = true;
+#else
+        constexpr bool kWinHost = false;
+#endif
+        if (!hip_vmm_enabled(arch, kLinuxHost, kWinHost, env)) {
+            if (kWinHost) {
+                std::fprintf(stderr, "strata: HIP virtual memory: off by default on Windows HIP "
+                                     "(set STRATA_HIP_VMM=1 to opt in)\n");
+            } else {
+                std::fprintf(stderr, "strata: HIP virtual memory: off by default on Linux %s "
+                                     "(ROCm hipMemUnmap->hipMemMap UTCL2 fault, #7884; set STRATA_HIP_VMM=1 to opt in)\n",
+                             arch != nullptr ? arch : "gfx103x");
+            }
+            return;
+        }
         int vmm = 0;
         if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, a.dev) != hipSuccess || !vmm) {
             (void) hipGetLastError();
@@ -234,7 +267,7 @@ bool VmmRange::reserve(uint64_t bytes) {
     if (!a.ok || bytes == 0) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     void* p = nullptr;
-    if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), 0, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
+    if (const hipError_t e = hipMemAddressReserve(&p, (size_t) (n * a.gran), (size_t) a.gran, nullptr, 0); e != hipSuccess) { fail("hipMemAddressReserve", e); return false; }
     base_ = (unsigned long long) (uintptr_t) p;
     h_.assign((size_t) n, 0);
     return true;

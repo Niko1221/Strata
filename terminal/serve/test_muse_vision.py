@@ -212,7 +212,7 @@ class MuseGlimmerServingVision(unittest.TestCase):
         eng._yielded = None
         eng._ctl_erred = False
         eng.last = {}
-        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
             # Must NOT allow stop_when interruption / promotion to BGEN
             assert stop_when is None
             assert on_quiet is None
@@ -267,7 +267,7 @@ class MuseGlimmerServingVision(unittest.TestCase):
         eng._ctl_erred = False
         eng.last = {}
         observed = {}
-        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+        def fake_control(cancel, arrived, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_progress=None):
             arrived(7)
             eng._last_done = "DONE 1 68 1.0 1.0 stop 0 0 0"
             eng.last = {"finish": "stop", "generated": 1, "prompt_tokens": 68}

@@ -511,8 +511,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_borrow_donor_guard",
-                "cache.guard(serial);",
-                "// removed donor guard",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            cache.guard(serial);",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            // removed donor guard",
                 "BORROW_DONOR_UNGUARDED",
             ),
             (

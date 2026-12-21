@@ -409,12 +409,15 @@ def stage_config_ready(S, root: Path) -> None:
 
 def stage_own_folders(S) -> None:
     from strata_control import qwen4_family as Q
-    quiet = dict(say=lambda *a, **k: None, ok=lambda *a, **k: None, warn=lambda *a, **k: None, verify_sha256=lambda *a, **k: None)
+    def _no_download(*a, **k):
+        raise SystemExit("unexpected download in stage_own_folders")
+    quiet = dict(say=lambda *a, **k: None, ok=lambda *a, **k: None, warn=lambda *a, **k: None, verify_sha256=lambda *a, **k: None, download=_no_download)
     for build in Q.GGUF_BUILDS:
         with tempfile.TemporaryDirectory(prefix="gate-own-") as tmp:
             folder = Path(tmp)
             (folder / Q.gguf_files(build)["shard1"][0]).write_bytes(b"x")
-            (folder / f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf").write_bytes(b"x")        # Unsloth's folder of that quant: shard 2 under the quant's own name
+            shard2_name = Q.gguf_files(build)["shard2"][0].rsplit("/", 1)[-1] if build in Q.ATOMIC_BUILDS else f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf"
+            (folder / shard2_name).write_bytes(b"x")        # Unsloth's / AtomicChat's folder of that quant: shard 2 under its own-folder name
             a = argparse.Namespace(gguf_dir=str(folder), models_dir=None)
             for role in ("shard1", "shard2"):
                 try:

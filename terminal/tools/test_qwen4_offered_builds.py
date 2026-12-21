@@ -23,7 +23,7 @@ from strata_control import qwen4_family as F  # noqa: E402
 REPO = HERE.parents[1]
 BACKENDS = ("cuda", "hip", "metal", "sycl")
 #: the GGUF builds that can be offered: ISTA-DASLab's kquants (KQ_BUILDS) are never offered while their repo is not public (qwen4_family.KQ_PUBLIC; test_qwen4_kquants.py covers them)
-OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS or F.KQ_PUBLIC)
+OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.ATOMIC_BUILDS and (g not in F.KQ_BUILDS or F.KQ_PUBLIC))
 # the packaging scripts that make each backend's package of the shape component: a script builds the standalone host when it names the strata-q4-lite target or its project
 BUILDS_HOST = re.compile(r"(--target[\s\",']+strata-q4-lite|q4lite_bin|-S\s+engine/src/q4lite|\"-S\",\s*str\([^)]*q4lite)")
 SCRIPTS = {"cuda": ("build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh"), "hip": ("build_hip_linux.sh",), "sycl": ("build_sycl_linux.sh", "build_sycl_windows.py")}
@@ -57,9 +57,22 @@ def tearDownModule():
 
 class OfferedBuilds(unittest.TestCase):
     def setUp(self):
-        patcher = mock.patch.object(F, "engine_has_program", return_value=None)           # no engine installed on this computer: the packages' tables decide
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(F, "engine_has_program", return_value=None),
+                        mock.patch.object(F, "intel_card_archs", return_value=["bmg-g21"])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_atomic_builds_use_the_shared_word_tables_on_cuda_only(self):
+        self.assertEqual(len(F.ATOMIC_BUILDS), 8)
+        for build in F.ATOMIC_BUILDS:
+            self.assertEqual(F.gguf_source(build)[0], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+            self.assertEqual(F.gguf_source(build, "shard2"), (F.GGUF_REPO, F.GGUF_REVISION))
+            self.assertEqual(F.gguf_files(build)["shard2"], F.GGUF_PLE_SHARDS[F.gguf_ple_kind(build)][:3])
+            with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.36"}):
+                self.assertNotIn(build, F.offered_builds("cuda"))
+            with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": F.APP_FEATURE_MIN["atomic"]}):
+                for backend in BACKENDS:
+                    self.assertEqual(build in F.offered_builds(backend), backend == "cuda")
 
     def test_every_offered_build_has_a_program_the_package_of_its_backend_holds(self):
         for backend in BACKENDS:
@@ -69,7 +82,7 @@ class OfferedBuilds(unittest.TestCase):
                 self.assertIn(F.program_for(build, backend), F.PACKAGE_PROGRAMS[backend], (backend, build))
 
     def test_intel_arc_offers_the_gguf_builds_first_then_the_tiers_and_opens_on_ud_q4_k_xl(self):
-        # Owner decision 2026-12-14 (one engine): the tiers run on `strata` on Intel Arc too, so the lists carry them (after the UD builds, which stay the recommendation); no SYCL strata-q4-lite decides it any more.
+        # On the simulated B580, the .strata tiers follow the GGUF builds. UD-Q4_K_XL is still the recommendation.
         UD = tuple(g for g in OFFERED_GGUF if g not in F.GSQ_BUILDS)
         with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
             self.assertEqual(F.offered_builds("sycl"), OFFERED_GGUF + tuple(F.BUILDS))
@@ -77,7 +90,7 @@ class OfferedBuilds(unittest.TestCase):
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):          # the released engines
             self.assertEqual(F.offered_builds("sycl"), UD + tuple(F.BUILDS))
             for backend in ("cuda", "hip"):
-                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + UD, backend)
+                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + UD + (F.ATOMIC_BUILDS if backend == "cuda" else ()), backend)
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + UD)
@@ -86,14 +99,14 @@ class OfferedBuilds(unittest.TestCase):
 
     def test_the_tiers_run_on_strata_wherever_the_package_has_no_q4_lite(self):
         # one engine (owner 2026-12-14; AMD 2026-12-16): every backend lists the tiers because `strata` is in every package; an old engine folder that still holds strata-q4-lite changes nothing
-        expected = tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL"))
+        expected = tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g != "UkisAI-GSQ-RCO-Q2_K_XL")
         with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
             for backend in ("cuda", "hip"):
                 self.assertEqual(tuple(b for b in F.offered_builds(backend) if b in F.BUILDS), tuple(F.BUILDS), backend)
         for holds in (True, False):
             with mock.patch.object(F, "engine_has_program", return_value=holds), mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 self.assertEqual(F.offered_builds("hip"), expected, holds)
-                self.assertEqual(F.offered_builds("cuda"), expected, holds)
+                self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g != "UkisAI-GSQ-RCO-Q2_K_XL"), holds)
                 for backend in ("cuda", "hip", "sycl"):
                     self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, backend), (holds, backend))
 
@@ -119,6 +132,7 @@ class OfferedBuilds(unittest.TestCase):
 
     def test_the_catalog_rows_follow_the_backend_of_the_pc(self):
         profiles = {"nvidia": hw("nvidia", "RTX 4090", 24.0), "amd": hw("amd", "RX 7900 XTX", 24.0), "mac": hw("apple", "Apple M4 Max", ram=64.0, mac=True), "intel": hw("intel", "Arc B580", 12.0)}
+        profiles["intel"]["gpus"][0]["arch"] = "bmg-g21"
         for name, h in profiles.items():
             with self.subTest(pc=name), tempfile.TemporaryDirectory() as d, mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 s = M.Strata(Path(d), HERE.parent)
@@ -126,15 +140,16 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 if name == "intel":
-                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
+                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the B580 lists UD-Q4_K_XL first and the tiers after the other GGUF builds")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS)]          # (a Mac lists none of ISTA-DASLab's GSQ-RCO builds but the kquants: the 0.1.81 Metal engine reads them)
+                    pool = F.GGUF_BUILDS if name == "nvidia" else OFFERED_GGUF
+                    want = list(F.BUILDS) + [g for g in pool if g != "UkisAI-GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS or g in F.KQ_BUILDS or g in F.ABIRAY_BUILDS or "metal" in F.GGUF_QUANTS[g]["backends"])]          # (a Mac lists the GSQ-RCO builds Metal runs: kquants + Abiray Q4_K_S + IQ3_XXS + IQ3_S)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
         """Control 0.1.76 under the 0.2.28 app (STRATA_APP_VERSION from the desktop shell): GSQ-RCO is Terminal-only until app 0.2.29 (owner 12-07)."""
         h = hw("nvidia", "RTX 4090", 24.0)
-        for app, gsq, q4km, kq in (("0.2.28", False, False, False), ("garbage", False, False, False), ("0.2.29", True, False, False), ("0.2.30", True, False, False), ("0.2.31", True, True, False), (None, True, True, True)):          # q4km: UD-Q4_K_M is in the app's tables from 0.2.31; kq: the kquants from app 0.2.32
+        for app, gsq, q2kxl, q4km, kq in (("0.2.28", False, False, False, False), ("garbage", False, False, False, False), ("0.2.29", True, False, False, False), ("0.2.30", True, True, False, False), ("0.2.31", True, True, True, False), (None, True, True, True, True)):          # q4km: UD-Q4_K_M is in the app's tables from 0.2.31; q2kxl: GSQ-RCO-Q2_K_XL is from 0.2.30; kq: the kquants from app 0.2.32
             with self.subTest(app=app), tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {} if app is None else {"STRATA_APP_VERSION": app}), \
                     mock.patch.object(F, "installed_engine_version", lambda components=None: None):
                 s = M.Strata(Path(d), HERE.parent)
@@ -142,7 +157,8 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
+                pool = F.GGUF_BUILDS if app is None else tuple(g for g in OFFERED_GGUF if g not in F.ABIRAY_BUILDS)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in pool if g != "UkisAI-GSQ-RCO-Q2_K_XL" and (q2kxl or g != "GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS)) and (kq or g not in F.KQ_BUILDS)], app)
 
 
 if __name__ == "__main__":

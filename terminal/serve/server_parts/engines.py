@@ -372,6 +372,8 @@ def experts_loading_words(args: list, size: str) -> str:
     copies the hottest N GiB into RAM (--resident-budget-gib), the resident low-RAM mode the ones the GPU does not hold
     (--resident-experts), plain --mmap-experts reads them from the model files through the OS file cache (nothing is
     loaded into RAM up front); otherwise all of them go into RAM."""
+    if "--ssd-experts" in args:
+        return f"reading the experts directly from SSD ({size}, --ssd-experts) to fill the GPU cache."
     if "--resident-budget-gib" in args:
         try:
             n = f"up to {float(args[args.index('--resident-budget-gib') + 1]):g} GiB"
@@ -734,15 +736,19 @@ def card_roles_lines(cfg: dict) -> list[str]:
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
     """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
-    in a container, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
+    (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
+    from the checkout root, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
     p = Path(exe)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
+        # strata-sycl.sh runs STRATA_SYCL_BIN from the checkout root (parents[3]); engine/ (parents[2]) is the older base
+        parents = p.resolve().parents
+        for idx in (3, 2):
+            if idx < len(parents):
+                b = parents[idx] / rel
+                if b.is_file():
+                    return str(b)
     return exe
 
 
@@ -914,8 +920,11 @@ def parallel_plan(cfg: dict, args: list[str], n: int, *, components=None, ram_gb
     default_cap, default_batch, default_line = kqp_default.capped_batch(cfg, args, n, env=have)     # 0.2.34 X4: the Control's own KQP default (a card, an engine and a package that have it; the person set nothing)
     if default_cap:
         return default_batch, default_batch, default_line                                           # "parallel" above the VRAM guard of the window graphs: fewer requests, said once
-    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t >= 16) runs 16 requests together without KQP, not 8
-    eff_max = 64 if kqp_par else (16 if wide is not None and wide >= 16 else PARALLEL_MAX)
+    wide = kqp_default.verify_max_t(cfg.get("exe"), cfg)                                            # a wide-window package (BUILD.json verify_max_t in 8..16) runs up to min(verify_max_t, 16) requests together without KQP, not 8
+    wide_max = (max(PARALLEL_MAX, min(wide, 16))
+                if isinstance(wide, int) and not isinstance(wide, bool) and wide >= PARALLEL_MAX
+                else PARALLEL_MAX)
+    eff_max = 64 if kqp_par else wide_max
     if (n > eff_max and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
             and not layer_split_of(cfg)):
         return n, eff_max, (f'[strata] "parallel": {n} - the engine runs at most {eff_max} requests together; it will use '

@@ -25,6 +25,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "router_projection.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -388,6 +389,11 @@ q8k_bytes(g.n_embd),
 // x_q8k
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        strata::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
+void project_router_logits(const float* x, uint16_t* scratch, const uint16_t* weights, float* logits,
+                           int64_t width, int64_t experts, void* stream) {
+    if (!native_bf16_projections) kernels::f32_to_bf16_bulk(x, scratch, width, stream);
+    project_bf16(x, scratch, weights, logits, width, experts, true, stream);
+}
 bool moe_route(const WeightTable &tables, const ModelGeometry &g, int64_t layer,
                int64_t k, const MoEBuffers &b, const float *x, void *stream,
                std::string &err, const Doorbell *db) try {
@@ -399,7 +405,6 @@ bool moe_route(const WeightTable &tables, const ModelGeometry &g, int64_t layer,
         err = "moe_route: k must be 1..64"; return false;
     }
 // ---- the router's activation.  The router's weight is BF16 and that is the one `ref/moe.py` singles out.
-if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 // ---- logits = ffn_gate_inp @ bf16(x).  The weight is BF16, so this is `bf16_gemv` and not `s_gemv` -
 //      and using the fp16 activation here instead is the 8.100e-03 error that flips a selection.
 //
@@ -409,7 +414,7 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      memory-bound floor and the largest single item left inside the MoE after the top-10 was fixed.
 //      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
 //      LEDGER L41 -> L42.
-project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
+project_router_logits(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
     try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
@@ -722,11 +727,11 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
-KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool with_indexer = true) {
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
-    p.pooled_rows = max_cells / s.idx_block + 2;
+    p.pooled_rows = with_indexer ? (max_cells / s.idx_block + 2) : 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -755,7 +760,14 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
-int64_t qsa_kv_resident_min() { return 20480; }
+int64_t qsa_kv_resident_min() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
+        const long long n = e != nullptr ? std::atoll(e) : 0;
+        return n >= 1024 ? (int64_t) n : (int64_t) 4096;
+    }();
+    return v;
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 int qsa_kv_format_configured() {
@@ -768,9 +780,14 @@ bool qsa_kv_rot_configured() {
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool external_kv_pool,
-                         bool with_page_table) {
+                         bool with_page_table, bool external_idx_pool, bool with_indexer) {
+    // The SYCL arena shares KV pages but keeps the index local to each slot.
+    if (external_idx_pool) {
+        std::fprintf(stderr, "qsa_state_bytes: shared index storage is not available on SYCL\n");
+        std::abort();
+    }
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     uint64_t n = 0;
     if (!external_kv_pool && !(g_kv_elastic && p.mode == 0))   // the elastic/shared K/V's pools live externally
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
@@ -789,9 +806,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, const std::shared_ptr<SharedKvArena>& shared_arena,
-                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx) {
+                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx, bool with_indexer) {
     const QsaShapes s = qsa_shapes(g);
-    const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;

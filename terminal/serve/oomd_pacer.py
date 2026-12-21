@@ -357,6 +357,59 @@ def in_container(environ=None) -> bool:
     return sys.platform.startswith("linux") and (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv") or bool(environ.get("container")))
 
 
+def in_user_namespace(uid_map_text: str | None = None) -> bool:
+    """Whether this process runs in a non-initial Linux user namespace (e.g. rootless Podman/Docker, which lives below `user@UID.service` on the host
+    where systemd-oomd watches). The initial user namespace maps 0 -> 0 for all 2**32 - 1 UIDs."""
+    if uid_map_text is None:
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            uid_map_text = Path("/proc/self/uid_map").read_text(encoding="utf-8")
+        except OSError:
+            return False
+    lines = [line.split() for line in uid_map_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    return lines != [["0", "0", "4294967295"]]
+
+
+def container_pressure(self_cgroup: str = "/proc/self/cgroup", root: Path = CGROUP_ROOT) -> float | None:
+    """The `some avg10` memory pressure of this process's cgroup v2 directory (or its deepest visible ancestor), or None when unavailable."""
+    try:
+        lines = Path(self_cgroup).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = ["0::/"]
+    group = None
+    for line in lines:
+        if line.startswith("0::"):
+            group = line[3:]
+            break
+    if group is None:
+        return None
+    at = Path(root)
+    if not at.is_dir():
+        return None
+    for part in [p for p in group.split("/") if p]:
+        if part in (".", ".."):
+            return None
+        nxt = at / part
+        if not nxt.is_dir():
+            break
+        at = nxt
+    try:
+        return avg10((at / "memory.pressure").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def _container_memory_limit() -> int | None:
+    try:
+        from strata_control import cgroup_memory
+        return cgroup_memory.memory_limit()
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def _meminfo_cached() -> int | None:
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -377,7 +430,8 @@ def _mem_free() -> int | None:
     return None
 
 
-def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cache_of=None, free_of=None, sizes=None) -> int:
+def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cache_of=None, free_of=None, sizes=None,
+              rootless_of=None, pressure_of=None, limit_of=None) -> int:
     """Before the engine starts: drop the file cache the user's cgroup holds for the model's files, when this desktop's memory guard watches us and
     memory is tight (see above).  Returns the bytes given back (0: nothing done).  Never raises.  STRATA_OOMD_ROOM=0 turns it off."""
     environ = os.environ if environ is None else environ
@@ -390,6 +444,7 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
     try:
         if environ.get("STRATA_OOMD_ROOM") == "0" or _DONTNEED is None:
             return why("turned off")
+        forced = environ.get("STRATA_OOMD_ROOM") == "1"
         guard = applicable(environ) if found is None else found
         boxed = guard is None and found is None and in_container(environ)      # 0.2.17: in a container the manager's cgroup cannot be seen, the host's can
         if guard is None and not boxed:
@@ -417,6 +472,13 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
         free = (free_of or _mem_free)()
         if not files or total <= 0 or free is None or free >= fraction * total:
             return why(f"enough room: free {free}, files {len(files)}, bytes {total}")
+        if boxed and not forced and not (rootless_of or in_user_namespace)():
+            pressure = (pressure_of or container_pressure)()
+            limit = (limit_of or _container_memory_limit)()
+            under_pressure = pressure is not None and pressure > 0.0
+            tight_limit = limit is not None and limit < fraction * total
+            if not under_pressure and not tight_limit:
+                return why(f"rootful container with no memory pressure ({pressure}) and no tight cgroup limit ({limit})")
         kept = ple_table_file(args)
         for p in files:
             if kept is not None and _same_file(p, kept):
@@ -434,7 +496,8 @@ def make_room(args, say=None, environ=None, *, found=None, drop=_drop_cache, cac
         if freed >= ROOM_MIN_FREED:
             (say or (lambda text: print(text, flush=True)))(
                 f"[strata] memory guard: freed {size_words(freed)} of memory that still held copies of this model's files from an earlier start, "
-                + ("so that loading does not run short of memory and a memory guard of this computer (such as systemd-oomd) does not end the container"
+                + ("so that loading does not run short of memory and a memory guard of this computer (such as systemd-oomd) does not end the container "
+                   "(STRATA_OOMD_ROOM=0 turns this off)"
                    if boxed else "so that loading does not run short of memory and this desktop (systemd-oomd) does not end it"))
         return freed
     except Exception as exc:                             # noqa: BLE001 - a nicety, never a reason for a start to fail

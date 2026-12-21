@@ -35,6 +35,99 @@ constant uint GEMV_HY [[function_constant(12)]];
 constant bool gemv_heads = is_function_constant_defined(GEMV_HW) && is_function_constant_defined(GEMV_HX) &&
                            is_function_constant_defined(GEMV_HY);
 
+// IQ4_XS's 32 weights are four codebook values per packed ushort. Stream those values directly into the unit's
+// four FMA chains rather than holding q[32] and xs[32] live together. The order matches unit_combine exactly.
+static inline void gemv_iq4xs_add(device const uchar* row, int u, device const float* xp, int x_stride,
+                                  thread float* acc, threadgroup const uint* tab) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+    const uint sh = *(device const ushort*)(b + 2);
+    const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+    const float scale = rdh(b) * float(ls - 32);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort v = p[j];
+        const half2 a = as_type<half2>(tab[v & 255]), c = as_type<half2>(tab[v >> 8]);
+        const float q0 = float(a.x), q1 = float(c.x), q2 = float(a.y), q3 = float(c.y);
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride + 32 * u;
+            const float2 xl = *((device const float2*)(xt + 2 * j));
+            const float2 xh = *((device const float2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
+}
+
+static inline void gemv_q8_0_add(device const uchar* row, int u, device const float* xp, int x_stride,
+                                 thread float* acc) {
+    device const uchar* b = row + 34 * u;
+    device const ushort* p = (device const ushort*)(b + 2);
+    const float scale = rdh(b);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort lo = p[j], hi = p[j + 8];
+        const float q0 = float(as_type<char>(uchar(lo & 255)));
+        const float q1 = float(as_type<char>(uchar(lo >> 8)));
+        const float q2 = float(as_type<char>(uchar(hi & 255)));
+        const float q3 = float(as_type<char>(uchar(hi >> 8)));
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride + 32 * u;
+            const float2 xl = *((device const float2*)(xt + 2 * j));
+            const float2 xh = *((device const float2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
+}
+
+static inline void gemv_q6k_add(device const uchar* row, int u, device const float* xp, device const float* s16,
+                                int x_stride, int s16_stride, thread float* acc) {
+    device const uchar* b = row + (u >> 3) * 210;
+    const int n = (u >> 2) & 1, m = (u >> 1) & 1, pidx = u & 1;
+    device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * pidx + 16 * m);
+    device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+    device const char* scs = (device const char*)(b + 192);
+    const float d = rdh(b + 208);
+    const float d1 = d * float(scs[8 * n + m + 2 * pidx]);
+    const float d2 = d * float(scs[8 * n + m + 2 * pidx + 4]);
+    const float m1 = 32.0f * d1, m2 = 32.0f * d2;
+    const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+    float s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const ushort l = ql[j], h = qh[j];
+        const ushort lo = (l & 0x0F0F) | (((h >> (2 * pidx)) & 0x0303) << 4);
+        const ushort hi = ((l >> 4) & 0x0F0F) | (((h >> (2 * pidx + 4)) & 0x0303) << 4);
+        const float q0 = float(lo & 255), q1 = float(lo & 0xFF00);
+        const float q2 = float(hi & 255), q3 = float(hi & 0xFF00);
+        for (int t = 0; t < NTOK; ++t) {
+            device const float* xt = xp + t * x_stride;
+            const float2 xl = *((device const float2*)(xt + p0 + 2 * j));
+            const float2 xh = *((device const float2*)(xt + p0 + 64 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]);
+            s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]);
+            s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t) {
+        const int sx = t * s16_stride + (p0 >> 4);
+        acc[t] += d1 * (s0[t] + s1[t]) + d2 * (s2[t] + s3[t]) - (m1 * s16[sx] + m2 * s16[sx + 4]);
+    }
+}
+
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                  device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
@@ -76,16 +169,24 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
                     acc[r][t] += unit_combine<UNIT>(q, sc, xs, xsum);
                 }
             }
-    } else
-    for (int u = u0 + li; u < u1; u += LPR) {
-        float q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
-        float xs[UNIT], xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            if (gemv_probe != 1 || t == 0) X<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            if (gemv_probe != 2 || t == 0)
-                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+    } else if (gemv_probe == 0 && KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+        for (int u = u0 + li; u < u1; u += LPR)
+            for (int r = 0; r < NR; ++r) {
+                if (F == T_IQ4_XS) gemv_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);
+                else if (F == T_Q6_K) gemv_q6k_add(rp[r], u, xp, s16, int(a.x_stride), s16n, acc[r]);
+                else gemv_q8_0_add(rp[r], u, xp, int(a.x_stride), acc[r]);
+            }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            float q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
+            float xs[UNIT], xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                if (gemv_probe != 1 || t == 0) X<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                if (gemv_probe != 2 || t == 0)
+                    for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
@@ -184,6 +285,88 @@ GV_SET(T_Q2_0R)
 
 #ifdef STRATA_METAL_F16   // window.cpp compiles it in only under STRATA_METAL_F16=1
 // gemv16: gemv over the window's half plane with the fp16 decode and combine (units.metal Dec16 / X16 / unit_combine16)
+static inline void gemv16_iq4xs_add(device const uchar* row, int u, device const half* xp, int x_stride,
+                                    thread float* acc, threadgroup const uint* tab) {
+    device const uchar* b = row + (u >> 3) * 136;
+    const int ui = u & 7;
+    device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+    const uint sh = *(device const ushort*)(b + 2);
+    const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15) | int(((sh >> (2 * ui)) & 3) << 4);
+    const float scale = rdh(b) * float(ls - 32);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort v = p[j];
+        const half2 a = as_type<half2>(tab[v & 255]), c = as_type<half2>(tab[v >> 8]);
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride + 32 * u;
+            const half2 xl = *((device const half2*)(xt + 2 * j));
+            const half2 xh = *((device const half2*)(xt + 16 + 2 * j));
+            s0[t] = fma(a.x, xl.x, s0[t]); s1[t] = fma(c.x, xl.y, s1[t]);
+            s2[t] = fma(a.y, xh.x, s2[t]); s3[t] = fma(c.y, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * float(s0[t] + s1[t]) + scale * float(s2[t] + s3[t]);
+}
+
+static inline void gemv16_q8_0_add(device const uchar* row, int u, device const half* xp, int x_stride,
+                                   thread float* acc) {
+    device const uchar* b = row + 34 * u;
+    device const ushort* p = (device const ushort*)(b + 2);
+    const float scale = rdh(b);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort lo = p[j], hi = p[j + 8];
+        const half q0 = half(as_type<char>(uchar(lo & 255))), q1 = half(as_type<char>(uchar(lo >> 8)));
+        const half q2 = half(as_type<char>(uchar(hi & 255))), q3 = half(as_type<char>(uchar(hi >> 8)));
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride + 32 * u;
+            const half2 xl = *((device const half2*)(xt + 2 * j));
+            const half2 xh = *((device const half2*)(xt + 16 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]); s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]); s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t)
+        acc[t] += scale * float(s0[t] + s1[t]) + scale * float(s2[t] + s3[t]);
+}
+
+static inline void gemv16_q6k_add(device const uchar* row, int u, device const half* xp, device const float* s16,
+                                  int x_stride, int s16_stride, thread float* acc) {
+    device const uchar* b = row + (u >> 3) * 210;
+    const int n = (u >> 2) & 1, m = (u >> 1) & 1, pidx = u & 1;
+    device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * pidx + 16 * m);
+    device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+    device const char* scs = (device const char*)(b + 192);
+    const float d = rdh(b + 208);
+    const float d1 = d * float(scs[8 * n + m + 2 * pidx]);
+    const float d2 = d * float(scs[8 * n + m + 2 * pidx + 4]);
+    const float m1 = 32.0f * d1, m2 = 32.0f * d2;
+    const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+    half s0[8], s1[8], s2[8], s3[8];
+    for (int t = 0; t < NTOK; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0h;
+    for (int j = 0; j < 8; ++j) {
+        const ushort l = ql[j], h = qh[j];
+        const ushort lo = (l & 0x0F0F) | (((h >> (2 * pidx)) & 0x0303) << 4);
+        const ushort hi = ((l >> 4) & 0x0F0F) | (((h >> (2 * pidx + 4)) & 0x0303) << 4);
+        const half q0 = half(lo & 255), q1 = half(lo & 0xFF00);
+        const half q2 = half(hi & 255), q3 = half(hi & 0xFF00);
+        for (int t = 0; t < NTOK; ++t) {
+            device const half* xt = xp + t * x_stride;
+            const half2 xl = *((device const half2*)(xt + p0 + 2 * j));
+            const half2 xh = *((device const half2*)(xt + p0 + 64 + 2 * j));
+            s0[t] = fma(q0, xl.x, s0[t]); s1[t] = fma(q1, xl.y, s1[t]);
+            s2[t] = fma(q2, xh.x, s2[t]); s3[t] = fma(q3, xh.y, s3[t]);
+        }
+    }
+    for (int t = 0; t < NTOK; ++t) {
+        const int sx = t * s16_stride + (p0 >> 4);
+        acc[t] += d1 * float(s0[t] + s1[t]) + d2 * float(s2[t] + s3[t]) - (m1 * s16[sx] + m2 * s16[sx + 4]);
+    }
+}
+
 template <int F, int LPR, int NR, int SG, int KS>
 kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[buffer(1)]],
                    device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
@@ -206,15 +389,24 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    for (int u = u0 + li; u < u1; u += LPR) {
-        half q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
-        half xs[UNIT];
-        float xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+    if (KS == 1 && (F == T_IQ4_XS || F == T_Q6_K || F == T_Q8_0)) {
+        for (int u = u0 + li; u < u1; u += LPR)
+            for (int r = 0; r < NR; ++r) {
+                if (F == T_IQ4_XS) gemv16_iq4xs_add(rp[r], u, xp, int(a.x_stride), acc[r], tab);
+                else if (F == T_Q6_K) gemv16_q6k_add(rp[r], u, xp, s16, int(a.x_stride), s16n, acc[r]);
+                else gemv16_q8_0_add(rp[r], u, xp, int(a.x_stride), acc[r]);
+            }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
@@ -421,7 +613,7 @@ kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp
 }
 #define GVW(F, L, R, S, K) template [[host_name("gemvw_" #F "_" #L "_" #R "_" #S "_" #K)]] kernel decltype(gemv_w16<F, L, R, S, K>) gemv_w16<F, L, R, S, K>;
 #define GVW_SET(F) GVW(F, 32, 1, 4, 1) GVW(F, 32, 2, 4, 1) GVW(F, 16, 1, 4, 1) GVW(F, 16, 2, 4, 1) GVW(F, 8, 1, 4, 1) \
-                   GVW(F, 8, 2, 4, 1) GVW(F, 4, 2, 4, 1) GVW(F, 4, 1, 4, 1) GVW(F, 32, 1, 8, 2) GVW(F, 32, 2, 4, 2)
+                   GVW(F, 8, 2, 4, 1) GVW(F, 4, 2, 4, 1) GVW(F, 4, 1, 4, 1) GVW(F, 32, 1, 4, 4) GVW(F, 32, 1, 8, 2) GVW(F, 32, 2, 4, 2)
 GVW_SET(T_F32) GVW_SET(T_BF16) GVW_SET(T_Q8_0) GVW_SET(T_Q4_0) GVW_SET(T_Q5_0) GVW_SET(T_IQ4_NL) GVW_SET(T_IQ4_XS)
 GVW_SET(T_Q2_0) GVW_SET(T_Q2_0R) GVW_SET(T_Q2_K) GVW_SET(T_Q3_K) GVW_SET(T_Q4_K) GVW_SET(T_Q5_K) GVW_SET(T_Q6_K) GVW_SET(T_NVFP4)
 
@@ -1008,4 +1200,493 @@ kernel void gemv_sg_sm(device const uchar* W [[buffer(0)]], device const float* 
 template [[host_name("gemvsg_sm_0")]] kernel decltype(gemv_sg_sm<T_F32>) gemv_sg_sm<T_F32>;
 template [[host_name("gemvsg_sm_30")]] kernel decltype(gemv_sg_sm<T_BF16>) gemv_sg_sm<T_BF16>;
 template [[host_name("gemvsg_sm_8")]] kernel decltype(gemv_sg_sm<T_Q8_0>) gemv_sg_sm<T_Q8_0>;
+
+// ---- Zero-barrier in-place FP32 simdgroup_float8x8 Q8_0 & BF16 GEMV (T = 1..64) -----------------------------------
+// Reads GGUF Q8_0/BF16 rows directly into simdgroup_float8x8 fragments and loads xp directly from L1 cache via
+// simdgroup_load(transpose=true) with ZERO inner threadgroup barriers, ZERO staging arrays, 100% FP32 math, and
+// identical accumulation order for every T = 1..64 (0-ULP bit-exact across Plain, MTP, DFlash2, and C1..C64!).
+template <int RT, int SG, int KS>
+kernel void gemv_mma_q8(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
+                        device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]],
+                        constant GemvArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    (void)s16;
+    constexpr int RS = SG / KS;
+    const uint t_base = tg.y * 16u;
+    if (t_base >= uint(NTOK)) return;
+    const uint nt_q = min(16u, uint(NTOK) - t_base);
+    const bool two_tb = (NTOK > 8) && (nt_q > 8u);
+    const uint nb = a.n_in >> 5;
+    const uint nrt_total = (a.n_out + 7u) >> 3;
+    const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
+    const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
+    const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+    if (rt0 >= nrt_total) return;
+
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+    const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+
+    device const uchar* wp[RT];
+    for (int r = 0; r < RT; ++r) {
+        const uint grow = min((rt0 + uint(r)) * 8u + fm, a.n_out - 1u);
+        wp[r] = W + ulong(grow) * a.row_bytes;
+    }
+
+    float acc0[RT][2], acc1[RT][2];
+    for (int r = 0; r < RT; ++r) {
+        acc0[r][0] = 0.0f; acc1[r][0] = 0.0f;
+        acc0[r][1] = 0.0f; acc1[r][1] = 0.0f;
+    }
+
+    device const float* xp0 = xp + ulong(t_base) * a.x_stride;
+    device const float* xp1 = xp + ulong(t_base + 8u) * a.x_stride;
+
+    for (uint b = b0; b < b1; ++b) {
+        simdgroup_float8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, xp0 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B1, xp0 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B2, xp0 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B3, xp0 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_float8x8 B4, B5, B6, B7;
+        if (two_tb) {
+            simdgroup_load(B4, xp1 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B5, xp1 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B6, xp1 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B7, xp1 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        }
+        for (int r = 0; r < RT; ++r) {
+            device const uchar* blk = wp[r] + b * 34u;
+            const float d = rdh(blk);
+            const ushort u0 = *(device const ushort*)(blk + 2u  + fn);
+            const ushort u1 = *(device const ushort*)(blk + 10u + fn);
+            const ushort u2 = *(device const ushort*)(blk + 18u + fn);
+            const ushort u3 = *(device const ushort*)(blk + 26u + fn);
+            simdgroup_float8x8 A0, A1, A2, A3;
+            A0.thread_elements()[0] = float(as_type<char>(uchar(u0 & 0xFFu)));
+            A0.thread_elements()[1] = float(as_type<char>(uchar(u0 >> 8)));
+            A1.thread_elements()[0] = float(as_type<char>(uchar(u1 & 0xFFu)));
+            A1.thread_elements()[1] = float(as_type<char>(uchar(u1 >> 8)));
+            A2.thread_elements()[0] = float(as_type<char>(uchar(u2 & 0xFFu)));
+            A2.thread_elements()[1] = float(as_type<char>(uchar(u2 >> 8)));
+            A3.thread_elements()[0] = float(as_type<char>(uchar(u3 & 0xFFu)));
+            A3.thread_elements()[1] = float(as_type<char>(uchar(u3 >> 8)));
+            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_multiply_accumulate(C, A0, B0, C);
+            simdgroup_multiply_accumulate(C, A1, B1, C);
+            simdgroup_multiply_accumulate(C, A2, B2, C);
+            simdgroup_multiply_accumulate(C, A3, B3, C);
+            acc0[r][0] = fma(d, C.thread_elements()[0], acc0[r][0]);
+            acc1[r][0] = fma(d, C.thread_elements()[1], acc1[r][0]);
+            if (two_tb) {
+                simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(C1, A0, B4, C1);
+                simdgroup_multiply_accumulate(C1, A1, B5, C1);
+                simdgroup_multiply_accumulate(C1, A2, B6, C1);
+                simdgroup_multiply_accumulate(C1, A3, B7, C1);
+                acc0[r][1] = fma(d, C1.thread_elements()[0], acc0[r][1]);
+                acc1[r][1] = fma(d, C1.thread_elements()[1], acc1[r][1]);
+            }
+        }
+    }
+
+    if (KS == 1) {
+        for (int r = 0; r < RT; ++r) {
+            const uint row = (rt0 + uint(r)) * 8u + fm;
+            if (row < a.n_out) {
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = acc0[r][0];
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = acc1[r][0];
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = acc0[r][1];
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = acc1[r][1];
+                }
+            }
+        }
+    } else {
+        threadgroup float red[KS > 1 ? KS * RS * RT * 4 * 32 : 1];
+        for (int r = 0; r < RT; ++r) {
+            const uint base = ((ks * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+            red[base + 0u  + lane] = acc0[r][0];
+            red[base + 32u + lane] = acc1[r][0];
+            red[base + 64u + lane] = acc0[r][1];
+            red[base + 96u + lane] = acc1[r][1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0u) {
+            for (int r = 0; r < RT; ++r) {
+                const uint row = (rt0 + uint(r)) * 8u + fm;
+                if (row >= a.n_out) continue;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                for (uint k = 0; k < uint(KS); ++k) {
+                    const uint base = ((k * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+                    v0 += red[base + 0u  + lane];
+                    v1 += red[base + 32u + lane];
+                    if (two_tb) {
+                        v2 += red[base + 64u + lane];
+                        v3 += red[base + 96u + lane];
+                    }
+                }
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = v0;
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = v1;
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = v2;
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = v3;
+                }
+            }
+        }
+    }
+}
+
+template <int RT, int SG, int KS>
+kernel void gemv_mma_bf16(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
+                          device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]],
+                          constant GemvArgs& a [[buffer(4)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    (void)s16;
+    constexpr int RS = SG / KS;
+    const uint t_base = tg.y * 16u;
+    if (t_base >= uint(NTOK)) return;
+    const uint nt_q = min(16u, uint(NTOK) - t_base);
+    const bool two_tb = (NTOK > 8) && (nt_q > 8u);
+    const uint nb = a.n_in >> 5;
+    const uint nrt_total = (a.n_out + 7u) >> 3;
+    const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
+    const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
+    const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+    if (rt0 >= nrt_total) return;
+
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+    const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+
+    device const uchar* wp[RT];
+    for (int r = 0; r < RT; ++r) {
+        const uint grow = min((rt0 + uint(r)) * 8u + fm, a.n_out - 1u);
+        wp[r] = W + ulong(grow) * a.row_bytes;
+    }
+
+    simdgroup_float8x8 C0[RT], C1[RT];
+    for (int r = 0; r < RT; ++r) {
+        C0[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        C1[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    device const float* xp0 = xp + ulong(t_base) * a.x_stride;
+    device const float* xp1 = xp + ulong(t_base + 8u) * a.x_stride;
+
+    for (uint b = b0; b < b1; ++b) {
+        simdgroup_float8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, xp0 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B1, xp0 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B2, xp0 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B3, xp0 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_float8x8 B4, B5, B6, B7;
+        if (two_tb) {
+            simdgroup_load(B4, xp1 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B5, xp1 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B6, xp1 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B7, xp1 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        }
+        for (int r = 0; r < RT; ++r) {
+            device const uchar* blk = wp[r] + b * 64u;
+            const uint u0 = *(device const uint*)(blk + 0u  + fn * 2u);
+            const uint u1 = *(device const uint*)(blk + 16u + fn * 2u);
+            const uint u2 = *(device const uint*)(blk + 32u + fn * 2u);
+            const uint u3 = *(device const uint*)(blk + 48u + fn * 2u);
+            simdgroup_float8x8 A0, A1, A2, A3;
+            A0.thread_elements()[0] = as_type<float>(u0 << 16);
+            A0.thread_elements()[1] = as_type<float>(u0 & 0xFFFF0000u);
+            A1.thread_elements()[0] = as_type<float>(u1 << 16);
+            A1.thread_elements()[1] = as_type<float>(u1 & 0xFFFF0000u);
+            A2.thread_elements()[0] = as_type<float>(u2 << 16);
+            A2.thread_elements()[1] = as_type<float>(u2 & 0xFFFF0000u);
+            A3.thread_elements()[0] = as_type<float>(u3 << 16);
+            A3.thread_elements()[1] = as_type<float>(u3 & 0xFFFF0000u);
+            simdgroup_multiply_accumulate(C0[r], A0, B0, C0[r]);
+            simdgroup_multiply_accumulate(C0[r], A1, B1, C0[r]);
+            simdgroup_multiply_accumulate(C0[r], A2, B2, C0[r]);
+            simdgroup_multiply_accumulate(C0[r], A3, B3, C0[r]);
+            if (two_tb) {
+                simdgroup_multiply_accumulate(C1[r], A0, B4, C1[r]);
+                simdgroup_multiply_accumulate(C1[r], A1, B5, C1[r]);
+                simdgroup_multiply_accumulate(C1[r], A2, B6, C1[r]);
+                simdgroup_multiply_accumulate(C1[r], A3, B7, C1[r]);
+            }
+        }
+    }
+
+    if (KS == 1) {
+        for (int r = 0; r < RT; ++r) {
+            const uint row = (rt0 + uint(r)) * 8u + fm;
+            if (row < a.n_out) {
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = C0[r].thread_elements()[0];
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = C0[r].thread_elements()[1];
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = C1[r].thread_elements()[0];
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = C1[r].thread_elements()[1];
+                }
+            }
+        }
+    } else {
+        threadgroup float red[KS > 1 ? KS * RS * RT * 4 * 32 : 1];
+        for (int r = 0; r < RT; ++r) {
+            const uint base = ((ks * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+            red[base + 0u  + lane] = C0[r].thread_elements()[0];
+            red[base + 32u + lane] = C0[r].thread_elements()[1];
+            red[base + 64u + lane] = C1[r].thread_elements()[0];
+            red[base + 96u + lane] = C1[r].thread_elements()[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0u) {
+            for (int r = 0; r < RT; ++r) {
+                const uint row = (rt0 + uint(r)) * 8u + fm;
+                if (row >= a.n_out) continue;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                for (uint k = 0; k < uint(KS); ++k) {
+                    const uint base = ((k * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+                    v0 += red[base + 0u  + lane];
+                    v1 += red[base + 32u + lane];
+                    if (two_tb) {
+                        v2 += red[base + 64u + lane];
+                        v3 += red[base + 96u + lane];
+                    }
+                }
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = v0;
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = v1;
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = v2;
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = v3;
+                }
+            }
+        }
+    }
+}
+
+#define GVMQ8(R, S, K) template [[host_name("gemv_mma_q8_" #R "_" #S "_" #K)]] kernel decltype(gemv_mma_q8<R, S, K>) gemv_mma_q8<R, S, K>;
+GVMQ8(1, 4, 1) GVMQ8(2, 4, 1) GVMQ8(1, 4, 4) GVMQ8(1, 8, 4) GVMQ8(1, 8, 8)
+#define GVMBF(R, S, K) template [[host_name("gemv_mma_bf16_" #R "_" #S "_" #K)]] kernel decltype(gemv_mma_bf16<R, S, K>) gemv_mma_bf16<R, S, K>;
+GVMBF(1, 4, 1) GVMBF(2, 4, 1) GVMBF(1, 4, 4) GVMBF(1, 8, 4)
+
+// ---- GPU load-time Q8_0 -> fragment-order (uint2 + half) repacking + peak-BW FP32 gemv_fq8 (T = 1..64) -------------
+struct RepackQ8Args {
+    uint n_in;
+    uint n_out;
+    uint row_bytes;
+    uint n_split;   // used by repack_q8_frag2 (rows < n_split from src0, rows >= n_split from src1)
+};
+
+// grid = (ceil(n_out / 8), n_in / 32, 1), tg = (32, 1, 1)
+kernel void repack_q8_frag(device const uchar* src [[buffer(0)]],
+                           device uint2* qw [[buffer(1)]],
+                           device half* sc [[buffer(2)]],
+                           constant RepackQ8Args& a [[buffer(3)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rt = tg.x, b = tg.y;
+    const uint nb = a.n_in >> 5;
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint row = rt * 8u + fm;
+    uint2 out = uint2(0u, 0u);
+    half d = half(0.0h);
+    if (row < a.n_out) {
+        device const uchar* blk = src + ulong(row) * a.row_bytes + b * 34u;
+        d = as_type<half>(*(device const ushort*)(blk));
+        const uint b0 = blk[2u  + fn], b1 = blk[3u  + fn];
+        const uint b2 = blk[10u + fn], b3 = blk[11u + fn];
+        const uint b4 = blk[18u + fn], b5 = blk[19u + fn];
+        const uint b6 = blk[26u + fn], b7 = blk[27u + fn];
+        out.x = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        out.y = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+    }
+    const ulong idx = ulong(rt) * nb + b;
+    qw[idx * 32u + lane] = out;
+    if (fn == 0u) sc[idx * 8u + fm] = d;
+}
+
+kernel void repack_q8_frag2(device const uchar* src0 [[buffer(0)]],
+                            device const uchar* src1 [[buffer(1)]],
+                            device uint2* qw [[buffer(2)]],
+                            device half* sc [[buffer(3)]],
+                            constant RepackQ8Args& a [[buffer(4)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rt = tg.x, b = tg.y;
+    const uint nb = a.n_in >> 5;
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint row = rt * 8u + fm;
+    uint2 out = uint2(0u, 0u);
+    half d = half(0.0h);
+    if (row < a.n_out) {
+        device const uchar* blk = (row < a.n_split)
+            ? (src0 + ulong(row) * a.row_bytes + b * 34u)
+            : (src1 + ulong(row - a.n_split) * a.row_bytes + b * 34u);
+        d = as_type<half>(*(device const ushort*)(blk));
+        const uint b0 = blk[2u  + fn], b1 = blk[3u  + fn];
+        const uint b2 = blk[10u + fn], b3 = blk[11u + fn];
+        const uint b4 = blk[18u + fn], b5 = blk[19u + fn];
+        const uint b6 = blk[26u + fn], b7 = blk[27u + fn];
+        out.x = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        out.y = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24);
+    }
+    const ulong idx = ulong(rt) * nb + b;
+    qw[idx * 32u + lane] = out;
+    if (fn == 0u) sc[idx * 8u + fm] = d;
+}
+
+// Software-prefetched 256-byte coalesced uint2 fragment-order FP32 simdgroup_float8x8 GEMV (T = 1..64).
+// Identical accumulation order for every T = 1..64, zero inner barriers, full FP32 math!
+template <int RT, int SG, int KS>
+kernel void gemv_fq8(device const uint2* qw [[buffer(0)]], device const half* sc [[buffer(1)]],
+                     device const float* xp [[buffer(2)]], device float* y [[buffer(3)]],
+                     constant GemvArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RS = SG / KS;
+    const uint t_base = tg.y * 16u;
+    if (t_base >= uint(NTOK)) return;
+    const uint nt_q = min(16u, uint(NTOK) - t_base);
+    const bool two_tb = (NTOK > 8) && (nt_q > 8u);
+    const uint nb = a.n_in >> 5;
+    const uint nrt_total = (a.n_out + 7u) >> 3;
+    const uint ks = (KS > 1) ? (uint(sgi) / uint(RS)) : 0u;
+    const uint rs = (KS > 1) ? (uint(sgi) % uint(RS)) : uint(sgi);
+    const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+    if (rt0 >= nrt_total) return;
+
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint b0 = (KS > 1) ? (nb * ks / uint(KS)) : 0u;
+    const uint b1 = (KS > 1) ? (nb * (ks + 1u) / uint(KS)) : nb;
+
+    device const uint2* wp[RT];
+    device const half* sp[RT];
+    for (int r = 0; r < RT; ++r) {
+        const uint rt = min(rt0 + uint(r), nrt_total - 1u);
+        wp[r] = qw + (ulong(rt) * nb) * 32u + lane;
+        sp[r] = sc + (ulong(rt) * nb) * 8u + fm;
+    }
+
+    float acc0[RT][2], acc1[RT][2];
+    for (int r = 0; r < RT; ++r) {
+        acc0[r][0] = 0.0f; acc1[r][0] = 0.0f;
+        acc0[r][1] = 0.0f; acc1[r][1] = 0.0f;
+    }
+
+    device const float* xp0 = xp + ulong(t_base) * a.x_stride;
+    device const float* xp1 = xp + ulong(t_base + 8u) * a.x_stride;
+
+    uint2 wcur[RT];
+    half dcur[RT];
+    if (b0 < b1) {
+        for (int r = 0; r < RT; ++r) { wcur[r] = wp[r][b0 * 32u]; dcur[r] = sp[r][b0 * 8u]; }
+    }
+    for (uint b = b0; b < b1; ++b) {
+        uint2 wn[RT];
+        half dn[RT];
+        const bool more = b + 1u < b1;
+        if (more) {
+            for (int r = 0; r < RT; ++r) { wn[r] = wp[r][(b + 1u) * 32u]; dn[r] = sp[r][(b + 1u) * 8u]; }
+        }
+        simdgroup_float8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, xp0 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B1, xp0 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B2, xp0 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_load(B3, xp0 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        simdgroup_float8x8 B4, B5, B6, B7;
+        if (two_tb) {
+            simdgroup_load(B4, xp1 + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B5, xp1 + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B6, xp1 + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B7, xp1 + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+        }
+        for (int r = 0; r < RT; ++r) {
+            const char4 c0 = as_type<char4>(wcur[r].x);
+            const char4 c1 = as_type<char4>(wcur[r].y);
+            simdgroup_float8x8 A0, A1, A2, A3;
+            A0.thread_elements()[0] = float(c0.x); A0.thread_elements()[1] = float(c0.y);
+            A1.thread_elements()[0] = float(c0.z); A1.thread_elements()[1] = float(c0.w);
+            A2.thread_elements()[0] = float(c1.x); A2.thread_elements()[1] = float(c1.y);
+            A3.thread_elements()[0] = float(c1.z); A3.thread_elements()[1] = float(c1.w);
+            simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_multiply_accumulate(C, A0, B0, C);
+            simdgroup_multiply_accumulate(C, A1, B1, C);
+            simdgroup_multiply_accumulate(C, A2, B2, C);
+            simdgroup_multiply_accumulate(C, A3, B3, C);
+            const float d = float(dcur[r]);
+            acc0[r][0] = fma(d, C.thread_elements()[0], acc0[r][0]);
+            acc1[r][0] = fma(d, C.thread_elements()[1], acc1[r][0]);
+            if (two_tb) {
+                simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(C1, A0, B4, C1);
+                simdgroup_multiply_accumulate(C1, A1, B5, C1);
+                simdgroup_multiply_accumulate(C1, A2, B6, C1);
+                simdgroup_multiply_accumulate(C1, A3, B7, C1);
+                acc0[r][1] = fma(d, C1.thread_elements()[0], acc0[r][1]);
+                acc1[r][1] = fma(d, C1.thread_elements()[1], acc1[r][1]);
+            }
+        }
+        if (more) {
+            for (int r = 0; r < RT; ++r) { wcur[r] = wn[r]; dcur[r] = dn[r]; }
+        }
+    }
+
+    if (KS == 1) {
+        for (int r = 0; r < RT; ++r) {
+            const uint row = (rt0 + uint(r)) * 8u + fm;
+            if (row < a.n_out) {
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = acc0[r][0];
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = acc1[r][0];
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = acc0[r][1];
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = acc1[r][1];
+                }
+            }
+        }
+    } else {
+        threadgroup float red[KS > 1 ? KS * RS * RT * 4 * 32 : 1];
+        for (int r = 0; r < RT; ++r) {
+            const uint base = ((ks * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+            red[base + 0u  + lane] = acc0[r][0];
+            red[base + 32u + lane] = acc1[r][0];
+            red[base + 64u + lane] = acc0[r][1];
+            red[base + 96u + lane] = acc1[r][1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0u) {
+            for (int r = 0; r < RT; ++r) {
+                const uint row = (rt0 + uint(r)) * 8u + fm;
+                if (row >= a.n_out) continue;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                for (uint k = 0; k < uint(KS); ++k) {
+                    const uint base = ((k * uint(RS) + rs) * uint(RT) + uint(r)) * 128u;
+                    v0 += red[base + 0u  + lane];
+                    v1 += red[base + 32u + lane];
+                    if (two_tb) {
+                        v2 += red[base + 64u + lane];
+                        v3 += red[base + 96u + lane];
+                    }
+                }
+                if (t_base + fn < uint(NTOK))      y[ulong(t_base + fn) * a.y_stride + row]      = v0;
+                if (t_base + fn + 1u < uint(NTOK)) y[ulong(t_base + fn + 1u) * a.y_stride + row] = v1;
+                if (two_tb) {
+                    if (t_base + 8u + fn < uint(NTOK))      y[ulong(t_base + 8u + fn) * a.y_stride + row]      = v2;
+                    if (t_base + 8u + fn + 1u < uint(NTOK)) y[ulong(t_base + 8u + fn + 1u) * a.y_stride + row] = v3;
+                }
+            }
+        }
+    }
+}
+#define GVFQ8(R, S, K) template [[host_name("gemv_fq8_" #R "_" #S "_" #K)]] kernel decltype(gemv_fq8<R, S, K>) gemv_fq8<R, S, K>;
+GVFQ8(1, 4, 1) GVFQ8(1, 4, 2) GVFQ8(2, 4, 1) GVFQ8(1, 4, 4) GVFQ8(1, 8, 4) GVFQ8(1, 8, 8)
 #endif   // STRATA_KQP_METAL_ON

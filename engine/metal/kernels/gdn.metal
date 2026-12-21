@@ -37,6 +37,10 @@ constant bool GDN_ROWS_C [[function_constant(31)]];
 constant bool gdn_rows = is_function_constant_defined(GDN_ROWS_C) && GDN_ROWS_C;
 constant bool GDN_GRP_C [[function_constant(34)]];
 constant bool gdn_grp = is_function_constant_defined(GDN_GRP_C) && GDN_GRP_C;
+// A single-sequence verify may retain its final state in a separate buffer.
+// The committed input remains available for replay if a suffix is rejected.
+constant bool GDN_SNAPSHOT_C [[function_constant(35)]];
+constant bool gdn_snapshot = is_function_constant_defined(GDN_SNAPSHOT_C) && GDN_SNAPSHOT_C;
 
 struct GdnArgs {
     uint h_k;        // 16
@@ -65,12 +69,14 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
                      device float* hist_out [[buffer(12)]],
                      device const uint* rinfo [[buffer(13), function_constant(gdn_rows)]],
                      device const uint* ginfo [[buffer(14), function_constant(gdn_grp)]],
+                     device float* state_out [[buffer(15), function_constant(gdn_snapshot)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int S = 128;
     threadgroup float qs[S], ks[S], vs[S];
     constexpr int RPT = S / IB;   // state rows per thread
-    threadgroup float red[IB][S];
+    threadgroup float kv_part[IB][S];
+    threadgroup float out_part[IB][S];
     threadgroup float part[32];
     threadgroup float gb[2];
     threadgroup float ys[S];
@@ -104,6 +110,7 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         for (int k = 0; k < 4; ++k) cw[k] = conv_w[ch * 4 + k];
     }
     float st[RPT];
+#pragma clang loop unroll_count(4)
     for (int r = 0; r < RPT; ++r) st[r] = state[((i0 + r) * hv + h) * S + j];
 
     const int commit_at = a.commit == 1u ? ntok_run : (a.commit >> 8) ? int(a.commit & 0xFFu) : 0;
@@ -149,22 +156,21 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
         // kv_j
         float kv = 0.0f;
         for (int r = 0; r < RPT; ++r) kv = fma(st[r], ks[i0 + r], kv);
-        red[ib][j] = kv;
+        kv_part[ib][j] = kv;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         kv = 0.0f;
-        for (int k = 0; k < IB; ++k) kv += red[k][j];
+        for (int k = 0; k < IB; ++k) kv += kv_part[k][j];
         const float delta = (vs[j] - g * kv) * be;
         float o = 0.0f;
         for (int r = 0; r < RPT; ++r) {
             st[r] = fma(g, st[r], ks[i0 + r] * delta);
             o = fma(st[r], qs[i0 + r], o);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        red[ib][j] = o;
+        out_part[ib][j] = o;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // the readout and the output norm: column j's o (every i-block thread of the column holds the same value)
         o = 0.0f;
-        for (int k = 0; k < IB; ++k) o += red[k][j];
+        for (int k = 0; k < IB; ++k) o += out_part[k][j];
         o = o * scale;
         const float osq = ib == 0 ? simd_sum(o * o) : 0.0f;
         if (ib == 0 && lane == 0) part[cb] = osq;
@@ -194,7 +200,8 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             // h < h_k own their q/k head (h == hk); v history: every head its own - to hist_out, NOT in place: a q/k
             // channel is read by the three threadgroups h % h_k at their start, and a threadgroup may start after its
             // owner has finished (seen on the 10-core M4); the caller swaps the two
-            for (int r = 0; r < RPT; ++r) state[((i0 + r) * hv + h) * S + j] = st[r];
+            device float* committed = gdn_snapshot ? state_out : state;
+            for (int r = 0; r < RPT; ++r) committed[((i0 + r) * hv + h) * S + j] = st[r];
             if (ch >= 0 && (tid >= 256 || h < int(a.h_k)))
                 for (int k = 0; k < 3; ++k) hist_out[ch * 3 + k] = hst[k];
         }

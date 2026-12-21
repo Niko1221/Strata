@@ -165,11 +165,30 @@ struct R9700LinearDinkelbach {
         12.26, 12.60, 12.94, 13.28, 13.62, 13.96, 14.30, 14.64
     };
 
+    // Calibrated directly to measured R9700 Q4S (.strata Balanced/Compact/Ultra) scalar-FP32 verify curve
+    // + ~1.55 ms DFlash2 draft: flat 14..16 ms for T=1..8, then ~+1.0 ms/tok across T=9..32 (HBM expert bandwidth).
+    static constexpr double kPriorQ4s[kMaxN + 1] = {
+        14.00, 14.50, 14.80, 15.20, 15.60, 16.00, 16.50, 17.00, 17.60,
+        18.60, 19.60, 20.60, 21.60, 22.60, 23.60, 24.60, 25.60,
+        26.60, 27.60, 28.60, 29.60, 30.60, 31.60, 32.60, 33.60,
+        34.60, 35.60, 36.60, 37.60, 38.60, 39.60, 40.60, 41.60
+    };
+
+    static inline bool& q4s_prior_flag() {
+        static bool on = false;
+        return on;
+    }
+
+    static inline void set_q4s_prior(bool on) {
+        q4s_prior_flag() = on;
+    }
+
     static inline double prior_of(int t) {
         const int idx = std::clamp(t, 0, kMaxN);
 #if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
         return kPriorCudaExact[idx];
 #else
+        if (q4s_prior_flag()) return kPriorQ4s[idx];
         return r9700_q4_draft_exact() ? kPriorExact[idx] : kPriorFast[idx];
 #endif
     }
@@ -291,7 +310,7 @@ struct R9700LinearDinkelbach {
             const double r_raw = std::clamp((double) plan.reach[u], 0.0, 1.0);
             if (r_raw <= 1e-5) break;
             double r_cal = (beta < 0.999) ? std::pow(r_raw, beta) : r_raw;
-            // Optional empirical rank calibration blend (off by default: pure reach^beta verified optimal in P4A2)
+            // Optional empirical rank calibration blend (off by default: pure reach^beta verified optimal)
             static const bool use_rank_ema = [] {
                 const char* e = std::getenv("STRATA_R9700_Q4_RANK_EMA");
                 return e && e[0] == '1';
