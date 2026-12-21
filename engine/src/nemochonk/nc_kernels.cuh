@@ -19,6 +19,8 @@ namespace strata::nemochonk {
 bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
+// HIP only: true on gfx1100..1103 / gfx1150/1151, where the Wave32 BF16 WMMA MXFP4 expert kernels exist.
+bool nc_mxfp4_hip_tc_available(int dev_id);
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -311,7 +313,12 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    const int32_t* d_group_pair_ids = nullptr, float* pair_out = nullptr);
+
+// HIP gfx11 atomic-free W2 reduction: latent_accum[t, :] = sum_k pair_out[(t*K + k), :].
+void nc_moe_pair_reduce_gpu(const float* pair_out, float* latent_accum,
+                            int T, int L, int K, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

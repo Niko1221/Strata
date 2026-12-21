@@ -760,7 +760,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaMemcpy(dw2, hw2.data(), w2b, cudaMemcpyHostToDevice);
         cudaMalloc(&d_lat, (size_t)T * L * 2);
         cudaMemcpy(d_lat, h_lat_bf16.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
-        cudaMalloc(&d_inter, (size_t)T * I * 2);
+        cudaMalloc(&d_inter, (size_t)T * (I + 32) * 2);
         cudaMalloc(&d_acc, (size_t)T * L * 4);
         cudaMalloc(&d_lat_q8, (size_t)T * nc_act_img_col_bytes(L));
         cudaMalloc(&d_glat_q8, (size_t)T * nc_act_img_col_bytes(L));
@@ -1328,7 +1328,7 @@ static bool test_mxfp4_w1_grouped_non_mult16() {
     GpuExpertGroup* d_grp = nullptr;
     int32_t* d_toks = nullptr;
     cudaMalloc(&d_x, h_x_bf16.size() * 2);
-    cudaMalloc(&d_inter, (size_t)T * I * 2);
+    cudaMalloc(&d_inter, (size_t)T * (I + 32) * 2);
     cudaMalloc(&d_w1p, w1p);
     cudaMalloc(&d_w1s, w1s);
     cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
@@ -1689,13 +1689,16 @@ static bool test_gpu_sampling() {
 
 static bool test_mxfp4_tc_grouped_parity() {
 #if defined(STRATA_USE_HIP)
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
-    return true;
-#endif
+    if (!nc_mxfp4_hip_tc_available(0)) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on this HIP device (no gfx11 WMMA)\n");
+        return true;
+    }
+#else
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
     }
+#endif
     const int T = 32, L = 768, I = 768;
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
@@ -1717,20 +1720,22 @@ static bool test_mxfp4_tc_grouped_parity() {
     }
     std::vector<int32_t> h_toks(T);
     std::vector<float> h_wts(T, 0.5f);
-    for (int t = 0; t < T; ++t) h_toks[t] = t;
+    for (int t = 0; t < T; ++t) h_toks[t] = (t * 5 + 1) % T;  // non-identity permutation
 
     uint8_t *dw1p, *dw1s, *dw2p, *dw2s;
     __nv_bfloat16 *d_lat, *d_inter;
     float *d_acc_ref, *d_acc_tc, *d_wts;
-    int32_t *d_toks;
+    int32_t *d_toks, *d_pair_ids;
+    float *d_pair_out;
     GpuExpertGroup *d_grp;
     cudaMalloc(&dw1p, h_w1p.size()); cudaMalloc(&dw1s, h_w1s.size());
     cudaMalloc(&dw2p, h_w2p.size()); cudaMalloc(&dw2s, h_w2s.size());
     cudaMalloc(&d_lat, h_lat_bf16.size() * 2);
-    cudaMalloc(&d_inter, (size_t)T * I * 2);
+    cudaMalloc(&d_inter, (size_t)T * (I + 32) * 2);
     cudaMalloc(&d_acc_ref, (size_t)T * L * 4);
     cudaMalloc(&d_acc_tc, (size_t)T * L * 4);
     cudaMalloc(&d_toks, T * 4); cudaMalloc(&d_wts, T * 4);
+    cudaMalloc(&d_pair_ids, T * 4); cudaMalloc(&d_pair_out, (size_t)T * L * 4);
     cudaMalloc(&d_grp, sizeof(GpuExpertGroup));
 
     cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice);
@@ -1740,7 +1745,11 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(d_toks, h_toks.data(), T * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_wts, h_wts.data(), T * 4, cudaMemcpyHostToDevice);
-    GpuExpertGroup hgrp_tc{dw1p, dw1s, dw2p, dw2s, 0, T};
+    // pair ids = token_id*K + k (K=1), matching the engine's pair_out convention; pair ids are the token ids here.
+    cudaMemcpy(d_pair_ids, h_toks.data(), T * 4, cudaMemcpyHostToDevice);
+    std::vector<GpuExpertGroup> hgrp_tc;
+    hgrp_tc.push_back(GpuExpertGroup{dw1p, dw1s, dw2p, dw2s, 0, 20});
+    hgrp_tc.push_back(GpuExpertGroup{dw1p, dw1s, dw2p, dw2s, 20, T - 20});
     std::vector<GpuExpertGroup> hgrp_ref;
     for (int off = 0; off < T; off += 8) {
         hgrp_ref.push_back(GpuExpertGroup{dw1p, dw1s, dw2p, dw2s, off, std::min(8, T - off)});
@@ -1748,14 +1757,19 @@ static bool test_mxfp4_tc_grouped_parity() {
     GpuExpertGroup* d_grp_ref = nullptr;
     cudaMalloc(&d_grp_ref, hgrp_ref.size() * sizeof(GpuExpertGroup));
     cudaMemcpy(d_grp_ref, hgrp_ref.data(), hgrp_ref.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_grp, &hgrp_tc, sizeof(hgrp_tc), cudaMemcpyHostToDevice);
+    GpuExpertGroup* d_grp_tc = nullptr;
+    cudaMalloc(&d_grp_tc, hgrp_tc.size() * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_grp_tc, hgrp_tc.data(), hgrp_tc.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
 
     cudaMemset(d_acc_ref, 0, (size_t)T * L * 4);
-    cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
+    cudaMemset(d_pair_out, 0xFF, (size_t)T * L * 4);
     nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_ref, (int)hgrp_ref.size(), d_toks, d_wts, d_inter, d_acc_ref, L, I, clamp_s, nullptr, false);
-    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_tc, (int)hgrp_tc.size(), d_toks, d_wts, d_inter, d_pair_out, L, I, clamp_s, nullptr, true,
+                                 d_pair_ids, d_pair_out);
+    nc_moe_pair_reduce_gpu(d_pair_out, d_acc_tc, T, L, 1, nullptr);
     cudaDeviceSynchronize();
     cudaFree(d_grp_ref);
+    cudaFree(d_grp_tc);
 
     std::vector<float> ref((size_t)T * L), tc((size_t)T * L);
     cudaMemcpy(ref.data(), d_acc_ref, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
@@ -1767,6 +1781,14 @@ static bool test_mxfp4_tc_grouped_parity() {
         nb  += (double)tc[i] * tc[i];
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    double max_abs = 0.0, max_ref = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        max_abs = std::max(max_abs, (double)std::fabs(ref[i] - tc[i]));
+        max_ref = std::max(max_ref, (double)std::fabs(ref[i]));
+    }
+    std::printf("[CHECK] MXFP4 grouped multi-group permuted pair_out: cos=%.7f max_abs_diff=%.3e max_ref=%.3e\n",
+                cos_sim, max_abs, max_ref);
+    bool parity_ok = (cos_sim > 0.99999) && (max_abs <= 1e-3 * (max_ref + 1.0));
     cudaEvent_t ev0, ev1, ev2;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
     // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
@@ -1781,7 +1803,7 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMalloc(&dw1p_s, hw1p_s.size()); cudaMalloc(&dw1s_s, hw1s_s.size());
     cudaMalloc(&dw2p_s, hw2p_s.size()); cudaMalloc(&dw2s_s, hw2s_s.size());
     cudaMalloc(&d_lat_s, (size_t)T * L_sat * 2);
-    cudaMalloc(&d_inter_s, (size_t)G_sat * T * I_sat * 2);
+    cudaMalloc(&d_inter_s, (size_t)G_sat * T * (I_sat + 32) * 2);
     cudaMalloc(&d_acc_s, (size_t)T * L_sat * 4);
     cudaMalloc(&d_toks_s, (size_t)G_sat * T * 4);
     cudaMalloc(&d_wts_s, (size_t)G_sat * T * 4);
@@ -1829,7 +1851,8 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.999;
+    cudaFree(d_pair_ids); cudaFree(d_pair_out);
+    return parity_ok && cos_sim > 0.999;
 }
 
 static bool test_mmproj_gguf() {
