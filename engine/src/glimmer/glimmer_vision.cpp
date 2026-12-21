@@ -508,10 +508,18 @@ struct GlimmerVision::Impl {
         RawTensor r;
         r.data = file_buf.data() + data_offset + ti.offset;
         r.type = ti.type;
+        constexpr int64_t kMaxInt = static_cast<int64_t>(std::numeric_limits<int>::max());
         if (ti.dims.size() == 1) {
+            if (ti.dims[0] <= 0 || ti.dims[0] > kMaxInt) {
+                throw std::runtime_error("mmproj tensor has invalid shape: " + name);
+            }
             r.n_in = static_cast<int>(ti.dims[0]);
             r.n_out = 1;
         } else if (ti.dims.size() >= 2) {
+            if (ti.dims[0] <= 0 || ti.dims[0] > kMaxInt ||
+                ti.dims[1] <= 0 || ti.dims[1] > kMaxInt) {
+                throw std::runtime_error("mmproj tensor has invalid shape: " + name);
+            }
             r.n_in = static_cast<int>(ti.dims[0]);
             r.n_out = static_cast<int>(ti.dims[1]);
         }
@@ -523,11 +531,21 @@ struct GlimmerVision::Impl {
             if (r.row_bytes == 0 || static_cast<size_t>(r.n_out) > avail / r.row_bytes) {
                 throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
             }
-        } else if (r.type == 0) {
-            size_t total = 1;
-            for (int64_t d : ti.dims) total *= static_cast<size_t>(d);
-            if (total > avail / sizeof(float)) {
-                throw std::runtime_error("mmproj F32 tensor exceeds file bounds: " + name);
+        } else {
+            if (r.row_bytes == 0) {
+                throw std::runtime_error("mmproj tensor has unsupported type: " + name);
+            }
+            const size_t max_rows = avail / r.row_bytes;
+            size_t n_rows = 1;
+            for (size_t d = 1; d < ti.dims.size(); ++d) {
+                if (ti.dims[d] <= 0) {
+                    throw std::runtime_error("mmproj tensor has invalid shape: " + name);
+                }
+                const size_t dim = static_cast<size_t>(ti.dims[d]);
+                if (dim > max_rows / n_rows) {
+                    throw std::runtime_error("mmproj tensor exceeds file bounds: " + name);
+                }
+                n_rows *= dim;
             }
         }
         return r;

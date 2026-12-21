@@ -484,12 +484,12 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
     const int nb32 = n_in >> 5;
     const size_t rbytes = static_cast<size_t>(chunks) * 144u;
 
-    __shared__ alignas(16) uint8_t sw[2][16][144];
+    __shared__ alignas(16) uint8_t sw[3][16][144];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[2][BN][272];
-            float dx[2][BN][8];
-            float xs[2][BN][8];
+            alignas(16) int8_t xq[3][BN][272];
+            float dx[3][BN][8];
+            float xs[3][BN][8];
         } act;
         float red[8][BN][17];
     } u;
@@ -539,7 +539,7 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
 
-    stage_chunk(0, 0);
+    if (chunks > 0) stage_chunk(0, 0);
     if (chunks > 1) stage_chunk(1, 1);
 
     float acc[NTILES][4];
@@ -551,6 +551,7 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
     const int b = warp;
     const int j = b >> 1;
     const int hi = b & 1;
+    int slot = 0;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         if (chunk + 1 < chunks) {
@@ -559,8 +560,11 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
             asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
+        if (chunk + 2 < chunks) {
+            const int nslot = (slot == 0) ? 2 : (slot - 1);
+            stage_chunk(chunk + 2, nslot);
+        }
 
-        const int slot = chunk & 1;
         const uint8_t* blk0 = sw[slot][g];
         const uint8_t* blk1 = sw[slot][g + 8];
         const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
@@ -593,10 +597,10 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_multi_cpasync(
             acc[nt][2] = fmaf(ds1 * u.act.dx[slot][t0][b], static_cast<float>(d[2]), fmaf(-ms1, u.act.xs[slot][t0][b], acc[nt][2]));
             acc[nt][3] = fmaf(ds1 * u.act.dx[slot][t1][b], static_cast<float>(d[3]), fmaf(-ms1, u.act.xs[slot][t1][b], acc[nt][3]));
         }
-        __syncthreads();
-        if (chunk + 2 < chunks) stage_chunk(chunk + 2, slot);
+        slot = (slot == 2) ? 0 : (slot + 1);
     }
 
+    __syncthreads();
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
