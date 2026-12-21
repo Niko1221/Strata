@@ -12,7 +12,7 @@ Muse-Glimmer-1.5-30B-Uncensored IQ4_XS, one RTX 4080 SUPER (16 GiB), Q8 KV.
 | 1 | engine (`feat/muse-glimmer-engine-pr`) | the native CUDA/HIP engine: loader + type gate, 52-layer forward, batched prefill, single-token decode, reference checker, parity scripts | merged in #10562 |
 | 2 | serve (`feat/muse-glimmer-serve-pr`) | Muse chat channels, ATEM tool dialect parser, forced tool_choice, thinking switch, SSE, ten parser defects from the audit | merged in #10562 |
 | 3 | performance (`feat/muse-glimmer-q8-perf-pr`) | Q8 attention, activation reuse, fused projections, TC prefill wiring, split-KV decode, the two full benchmark matrices | merged in #10562 |
-| 4 | combined engine (`feat/muse-glimmer-combined`) | cobra91's engine subtree as the opt-in `strata-glimmer` target with two reviewed fixes (SWA ring clamp, BF16 selector conversion — both answering @dlaszlo's SWA wraparound and Q4_0 selector-codebook reproductions on #10460, reported before our fix commits) | merged in #10562 |
+| 4 | combined engine (`feat/muse-glimmer-combined`) | cobra91's engine subtree as the opt-in `strata-glimmer` target with two reviewed fixes (SWA ring clamp, BF16 selector conversion - both answering @dlaszlo's SWA wraparound and Q4_0 selector-codebook reproductions on #10460, reported before our fix commits) | merged in #10562 |
 | 5 | single binary | `strata` dispatches `muse-glimmer` in-process and links the glimmer subtree behind `--glimmer` (default stays muse-glimmer); `strata-glimmer` is a thin main over the same library, `strata-muse` the standalone entry point, `strata-muse-ref` the exactness checker | in #10562 |
 
 The three original PRs (#10413 engine, #10414 serving, #10415 performance) are superseded and closed
@@ -92,7 +92,7 @@ Every merged piece keeps its commit message and this table names the author; rev
 | DFlash correctness | plain == draft token stream | 2,050-token reproduction, 639-token tool prompt |
 | drafter fit at 131k | Q8/Q4 do not fit; Q2 accepts 3/106 | `docs/MUSE_GLIMMER.md` drafter section |
 | Q4_0 reader gate | 2,771,812,352/2,771,812,352 elements bit-exact vs dequant_row | `tests/q4_0_block_reader_bitexact_test.cpp` over dflash-official-Q4_0.gguf |
-| drafter A/B (32-tok probe) | AtomicChat Q4_0 6% · Unsloth Q4_K_M 8.8% · Q8_0 14% (both files, same checkpoint) | same target/prompt/flags, `MUSE_DFLASH_TRACE=1` |
+| drafter A/B (32-tok probe) | AtomicChat Q4_0 6% | Unsloth Q4_K_M 8.8% | Q8_0 14% (both files, same checkpoint) | same target/prompt/flags, `MUSE_DFLASH_TRACE=1` |
 | combined image + drafter | answer token-correct, wall 215.6 -> 143.1 s, accepted 0% -> 30% (118/396) | HTTP `img=` request, 10k budget, Q4_K_M drafter |
 | drafter VRAM triangle | Q8_0 (2.78 GiB) OOMs the GPU projector mid-request; Q4_K_M keeps 5.2 GiB free | IQ2_XS target + mmproj + `--dflash`, `muse_impl.cuh:2029` |
 | long-context matrix | decode 10.2 t/s at 65k, prefill 112 t/s at 65k | PR #10562 matrix tables |

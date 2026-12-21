@@ -20,6 +20,10 @@
  ],
  "ignore": [
   {
+   "path": "README.md",
+   "reason": "language-switcher labels only: Espanol/Francais/Portugues, 简体中文, 日本語 keep their own glyphs (converting them would be wrong); every other glyph in the file is ASCII"
+  },
+  {
    "path": "docs/lang",
    "reason": "deliberate non-ASCII: human-language documentation translations (zh-CN and friends); the CJK text is the content itself"
   },

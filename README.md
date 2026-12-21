@@ -9,9 +9,9 @@
 <p align="center">Chat, code and work with images, locally.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="#models">Models</a> | <a href="#install"><b>Install</b></a> |
+  <a href="#hardware">Hardware</a> | <a href="#tools">Tools</a> |
+  <a href="#help">Help</a> | <a href="#support-strata">Support</a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+<p align="center"><sub><b>English</b> | <a href="docs/lang/README.zh-CN.md">简体中文</a> | <a href="docs/lang/README.ja.md">日本語</a> | <a href="docs/lang/README.de.md">Deutsch</a> | <a href="docs/lang/README.fr.md">Français</a> | <a href="docs/lang/README.es.md">Español</a> | <a href="docs/lang/README.pt-BR.md">Português</a> | <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
@@ -39,7 +39,7 @@ Optional sidecars: **DMTP-5 drafter** (1.00 GiB) and **Vision** (1.62 GiB).
 
 Starts on an 8 GiB graphics card with RAM or SSD overflow, and runs faster with more memory.
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Engine guide](docs/NEMOCHONK.md)
+[Strata packs on Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) | [Engine guide](docs/NEMOCHONK.md)
 
 </details>
 
@@ -65,9 +65,9 @@ Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster
 
 | Provider | Choices |
 | --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
+| **ISTA-DASLab | recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
 | **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
+| **Gyro | agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
 | **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
 
 [Compare sizes, memory needs and compatibility](docs/MODELS.md).
@@ -105,13 +105,13 @@ One pack runs on every supported computer, placing experts on the graphics card,
 </details>
 
 <details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B | Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
 
 **Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
 
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
+[Model guide and compatibility](docs/QWEN36.md) | [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
 
 </details>
 
@@ -126,7 +126,7 @@ One pack runs on every supported computer, placing experts on the graphics card,
 
 SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) | [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 
 </details>
 
@@ -140,12 +140,12 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 
 ### Desktop app
 
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
+**[Download Strata for Windows, Linux or Mac ->](https://github.com/Niko1221/Strata/releases/latest)**
 
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.36-windows-x64-setup.exe` | `Strata-0.2.36-linux-x86_64.AppImage` | `Strata-0.2.36-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
@@ -190,7 +190,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 <a id="build-from-source"></a>
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+[Build from source](docs/SOURCE_INSTALL.md) | [Docker](docs/DOCKER.md) | [Full install guide](docs/INSTALL.md)
 
 <a id="what-you-need"></a>
 
@@ -198,20 +198,20 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 | Supported hardware | Guide |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** · Windows & Linux | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows & Linux | [Older NVIDIA GPUs](docs/OLDER_GPUS.md) · [V100](docs/NVIDIA_V100.md) |
-| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **Intel Arc Pro B70 / B-Series** · Windows & Linux | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
-| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | Windows & Linux | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** | Windows & Linux | [Older NVIDIA GPUs](docs/OLDER_GPUS.md) | [V100](docs/NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** | Windows & Linux | [AMD setup](docs/AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** | Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max | Strix Halo** | Windows & Linux | [Strix Halo setup](docs/STRIX_HALO.md) |
+| **Intel Arc Pro B70 / B-Series** | Windows & Linux | [Intel setup](docs/INTEL_ARC.md) |
+| **Apple Silicon | M1 or newer** | macOS | [Mac setup](docs/MAC.md) |
+| **NVIDIA DGX Spark** | Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
 ## Tools
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+**Claude Code | Codex CLI | OpenCode | oh-my-pi | pi.dev | Hermes Agent | OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
 
 Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
 
@@ -222,8 +222,8 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 ## Help
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+[All guides](docs) | [Troubleshooting](docs/TROUBLESHOOTING.md) | [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) |
+[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) | [How it works](docs/HOW_IT_WORKS.md) | [Contribute](.github/CONTRIBUTING.md)
 
 ## Sponsors of Strata
 
@@ -284,11 +284,11 @@ Thank you to everyone who supports Strata.
 
 All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
 
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
+[MIT license](LICENSE) | [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) | [Privacy](docs/SAFETY.md)
 
 <a id="option-c-let-your-ai-set-it-up"></a>
 
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
+<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> | <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
 
 **Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
 

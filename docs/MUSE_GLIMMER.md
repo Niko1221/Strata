@@ -16,7 +16,7 @@ number in the forward:
 - **The sliding-window KV ring**: the pack's `attention.sliding_window_pattern` marks 39 of the 52
   layers as windowed (`swa` = 2048 cells). Those layers keep only their window; the 13 full
   layers stay linear. **Only the windowed layers apply RoPE to Q and K.** Full-attention layers
-  use normalized Q and K without rotation (NoPE). For this pack those are layers 3, 7, …, 51
+  use normalized Q and K without rotation (NoPE). For this pack those are layers 3, 7, ..., 51
   (zero-based). This applies both when processing the prompt and when decoding the reply.
 
 ## Running it
@@ -64,7 +64,7 @@ head of layer `l`'s FFN the engine waits that layer's blob and issues the copy f
 `slots - 1` ahead on a second, non-blocking stream, so a layer's 213 MiB transfer runs under the
 previous layer's GEMVs. The default of two slots prefetches one layer; values below two are raised
 to two. Two events per slot order the copy stream against the compute stream. The bytes
-copied are the quantized bytes themselves, so a tiered build is bit-identical to a resident one —
+copied are the quantized bytes themselves, so a tiered build is bit-identical to a resident one -
 greedy output is the same at every split tested.
 
 The cost is bandwidth, and the ceiling is the platform, not the kernel: a raw pinned host-to-device
@@ -411,6 +411,6 @@ references include LeoStehlik/skeptikal-strata and Francesco Moca's MIT-licensed
 see the notice in `engine/src/glimmer/hip/LICENSE.gufo`. The AVX2 Q4_K x Q8_K dot used by the
 CPU FFN path is the tree's cleanroom rewrite in `engine/src/glimmer/hip/muse_cpu_q8.hpp`.
 Not ported from #55: its separate GENI still-image reader (`muse_vision.cpp`) and server
-selection by executable — this engine feeds pictures through `--mmproj` / `img=` with the
+selection by executable - this engine feeds pictures through `--mmproj` / `img=` with the
 boundary tokens and span rules of the Vision section above, and a second image protocol would
 fork that path. No model files or external worker binaries are included.
