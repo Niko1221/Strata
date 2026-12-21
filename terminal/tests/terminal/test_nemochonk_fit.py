@@ -269,8 +269,8 @@ B580 = {"index": 0, "name": "Intel Arc B580", "arch": "", "vram_gb": 11.9}
 
 
 class DraftingDefault(unittest.TestCase):
-    """0.2.36: Fast Partial-MTP (0.35 GiB) is ON by default across all verified winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
-    gb10 DGX Spark, rdna4, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70, and Metal Mac); explicit --mtp off/on always wins; older unsupported cards refuse --mtp on cleanly."""
+    """0.2.36: Fast Partial-MTP (0.35 GiB) is ON by default across verified winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
+    volta 16 GB+, rdna4, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70, and Metal Mac); GB10 DGX Spark stays OFF by default (ncx_arch.hpp drafting_default_on = false); explicit --mtp off/on always wins; older unsupported cards refuse --mtp on cleanly."""
 
     def test_the_engine_class_of_a_card(self):
         self.assertEqual(F.draft_arch(RTX5090, "cuda"), "bw_big")
@@ -311,8 +311,8 @@ class DraftingDefault(unittest.TestCase):
             self.assertFalse(F.default_dmtp5(backend, c), (backend, c and c["name"]))
         self.assertTrue(F.default_dmtp5("hip", STRIX_HALO, unified=True))
         self.assertTrue(F.default_dmtp5("hip", None, unified=True))         # Strix Halo unified pool
-        self.assertTrue(F.default_dmtp5("cuda", GB10, unified=True))
-        self.assertTrue(F.default_dmtp5("cuda", None, unified=True))        # DGX Spark unified pool
+        self.assertFalse(F.default_dmtp5("cuda", GB10, unified=True))       # DGX Spark: ncx_arch.hpp drafting_default_on = false
+        self.assertFalse(F.default_dmtp5("cuda", None, unified=True))       # DGX Spark unified pool
         self.assertTrue(F.default_dmtp5("metal"))                           # Apple Silicon Mac
 
     def test_the_plan_default_per_card(self):
@@ -326,7 +326,7 @@ class DraftingDefault(unittest.TestCase):
             p = N.plan(build, [c["vram_gb"]], 128, card=c, backend=backend)
             self.assertEqual(p["dmtp5"], want, (c["name"], build))
         self.assertFalse(N.plan("Ultra", [96], 128)["dmtp5"])                 # no card dict: not known, off
-        self.assertTrue(N.plan("Ultra", [], 128, unified=True, backend="cuda", card=GB10)["dmtp5"])         # DGX Spark
+        self.assertFalse(N.plan("Ultra", [], 128, unified=True, backend="cuda", card=GB10)["dmtp5"])        # DGX Spark: off by default
         self.assertTrue(N.plan("Ultra", [], 128, unified=True, backend="hip", card=STRIX_HALO)["dmtp5"])    # Strix Halo
 
     def test_a_16gb_card_drafts_and_fits_512k_with_fast_partial_mtp(self):
@@ -354,15 +354,23 @@ class DraftingDefault(unittest.TestCase):
             self.assertNotIn("--dmtp5", out["args"])
             self.assertFalse(out["dmtp5_planned"])                          # setup downloads nothing
         self.assertFalse(N.plan("Compact", [11.0], 128, card=RTX2080, dmtp5="off")["dmtp5_refused"])
-        # Unified winning pools (DGX Spark GB10, Strix Halo RDNA3.5) draft ON by default and honor --mtp off
-        for c, backend in ((GB10, "cuda"), (STRIX_HALO, "hip")):
-            out = N.launch_plan("Compact", [], 128.0, backend=backend, unified=True, dmtp5_path="/m/D.strata", card=c)
-            self.assertTrue(out["dmtp5_planned"], c["name"])
-            self.assertFalse(out["dmtp5_refused"], c["name"])
-            self.assertIn("--dmtp5", out["args"])
-            off = N.launch_plan("Compact", [], 128.0, backend=backend, unified=True, dmtp5="off", dmtp5_path="/m/D.strata", card=c)
-            self.assertFalse(off["dmtp5_planned"], c["name"])
-            self.assertNotIn("--dmtp5", off["args"])
+        # Strix Halo (RDNA3.5) drafts ON by default and honors --mtp off
+        out = N.launch_plan("Compact", [], 128.0, backend="hip", unified=True, dmtp5_path="/m/D.strata", card=STRIX_HALO)
+        self.assertTrue(out["dmtp5_planned"], STRIX_HALO["name"])
+        self.assertFalse(out["dmtp5_refused"], STRIX_HALO["name"])
+        self.assertIn("--dmtp5", out["args"])
+        off = N.launch_plan("Compact", [], 128.0, backend="hip", unified=True, dmtp5="off", dmtp5_path="/m/D.strata", card=STRIX_HALO)
+        self.assertFalse(off["dmtp5_planned"], STRIX_HALO["name"])
+        self.assertNotIn("--dmtp5", off["args"])
+        # DGX Spark (GB10) stays OFF by default (ncx_arch.hpp drafting_default_on = false) and honors explicit --mtp on
+        gb_auto = N.launch_plan("Compact", [], 128.0, backend="cuda", unified=True, dmtp5_path="/m/D.strata", card=GB10)
+        self.assertFalse(gb_auto["dmtp5_planned"], GB10["name"])
+        self.assertFalse(gb_auto["dmtp5_refused"], GB10["name"])
+        self.assertNotIn("--dmtp5", gb_auto["args"])
+        gb_on = N.launch_plan("Compact", [], 128.0, backend="cuda", unified=True, dmtp5="on", dmtp5_path="/m/D.strata", card=GB10)
+        self.assertTrue(gb_on["dmtp5_planned"], GB10["name"])
+        self.assertFalse(gb_on["dmtp5_refused"], GB10["name"])
+        self.assertIn("--dmtp5", gb_on["args"])
 
     def test_a_drafting_card_gets_the_shard_the_flag_and_a_lower_budget(self):
         # Default on 32 GB RTX 5090: vision defaults to CPU (<40 GB policy), so only Fast Partial-MTP (0.35 GiB) is held back

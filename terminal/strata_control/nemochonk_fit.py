@@ -354,7 +354,7 @@ def drafts_here(backend: str | None, card: dict | None = None, unified: bool = F
 
 def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, backend: str | None = "cuda", card: dict | None = None) -> bool:
     """Is the DMTP5 drafter in this start: `off` always wins; `on` wins where the card drafts at all (drafts_here); nothing said (or `auto`) is the family default
-    (nemochonk_family.default_dmtp5: all verified Fast Partial-MTP winning classes including unified GB10/Strix Halo and SYCL B70; discrete cards under 12 GiB stay off by default)."""
+    (nemochonk_family.default_dmtp5: verified Fast Partial-MTP winning classes including unified Strix Halo and SYCL B70; GB10 DGX Spark and discrete cards under 12 GiB stay off by default)."""
     word = dmtp5_word(choice)
     if word == "off":
         return False

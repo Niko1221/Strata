@@ -259,8 +259,8 @@ DEFAULT_DMTP5_METAL = True
 #: app's mirror of it (app/host NEMOCHONK_DEFAULT_DMTP5) shows a config without the key as off, which is what it runs (serve makes --dmtp5 from the key only).
 DRAFT_DEFAULT_BACKENDS = ("cuda", "hip", "sycl")
 DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")     # classes with Fast Partial-MTP DMTP-5 support
-#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across all verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, GB10 DGX Spark, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac); explicit --mtp off/on always wins.
-DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
+#: 0.2.36: Fast Partial-MTP (0.31-0.34 GiB VRAM) is ON by default across verified winning classes (BW_BIG, BW_SMALL 16 GB+, Ada 24 GB+, Ampere 24 GB+, Volta 16 GB+, RDNA4, RDNA3 20 GB+, RDNA3.5 Strix Halo, Intel Arc B70 SYCL, and Metal Mac). GB10 (DGX Spark) stays OFF by default to match ncx_arch.hpp drafting_default_on = false; explicit --mtp off/on always wins.
+DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "rdna4", "rdna3", "rdna35", "sycl")
 DRAFT_DEFAULT_MIN_VRAM_GIB = {
     "bw_big": 15.0,
     "bw_small": 15.0,   # 16 GB+ Blackwell (RTX 5080 / 5070 Ti / 5060 Ti 16G)
@@ -357,8 +357,8 @@ def draft_arch(card: dict | None, backend: str | None = None) -> str | None:
 
 
 def default_dmtp5(backend: str | None = None, card: dict | None = None, unified: bool = False, resident: float | None = None, vram_gib: float | None = None) -> bool:
-    """The drafting default of a start (nothing said, or `auto`): ON for Metal Mac and all verified Fast Partial-MTP winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
-    gb10 DGX Spark, rdna4 16 GB+, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70); OFF for smaller/untested cards or unknown discrete cards."""
+    """The drafting default of a start (nothing said, or `auto`): ON for Metal Mac and verified Fast Partial-MTP winning classes (bw_big, bw_small 16 GB+, ada 24 GB+, ampere 24 GB+,
+    volta 16 GB+, rdna4 16 GB+, rdna3 20 GB+, rdna35 Strix Halo, sycl Arc Pro B70); OFF for GB10 DGX Spark (ncx_arch.hpp drafting_default_on = false), smaller/untested cards, or unknown discrete cards."""
     b = str(backend or "").strip().lower()
     if b == "metal":
         return DEFAULT_DMTP5_METAL
@@ -367,7 +367,7 @@ def default_dmtp5(backend: str | None = None, card: dict | None = None, unified:
     if b not in DRAFT_DEFAULT_BACKENDS:
         return DEFAULT_DMTP5
     if unified and card is None:
-        return b in ("cuda", "hip")
+        return b == "hip"
     arch = draft_arch(card, b)
     if arch not in DRAFT_DEFAULT_ARCHES:
         return DEFAULT_DMTP5
