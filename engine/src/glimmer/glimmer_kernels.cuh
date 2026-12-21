@@ -434,7 +434,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope, int sw_win,
-                                  bool interleaved_rope = true) {
+                                  bool interleaved_rope = true,
+                                  const int* __restrict__ tree_pos_off = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -472,7 +473,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     x1 = x1 * inv * nw[i1];
 
     if (use_rope) {
-        const float pos = static_cast<float>(pos0 + row);
+        const float pos = static_cast<float>(pos0 + (tree_pos_off ? tree_pos_off[row] : row));
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         const float angle = pos * freq;
         float sn, cs;
@@ -1006,7 +1007,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
     const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale, int num_splits) {
+    int sw_win, int kv_cap, bool causal, float scale, int num_splits,
+    const int* __restrict__ tree_pos_off = nullptr,
+    const uint16_t* __restrict__ tree_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1111,9 +1114,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
-                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int rr = row0 + r;
+                const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
+                const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
+                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
+                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const bool allow = (!tree_mask || abs_k < pos0) ? true
+                                 : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
+                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x,
@@ -1205,7 +1213,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale, int num_splits) {
+    int sw_win, int kv_cap, bool causal, float scale, int num_splits,
+    const int* __restrict__ tree_pos_off = nullptr,
+    const uint16_t* __restrict__ tree_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 32;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1295,9 +1305,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
             const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
-                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int rr = row0 + r;
+                const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
+                const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
+                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
+                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const bool allow = (!tree_mask || abs_k < pos0) ? true
+                                 : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
+                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf0.x,
@@ -1467,7 +1482,9 @@ __global__ void __launch_bounds__(256, 3) k_gqa_attention_kvq_split_s1(
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale, int num_splits) {
+    int sw_win, int kv_cap, bool causal, float scale, int num_splits,
+    const int* __restrict__ tree_pos_off = nullptr,
+    const uint16_t* __restrict__ tree_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
     constexpr float kLog2e = 1.4426950408889634074f;
@@ -1563,9 +1580,14 @@ __global__ void __launch_bounds__(256, 3) k_gqa_attention_kvq_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
-                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int rr = row0 + r;
+                const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
+                const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
+                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
+                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const bool allow = (!tree_mask || abs_k < pos0) ? true
+                                 : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
+                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x, fmaf(qv[hq][r][1], kf.y, fmaf(qv[hq][r][2], kf.z, qv[hq][r][3] * kf.w)));
@@ -3743,7 +3765,8 @@ __global__ void k_verify_exp_race(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint64_t pos0) {
+    uint64_t seed, uint64_t pos0,
+    const int* __restrict__ tree_pos_off = nullptr) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
@@ -3805,7 +3828,7 @@ __global__ void k_verify_exp_race(
             }
             return;
         }
-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(tree_pos_off ? tree_pos_off[row] : row);
         const double inv_td = static_cast<double>(inv_temp);
         int bval = 0;
         double best_sc = -INFINITY;
@@ -5231,6 +5254,41 @@ __global__ void __launch_bounds__(256, 2) k_gqa_flash_tc_prefill_kvq_q8t_async(
     (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
     (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)kv_cap; (void)scale;
 #endif
+// In-place KV compaction for accepted DFlash-2 tree path (safe because path_nodes[i] >= i).
+// Grid: (n_kv), Block: 128 (head_dim=128)
+__global__ void k_compact_tree_kv_fp16(
+    __half* __restrict__ cache_k, __half* __restrict__ cache_v,
+    const int32_t* __restrict__ path_nodes, int base_pos, int path_len,
+    int n_kv, int head_dim, int kv_cap) {
+    const int kvh = blockIdx.x, d = threadIdx.x;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    for (int i = 1; i < path_len; ++i) {
+        const int src_idx = path_nodes[i];
+        if (src_idx == i) continue;
+        const int s_slot = (kv_mask > 0) ? ((base_pos + src_idx) & kv_mask) : (base_pos + src_idx);
+        const int d_slot = (kv_mask > 0) ? ((base_pos + i) & kv_mask) : (base_pos + i);
+        const size_t s_off = (static_cast<size_t>(s_slot) * n_kv + kvh) * head_dim + d;
+        const size_t d_off = (static_cast<size_t>(d_slot) * n_kv + kvh) * head_dim + d;
+        cache_k[d_off] = cache_k[s_off];
+        cache_v[d_off] = cache_v[s_off];
+    }
+}
+
+// In-place DFlash-2 taps compaction float[16, 5*H] before ingest_draft_taps().
+// Grid: ((5 * H) / 4 + 255) / 256, Block: 256
+__global__ void k_compact_tree_taps_f32(
+    float* __restrict__ taps, const int32_t* __restrict__ path_nodes,
+    int H, int path_len) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row_u4 = (5 * H) >> 2;
+    if (v >= row_u4) return;
+    for (int i = 1; i < path_len; ++i) {
+        const int src_idx = path_nodes[i];
+        if (src_idx == i) continue;
+        const float4* src = reinterpret_cast<const float4*>(taps + static_cast<size_t>(src_idx) * 5 * H);
+        float4* dst = reinterpret_cast<float4*>(taps + static_cast<size_t>(i) * 5 * H);
+        dst[v] = src[v];
+    }
 }
 
 } // namespace strata::glimmer::kernels
