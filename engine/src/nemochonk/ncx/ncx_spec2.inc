@@ -534,7 +534,141 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
+
+struct NcxSampleCfg {
+    float temp = 0.f;
+    float top_p = 1.f;
+    float min_p = 0.005f;
+    int top_k = 0;
+    std::mt19937_64* rng = nullptr;
+};
+
+struct NcxGpuSampler {
+    static constexpr int MAX_CAND = 2048;
+    int32_t* h_cnt = nullptr;
+    int32_t* d_cnt = nullptr;
+    ncx::LogitCand* h_cands = nullptr;
+    ncx::LogitCand* d_cands = nullptr;
+    uint32_t* d_hist = nullptr;
+    float* d_cut = nullptr;
+    bool init_ok = false, init_done = false;
+    std::vector<float> fallback_row;
+
+    bool ensure_init() {
+        if (init_done) return init_ok;
+        init_done = true;
+        if (cudaHostAlloc((void**)&h_cnt, 64, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**)&d_cnt, h_cnt, 0) == cudaSuccess &&
+            cudaHostAlloc((void**)&h_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand), cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**)&d_cands, h_cands, 0) == cudaSuccess &&
+            cudaMalloc((void**)&d_hist, 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cut, sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        }
+        return init_ok;
+    }
+
+    // Build exact filtered target distribution over up to 512 top candidates for row `row_idx` of e.d_logits.
+    // Returns number of kept candidates `keep` in out_ids[0..keep) and normalized probs in out_p[0..keep).
+    int build_dist(Engine& e, int row_idx, float temp, float top_p, float min_p, int top_k,
+                   int* out_ids, double* out_p) {
+        const float* row_ptr = e.d_logits + (size_t)row_idx * VOCAB;
+        int cnt = 0;
+        if (ensure_init()) {
+            nc_argmax_f32(row_ptr, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
+            const float offset = (top_p >= 1.0f && min_p > 0.f)
+                ? (temp * std::log(min_p) - 1e-4f)
+                : (min_p > 0.f ? std::min(temp * std::log(min_p) - 1e-4f, -16.0f * temp) : -16.0f * temp);
+            *h_cnt = 0;
+            ncx::launch_filter_logits(row_ptr, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
+                                      top_k, d_hist, d_cut);
+            CK(cudaStreamSynchronize(e.st));
+            cnt = (int)*h_cnt;
+        }
+        static constexpr int NC = 512;
+        if (cnt > 0 && cnt <= MAX_CAND) {
+            const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+            if (cnt > n_sort) {
+                std::partial_sort(h_cands, h_cands + n_sort, h_cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+                    return a.val > b.val || (a.val == b.val && a.id < b.id);
+                });
+            } else {
+                std::sort(h_cands, h_cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+                    return a.val > b.val || (a.val == b.val && a.id < b.id);
+                });
+            }
+            const double mx = h_cands[0].val;
+            double sum = 0.0;
+            for (int i = 0; i < n_sort; ++i) { out_ids[i] = h_cands[i].id; out_p[i] = std::exp((h_cands[i].val - mx) / temp); sum += out_p[i]; }
+            for (int i = 0; i < n_sort; ++i) out_p[i] /= sum;
+            int keep = n_sort;
+            if (min_p > 0.f) { for (int i = 0; i < n_sort; ++i) if (out_p[i] < (double)min_p * out_p[0]) { keep = i; break; } }
+            if (keep < 1) keep = 1;
+            if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += out_p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+            double tot = 0.0;
+            for (int i = 0; i < keep; ++i) tot += out_p[i];
+            if (tot > 0.0) for (int i = 0; i < keep; ++i) out_p[i] /= tot;
+            return keep;
+        }
+        // Lossless host fallback on candidate overflow
+        if ((int)fallback_row.size() != VOCAB) fallback_row.resize(VOCAB);
+        CK(cudaMemcpy(fallback_row.data(), row_ptr, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+        std::vector<int> idx(VOCAB);
+        std::iota(idx.begin(), idx.end(), 0);
+        auto safe_lg = [&](int i) { float v = fallback_row[(size_t)i]; return std::isfinite(v) ? v : -1e30f; };
+        const int n_sort = (top_k > 0 ? std::min(NC, top_k) : NC);
+        std::partial_sort(idx.begin(), idx.begin() + n_sort, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+        const double mx = safe_lg(idx[0]);
+        double sum = 0.0;
+        for (int i = 0; i < n_sort; ++i) { out_ids[i] = idx[(size_t)i]; out_p[i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += out_p[i]; }
+        for (int i = 0; i < n_sort; ++i) out_p[i] /= sum;
+        int keep = n_sort;
+        if (min_p > 0.f) { for (int i = 0; i < n_sort; ++i) if (out_p[i] < (double)min_p * out_p[0]) { keep = i; break; } }
+        if (keep < 1) keep = 1;
+        if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += out_p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+        double tot = 0.0;
+        for (int i = 0; i < keep; ++i) tot += out_p[i];
+        if (tot > 0.0) for (int i = 0; i < keep; ++i) out_p[i] /= tot;
+        return keep;
+    }
+
+    int sample_row(Engine& e, int row_idx, const NcxSampleCfg& sc) {
+        int ids[512]; double p[512];
+        const int keep = build_dist(e, row_idx, sc.temp, sc.top_p, sc.min_p, sc.top_k, ids, p);
+        double r = std::uniform_real_distribution<double>(0.0, 1.0)(*sc.rng), c = 0.0;
+        for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return ids[i]; }
+        return ids[0];
+    }
+
+    // Exact lossless rejection sampling for a 1-hot draft token `draft_tok` against target dist p:
+    // Accepts with probability p(draft_tok); on reject, samples from p(x | x != draft_tok).
+    bool verify_draft_row(Engine& e, int row_idx, int draft_tok, const NcxSampleCfg& sc, int& out_bonus) {
+        int ids[512]; double p[512];
+        const int keep = build_dist(e, row_idx, sc.temp, sc.top_p, sc.min_p, sc.top_k, ids, p);
+        double pd = 0.0;
+        int d_idx = -1;
+        for (int i = 0; i < keep; ++i) {
+            if (ids[i] == draft_tok) { pd = p[i]; d_idx = i; break; }
+        }
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*sc.rng);
+        if (u < pd) return true;
+        // Rejected: sample from residual p(x) for x != draft_tok
+        double rem = 1.0 - pd;
+        if (rem <= 1e-12) { out_bonus = ids[0]; return false; }
+        double r = std::uniform_real_distribution<double>(0.0, rem)(*sc.rng), c = 0.0;
+        for (int i = 0; i < keep; ++i) {
+            if (i == d_idx) continue;
+            c += p[i];
+            if (r <= c) { out_bonus = ids[i]; return false; }
+        }
+        out_bonus = (d_idx == 0 && keep > 1) ? ids[1] : ids[0];
+        return false;
+    }
+};
+
+static NcxGpuSampler g_ncx_gpu_sampler;
+
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const NcxSampleCfg* scfg = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -656,20 +790,39 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     std::vector<int> vt((size_t)K + 1);
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
+    const bool sampled = (scfg != nullptr && scfg->temp > 0.f && scfg->rng != nullptr);
     int am[8];
+    int n_acc = 0;
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = e.argmax_row0();
+        am[0] = sampled ? g_ncx_gpu_sampler.sample_row(e, 0, *scfg) : e.argmax_row0();
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
-        e.argmax_rows(K + 1, am);
+        if (!sampled) {
+            e.argmax_rows(K + 1, am);
+            while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+        } else {
+            int bonus = 0;
+            bool rejected = false;
+            for (int i = 0; i < K; ++i) {
+                if (g_ncx_gpu_sampler.verify_draft_row(e, i, chain[(size_t)i], *scfg, bonus)) {
+                    am[i] = chain[(size_t)i];
+                    ++n_acc;
+                } else {
+                    am[i] = bonus;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                am[K] = g_ncx_gpu_sampler.sample_row(e, K, *scfg);
+            }
+        }
     }
-    int n_acc = 0;
-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
     // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
     // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
     for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
