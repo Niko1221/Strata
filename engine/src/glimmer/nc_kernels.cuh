@@ -146,6 +146,7 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream, size_t scratch_elems = 0);
+                          cudaStream_t stream, size_t scratch_elems = 0,
+                          int ldc = 0);
 
 }  // namespace strata::nemochonk

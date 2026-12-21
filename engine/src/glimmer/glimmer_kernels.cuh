@@ -2557,6 +2557,21 @@ __global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __re
     if (i < total) dst[i] = __float2bfloat16_rn(src[i]);
 }
 
+__global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ void k_f32_to_bf16_strided(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst,
+                                      int rows, int cols, size_t dst_stride) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows && col < cols) {
+        dst[static_cast<size_t>(row) * dst_stride + col] =
+            __float2bfloat16_rn(src[static_cast<size_t>(row) * cols + col]);
+    }
+}
+
 __global__ void k_softcap_scale(float* __restrict__ logits, int total, float scale, float softcap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) {
@@ -4105,7 +4120,7 @@ __global__ void k_verify_exp_race(
         }
     }
 
-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(tree_pos_off ? tree_pos_off[row] : row);
     const double inv_td = static_cast<double>(inv_temp);
     int bval = 0;
     double best_sc = -INFINITY;
@@ -4829,6 +4844,264 @@ __global__ void k_gqa_attention_q8_batch_w(
             }
         }
         out[(static_cast<size_t>(row) * n_head + h) * kWidth + tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}
+
+// Split-KV + GQA-16 batched FP16 attention (Stage 1). Reuses k_gqa_attention_q8_split_s2.
+// Grid: (n_kv, B, num_splits)   Block: 256 (8 warps, kHeadsPerWarp=2 covers all 16 heads/kv).
+template <bool FAST_EX2 = false>
+__global__ void __launch_bounds__(256) k_gqa_attention_fp16_batch_split_s1(
+    const float* __restrict__ q,
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, int sw_win, int kv_cap, float scale, int num_splits) {
+    constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 32;
+    constexpr float kLog2e = 1.4426950408889634074f;
+    constexpr float kLn2   = 0.6931471805599453094f;
+    const float scale2 = scale * kLog2e;
+    const int kvh  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int sp   = blockIdx.z;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    const size_t base = d_slot_base[row];
+
+    const int end_p = d_slot_pos[row] + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int n_pos = max(0, end_p - p0);
+    const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
+    const int sp_start = sp * chunk_sz;
+    const int sp_end   = min(sp_start + chunk_sz, n_pos);
+
+    if (sp_start >= sp_end) {
+        if (lane == 0) {
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+                const size_t ml_off = (static_cast<size_t>(row) * n_head + h) * num_splits + sp;
+                part_m[ml_off] = -INFINITY;
+                part_l[ml_off] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float qv[kHeadsPerWarp][4];
+    float acc[kHeadsPerWarp][4];
+    float m[kHeadsPerWarp];
+    float ls[kHeadsPerWarp];
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+        m[hq] = -INFINITY;
+        ls[hq] = 0.0f;
+        const float* qrow = q + (static_cast<size_t>(row) * n_head + h) * kWidth + 4 * lane;
+        const float4 ql = *reinterpret_cast<const float4*>(qrow);
+        qv[hq][0] = ql.x * scale2; qv[hq][1] = ql.y * scale2;
+        qv[hq][2] = ql.z * scale2; qv[hq][3] = ql.w * scale2;
+        acc[hq][0] = 0.0f; acc[hq][1] = 0.0f; acc[hq][2] = 0.0f; acc[hq][3] = 0.0f;
+    }
+
+    __shared__ __align__(16) __half s_k[kTileP][kWidth];
+    __shared__ __align__(16) __half s_v[kTileP][kWidth];
+
+    for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
+        const int tile_n = min(kTileP, sp_end - p_base);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int tp = sub * kWarps + warp;
+            if (tp < tile_n) {
+                const int abs_k = p0 + p_base + tp;
+                const size_t slot = base + static_cast<size_t>(sw_slot_fast(abs_k, kv_cap, kv_mask));
+                const size_t off = (slot * n_kv + kvh) * kWidth + 4 * lane;
+                *reinterpret_cast<uint2*>(&s_k[tp][4 * lane]) = __ldg(reinterpret_cast<const uint2*>(cache_k + off));
+                *reinterpret_cast<uint2*>(&s_v[tp][4 * lane]) = __ldg(reinterpret_cast<const uint2*>(cache_v + off));
+            }
+        }
+        __syncthreads();
+
+        for (int tp = 0; tp < tile_n; ++tp) {
+            const uint2 ku = *reinterpret_cast<const uint2*>(&s_k[tp][4 * lane]);
+            const uint2 vu = *reinterpret_cast<const uint2*>(&s_v[tp][4 * lane]);
+            const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&ku.x));
+            const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&ku.y));
+            const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vu.x));
+            const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const float d = fmaf(qv[hq][0], kf0.x,
+                                fmaf(qv[hq][1], kf0.y,
+                                fmaf(qv[hq][2], kf1.x, qv[hq][3] * kf1.y)));
+                const float s = lane_sum(d);
+                const float cur_m = m[hq];
+                if (s > cur_m) {
+                    const float corr = (cur_m > -INFINITY) ? attn_exp2(cur_m - s, FAST_EX2) : 0.0f;
+                    ls[hq] = ls[hq] * corr + 1.0f;
+                    m[hq]  = s;
+                    acc[hq][0] = fmaf(acc[hq][0], corr, vf0.x);
+                    acc[hq][1] = fmaf(acc[hq][1], corr, vf0.y);
+                    acc[hq][2] = fmaf(acc[hq][2], corr, vf1.x);
+                    acc[hq][3] = fmaf(acc[hq][3], corr, vf1.y);
+                } else {
+                    const float e = attn_exp2(s - cur_m, FAST_EX2);
+                    ls[hq] += e;
+                    acc[hq][0] = fmaf(e, vf0.x, acc[hq][0]);
+                    acc[hq][1] = fmaf(e, vf0.y, acc[hq][1]);
+                    acc[hq][2] = fmaf(e, vf1.x, acc[hq][2]);
+                    acc[hq][3] = fmaf(e, vf1.y, acc[hq][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+        const size_t ml_off = (static_cast<size_t>(row) * n_head + h) * num_splits + sp;
+        if (lane == 0) {
+            part_m[ml_off] = (m[hq] > -INFINITY) ? (m[hq] * kLn2) : -INFINITY;
+            part_l[ml_off] = ls[hq];
+        }
+        *reinterpret_cast<float4*>(part_o + ml_off * kWidth + 4 * lane) =
+            make_float4(acc[hq][0], acc[hq][1], acc[hq][2], acc[hq][3]);
+    }
+}
+
+// Split-KV + GQA-16 batched Q8_0 attention (Stage 1). Reuses k_gqa_attention_q8_split_s2.
+// Grid: (n_kv, B, num_splits)   Block: 256 (8 warps, kHeadsPerWarp=2 covers all 16 heads/kv).
+template <bool FAST_EX2 = false>
+__global__ void __launch_bounds__(256) k_gqa_attention_q8_batch_split_s1(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    const int* __restrict__ d_slot_pos, const size_t* __restrict__ d_slot_base,
+    int n_head, int n_kv, int head_dim, int sw_win, int kv_cap, float scale, int num_splits) {
+    constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
+    constexpr float kLog2e = 1.4426950408889634074f;
+    constexpr float kLn2   = 0.6931471805599453094f;
+    const float scale2 = scale * kLog2e;
+    const int kvh  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int sp   = blockIdx.z;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    const size_t base = d_slot_base[row];
+    const int nv = n_kv * head_dim;
+    const int stride = kv8_stride(n_kv, head_dim);
+
+    const int end_p = d_slot_pos[row] + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int n_pos = max(0, end_p - p0);
+    const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
+    const int sp_start = sp * chunk_sz;
+    const int sp_end   = min(sp_start + chunk_sz, n_pos);
+
+    if (sp_start >= sp_end) {
+        if (lane == 0) {
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+                const size_t ml_off = (static_cast<size_t>(row) * n_head + h) * num_splits + sp;
+                part_m[ml_off] = -INFINITY;
+                part_l[ml_off] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float qv[kHeadsPerWarp][4];
+    float acc[kHeadsPerWarp][4];
+    float m[kHeadsPerWarp];
+    float ls[kHeadsPerWarp];
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+        m[hq] = -INFINITY;
+        ls[hq] = 0.0f;
+        const float* qrow = q + (static_cast<size_t>(row) * n_head + h) * kWidth + 4 * lane;
+        const float4 ql = *reinterpret_cast<const float4*>(qrow);
+        qv[hq][0] = ql.x * scale2; qv[hq][1] = ql.y * scale2;
+        qv[hq][2] = ql.z * scale2; qv[hq][3] = ql.w * scale2;
+        acc[hq][0] = 0.0f; acc[hq][1] = 0.0f; acc[hq][2] = 0.0f; acc[hq][3] = 0.0f;
+    }
+
+    __shared__ __align__(16) float s_k[kTileP][kWidth];
+    __shared__ __align__(16) float s_v[kTileP][kWidth];
+
+    const int k_base = kvh * kWidth + 4 * lane;
+    const int grp = k_base >> 5;
+
+    for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
+        const int tile_n = min(kTileP, sp_end - p_base);
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int tp = sub * kWarps + warp;
+            if (tp < tile_n) {
+                const int abs_k = p0 + p_base + tp;
+                const size_t slot = base + static_cast<size_t>(sw_slot_fast(abs_k, kv_cap, kv_mask));
+                const int8_t* kcell = cache_k8 + slot * stride;
+                const int8_t* vcell = cache_v8 + slot * stride;
+                const char4 kq = *reinterpret_cast<const char4*>(kcell + k_base);
+                const char4 vq = *reinterpret_cast<const char4*>(vcell + k_base);
+                const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[grp]);
+                const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[grp]);
+                *reinterpret_cast<float4*>(&s_k[tp][4 * lane]) = make_float4(
+                    static_cast<float>(kq.x) * ks, static_cast<float>(kq.y) * ks,
+                    static_cast<float>(kq.z) * ks, static_cast<float>(kq.w) * ks);
+                *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) = make_float4(
+                    static_cast<float>(vq.x) * vs, static_cast<float>(vq.y) * vs,
+                    static_cast<float>(vq.z) * vs, static_cast<float>(vq.w) * vs);
+            }
+        }
+        __syncthreads();
+
+        for (int tp = 0; tp < tile_n; ++tp) {
+            const float4 kf = *reinterpret_cast<const float4*>(&s_k[tp][4 * lane]);
+            const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const float d = fmaf(qv[hq][0], kf.x,
+                                fmaf(qv[hq][1], kf.y,
+                                fmaf(qv[hq][2], kf.z, qv[hq][3] * kf.w)));
+                const float s = lane_sum(d);
+                const float cur_m = m[hq];
+                if (s > cur_m) {
+                    const float corr = (cur_m > -INFINITY) ? attn_exp2(cur_m - s, FAST_EX2) : 0.0f;
+                    ls[hq] = ls[hq] * corr + 1.0f;
+                    m[hq]  = s;
+                    acc[hq][0] = fmaf(acc[hq][0], corr, vf.x);
+                    acc[hq][1] = fmaf(acc[hq][1], corr, vf.y);
+                    acc[hq][2] = fmaf(acc[hq][2], corr, vf.z);
+                    acc[hq][3] = fmaf(acc[hq][3], corr, vf.w);
+                } else {
+                    const float e = attn_exp2(s - cur_m, FAST_EX2);
+                    ls[hq] += e;
+                    acc[hq][0] = fmaf(e, vf.x, acc[hq][0]);
+                    acc[hq][1] = fmaf(e, vf.y, acc[hq][1]);
+                    acc[hq][2] = fmaf(e, vf.z, acc[hq][2]);
+                    acc[hq][3] = fmaf(e, vf.w, acc[hq][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+        const size_t ml_off = (static_cast<size_t>(row) * n_head + h) * num_splits + sp;
+        if (lane == 0) {
+            part_m[ml_off] = (m[hq] > -INFINITY) ? (m[hq] * kLn2) : -INFINITY;
+            part_l[ml_off] = ls[hq];
+        }
+        *reinterpret_cast<float4*>(part_o + ml_off * kWidth + 4 * lane) =
+            make_float4(acc[hq][0], acc[hq][1], acc[hq][2], acc[hq][3]);
     }
 }
 

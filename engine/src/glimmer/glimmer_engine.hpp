@@ -4,6 +4,7 @@
 #include "glimmer_model.hpp"
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,7 @@ public:
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
     int max_batch() const;
+    int slot_capacity() const;
     size_t device_bytes(int dev) const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
@@ -106,9 +108,29 @@ public:
                                   const std::vector<int32_t>* penalty_prompt_override = nullptr);
 
     // Multi-request batch entry point (opt-in --batch N).
-    // Currently executes requests sequentially with exact B=1 parity while
-    // slot-partitioned KV batched decode is built on top of this interface.
     std::vector<BatchResult> generate_batch(const std::vector<BatchReq>& reqs);
+
+    struct BatchStepSlot {
+        int slot = 0;
+        int pos = 0;
+        int32_t tok = 0;
+        const SampleOptions* opts = nullptr;
+        std::mt19937_64* rng = nullptr;
+        const std::vector<int32_t>* pen_hist = nullptr;
+    };
+
+    // Prefill prompt_ids into an isolated batch slot (0..max_batch()-1) with per-slot prefix reuse.
+    // Returns false if cancelled by on_chunk (slot is marked kv_corrupted until next full prefill).
+    bool prefill_slot(int slot, const std::vector<int32_t>& prompt_ids, int max_tokens,
+                      const SampleOptions& opts, bool reuse_prefix,
+                      std::mt19937_64& rng, std::vector<int32_t>& pen_hist,
+                      int32_t& out_first_tok, int& out_cached, int& out_fresh,
+                      double& out_pp_ms,
+                      const std::function<bool(int done, int total, double elapsed_ms)>& on_chunk = nullptr,
+                      const std::vector<int32_t>* penalty_prompt_override = nullptr);
+
+    // Run one lockstep decode step across active batch slots (sub-batched up to kMaxDraft=16).
+    void batch_decode_step(const std::vector<BatchStepSlot>& slots, std::vector<int32_t>& out_next);
 
 private:
     struct Impl;
