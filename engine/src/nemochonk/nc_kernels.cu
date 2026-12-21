@@ -4189,7 +4189,26 @@ __device__ __forceinline__ uint8_t nc_e2m1_to_e4m3_u8(uint32_t nib) {
 }
 #endif
 
-// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_80..sm_90 WMMA BF16)
+// Turing WMMA accepts FP16 inputs. Keep BF16 storage and FP32 accumulation.
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+using ExpertTile = __half;
+__device__ __forceinline__ unsigned pack_half(__half2 v) {
+    return __half_as_ushort(v.x) | (unsigned(__half_as_ushort(v.y)) << 16);
+}
+__device__ __forceinline__ ExpertTile expert_weight(float v) { return __float2half_rn(v); }
+__device__ __forceinline__ uint4 expert_input(uint4 v) {
+    return make_uint4(pack_half(__float22half2_rn(nc_bf162_to_f32x2_dev(v.x))),
+                      pack_half(__float22half2_rn(nc_bf162_to_f32x2_dev(v.y))),
+                      pack_half(__float22half2_rn(nc_bf162_to_f32x2_dev(v.z))),
+                      pack_half(__float22half2_rn(nc_bf162_to_f32x2_dev(v.w))));
+}
+#else
+using ExpertTile = __nv_bfloat16;
+__device__ __forceinline__ ExpertTile expert_weight(float v) { return nc_f32_to_bf16_dev(v); }
+__device__ __forceinline__ uint4 expert_input(uint4 v) { return v; }
+#endif
+
+// Tensor Core Grouped Prefill W1+ReLU^2 (sm_120a native mxf8f6f4 block-scaled MMA, sm_75 WMMA FP16, sm_80..sm_90 WMMA BF16)
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     const __nv_bfloat16* __restrict__ latent_in,
     const GpuExpertGroup* __restrict__ groups,
@@ -4311,7 +4330,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             if (8 + c1 < tc) inter_out[(int64_t)(grp.tok_offset + t0 + 8 + c1) * inter_dim + r1] = nc_f32_to_bf16_dev(d_clamped_relu2(acc1[3], clamp_scale, inv_clamp));
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800 || __CUDA_ARCH__ == 750)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -4323,8 +4342,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
+    __shared__ ExpertTile s_A[16][32];
+    __shared__ ExpertTile s_W[32][32];
     __shared__ float s_C[16][32];
 
     const int n_blocks = latent_dim >> 5;
@@ -4341,7 +4360,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         latent_in + (int64_t)s_toks[t0 + r] * latent_dim + blk * 32 + c));
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = expert_input(v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4361,7 +4380,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = expert_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
                 } else {
@@ -4371,8 +4390,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, ExpertTile, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, ExpertTile, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);
@@ -4527,7 +4546,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
         }
     }
-#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800 || __CUDA_ARCH__ == 750)
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0 = blockIdx.x * 32;
     const int tid  = threadIdx.x;       // 0..63
@@ -4543,8 +4562,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
     __syncthreads();
 
-    __shared__ __nv_bfloat16 s_A[16][32];
-    __shared__ __nv_bfloat16 s_W[32][32];
+    __shared__ ExpertTile s_A[16][32];
+    __shared__ ExpertTile s_W[32][32];
     __shared__ float s_C[16][32];
 
     const int n_blocks = inter_dim >> 5;
@@ -4560,7 +4579,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                 if (r < tc) {
                     const uint4 v = __ldg(reinterpret_cast<const uint4*>(
                         inter_in + (int64_t)(grp.tok_offset + t0 + r) * inter_dim + blk * 32 + c));
-                    *reinterpret_cast<uint4*>(&s_A[r][c]) = v;
+                    *reinterpret_cast<uint4*>(&s_A[r][c]) = expert_input(v);
                 } else {
                     *reinterpret_cast<uint4*>(&s_A[r][c]) = make_uint4(0, 0, 0, 0);
                 }
@@ -4579,7 +4598,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
                         uint32_t p = ww[u];
                         #pragma unroll
                         for (int b = 0; b < 8; ++b) {
-                            s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                            s_W[rr][half * 16 + u * 8 + b] = expert_weight(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
                         }
                     }
                 } else {
@@ -4589,8 +4608,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             }
             __syncthreads();
 
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> a0, a1;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> b0, b1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, ExpertTile, nvcuda::wmma::row_major> a0, a1;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, ExpertTile, nvcuda::wmma::col_major> b0, b1;
             nvcuda::wmma::load_matrix_sync(a0, &s_A[0][0], 32);
             nvcuda::wmma::load_matrix_sync(b0, &s_W[wid * 16][0], 32);
             nvcuda::wmma::mma_sync(c_frag, a0, b0, c_frag);

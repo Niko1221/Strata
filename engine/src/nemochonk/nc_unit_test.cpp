@@ -1692,11 +1692,11 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
-    if (!nc_device_has_bf16_tc(0)) {
+    if (!nc_device_has_bf16_tc(0) && nc_device_sm_version(0) != 75) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
     }
-    const int T = 32, L = 768, I = 768;
+    const int T = 61, L = 768, I = 768;
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
