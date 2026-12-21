@@ -139,7 +139,7 @@ NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uin
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
-NCX_Q_FN inline void rows_dot_q_impl(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+NCX_Q_FN void rows_dot_q_impl(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                                      const float* x, const QAct& q, float* out) {
     if (code == DC_MX && (K & 63) == 0 && K <= 8192) {
         const size_t rb = (size_t)(K >> 1), sbn = (size_t)(K >> 5);
@@ -292,7 +292,7 @@ NCX_Q_FN inline void row_mx_qm(const Tables& T, const uint8_t* wr0, const uint8_
 }
 
 template <int M>
-NCX_Q_FN inline void rows_dot_qm_fixed(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+NCX_Q_FN static void rows_dot_qm_fixed(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                                        const QAct* qs, float* const* outs) {
     if (code == DC_MX && (K & 63) == 0) {
         const size_t rb = (size_t)K / 2, sbn = (size_t)K / 32;
@@ -312,7 +312,7 @@ NCX_Q_FN inline void rows_dot_qm_fixed(const Tables& T, int code, const uint8_t*
     }
 }
 
-NCX_Q_FN inline void rows_dot_qm_impl(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+NCX_Q_FN void rows_dot_qm_impl(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                                       const float* const* xs, const QAct* qs, int M, float* const* outs) {
     const bool ok = (code == DC_MX && (K & 63) == 0) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);
     if (!ok) {
