@@ -37,7 +37,7 @@ Engine::~Engine() = default;
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
-static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
+static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst, bool tiled) {
     const int nsb = K >> 8;
     int8_t* wq = reinterpret_cast<int8_t*>(dst);
     uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * K);
@@ -45,14 +45,20 @@ static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
     std::vector<std::thread> th;
     for (int ti = 0; ti < nth; ++ti) {
         th.emplace_back([=]() {
-            for (int n = ti; n < N; n += nth) {
+            for (int n = ti * N / nth; n < (ti + 1) * N / nth; ++n) {
                 for (int i = 0; i < nsb; ++i) {
                     const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 262;
                     const float D = rd_half(bp);
-                    std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    if (tiled) {
+                        for (int z = 0; z < 2; ++z)
+                            std::memcpy(wq + S8Panel::weight(n, i * 256 + z * 128, K), bp + 6 + z * 128, 128);
+                    } else {
+                        std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    }
                     for (int g = 0; g < 4; ++g) {
                         const float eff = D * (div255(bp[2 + g]));
-                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
+                        const size_t pos = tiled ? S8Panel::scale(n, i * 4 + g, K) : static_cast<size_t>(n) * (K >> 6) + i * 4 + g;
+                        sc[pos] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(eff));
                     }
                 }
             }
@@ -151,6 +157,15 @@ void Engine::load(const Opts& op) {
     }
     // upload the trunk (everything except what the host reads itself) into one device arena
     const double t0 = now_s();
+    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
+    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path
+    try {
+        namespace ex = sycl::ext::oneapi::experimental;
+        const auto arch = q.get_device().get_info<ex::info::device::architecture>();
+        bmg = arch == ex::architecture::intel_gpu_bmg_g21 || arch == ex::architecture::intel_gpu_bmg_g31;
+    } catch (const sycl::exception&) {
+        // Architecture queries are optional.
+    }
     // S8_K and S4_K trunk matrices are repacked while uploaded into contiguous aligned device layouts (C_S8R / C_S4R)
     const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
     const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
@@ -160,7 +175,10 @@ void Engine::load(const Opts& op) {
         if (kv.first == "tok_embeddings.weight" || t.rows <= 0 || (t.cols % 256) != 0) continue;
         if (allow_s8r && t.code == C_S8K) {
             t.repack = true;
-            t.code = C_S8R;
+            // The proxy sampler reads the linear output matrix directly.
+            const bool panel = bmg && !no_xmx && i8pf && kv.first != "output.weight" &&
+                               t.rows % 16 == 0 && t.cols > 0 && t.cols <= 12288;
+            t.code = panel ? C_S8T : C_S8R;
             t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
         } else if (allow_s4r && t.code == C_S4K) {
             t.repack = true;
@@ -191,7 +209,7 @@ void Engine::load(const Opts& op) {
         const uint8_t* srcp = t.host;
         if (t.repack) {
             tmp.resize(t.bytes);
-            if (t.code == C_S8R) repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            if (t.code == C_S8R || t.code == C_S8T) repack_s8k(t.host, t.rows, t.cols, tmp.data(), t.code == C_S8T);
             else if (t.code == C_S4R) repack_s4k(t.host, t.rows, t.cols, tmp.data());
             srcp = tmp.data();
         }
@@ -204,9 +222,6 @@ void Engine::load(const Opts& op) {
     }
     e8p = tens.at("sq.e8p_tables").dev;
     std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors, %d native S4_K)\n", total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
-
-    no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
-    i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path
 
     // Honest VRAM-aware chunk auto-sizing before state+scratch allocation so 512K fits 12 GB B580 and 1M fits 32 GB B70!
     {
@@ -922,66 +937,96 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
     }
 }
 
-// GEMV on a trunk tensor, with the FWHT of the activations (done in place on X) when the tensor stores rotated weights
-#define GEMV_T(tn, X, Y, M)                                                                         \
-    do {                                                                                            \
-        const Tensor& _t = T(tn);                                                                   \
-        if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                       \
-        mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                   \
-    } while (0)
-
 static const int g_abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
 
 void Engine::gdp_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int gi = gdp_idx.at(lid);
-    GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
+    project_trunk(T(pf + "w_gdp_in.weight"), xa, proj, Tn);
     static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
     if (!(Tn == 1 && (abl & 16))) {
+        const auto* wc = reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev);
+        const auto* alog = reinterpret_cast<const float*>(T(pf + "decay.A_log").dev);
+        const auto* dtb = reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev);
         const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
         if (rec) {
             gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
             gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
             gdp_scan_hist(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+        } else if (Tn >= 3) {
+            // In the prompt representation co holds 12,288 query/key
+            // values per row. The 9,216-entry key buffer holds the
+            // 4,608 convolved values and 96 gates in head order.
+            float* qk = co;
+            float* values = kn;
+            gdp_conv_norm(q, proj, gdp_prev[gi], wc, values, qk, Tn);
+            float* gates = values + Tn * 24 * 3 * 64;
+            gdp_prompt_gates(q, proj, 18528, alog, dtb, gates, Tn);
+            gdp_prompt(q, gdp_S[gi], qk, values, gates, gout, Tn);
         } else {
-            gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
-            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+            gdp_conv(q, proj, 18528, gdp_prev[gi], wc, co, Tn, 16896);
+            gdp_prep(q, co, proj, 18528, alog, dtb, qn, kn, beta, decay, Tn);
             gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
         }
         gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
-    GEMV_T(pf + "wo.weight", gu, um, Tn);
+    project_trunk(T(pf + "wo.weight"), gu, um, Tn);
 }
 
 void Engine::dsa_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int di = dsa_idx.at(lid);
+    const int pos = past;
     double tt = now_s();
-    // xa holds the raw normalized input; wq needs the rotated copy
-    q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
-    {
-        const Tensor& t = T(pf + "wq.weight");
-        if (t.fwht) fwht128(q, xt, static_cast<size_t>(Tn) * (t.cols / 128));
-        mm(t.code, t.dev, t.rows, t.cols, xt, qd, Tn);
-    }
+    bool rotated = false;
+    auto project = [&](const char* name, float* out) {
+        const Tensor& t = T(pf + name);
+        if (t.fwht && !rotated) {
+            q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
+            fwht128(q, xt, static_cast<size_t>(Tn) * (D / 128));
+            rotated = true;
+        }
+        mm(t.code, t.dev, t.rows, t.cols, t.fwht ? xt : xa, out, Tn);
+    };
+    project("wq.weight", qd);
+    const int kvlen = pos + Tn;
+    auto query_norm = [&]() {
+        layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev),
+                       reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
+    };
     uint16_t* Kp = kc[di] + static_cast<size_t>(past) * 256;
     uint16_t* Vp = vc[di] + static_cast<size_t>(past) * 256;
     uint16_t* IKp = ikc[di] + static_cast<size_t>(past) * 128;
-    { const Tensor& t = T(pf + "wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, kd_tmp, Tn); }
-    { const Tensor& t = T(pf + "wv.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, vd_tmp, Tn); }
-    { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
+    const Projection kv[] = {{T(pf + "wk.weight"), xa, kd_tmp}, {T(pf + "wv.weight"), xa, vd_tmp},
+                             {T(pf + "indexer.wk.weight"), xa, ikr}};
+    const bool early_index = kvlen > 2048 && Tn == 1;
+    bool with_index = false;
+    if (early_index) {
+        query_norm();
+        const Projection all[] = {kv[0], kv[1], kv[2], {T(pf + "indexer.wq_b.weight"), qin, qi},
+                                  {T(pf + "indexer.weights_proj.weight"), xa, wi}};
+        with_index = project_bf16(all, Tn);
+    }
+    if (!with_index && !project_bf16(kv, Tn)) {
+        project("wk.weight", kd_tmp);
+        project("wv.weight", vd_tmp);
+        project("indexer.wk.weight", ikr);
+    }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
                    ik_tmp, Tn, 128, 1e-6f);
     f32_to_bf16(q, kd_tmp, Kp, static_cast<size_t>(Tn) * 256);
     f32_to_bf16(q, vd_tmp, Vp, static_cast<size_t>(Tn) * 256);
     f32_to_bf16(q, ik_tmp, IKp, static_cast<size_t>(Tn) * 128);
     tick("dsa_qkv", tt); tt = now_s();
-    const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
     if (kvlen > 2048) {
-        layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
-        { const Tensor& t = T(pf + "indexer.wq_b.weight"); mm(t.code, t.dev, t.rows, t.cols, qin, qi, Tn); }
-        { const Tensor& t = T(pf + "indexer.weights_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, wi, Tn); }
+        if (!with_index) {
+            if (!early_index) query_norm();
+            const auto& wq = T(pf + "indexer.wq_b.weight");
+            const auto& wp = T(pf + "indexer.weights_proj.weight");
+            mm(wq.code, wq.dev, wq.rows, wq.cols, qin, qi, Tn);
+            mm(wp.code, wp.dev, wp.rows, wp.cols, xa, wi, Tn);
+        }
         scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
         for (int t0 = 0; t0 < Tn; t0 += scores_rows) {
             const int tn = std::min(scores_rows, Tn - t0);
@@ -1005,15 +1050,14 @@ void Engine::dsa_layer(int lid, int Tn) {
     else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
     tick("dsa_attn", tt); tt = now_s();
-    GEMV_T(pf + "wo.weight", ato, um, Tn);
+    project_trunk(T(pf + "wo.weight"), ato, um, Tn);
     tick("dsa_wo", tt);
 }
 
 void Engine::dense_ffn(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".ffn.ffn.";
-    GEMV_T(pf + "w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "w1.weight").rows);
-    GEMV_T(pf + "w2.weight", hbuf, uf, Tn);
+    project_trunk(T(pf + "w1.weight"), xb, hbuf, Tn);
+    project_trunk(T(pf + "w2.weight"), hbuf, uf, Tn, true);
 }
 
 void Engine::moe_layer_simple(int lid, int Tn) {
@@ -1085,9 +1129,8 @@ void Engine::moe_layer_simple(int lid, int Tn) {
     moe_combine(q, eo, wts, zr, Tn);
     rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
     { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
-    GEMV_T(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
-    GEMV_T(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+    project_trunk(T(pf + "shared_experts.w1.weight"), xb, hbuf, Tn);
+    project_trunk(T(pf + "shared_experts.w2.weight"), hbuf, us, Tn, true);
     add_inplace(q, ur, us, static_cast<size_t>(Tn) * D);
     q.memcpy(uf, ur, sizeof(float) * static_cast<size_t>(Tn) * D);
     tick("moe_shared", t0);

@@ -10,6 +10,7 @@
 namespace ncsy {
 
 // Xq[m][k] = round(X[m][k] * 127 / max|X[m][64g..64g+63]|), Sx[m][g] = max / 127.  One sub-group per 64-group (4 values per lane).
+template <bool GroupMajor = false>
 inline void quant_rows64(sycl::queue& q, const float* X, int8_t* Xq, float* Sx, int M, int K) {
     const size_t ngr = static_cast<size_t>(M) * (K >> 6);
     const size_t gsz = (ngr * 16 + 63) / 64 * 64;
@@ -27,7 +28,7 @@ inline void quant_rows64(sycl::queue& q, const float* X, int8_t* Xq, float* Sx, 
 #pragma unroll
             for (int e = 0; e < 4; ++e) w |= (static_cast<uint32_t>(static_cast<int>(sycl::rint(v[e] * inv))) & 255u) << (8 * e);
             *reinterpret_cast<uint32_t*>(Xq + gi * 64 + l * 4) = w;
-            if (l == 0) Sx[gi] = mx * (1.0f / 127.0f);
+            if (l == 0) Sx[GroupMajor ? (gi % (K / 64)) * M + gi / (K / 64) : gi] = mx * (1.0f / 127.0f);
         });
     });
 }
@@ -85,6 +86,158 @@ inline void relu2_fwht_quant(sycl::queue& q, const float* Y, int8_t* Xq, float* 
             if ((l & 7) == 0) Sx[b * 2 + (l >> 3)] = mx * (1.0f / 127.0f);
         });
     });
+}
+
+template <bool Activate>
+inline void trunk_quant(sycl::queue& q, const float* Y, int8_t* Xq, float* Sx, int nrows, int K) {
+    const int bpr = K >> 7;
+    const size_t nblocks = static_cast<size_t>(nrows) * bpr;
+    const size_t gsz = (nblocks * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t b = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (b >= nblocks) return;
+            float v[8];
+            const float* p = Y + b * 128 + l * 8;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if constexpr (!Activate) v[e] = p[e];
+                else {
+                    const float c = 16.0f * sycl::tanh(p[e] * (1.0f / 16.0f));
+                    const float r = c > 0.f ? c : 0.f;
+                    v[e] = r * r;
+                }
+            }
+#pragma unroll
+            for (int s = 1; s < 8; s <<= 1) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if ((e & s) == 0) { const float a = v[e], c = v[e + s]; v[e] = a + c; v[e + s] = a - c; }
+                }
+            }
+#pragma unroll
+            for (int s = 1; s < 16; s <<= 1) {
+                const bool hi = (l & s) != 0;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float o = sycl::permute_group_by_xor(sg, v[e], static_cast<unsigned>(s));
+                    v[e] = hi ? (o - v[e]) : (v[e] + o);
+                }
+            }
+            constexpr float fwht_scale = 0.08838834764831845f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] *= fwht_scale;
+            float mx = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) mx = sycl::fmax(mx, sycl::fabs(v[e]));
+#pragma unroll
+            for (int s = 1; s < 8; s <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, static_cast<unsigned>(s)));  // the 8 lanes of one 64-group
+            const float inv = mx > 0.f ? 127.0f / mx : 0.f;
+            uint64_t w = 0;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) w |= (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int>(sycl::rint(v[e] * inv))) & 255u)) << (8 * e);
+            *reinterpret_cast<uint64_t*>(Xq + b * 128 + l * 8) = w;
+            // Sibling lanes consume consecutive rows for each K group.
+            if ((l & 7) == 0) Sx[(b % bpr * 2 + (l >> 3)) * nrows + b / bpr] = mx * (1.0f / 127.0f);
+        });
+    });
+}
+
+// On Xe with SIMD16 each lane owns one output column of the packed B
+// fragment, and the eight rows of that column in C. Keep both fragments in
+// registers. One lane loads each activation scale and broadcasts it to the
+// other columns, including on the last, partially populated tile.
+namespace i8 = sycl::ext::oneapi::experimental::matrix;
+using PackedI8 = i8::joint_matrix<sycl::sub_group, int8_t, i8::use::b, 32, 16, i8::layout::ext_intel_packed>;
+using AccI8 = i8::joint_matrix<sycl::sub_group, int32_t, i8::use::accumulator, 8, 16>;
+
+template <class Words>
+inline void column_i8(sycl::sub_group sg, PackedI8& b, const Words& w) {
+    i8::joint_matrix_fill(sg, b, 0);
+    int j = 0;
+    i8::joint_matrix_apply(sg, b, [&](auto& v) {
+        v = static_cast<int8_t>(w[j / 4] >> (8 * (j % 4)));
+        ++j;
+    });
+}
+
+inline void scaled_i8(sycl::sub_group sg, AccI8& c, float sx, int base, float sw, float* acc) {
+    int r = 0;
+    i8::joint_matrix_apply(sg, c, [&](auto& v) {
+        const float scale = sycl::select_from_group(sg, sx, base + r);
+        acc[r++] += static_cast<float>(v) * (scale * sw);
+    });
+}
+
+// Y[M][N] = X . W^T for W in the C_S8T layout.  One sub-group = MT*8 rows x 16 columns; N % 16 == 0, K % 64 == 0; Xq must have 8*MT rows of slack past M.
+template <int MT, bool Full = false>
+inline void gemm_s8t_launch(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t* Xq, const float* Sx, float* Y, int M) {
+    static_assert(MT % 2 == 0);
+    const int ntile = N / 16;
+    const int mblk = (M + 8 * MT - 1) / (8 * MT);
+    const int ng = K >> 6;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(mblk), ((static_cast<size_t>(ntile) + 3) / 4 * 4) * 16), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const int mb = static_cast<int>(it.get_group(0));
+            const int sgi = static_cast<int>(it.get_local_id(1)) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            const int nt = static_cast<int>(it.get_group(1)) * 4 + sgi;
+            if (nt >= ntile) return;
+            const int n0 = nt * 16, m0 = mb * 8 * MT;
+
+            const sycl::half* wsc = reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * K);
+            // All K groups of an output panel share these bases.
+            const uint8_t* panel = W + static_cast<size_t>(n0) * K + l * 128;
+            const sycl::half* sc0 = wsc + static_cast<size_t>(n0) * ng + l;
+            float acc[MT][8] = {};
+#pragma unroll 1
+            for (int g = 0; g < ng; ++g) {
+                float sx[MT / 2];
+#pragma unroll
+                for (int i = 0; i < MT / 2; ++i) {
+                    const int row = m0 + 16 * i + l;
+                    sx[i] = (Full || row < M) ? Sx[static_cast<size_t>(g) * M + row] : 0.f;
+                }
+                const auto* group = panel + (g >> 1) * 2048 + (g & 1) * 64;
+                const float sw = static_cast<float>(sc0[g * 16]);
+                PackedI8 b[2];
+#pragma unroll
+                for (int z = 0; z < 2; ++z) {
+                    const auto w = *reinterpret_cast<const sycl::vec<uint32_t, 8>*>(group + 32 * z);
+                    column_i8(sg, b[z], w);
+                }
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    AccI8 c;
+                    i8::joint_matrix_fill(sg, c, 0);
+#pragma unroll
+                    for (int z = 0; z < 2; ++z) {
+                        const int8_t* x = Xq + static_cast<size_t>(m0 + 8 * m) * K + 64 * g + 32 * z;
+                        i8::joint_matrix<sycl::sub_group, int8_t, i8::use::a, 8, 32, i8::layout::row_major> a;
+                        i8::joint_matrix_load(sg, a, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(x), K);
+                        i8::joint_matrix_mad(sg, c, a, b[z], c);
+                    }
+                    scaled_i8(sg, c, sx[m / 2], (m & 1) * 8, sw, acc[m]);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = m0 + 8 * m + r;
+                    if (Full || row < M) Y[static_cast<size_t>(row) * N + n0 + l] = acc[m][r];
+                }
+        });
+    });
+}
+
+inline void gemm_s8t(sycl::queue& q, const uint8_t* W, int N, int K, const int8_t* Xq, const float* Sx, float* Y, int M) {
+    if (M % 64 == 0) gemm_s8t_launch<8, true>(q, W, N, K, Xq, Sx, Y, M);
+    else if (M >= 96) gemm_s8t_launch<8>(q, W, N, K, Xq, Sx, Y, M);
+    else gemm_s8t_launch<4>(q, W, N, K, Xq, Sx, Y, M);
 }
 
 // Y[M][N] = X . W^T for W in the C_S8R layout.  One sub-group = MT*8 rows x 16 columns; N % 16 == 0, K % 64 == 0; Xq must have 8*MT rows of slack past M.

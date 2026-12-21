@@ -23,3 +23,20 @@ tier (what fits in available RAM minus 8 GiB) and are copied to a scratch slot w
 `--ctx` is the maximum context (KV cache is fp32, 20 KB per token), `--chunk` the prefill chunk (1024 to 2048; 4096 is a little faster).
 
 Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, vision, several slots, CPU compute of cache misses.
+
+## Projection and prompt checks
+
+On BMG, compatible S8_K trunk projections use panels of 16 outputs
+and 128 inputs. The output head and embedding keep their native
+layout. The GDP prompt kernels use the existing convolution and key
+buffers, while small verification batches retain rollback history.
+The sparse indexer scores two queries against a group of four keys.
+
+Compare the service to a reference executable on one visible GPU.
+The test runs the engines in sequence. It covers prefix reuse,
+cancellation and the transition to sparse attention.
+
+```sh
+python3 engine/src/nemochonk/sycl/ncsy/tests/check_serve.py \
+  --exe "$PR" --reference "$MAIN" --model "$PACK" --ram-gib 29.48
+```

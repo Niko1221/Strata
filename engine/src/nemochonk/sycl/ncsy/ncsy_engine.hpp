@@ -67,7 +67,7 @@ struct Tensor {
     int code = -1, rows = 0, cols = 0;
     uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
     bool fwht = false;
-    bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
+    bool repack = false;  // S8_K repacked at load into C_S8R/C_S8T (t.code / t.bytes already describe the device layout)
     const uint8_t* host = nullptr;
     uint8_t* dev = nullptr;
 };
@@ -233,6 +233,13 @@ public:
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (int8/fp16 DPAS) for prefill chunks, vectorized kernels for decode and verify
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        // Only a native S8_K trunk projection with 16-row panels and
+        // 256-aligned K can carry this internal code. The pack is unchanged.
+        if (code == C_S8T) {
+            if (M < 32) return gemv_s8t(q, W, N, K, X, Y, M);
+            quant_rows64<true>(q, X, xq8, sx8, M, K);
+            return gemm_s8t(q, W, N, K, xq8, sx8, Y, M);
+        }
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
             if ((code == C_S8R || code == C_S4R) && i8pf && K % 64 == 0 && K <= 12288) {
                 quant_rows64(q, X, xq8, sx8, M, K);
@@ -245,6 +252,41 @@ public:
         }
         gemv(q, code, W, N, K, X, Y, M, e8p);
     }
+    // XMX prompt projections share the source conversion.
+    // Single-row decode uses one grid over all outputs.
+    struct Projection { const Tensor& t; const float* x; float* y; };
+
+    template <int Count>
+    bool project_bf16(const Projection (&parts)[Count], int rows) {
+        BfBatch<Count> batch{};
+        for (int i = 0; i < Count; ++i) {
+            const Tensor& t = parts[i].t;
+            if (t.code != C_BF16 || t.cols != 3072 || t.rows % 4 || t.fwht) return false;
+            batch.part[i] = {t.dev, parts[i].x, parts[i].y, t.rows};
+        }
+        if (rows == 1) bf16_group<1>(q, batch);
+        else if (rows >= 32 && !no_xmx) {
+            for (const auto& p : parts) if (p.x != parts[0].x || p.t.rows % 16) return false;
+            to_half(q, parts[0].x, xh, static_cast<size_t>(rows) * D);
+            for (const auto& p : parts) gemm_xmx(q, C_BF16, p.t.dev, p.t.rows, D, xh, p.y, rows, e8p);
+        } else return false;
+        return true;
+    }
+
+    // Fuse the projection input transform with the existing INT8
+    // quantization. The caller never reuses the transformed FP32 input.
+    void project_trunk(const Tensor& t, float* x, float* y, int rows, bool activate = false) {
+        if (t.fwht && rows >= 32 && t.code == C_S8T) {
+            if (activate) trunk_quant<true>(q, x, xq8, sx8, rows, t.cols);
+            else trunk_quant<false>(q, x, xq8, sx8, rows, t.cols);
+            gemm_s8t(q, t.dev, t.rows, t.cols, xq8, sx8, y, rows);
+            return;
+        }
+        if (activate) relu2(q, x, static_cast<size_t>(rows) * t.cols);
+        if (t.fwht) fwht128(q, x, static_cast<size_t>(rows) * (t.cols / 128));
+        mm(t.code, t.dev, t.rows, t.cols, x, y, rows);
+    }
+    bool bmg = false;
     bool no_xmx = false;
     bool i8pf = false;           // int8 XMX prefill GEMMs for the S8R trunk (NCSY_I8PF)
     int8_t* xq8 = nullptr;       // quantized activations [CH + 64][12288]

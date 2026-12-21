@@ -8,13 +8,6 @@
 
 namespace ncsy {
 
-#define GEMV_T2(tn, X, Y, M)                                                                    \
-    do {                                                                                        \
-        const Tensor& _t = T(tn);                                                               \
-        if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                   \
-        mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                         \
-    } while (0)
-
 // Copy the slabs of `slots` (pair: scratch slot index, expert entry) from Tier 1/2/3 into VRAM scratch on qc.
 void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, int, sycl::event* done) {
     if (slots.empty()) return;
@@ -81,9 +74,8 @@ void Engine::moe_early_finish(int lid, int Tn) {
     double t0 = now_s();
 
     // Enqueue shared expert BEFORE waiting on ev_route so GPU queue stays completely full!
-    GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
-    GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+    project_trunk(T(pf + "shared_experts.w1.weight"), xb, hbuf, Tn);
+    project_trunk(T(pf + "shared_experts.w2.weight"), hbuf, us, Tn, true);
 
     // Wait ONLY for the pre-mixer route + D2H copy (GPU is busy executing mixer + shared_expert right now!)
     em.ev_route.wait();
@@ -351,9 +343,8 @@ void Engine::moe_layer(int lid, int Tn) {
     pf_early_active = false;
 
     auto shared_expert = [&]() {
-        GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
-        relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
-        GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+        project_trunk(T(pf + "shared_experts.w1.weight"), xb, hbuf, Tn);
+        project_trunk(T(pf + "shared_experts.w2.weight"), hbuf, us, Tn, true);
     };
     bool shared_done = false;
 

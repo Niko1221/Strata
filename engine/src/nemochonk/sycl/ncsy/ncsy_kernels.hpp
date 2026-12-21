@@ -5,6 +5,9 @@
 // Every kernel is SG16; no FP64 anywhere (Arc Pro B70: FP64 is emulated and slow).
 // =============================================================================
 #include <sycl/sycl.hpp>
+#if __has_include(<sycl/ext/oneapi/experimental/group_load_store.hpp>)
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
@@ -20,6 +23,19 @@ constexpr int kSg = 16;
 enum : int { C_S2K = 2, C_S3K = 3, C_S4K = 4, C_S5K = 5, C_S6K = 6, C_E8P = 7, C_S8K = 8, C_MXFP4 = 9, C_BF16 = 16, C_F32 = 17,
              C_S8R = 30,    // internal, never in a pack: S8_K repacked at load = int8 [N][K] + fp16 group scales [N][K/64] (D * u / 255)
              C_S4R = 31 };  // internal, never in a pack: S4_K repacked at load = q4 [N][K/2] + fp16 half-scales [N][K/64] (0.5 * D * u / 255)
+
+// The tiled S8R variant is only a device layout. A 16-output panel
+// holds consecutive 128-byte rows for one slice of K. Its scale plane
+// has consecutive outputs at each 64-element group.
+constexpr int C_S8T = 0x100 + C_S8R;
+struct S8Panel {
+    static size_t weight(int n, int k, int K) {
+        return static_cast<size_t>(n & ~15) * K + ((k >> 7) * 16 + (n & 15)) * 128 + (k & 127);
+    }
+    static size_t scale(int n, int g, int K) {
+        return static_cast<size_t>(n & ~15) * (K >> 6) + g * 16 + (n & 15);
+    }
+};
 
 inline int sb_bytes(int code) {
     switch (code) { case 2: return 70; case 3: return 102; case 4: return 134; case 5: return 166; case 6: return 198; case 7: return 70; case 8: return 262; default: return 0; }
@@ -721,6 +737,167 @@ inline void gemv_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const float
             m0 += 1;
         }
     }
+}
+
+// A subgroup owns two output channels. Reuse each activation vector
+// across both channels, and each weight across adjacent input rows.
+template <int M>
+inline void s8t_pair(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int blocks = 1) {
+    size_t grid = (static_cast<size_t>(N) / 2 + 3) / 4 * 64;
+    q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(blocks), grid}, {1, 64}), [=](sycl::nd_item<2> it) NCSY_SG16 {
+        const auto sg = it.get_sub_group();
+        const int offset = static_cast<int>(it.get_global_id(0)) * M;
+        unsigned subgroup = static_cast<unsigned>(it.get_global_id(1) / 16);
+        const int row = static_cast<int>(subgroup) * 2;
+        if (row >= N) return;
+        const int l = sg.get_local_linear_id();
+        const auto* scales = reinterpret_cast<const sycl::half*>(W + static_cast<size_t>(N) * K);
+        float acc[M][2] = {};
+        constexpr int unroll_groups = M == 8 ? 1 : 2;
+#pragma unroll unroll_groups
+        for (int g = 0; g < K / 256; ++g) {
+            sycl::uint4 words[2];
+            float sw[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int n = row + r, k = g * 256 + l * 16;
+                const size_t pos = S8Panel::weight(n, k, K);
+                words[r] = *reinterpret_cast<const sycl::uint4*>(W + pos);
+            }
+            {
+                const auto* p = scales + S8Panel::scale(row, g * 4 + (l >> 2), K);
+                const auto pair = *reinterpret_cast<const sycl::half2*>(p);
+                sw[0] = static_cast<float>(pair[0]);
+                sw[1] = static_cast<float>(pair[1]);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const auto* p = reinterpret_cast<const sycl::float4*>(X + (offset + m) * K + g * 256 + l * 16);
+                sycl::float4 x[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) x[i] = p[i];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const auto codes = words[r].as<sycl::vec<int8_t, 16>>();
+                    float dot = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) dot += static_cast<float>(codes[j]) * x[j / 4][j % 4];
+                    acc[m][r] += dot * sw[r];
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                for (unsigned mask = 8; mask; mask >>= 1)
+                    acc[m][r] += sycl::permute_group_by_xor(sg, acc[m][r], mask);
+            }
+        if (!l) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float* out = Y + (offset + m) * N + row;
+                out[0] = acc[m][0];
+                out[1] = acc[m][1];
+            }
+        }
+    });
+}
+
+
+inline void gemv_s8t(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    if (M >= 8) {
+        s8t_pair<8>(q, W, N, K, X, Y, M / 8);
+        X += (M / 8) * 8 * K;
+        Y += (M / 8) * 8 * N;
+        M %= 8;
+    }
+    if (M >= 4) {
+        s8t_pair<4>(q, W, N, K, X, Y);
+        X += 4 * K;
+        Y += 4 * N;
+        M -= 4;
+    }
+    switch (M) {
+        case 1: return s8t_pair<1>(q, W, N, K, X, Y);
+        case 2: return s8t_pair<2>(q, W, N, K, X, Y);
+        case 3: return s8t_pair<3>(q, W, N, K, X, Y);
+    }
+}
+
+template <int R, int M>
+inline void gemv_bf16_columns(sycl::sub_group sg, int l, int n0, const uint8_t* W, int N, int K,
+                              const float* x, float* y) {
+    const uint8_t* wq = W + static_cast<size_t>(n0) * K * 2;
+    float acc[M][R] = {};
+    const int ns = K >> 7;
+#pragma unroll 2
+    for (int s = 0; s < ns; ++s) {
+        const int k = (s << 7) + l * 8;
+        sycl::vec<uint32_t, 4> wv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wq + (static_cast<size_t>(r) * K + k) * 2);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const auto* xp = reinterpret_cast<const sycl::float4*>(x + m * K + k);
+            const sycl::float4 xa = xp[0], xb = xp[1];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float p = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t u = wv[r][j];
+                    const float x0 = j < 2 ? xa[2 * j] : xb[2 * (j - 2)], x1 = j < 2 ? xa[2 * j + 1] : xb[2 * (j - 2) + 1];
+                    p += sycl::bit_cast<float>(u << 16) * x0 + sycl::bit_cast<float>(u & 0xFFFF0000u) * x1;
+                }
+                acc[m][r] += p;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float s = sycl::reduce_over_group(sg, acc[m][r], sycl::plus<float>());
+            if (l == 0) y[m * N + n0 + r] = s;
+        }
+}
+
+// Each part owns a contiguous range of output channels. The device
+// loads a descriptor only once per subgroup, then uses the same dot as
+// a standalone projection. Parts need not be adjacent in memory.
+struct BfProjection {
+    const uint8_t* weights;
+    const float* input;
+    float* output;
+    int width;
+};
+
+template <int Count>
+struct BfBatch { BfProjection part[Count]; };
+
+template <int M, int Count>
+inline void bf16_group(sycl::queue& q, BfBatch<Count> batch) {
+    constexpr int K = 3072, R = M == 2 ? 2 : 4, W = M == 2 ? 32 : 64;
+    int total = 0;
+    for (const auto& p : batch.part) total += p.width;
+    const size_t grid = (static_cast<size_t>(total) / R + W / 16 - 1) / (W / 16) * W;
+    q.parallel_for(sycl::nd_range<1>(grid, W), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        const auto sg = it.get_sub_group();
+        const int l = sg.get_local_linear_id();
+        int n0 = it.get_global_id(0) / 16 * R;
+        if (n0 >= total) return;
+        auto item = batch.part[0];
+#pragma unroll
+        for (int i = 1; i < Count; ++i) {
+            if (n0 >= item.width) {
+                n0 -= item.width;
+                item = batch.part[i];
+            }
+        }
+        gemv_bf16_columns<R, M>(sg, l, n0, item.weights, item.width, K, item.input, item.output);
+    });
 }
 
 inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p);
@@ -1758,6 +1935,90 @@ inline void gdp_conv(sycl::queue& q, const float* proj, int proj_stride, float* 
 }
 
 // per (t, vector of 128): normalize q (24x128, scale 128^-0.5) and k (24x3x128); beta, decay per (t,h)
+inline void gdp_conv_norm(sycl::queue& q, const float* x, float* prev, const uint16_t* wc,
+                          float* values, float* qk, int T) {
+    // Each subgroup owns 128 channels for a time tile. The first tile
+    // alone consumes and replaces the incoming three-row history.
+    constexpr int Steps = 4;
+    constexpr int Width = 16896, Stride = 18528;
+    q.parallel_for(sycl::nd_range<2>({static_cast<size_t>((T + Steps - 1) / Steps), 132 * 16}, {1, 64}),
+                   [=](sycl::nd_item<2> it) NCSY_SG16 {
+        const auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id(), r = it.get_global_id(1) / 16;
+        const int first = it.get_global_id(0) * Steps;
+        float w[4][8], p[3][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int c = r * 128 + lane + i * 16;
+            const auto tap = *reinterpret_cast<const sycl::ushort4*>(wc + 4 * c);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[j][i] = bf16f(tap[j]);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) p[j][i] = first ? x[(first + j - 3) * Stride + c] : prev[j * Width + c];
+        }
+#pragma unroll 1
+        for (int t = first; t < sycl::min(first + Steps, T); ++t) {
+            float a[8], ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int c = r * 128 + lane + i * 16;
+                const float f = x[t * Stride + c];
+                float y = 0.f;
+#pragma unroll
+                for (int j = 0; j < 3; ++j) y += p[j][i] * w[j][i];
+                y += f * w[3][i];
+                a[i] = y / (1.f + sycl::exp(-y));
+                ss += a[i] * a[i];
+                p[0][i] = p[1][i]; p[1][i] = p[2][i]; p[2][i] = f;
+            }
+            // Emit keys and the query together for each head and step.
+            // Pack each output pair with its three value vectors in update order.
+            if (r < 96) {
+                ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                float scale = sycl::rsqrt(ss + 1.e-6f);
+                if (r < 24) scale *= 0.08838834764831845f;
+                const int head = r < 24 ? r : (r - 24) / 3;
+                const int pos = r < 24 ? 3 : (r - 24) % 3;
+                float* dest = qk + ((head * T + t) * 4 + pos) * 128;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dest[lane + i * 16] = a[i] * scale;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int v = (r - 96) * 2 + i / 4;
+                    const int u = lane + (i % 4) * 16;
+                    values[(v / 3 * T + t) * 192 + (u / 2 * 3 + v % 3) * 2 + u % 2] = a[i];
+                }
+            }
+        }
+        if (!first) {
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int c = r * 128 + lane + i * 16;
+                    prev[j * Width + c] = x[(T - 3 + j) * Stride + c];
+                }
+        }
+    });
+}
+
+inline void gdp_prompt_gates(sycl::queue& q, const float* proj, int proj_stride, const float* Alog,
+                      const float* dtb, float* gates, int T) {
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(T) * 24), [=](sycl::id<1> id) {
+        const int t = static_cast<int>(id[0] / 24), h = static_cast<int>(id[0] % 24);
+        const float* input = proj + static_cast<size_t>(t) * proj_stride;
+        float* dest = gates + (h * T + t) * 4;
+#pragma unroll
+        for (int p = 0; p < 3; ++p)
+            dest[p] = 1.0f / (1.0f + sycl::exp(-input[18456 + h * 3 + p]));
+        const float a = input[18432 + h] + dtb[h];
+        const float sp = a > 20.f ? a : sycl::log1p(sycl::exp(sycl::fmin(a, 20.f)));
+        dest[3] = sycl::exp(-sycl::exp(Alog[h]) * sp);
+    });
+}
+
+// per (t, vector of 128): normalize q (24x128, scale 128^-0.5) and k (24x3x128); beta, decay per (t,h)
 inline void gdp_prep(sycl::queue& q, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay, int T) {
     // 24 q vectors + 72 k vectors per token, one sub-group each
     const size_t nvec = static_cast<size_t>(T) * 96;
@@ -1830,6 +2091,96 @@ inline void gdp_prep(sycl::queue& q, const float* co, const float* proj, int pro
 
 // the row-decoupled recurrence: one sub-group per (head, v-row) for T < 16; for T >= 16, one work-group per head
 // (32 sub-groups = 512 threads, 2 v-rows/sub-group) cooperatively buffers BT=8 tokens of kn/qn/v in SLM (64x less global reads).
+// v values: co[t][12288 + (h*3+p)*64 + v]; output out[t][h][v]
+inline void striped_load8(sycl::sub_group sg, const float* x, float* v) {
+#if __has_include(<sycl/ext/oneapi/experimental/group_load_store.hpp>)
+    namespace ex = sycl::ext::oneapi::experimental;
+    auto p = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(x);
+    ex::group_load(sg, p.get_decorated(), sycl::span<float, 8>(v, 8),
+                   ex::properties{ex::data_placement_striped, ex::full_group, ex::alignment<16>});
+#else
+    const int lane = sg.get_local_linear_id();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] = x[lane + 16 * e];
+#endif
+}
+
+// Interleave both independent columns at every butterfly step,
+// retaining the BMG subgroup's descending FP32 reduction order.
+inline void gdp_reduce_pair(sycl::sub_group sg, float (&x)[2]) {
+#pragma unroll
+    for (unsigned mask = 8; mask; mask >>= 1)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) x[i] += sycl::permute_group_by_xor(sg, x[i], mask);
+}
+
+// Each subgroup holds two value rows in registers through the whole
+// prompt. The layout follows the scan, preserving decode's lane order.
+inline void gdp_prompt(sycl::queue& q, float* S, const float* packed, const float* values,
+                       const float* gates, float* out, int T) {
+    constexpr int R = 2;
+    q.parallel_for(sycl::nd_range<1>(24 * 64 * 16 / R, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+        const auto sg = it.get_sub_group();
+        const int row = static_cast<int>(it.get_global_id(0) / 16) * R;
+        const int l = sg.get_local_linear_id(), head = row / 64, v = row % 64;
+        float state[R][8];
+#pragma unroll
+        for (int b = 0; b < R; ++b)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) state[b][e] = S[(row + b) * 128 + l + 16 * e];
+#pragma unroll 1
+        for (int t = 0; t < T; ++t) {
+            const int h = t * 24 + head;
+            const float* control = gates + (head * T + t) * 4;
+            const float dc = control[3];
+            float qk[4][8];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float* src = packed + ((head * T + t) * 4 + p) * 128;
+                striped_load8(sg, src, qk[p]);
+            }
+            float bt[3], vp[3][R];
+#pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                bt[p] = control[p];
+#pragma unroll
+                for (int b = 0; b < R; ++b) vp[p][b] = values[(head * T + t) * 192 + (v / R * 3 + p) * R + b];
+            }
+#pragma unroll
+            for (int b = 0; b < R; ++b)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) state[b][e] *= dc;
+#pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                float pred[R] = {};
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+#pragma unroll
+                    for (int b = 0; b < R; ++b) pred[b] += state[b][e] * qk[p][e];
+                gdp_reduce_pair(sg, pred);
+#pragma unroll
+                for (int b = 0; b < R; ++b) {
+                    const float delta = (vp[p][b] - pred[b]) * bt[p];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) state[b][e] += qk[p][e] * delta;
+                }
+            }
+            float y[R] = {};
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+#pragma unroll
+                for (int b = 0; b < R; ++b) y[b] += state[b][e] * qk[3][e];
+            gdp_reduce_pair(sg, y);
+            if (!l) *reinterpret_cast<sycl::float2*>(out + h * 64 + v) = sycl::float2(y[0], y[1]);
+        }
+#pragma unroll
+        for (int b = 0; b < R; ++b)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) S[(row + b) * 128 + l + 16 * e] = state[b][e];
+    });
+}
+
+// the row-decoupled recurrence: one sub-group per (head, v-row); state row S[h][v][0..127] lives in registers across all T tokens.
 // v values: co[t][12288 + (h*3+p)*64 + v]; output out[t][h][v]
 inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
     if (T >= 16) {
@@ -2230,33 +2581,52 @@ inline void dsa_attn_decode2(sycl::queue& q, const float* qv, const uint16_t* K,
 // Lightning indexer: scores[t][j] = sum_h relu(qi[t][h] . IK[j]) * wi[t][h]   for j < n_t = past+t+1 (rows are padded to `stride`)
 // qi [T][4][128], wi [T][4], IK [ctx][128] BF16
 // ---------------------------------------------------------------------------------------------
-inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK, float* scores, size_t stride, int T, int past) {
+inline void dsa_scores(sycl::queue& q, const float* qi, const float* wi, const uint16_t* IK,
+                       float* scores, size_t stride, int T, int past) {
+    constexpr int NT = 2, NK = 4;
     const int nmax = past + T;
-    const size_t g1 = (static_cast<size_t>(nmax) + 3) / 4 * 4 * 16;
-    // the SYCL id queries are 32-bit: keep (tokens per launch) x g1 below 2^31
-    const int tb = static_cast<int>(std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(T), (1ull << 30) / g1)));
+    const size_t g1 = (static_cast<size_t>(nmax) + NK * 4 - 1) / (NK * 4) * 64;
+    // Keep the number of work-items per dispatch below the 32-bit limit.
+    const int tb = static_cast<int>(std::max<size_t>(1, std::min<size_t>(T, (1ull << 30) / g1))) * NT;
     for (int t0 = 0; t0 < T; t0 += tb) {
         const int tn = std::min(tb, T - t0);
-        q.submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(tn), g1), sycl::range<2>(1, 64)), [=](sycl::nd_item<2> it) NCSY_SG16 {
-                auto sg = it.get_sub_group();
-                const int t = t0 + static_cast<int>(it.get_global_id(0));
-                const int j = static_cast<int>(it.get_global_id(1) >> 4);
-                const int l = static_cast<int>(sg.get_local_linear_id());
-                if (j >= past + t + 1) return;
-                const uint16_t* kr = IK + static_cast<size_t>(j) * 128;
-                float k8[8];
-                for (int e = 0; e < 8; ++e) k8[e] = bf16f(kr[l + 16 * e]);
-                const float* qt = qi + static_cast<size_t>(t) * 512;
-                float tot = 0.f;
-                for (int hh = 0; hh < 4; ++hh) {
-                    float d = 0.f;
-                    for (int e = 0; e < 8; ++e) d += qt[hh * 128 + l + 16 * e] * k8[e];
-                    d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
-                    tot += (d > 0.f ? d : 0.f) * wi[t * 4 + hh];
+        q.parallel_for(sycl::nd_range<2>({(static_cast<size_t>(tn) + NT - 1) / NT, g1}, {1, 64}),
+                       [=](sycl::nd_item<2> it) NCSY_SG16 {
+            const auto sg = it.get_sub_group();
+            const int t = t0 + static_cast<int>(it.get_global_id(0)) * NT;
+            const int j = static_cast<int>(it.get_global_id(1) >> 4) * NK;
+            const int l = sg.get_local_linear_id();
+            if (j >= past + sycl::min(t + NT, T)) return;
+            float keys[NK][8];
+#pragma unroll
+            for (int a = 0; a < NK; ++a) {
+                const uint16_t* key = IK + static_cast<size_t>(sycl::min(j + a, nmax - 1)) * 128;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) keys[a][e] = bf16f(key[l + 16 * e]);
+            }
+#pragma unroll
+            for (int r = 0; r < NT; ++r) {
+                if (t + r >= T) break;
+                float s[NK] = {};
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    float query[8], dot[NK] = {};
+                    striped_load8(sg, qi + static_cast<size_t>((t + r) * 4 + h) * 128, query);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+#pragma unroll
+                        for (int a = 0; a < NK; ++a) dot[a] += query[e] * keys[a][e];
+                    const float scale = wi[(t + r) * 4 + h];
+#pragma unroll
+                    for (int a = 0; a < NK; ++a) {
+                        const float d = sycl::reduce_over_group(sg, dot[a], sycl::plus<float>());
+                        s[a] += (d > 0.f ? d : 0.f) * scale;
+                    }
                 }
-                if (l == 0) scores[static_cast<size_t>(t) * stride + j] = tot;
-            });
+#pragma unroll
+                for (int a = 0; a < NK; ++a)
+                    if (!l && j + a < past + t + r + 1) scores[static_cast<size_t>(t + r) * stride + j + a] = s[a];
+            }
         });
     }
 }
