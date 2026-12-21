@@ -2967,7 +2967,9 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
+        head = (f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} img={embeddings}"
+                if embeddings and getattr(self, 'muse_engine', False) else
+                f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}") if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), split=getattr(self, 'split_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -5176,10 +5178,15 @@ class Service:
         return room
 
     def has_vision(self) -> bool:
-        """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
+        """Whether this server can read images: either a separate vision encoder (Flash-Next),
+        an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`,
+        or the Muse Glimmer engine started with its `--mmproj` picture encoder (its `img=` GEN key needs it: without
+        one the engine answers `ERR img= needs --mmproj on the engine`)."""
         if self.vision is not None:
             return True
+        if self.muse:
+            args = (getattr(self.engine, "spawn", None) or (None, []))[1]
+            return any(a == "--mmproj" or str(a).startswith("--mmproj=") for a in args or [])
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
@@ -6263,9 +6270,15 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None:
+            if self.vision is None and not self.muse:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
+            if self.muse and len(images) > 1:
+                # One picture per request: the engine reads it at the head of the sequence (docs/MUSE_GLIMMER.md), so
+                # a second one has no place to go.  Refused before anything is downloaded.
+                raise ValueError(f"the Muse Glimmer engine reads one picture per request; this request has "
+                                 f"{len(images)} pictures (the conversation's history included): send them in "
+                                 f"separate requests")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -6274,6 +6287,19 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
+            if self.muse:
+                # Muse Glimmer reads the picture as the head of the sequence: the engine takes the file path on
+                # its GEN line (img=) and projects it before the prompt tokens.  One picture per request (refused
+                # above when there are more): written like the in-process engines' picture files (hy4_kind.
+                # write_images: normalized to a format the engine decodes, a unique name per request so a cancelled
+                # request's drop_embeddings() never unlinks a follow-up's copy), deleted after the run as the
+                # combined embeddings file is.
+                [path] = hy4_kind.write_images(images, Vision.load, Vision.normalize, cancel,
+                                               Path(tempfile.gettempdir()) / "muse-vision")
+                self.embeddings.path = path   # the GEN line's img= key for the Muse engine
+                images = []
+                gguf_images = True
+        if images:
             if isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []

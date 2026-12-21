@@ -1262,3 +1262,57 @@ if(STRATA_BUILD_GLIMMER AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND EXI
     target_compile_definitions(strata PRIVATE STRATA_HAVE_GLIMMER=1)
   endif()
 endif()
+
+# ---- kernel unit tests: muse_unit_tests + glimmer_unit_tests (CUDA, synthetic data, no model file) ----
+# engine/src/museglimmer/tests/muse_unit_tests.cu (the PR #10460 suite entry #70 assertions reachable without
+# the full engine: deq32 block readers vs strata::quant::dequant_row, the q8/q4 KV cell layout, the split-KV
+# stage-2 merge) and engine/src/glimmer/tests/glimmer_unit_tests.cu (which compiles ../glimmer_engine.cu into
+# the test TU).  Both are GPU-only; a run with no device exits 77 and is a ctest skip, never a pass.
+# strata_quant is the dequant reference.  muse_prefix (engine/tests/muse_prefix.cpp + its header) is CPU-only.
+if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_HIP_GFX906)
+  set(_strata_unit_tests_default ON)
+else()
+  set(_strata_unit_tests_default OFF)
+endif()
+option(STRATA_BUILD_UNIT_TESTS "Build the kernel unit tests (muse_unit_tests, glimmer_unit_tests)" ${_strata_unit_tests_default})
+if(STRATA_BUILD_UNIT_TESTS)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_UNIT_TESTS needs native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  if(NOT TARGET strata_quant)
+    message(FATAL_ERROR "STRATA_BUILD_UNIT_TESTS needs strata_quant (STRATA_BUILD_TESTS=ON or STRATA_NATIVE_EXPERTS=ON)")
+  endif()
+
+  # Self-contained muse kernels (muse_impl.cuh + synthetic rows).  The link needs the TUs its host code
+  # references - dense_i8_tc in strata_kernels and the GGUF reader under strata_artifact - plus strata_quant
+  # for dequant_row.
+  add_executable(muse_unit_tests src/museglimmer/tests/muse_unit_tests.cu)
+  target_include_directories(muse_unit_tests PRIVATE include)
+  target_compile_options(muse_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(muse_unit_tests PRIVATE strata_quant strata_artifact strata_kernels CUDA::cudart)
+  add_test(NAME muse_unit_tests COMMAND muse_unit_tests)
+  set_tests_properties(muse_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+  # The glimmer suite #includes ../glimmer_engine.cu, so the engine's other objects sit beside it in the
+  # same binary (the vision encoder and the nemochonk q-kernel row path) - never strata_glimmer itself,
+  # which would duplicate the engine TU.
+  add_executable(glimmer_unit_tests
+    src/glimmer/tests/glimmer_unit_tests.cu
+    src/glimmer/glimmer_vision.cpp
+    src/glimmer/nc_kquant_kernels.cu)
+  set_source_files_properties(src/glimmer/glimmer_vision.cpp PROPERTIES LANGUAGE CUDA)
+  target_compile_definitions(glimmer_unit_tests PRIVATE STRATA_VISION_CUDA=1)
+  target_include_directories(glimmer_unit_tests PRIVATE include)
+  target_compile_options(glimmer_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(glimmer_unit_tests PRIVATE strata_quant strata_artifact strata_kernels
+    CUDA::cudart CUDA::cuda_driver CUDA::cublas CUDA::cublasLt Threads::Threads)
+  add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
+  set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+  # engine/tests/muse_prefix.cpp against engine/src/museglimmer/muse_prefix.hpp (prefix/common/skipped and
+  # the checkpoint ring): CPU-only.
+  add_executable(muse_prefix_test tests/muse_prefix.cpp)
+  target_compile_features(muse_prefix_test PRIVATE cxx_std_17)
+  target_include_directories(muse_prefix_test PRIVATE include)
+  add_test(NAME muse_prefix_test COMMAND muse_prefix_test)
+endif()
