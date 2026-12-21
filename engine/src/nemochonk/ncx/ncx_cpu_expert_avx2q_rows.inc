@@ -1,14 +1,27 @@
 // ncx_cpu_expert_avx2q_rows.inc - parameterized int8-activation row kernels included twice by
-// ncx_cpu_expert_avx2q.cpp: once for plain AVX2 (NCX_Q_VNNI=0, vpmaddubsw+vpmaddwd) and once
+// ncx_cpu_expert_avx2q.cpp: once for plain AVX2 (NCX_Q_VNNI=0, fused vpmaddubsw+vpmaddwd) and once
 // under target("avxvnni") (NCX_Q_VNNI=1, VEX vpdpbusd). Both produce bit-identical sums because
-// the max per-pair magnitude is <= 2 * 12 * 127 = 3048 (no int16 saturation in vpmaddubsw).
-// Expects: NCX_Q_VNNI (0 or 1), NCX_Q_FN (target attribute or empty), hsum8(), sb_eff().
+// the max per-pair magnitude is <= 2 * 12 * 127 = 3048 (E8P <= 2032, S3_K <= 3556, no int16 saturation).
+// Expects: NCX_Q_VNNI (0 or 1), NCX_Q_FN (target attribute or empty), hsum8(), sb_d_inv255().
 
 NCX_Q_FN inline __m256i q_dpbusd(__m256i acc, __m256i u, __m256i s) {
 #if NCX_Q_VNNI
     return _mm256_dpbusd_avx_epi32(acc, u, s);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1)));
+#endif
+}
+
+// Paired 32-element dot products: exact int32 sum of dot(uA, sA) + dot(uB, sB).
+// On plain AVX2 fuses the two vpmaddubsw results in int16 before a single vpmaddwd.
+// Exact for E8P (max |pA+pB| = 2032) and S3_K (max |pA+pB| = 3556), well below 32767.
+NCX_Q_FN inline __m256i q_dpbusd2(__m256i uA, __m256i sA, __m256i uB, __m256i sB) {
+#if NCX_Q_VNNI
+    return _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), uA, sA), uB, sB);
+#else
+    const __m256i pA = _mm256_maddubs_epi16(uA, sA);
+    const __m256i pB = _mm256_maddubs_epi16(uB, sB);
+    return _mm256_madd_epi16(_mm256_add_epi16(pA, pB), _mm256_set1_epi16(1));
 #endif
 }
 
@@ -26,11 +39,15 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
     for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
     for (int s = 0; s < nsb; ++s) {
         const uint8_t* sbp[R];
-        for (int r = 0; r < R; ++r) sbp[r] = rowp0 + (size_t)r * rowb + (size_t)s * 70;
+        float D[R];
+        for (int r = 0; r < R; ++r) {
+            sbp[r] = rowp0 + (size_t)r * rowb + (size_t)s * 70;
+            D[r] = sb_d_inv255(sbp[r]);
+        }
         for (int j = 0; j < 4; ++j) {
             const int sub = 4 * s + j;
-            const __m256i xA = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub));
-            const __m256i xB = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub + 32));
+            const __m256i xA = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 64 * sub));
+            const __m256i xB = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 64 * sub + 32));
             const float dsub = d[sub];
             for (int r = 0; r < R; ++r) {
                 const uint8_t* q = sbp[r] + 6 + 16 * j;
@@ -41,12 +58,12 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
                                                       (long long)t64[(w0 >> 32) & 0xFF], (long long)t64[(w0 >> 48) & 0xFF]);
                 const __m256i mB = _mm256_setr_epi64x((long long)t64[w1 & 0xFF], (long long)t64[(w1 >> 16) & 0xFF],
                                                       (long long)t64[(w1 >> 32) & 0xFF], (long long)t64[(w1 >> 48) & 0xFF]);
-                const __m256i p = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)q));
+                const __m256i p = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q)));
                 const __m256i sA = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(p, shA), bits), bits);
                 const __m256i sB = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(p, shB), bits), bits);
-                __m256i dp = q_dpbusd(_mm256_setzero_si256(), mA, _mm256_sub_epi8(_mm256_xor_si256(xA, sA), sA));
-                dp = q_dpbusd(dp, mB, _mm256_sub_epi8(_mm256_xor_si256(xB, sB), sB));
-                const __m256 sc = _mm256_set1_ps(sb_eff(sbp[r], j) * dsub);
+                const __m256i dp = q_dpbusd2(mA, _mm256_sub_epi8(_mm256_xor_si256(xA, sA), sA),
+                                             mB, _mm256_sub_epi8(_mm256_xor_si256(xB, sB), sB));
+                const __m256 sc = _mm256_set1_ps(D[r] * (float)sbp[r][2 + j] * dsub);
                 acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), sc, acc[r]);
             }
         }
@@ -54,35 +71,44 @@ NCX_Q_FN inline void rows_e8p_q_r(const Tables& T, const uint8_t* rowp0, size_t 
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
-NCX_Q_FN inline float row_s3_q(const uint8_t* rowp, int nsb, const int8_t* xq, const float* d, const float* qs) {
+template <int R>
+NCX_Q_FN inline void rows_s3_q_r(const uint8_t* rowp0, size_t rowb, int nsb,
+                                 const int8_t* xq, const float* d, const float* qs, float* out) {
     const __m128i m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4), m15 = _mm_set1_epi8(15);
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-    float bias = 0.f;
+    __m256 acc[R];
+    float bias[R];
+    for (int r = 0; r < R; ++r) { acc[r] = _mm256_setzero_ps(); bias[r] = 0.f; }
     for (int s = 0; s < nsb; ++s) {
-        const uint8_t* sb = rowp + (size_t)s * 102;
+        const uint8_t* sb[R];
+        float D[R];
+        for (int r = 0; r < R; ++r) {
+            sb[r] = rowp0 + (size_t)r * rowb + (size_t)s * 102;
+            D[r] = sb_d_inv255(sb[r]);
+        }
         for (int j = 0; j < 4; ++j) {
-            const __m128i L = _mm_loadu_si128((const __m128i*)(sb + 6 + 16 * j));
-            const __m128i H = _mm_loadl_epi64((const __m128i*)(sb + 70 + 8 * j));
-            const __m128i N = _mm_unpacklo_epi8(_mm_and_si128(H, m15), _mm_and_si128(_mm_srli_epi16(H, 4), m15));
-            const __m128i q0 = _mm_or_si128(_mm_and_si128(L, m3), _mm_and_si128(_mm_slli_epi16(N, 2), m4));
-            const __m128i q1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 2), m3), _mm_and_si128(_mm_slli_epi16(N, 1), m4));
-            const __m128i q2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 4), m3), _mm_and_si128(N, m4));
-            const __m128i q3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 6), m3), _mm_and_si128(_mm_srli_epi16(N, 1), m4));
             const int sub = 4 * s + j;
-            const __m256i xA = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub));
-            const __m256i xB = _mm256_loadu_si256((const __m256i*)(xq + 64 * sub + 32));
-            __m256i dp = q_dpbusd(_mm256_setzero_si256(), _mm256_set_m128i(q1, q0), xA);
-            dp = q_dpbusd(dp, _mm256_set_m128i(q3, q2), xB);
-            const float sc = sb_eff(sb, j) * d[sub];
-            bias += sc * qs[sub];
-            if (j & 1) acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), _mm256_set1_ps(sc), acc1);
-            else acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), _mm256_set1_ps(sc), acc0);
+            const __m256i xA = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 64 * sub));
+            const __m256i xB = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 64 * sub + 32));
+            const float ds = d[sub], qss = qs[sub];
+            for (int r = 0; r < R; ++r) {
+                const __m128i L = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sb[r] + 6 + 16 * j));
+                const __m128i H = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sb[r] + 70 + 8 * j));
+                const __m128i N = _mm_unpacklo_epi8(_mm_and_si128(H, m15), _mm_and_si128(_mm_srli_epi16(H, 4), m15));
+                const __m128i q0 = _mm_or_si128(_mm_and_si128(L, m3), _mm_and_si128(_mm_slli_epi16(N, 2), m4));
+                const __m128i q1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 2), m3), _mm_and_si128(_mm_slli_epi16(N, 1), m4));
+                const __m128i q2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 4), m3), _mm_and_si128(N, m4));
+                const __m128i q3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L, 6), m3), _mm_and_si128(_mm_srli_epi16(N, 1), m4));
+                const __m256i dp = q_dpbusd2(_mm256_set_m128i(q1, q0), xA, _mm256_set_m128i(q3, q2), xB);
+                const float sc = D[r] * (float)sb[r][2 + j] * ds;
+                bias[r] += sc * qss;
+                acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), _mm256_set1_ps(sc), acc[r]);
+            }
         }
     }
-    return hsum8(_mm256_add_ps(acc0, acc1)) - 3.5f * bias;
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]) - 3.5f * bias[r];
 }
 
-// ReLU^2-sparse row-major MXFP4 int8 kernel: skips all-zero 32-element blocks (nz[c] == 0) with zero extra RAM.
+// ReLU^2-sparse row-major MXFP4 int8 kernel: skips all-zero 32-element blocks (nz[c] == 0 or ds == 0) with zero extra RAM.
 template <int R>
 NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sbn,
                                  int r0, int nb, const int8_t* xq, const float* d, const uint8_t* nz, float* out) {
@@ -97,11 +123,11 @@ NCX_Q_FN inline void rows_mx_q_r(const Tables& T, const uint8_t* base, const uin
         sc[r] = scb + (size_t)(r0 + r) * sbn;
     }
     for (int c = 0; c < nb; ++c) {
-        if (!nz[c]) continue;
-        const __m256i x = _mm256_loadu_si256((const __m256i*)(xq + 32 * c));
         const float dc = d[c >> 1];
+        if (dc == 0.f || !nz[c]) continue;
+        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq + 32 * c));
         for (int r = 0; r < R; ++r) {
-            const __m128i raw = _mm_loadu_si128((const __m128i*)(wr[r] + 16 * c));
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr[r] + 16 * c));
             const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m15));
             const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m15));
             const __m256i W = _mm256_set_m128i(hi, lo);
@@ -121,7 +147,7 @@ NCX_Q_FN inline void rows_dot_q_impl(const Tables& T, int code, const uint8_t* b
         const uint8_t* scb = base + (size_t)rows * rb;
         uint8_t nz[256];
         for (int c = 0; c < nb; ++c) {
-            const __m256i xv = _mm256_loadu_si256((const __m256i*)(q.qmx + 32 * c));
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q.qmx + 32 * c));
             nz[c] = _mm256_testz_si256(xv, xv) ? 0u : 1u;
         }
         int i = 0;
@@ -132,16 +158,18 @@ NCX_Q_FN inline void rows_dot_q_impl(const Tables& T, int code, const uint8_t* b
     if ((code == DC_E8P || code == DC_S3) && (K & 255) == 0) {
         const int nsb = K >> 8;
         const size_t rowb = (size_t)nsb * (size_t)sb_bytes(code);
+        int i = 0;
         if (code == DC_E8P) {
-            int i = 0;
             for (; i + 2 <= nrows; i += 2)
                 rows_e8p_q_r<2>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, q.qn, q.d, out + i);
             if (i < nrows)
                 rows_e8p_q_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, q.qn, q.d, out + i);
-            return;
+        } else {
+            for (; i + 2 <= nrows; i += 2)
+                rows_s3_q_r<2>(base + (size_t)(r0 + i) * rowb, rowb, nsb, q.qs3, q.d, q.qsum, out + i);
+            if (i < nrows)
+                rows_s3_q_r<1>(base + (size_t)(r0 + i) * rowb, rowb, nsb, q.qs3, q.d, q.qsum, out + i);
         }
-        for (int i = 0; i < nrows; ++i)
-            out[i] = row_s3_q(base + (size_t)(r0 + i) * rowb, nsb, q.qs3, q.d, q.qsum);
         return;
     }
     rows_dot_avx2(T, code, base, rows, K, r0, nrows, x, out);

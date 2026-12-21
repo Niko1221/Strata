@@ -123,6 +123,7 @@ using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int 
 #if defined(NCX_CPUX_HAVE_X86)
 void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                            const float* x, const QAct& q, float* out);
+void quant_act_code_avx2(const float* x, int n, int code, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum);
 void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* x, const QAct& q, float* out);
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
