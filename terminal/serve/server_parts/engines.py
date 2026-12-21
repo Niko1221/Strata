@@ -971,7 +971,7 @@ def pool_cores_args(cfg: dict, args: list[str]) -> list[str]:
 
 def profile_shape(path: str) -> tuple[int, int] | None:
     """An expert profile's (layers, experts per layer), from its header (tools/make_profile.py's format), or None
-    when the file is missing, is not one or is shorter than the pairs its header promises."""
+    when the file is missing, is not a valid version-1 STRP file, or is shorter than the pairs its header promises."""
     try:
         with open(path, "rb") as f:
             head = f.read(24)
@@ -980,7 +980,9 @@ def profile_shape(path: str) -> tuple[int, int] | None:
         return None
     if len(head) < 24 or head[:4] != b"STRP":
         return None
-    _, nl, ne, _, n = struct.unpack("<5I", head[4:])
+    version, nl, ne, slots, n = struct.unpack("<5I", head[4:])
+    if version != 1 or nl == 0 or ne == 0 or n > slots:
+        return None
     return (nl, ne) if size >= 24 + 4 * n else None
 
 
