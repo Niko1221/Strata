@@ -116,19 +116,22 @@ test('drafting is on by default (0.2.36 Fast Partial-MTP): Auto is on, the fit c
   assert.equal(lib.NEMOCHONK_DEFAULT_DMTP5, true);
   assert.equal(lib.NEMOCHONK_DMTP5_GIB, host.NEMOCHONK_DMTP5_GIB);
   assert.equal(lib.NEMOCHONK_DMTP5_GIB, 0.35);
-  assert.equal(lib.nemochonkDraftingWanted('auto'), true);
-  assert.equal(lib.nemochonkDraftingWanted(undefined), true);
-  assert.equal(lib.nemochonkDraftingWanted('off'), false);
-  assert.equal(lib.nemochonkDraftingWanted('on'), true);
+  assert.equal(lib.nemochonkDraftingWanted('auto'), false);
+  assert.equal(lib.nemochonkDraftingWanted(undefined), false);
+  assert.equal(lib.nemochonkDraftingWanted('auto', false), false);
+  assert.equal(lib.nemochonkDraftingWanted('auto', true), true);
+  assert.equal(lib.nemochonkDraftingWanted('off', true), false);
+  assert.equal(lib.nemochonkDraftingWanted('on', false), true);
   const hw = { ram_gb: 32, vram_gb: 12 };
   assert.equal(lib.nemochonkDraftFitHardware(hw, false), hw, 'drafting off: the figures are untouched');
-  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto')), { ram_gb: 32, vram_gb: 11.65 }, 'Auto is on (0.35 GiB)');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto', true)), { ram_gb: 32, vram_gb: 11.65 }, 'Auto on verified hardware counts 0.35 GiB');
+  assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('auto', false)), hw, 'Auto on unsupported hardware counts 0 GiB');
   assert.deepEqual(lib.nemochonkDraftFitHardware(hw, lib.nemochonkDraftingWanted('on')), { ram_gb: 32, vram_gb: 11.65 }, 'On: the drafter sits on the card');
   assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0 }, true), { ram_gb: 31.65, vram_gb: 0 }, 'no card: in RAM');
   assert.deepEqual(lib.nemochonkDraftFitHardware({ ram_gb: 32, vram_gb: 0.2 }, true), { ram_gb: 32, vram_gb: 0 }, 'never below zero');
   // the Models page counts it by the menu word; a Load asks setup for the shard only when the person chose On (Auto sends nothing: the family default)
   const models = src('src/components/NativeModels.tsx');
-  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp\)\)/);
+  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp, selectedSize\?\.nemochonk\?\.dmtp5\)\)/);
   assert.match(models, /lingMtp !== 'auto' \? \(isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' \? \{ drafting: 'dflash2' \} : \{ mtp: lingMtp \}\) : \{\}/, 'Auto sends no mtp word to setup');
   const control = src('server/native-control.mjs');
   assert.match(control, /mtp:word==='off'\?'off':word\?'on':undefined/, 'setup is told --mtp on only when the person said on');

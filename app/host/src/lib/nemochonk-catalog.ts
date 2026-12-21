@@ -15,8 +15,8 @@ export const NEMOCHONK_ROW_KEYS = [
 export const NEMOCHONK_DEFAULT_DMTP5 = true;
 /** Fast Partial-MTP VRAM footprint in GiB (mirrors server/nemochonk.mjs NEMOCHONK_DMTP5_GIB and nemochonk_fit.DMTP5_VRAM_GIB): the fit counts it (in video memory, else in RAM) when drafting is on. */
 export const NEMOCHONK_DMTP5_GIB = 0.35;
-/** The Draft layer menu's word (auto | on | off) -> is drafting on: Auto is the family default. */
-export const nemochonkDraftingWanted = (choice: string | null | undefined): boolean => choice === 'on' ? true : choice === 'off' ? false : NEMOCHONK_DEFAULT_DMTP5;
+/** The Draft layer menu's word (auto | on | off) -> is drafting on: Auto follows Control's per-hardware default (`defaultOn`, false when unknown). */
+export const nemochonkDraftingWanted = (choice: string | null | undefined, defaultOn: boolean | null | undefined = false): boolean => choice === 'on' ? true : choice === 'off' ? false : Boolean(defaultOn);
 /** The PC's memory left once the draft shard is in (only when drafting is on): the card holds it, a PC without a card holds it in RAM. */
 export function nemochonkDraftFitHardware<H extends { ram_gb?: number | null; vram_gb?: number | null }>(hw: H, on: boolean): H {
   if (!on) return hw;

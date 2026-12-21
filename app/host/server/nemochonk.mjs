@@ -25,12 +25,12 @@ export const NEMOCHONK_VISION_FILE = 'NemoChonk-Nano-95B-A7B-Vision.strata';
 export const NEMOCHONK_DEFAULT_DMTP5 = true;
 /** Fast Partial-MTP VRAM footprint in GiB (mirrors nemochonk_fit.DMTP5_VRAM_GIB / nemochonk_family.DRAFT_HOLD_DMTP5_GIB; the shard file on disk is 1.00 GiB, 1,075,544,064 bytes). */
 export const NEMOCHONK_DMTP5_GIB = 0.35;
-/** Is drafting on in a saved run config: the app's switch (mtp true) or the shard named in its key (the launcher writes the key only when drafting is on); mtp false is off; nothing is the family default. */
-export const nemochonkDraftingOn = config => config?.mtp === false ? false : (config?.mtp === true || !!config?.[NEMOCHONK_DMTP5_KEY]) ? true : NEMOCHONK_DEFAULT_DMTP5;
-/** The Draft layer choice of a saved run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto (the family default, today On for verified cards). */
-export const nemochonkMtpChoice = config => config?.mtp === false ? 'off' : (config?.mtp === true || (!!config?.[NEMOCHONK_DMTP5_KEY] && !NEMOCHONK_DEFAULT_DMTP5)) ? 'on' : 'auto';
-/** What to write into a run config for a choice: off = the app's switch false, on = switch true, auto = neither (the family default), and the shard's key goes so that Auto is the default again. */
-export const nemochonkMtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true } : { mtp: null, [NEMOCHONK_DMTP5_KEY]: null };
+/** Is drafting on in a saved run config: the app's switch (mtp true) or the shard named in its key (the launcher writes the key only when drafting is on); mtp false is off; nothing is false (matches serve/nemochonk_kind.py). */
+export const nemochonkDraftingOn = config => config?.mtp === false ? false : (config?.mtp === true || !!config?.[NEMOCHONK_DMTP5_KEY]);
+/** The Draft layer choice of a saved run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto (the family default, resolved per hardware by Control). */
+export const nemochonkMtpChoice = config => config?.mtp === false ? 'off' : config?.mtp === true ? 'on' : 'auto';
+/** What to write into a run config for a choice: off = the app's switch false, on = switch true, auto = neither (keep nemochonk_dmtp5 on disk so Control's default stays active). */
+export const nemochonkMtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true } : { mtp: null };
 /** A start of this family may wait this long for READY (seconds; serve/nemochonk_kind.py READY_WINDOW_S; Control accepts at most 1800). */
 export const NEMOCHONK_READY_S = 1800;
 /** How long the engine may take to end when it is stopped (seconds, the run's --shutdown-timeout): it gives back its pinned expert memory, which takes longer than the 15 s the other models get. */

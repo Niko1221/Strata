@@ -123,7 +123,7 @@ test('the Models page: Computer use is there for NemoChonk, opens on Full perfor
   assert.deepEqual(lib.nemochonkKeepFitHardware({ ram_gb: 3, vram_gb: 8 }, 5), { ram_gb: 0, vram_gb: 8 }, 'never below zero');
   assert.deepEqual(lib.nemochonkKeepFitHardware({ ram_gb: null, vram_gb: 8 }, 2), { ram_gb: null, vram_gb: 8 }, 'unknown stays unknown');
   assert.match(models, /nemochonkKeepFitHardware\(labelHardware0, nemochonkRamKeepGib\(resourceProfile, pcRam, null\)\)/);
-  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp\)\)/, 'the reader and the draft shard count at their real sizes, after the reserve');
+  assert.match(models, /nemochonkDraftFitHardware\(nemoPictures \? nemochonkFitHardware\(labelHardwareKept, nemoPictures\) : labelHardwareKept, nemochonkDraftingWanted\(lingMtp, selectedSize\?\.nemochonk\?\.dmtp5\)\)/, 'the reader and the draft shard count at their real sizes, after the reserve');
   // nothing else of the app's is held back from NemoChonk: no 75 % pool, no headroom, no cap
   const mjs = src('server/nemochonk.mjs') + src('src/lib/nemochonk-catalog.ts') + src('src/lib/nemochonk-pictures.ts');
   assert.doesNotMatch(mjs, /0\.75|headroom|HEADROOM|\* ?0\.8\b/i);

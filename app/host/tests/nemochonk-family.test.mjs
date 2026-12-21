@@ -212,14 +212,14 @@ test('the Draft layer choice is DMTP5: off is the switch false, on forces it, au
   assert.equal(nemochonkMtpChoice({}), 'auto');
   assert.deepEqual(nemochonkMtpPatch('off'), { mtp: false });
   assert.deepEqual(nemochonkMtpPatch('on'), { mtp: true });
-  assert.deepEqual(nemochonkMtpPatch('auto'), { mtp: null, nemochonk_dmtp5: null }, 'Auto is the default again: the shard\'s key goes');
+  assert.deepEqual(nemochonkMtpPatch('auto'), { mtp: null }, 'Auto preserves nemochonk_dmtp5 on disk');
   for (const word of ['auto', 'on', 'off']) assert.equal(nemochonkMtpChoice(Object.fromEntries(Object.entries(nemochonkMtpPatch(word)).filter(([, v]) => v !== null))), word);
   // 0.2.36: Fast Partial-MTP is ON by default on verified cards (0.35 GiB VRAM; nemochonk_family.DEFAULT_DMTP5 stays False for unknown discrete cards)
   assert.equal(NEMOCHONK_DEFAULT_DMTP5, true);
   assert.match(python, /^DRAFT_HOLD_DMTP5_GIB = 0\.35/m, 'the Python family module matches the Fast Partial-MTP VRAM hold');
-  assert.equal(nemochonkMtpChoice({ nemochonk_dmtp5: '/m/D.strata' }), 'auto', 'a named shard matches the default when drafting is on by default');
+  assert.equal(nemochonkMtpChoice({ nemochonk_dmtp5: '/m/D.strata' }), 'auto', 'a named shard without explicit mtp flag is auto');
   assert.equal(nemochonkMtpChoice({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), 'off');
-  assert.equal(nemochonkDraftingOn({}), true, 'nothing said: on');
+  assert.equal(nemochonkDraftingOn({}), false, 'nothing configured: false (matches serve/nemochonk_kind.py)');
   assert.equal(nemochonkDraftingOn({ mtp: true }), true);
   assert.equal(nemochonkDraftingOn({ nemochonk_dmtp5: '/m/D.strata' }), true);
   assert.equal(nemochonkDraftingOn({ mtp: false, nemochonk_dmtp5: '/m/D.strata' }), false);
