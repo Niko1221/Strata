@@ -1,5 +1,7 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #define DPCT_PROFILING_ENABLED
+#include "../qwen4_bmg.hpp"
+#include "bmg_gdn_residual.hpp"
 #include "bmg_gdn_tiles.hpp"
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
@@ -192,6 +194,46 @@ auto &sh = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
         const uint16_t h = act16(v);
         xn16[xo + d] = h;
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
+    }
+}
+__dpct_inline__ void
+gr_mix_r4_kernel(const float *__restrict__ R, const float *__restrict__ rs,
+                 const float *__restrict__ w, const float *__restrict__ g,
+                 float *__restrict__ mixed, uint16_t *__restrict__ mixed16,
+                 int64_t T, uint16_t *__restrict__ mixed_h) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int64_t i4 =
+        (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
+        item_ct1.get_local_id(2);
+    const int64_t n4 = N / 4;
+    if (i4 >= T * n4) return;
+    const int64_t t = i4 / n4, d4 = i4 % n4;
+    sycl::float4 s(0.0f, 0.0f, 0.0f, 0.0f);
+    const auto* R4 = reinterpret_cast<const sycl::float4*>(R);
+    const auto* W4 = reinterpret_cast<const sycl::float4*>(w);
+    const auto* G4 = reinterpret_cast<const sycl::float4*>(g);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int64_t j4 = t * (D / 4) + c * n4 + d4;
+        const float rsc = rs[t * HC + c];
+        const sycl::float4 rv = R4[j4];
+        const sycl::float4 wv = W4[c * n4 + d4];
+        const sycl::float4 gv = G4[j4];
+        s.x() = sycl::fma(rv.x() * rsc * wv.x(), sigm(gv.x()), s.x());
+        s.y() = sycl::fma(rv.y() * rsc * wv.y(), sigm(gv.y()), s.y());
+        s.z() = sycl::fma(rv.z() * rsc * wv.z(), sigm(gv.z()), s.z());
+        s.w() = sycl::fma(rv.w() * rsc * wv.w(), sigm(gv.w()), s.w());
+    }
+    const float inv_hc = 1.0f / (float) HC;
+    s.x() *= inv_hc; s.y() *= inv_hc; s.z() *= inv_hc; s.w() *= inv_hc;
+    reinterpret_cast<sycl::float4*>(mixed)[i4] = s;
+    if (mixed16) {
+        reinterpret_cast<sycl::ushort4*>(mixed16)[i4] =
+            sycl::ushort4(act16(s.x()), act16(s.y()), act16(s.z()), act16(s.w()));
+    }
+    if (mixed_h) {
+        reinterpret_cast<sycl::ushort4*>(mixed_h)[i4] =
+            sycl::ushort4(hf(s.x()), hf(s.y()), hf(s.z()), hf(s.w()));
     }
 }
 __dpct_inline__ void
@@ -2390,7 +2432,9 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv,
+               memory::KvFormat storage) {
+    if (storage != memory::KvFormat::Fp16) throw std::invalid_argument("kv_append: non-FP16 storage is not on SYCL");
     if (ld_kv != 0) throw std::invalid_argument("kv_append: strided K/V rows (ld_kv) are not on SYCL");
     if (T <= 0) return;
     static const bool wide_env = [] { const char* v = std::getenv("STRATA_KV_WIDE_HOST"); return !(v && v[0] == '0'); }();
@@ -2545,6 +2589,23 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (!mixed16_lo && (N % 4) == 0 && (D % 4) == 0 &&
+        (((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(w_norm) |
+           reinterpret_cast<uintptr_t>(gated) | reinterpret_cast<uintptr_t>(mixed)) & 15u) == 0) &&
+        (((reinterpret_cast<uintptr_t>(mixed16) | reinterpret_cast<uintptr_t>(mixed_h)) & 7u) == 0)) {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+            ->template parallel_for<dpct_kernel_name<class gr_mix_r4_kernel_b71e20>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks_for(T * (N / 4))) *
+                                      sycl::range(1, 1, 256),
+                                  sycl::range(1, 1, 256)),
+                exp_props, [=](sycl::nd_item<3> item_ct1) {
+                    gr_mix_r4_kernel(R, rs, w_norm, gated, mixed, mixed16, T, mixed_h);
+                });
+        check("gr_mix_r");
+        return;
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -2561,6 +2622,7 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     }
     check("gr_mix_r");
 }
+#ifndef STRATA_HAS_TLA_HC_UPMIX
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
     if (r16) return false;   // the R9700 BF16 residual is HIP-only: decline, the caller takes the plain path
@@ -2582,10 +2644,25 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     return false;
 #endif
 }
+#endif
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
                       bool /*f16img*/, bool r16) {
     if (r16) throw std::invalid_argument("gr_write_norm_rs: the R9700 BF16 residual (r16) is HIP-only");
+    if constexpr (N == 2048 && HC == 4) {
+        auto& queue = *strata::q_of(stream);
+        const int64_t image_stride = ldx > 0 ? ldx : D;
+        const auto aligned = [](const void* ptr, uintptr_t mask) {
+            return (reinterpret_cast<uintptr_t>(ptr) & mask) == 0;
+        };
+        if (use_bmg_gdn_tiles(queue, T) && qwen4_bmg::hc() && qwen4_bmg::supported(queue.get_device()) && image_stride % 2 == 0 &&
+            aligned(R, 7) && aligned(bo, 7) && aligned(w_norm_next, 7) &&
+            aligned(xn16, 3) && aligned(xn16_lo, 3)) {
+            bmg_gdn_residual::write_norm<N>(queue, R, bo, inj, inj_ld, w_norm_next, eps,
+                                            rs, xn16, xn16_lo, T, image_stride);
+            return;
+        }
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -2726,8 +2803,9 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 }
 // One subgroup owns all 128 channels of a head. Keep four 32-channel
 // partials in registers, reproducing the separate convolution and L2 reduction.
+template<bool Planar=false>
 static void bmg_conv_normalize(sycl::queue& q, const float* hist, const float* qkv,
-                               const float* weight, float* out, int64_t tokens, float eps) {
+                               const float* weight, float* out, int64_t tokens, float eps, int64_t plane_stride=0) {
     constexpr int Tile = 8, heads = C / 128, subgroups = 4;
     const size_t work = size_t((tokens + Tile - 1) / Tile) * heads;
     strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(
@@ -2737,13 +2815,17 @@ static void bmg_conv_normalize(sycl::queue& q, const float* hist, const float* q
         const size_t group = it.get_group(0) * subgroups + sg.get_group_linear_id();
         const int head = group % heads, lane = sg.get_local_linear_id();
         const int64_t first = group / heads * Tile;
+        const auto read_qkv=[&](int64_t t,int c) {
+            if constexpr (Planar) return qkv[(c/(C/2))*plane_stride+t*(C/2)+c%(C/2)];
+            return qkv[t*C+c];
+        };
         float prev[4][3], weights[4][4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = head * 128 + i * 32 + lane;
 #pragma unroll
             for (int j = 0; j < 3; ++j)
-                prev[i][j] = first >= 3 ? qkv[(first - 3 + j) * C + c] : hist[c * 3 + j];
+                prev[i][j] = first >= 3 ? read_qkv(first-3+j,c) : hist[c * 3 + j];
 #pragma unroll
             for (int j = 0; j < 4; ++j) weights[i][j] = weight[c * 4 + j];
         }
@@ -2752,7 +2834,7 @@ static void bmg_conv_normalize(sycl::queue& q, const float* hist, const float* q
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int c = head * 128 + i * 32 + lane;
-                const float x = qkv[t * C + c];
+                const float x = read_qkv(t,c);
                 const float z = prev[i][0] * weights[i][0] + prev[i][1] * weights[i][1] +
                                 prev[i][2] * weights[i][2] + x * weights[i][3];
                 val[i] = z / (1.0f + sycl::native::exp(-z));
@@ -2901,7 +2983,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 }
 // Variant 6, the Xe sub-group recurrence (gdn_xe.hpp): one barrier per token instead of five, the same bits.  Arc A770
 // (Coder IQ1_M, 128K context, int8 KV): recurrence 1.83 -> 0.92 s on an 8K prompt (+5% prompt tok/s), 7.3 -> 3.65 s on
-// 32K (+8%), the same output tokens.  On by default on Alchemist only (not measured on other cards).
+// 32K (+8%), the same output tokens.  On by default on Alchemist and Qwen4 Lite on Battlemage.
 // STRATA_GDN_XE=0: the column kernels everywhere; STRATA_GDN_XE=1: variant 6 on any Intel GPU with 16-lane sub-groups.
 static bool gdn_xe_device(void* stream) {
     const auto device = strata::q_of(stream)->get_device();
@@ -2918,13 +3000,32 @@ static bool gdn_use_paired_inputs(void* stream, int64_t tokens) {
 }
 
 static bool gdn_xe_on(void* stream) {
-    static const bool on = [stream] {
-        const char* v = std::getenv("STRATA_GDN_XE");
-        if (v && *v) return std::atoi(v) != 0 && gdn_xe_device(stream);
-        return strata::intel_gpu_gen(strata::q_of(stream)->get_device()) == strata::IntelGpuGen::Alchemist &&
-               gdn_xe_device(stream);
-    }();
-    return on;
+    static const int mode = [] { const char* v = std::getenv("STRATA_GDN_XE"); return v && *v ? int(std::atoi(v) != 0) : -1; }();
+    const auto device = strata::q_of(stream)->get_device();
+    if (mode >= 0) return mode != 0 && gdn_xe_device(stream);
+    return strata::intel_gpu_gen(device) == strata::IntelGpuGen::Alchemist && gdn_xe_device(stream);
+}
+sycl::event gdn_output_norm_event(const float* z, const float* gamma, float eps, float* y, uint16_t* y16,
+                     int64_t T, int64_t ld16, void* stream) {
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    return strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
+        ->template parallel_for<
+            dpct_kernel_name<class gdn_out_norm_kernel_43e92c>>(
+            sycl::nd_range<3>(sycl::range(1, HV, (unsigned)T) *
+                                  sycl::range(1, 1, S),
+                              sycl::range(1, 1, S)),
+            exp_props,
+            [=](sycl::nd_item<3> item_ct1)
+                [[sycl::reqd_sub_group_size(32)]] {
+                    gdn_out_norm_kernel(z, gamma, eps, y, y16, ld16);
+                });
+}
+
+void gdn_output_norm(const float* z, const float* gamma, float eps, float* y, uint16_t* y16,
+                     int64_t T, int64_t ld16, void* stream) {
+    (void)gdn_output_norm_event(z,gamma,eps,y,y16,T,ld16,stream);
 }
 void gdn_recurrence_variant(int variant, float* state, const float* h, const float* gate, const float* beta,
                             const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
@@ -3024,7 +3125,16 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
                     });
             });
         } else if (xe) {
-            detail::gdn_xe_launch(*strata::q_of(stream), state, h, gate, beta, y, T);
+            auto& queue = *strata::q_of(stream);
+            if (T >= 128 && reinterpret_cast<uintptr_t>(h) % alignof(sycl::float8) == 0 &&
+                strata::qwen4_bmg::dense_gdn() && strata::qwen4_bmg::supported(queue.get_device())) {
+                if (pipe && T <= INT32_MAX / C)
+                    detail::qwen4_gdn_pipeline(queue, state, h, gate, beta, y, int(T));
+                else
+                    detail::qwen4_gdn_registers(queue, state, h, gate, beta, y, T);
+            } else {
+                detail::gdn_xe_launch(queue, state, h, gate, beta, y, T);
+            }
         } else
 #if !defined(__HIPCC__)
         if (pipe && gdn_keyhead_ok())   // the value heads of a key head in one thread (same bits)
@@ -3087,22 +3197,7 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
                         gdn_rec_cols_kernel(state, h, gate, beta, y, T);
                     });
         }
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<
-                    dpct_kernel_name<class gdn_out_norm_kernel_43e92c>>(
-                    sycl::nd_range<3>(sycl::range(1, HV, (unsigned)T) *
-                                          sycl::range(1, 1, S),
-                                      sycl::range(1, 1, S)),
-                    exp_props,
-                    [=](sycl::nd_item<3> item_ct1)
-                        [[sycl::reqd_sub_group_size(32)]] {
-                            gdn_out_norm_kernel(z, gamma, eps, y, y16, ld16);
-                        });
-        }
+        gdn_output_norm(z, gamma, eps, y, y16, T, ld16, stream);
     }
     check("gdn_recurrence");
 }

@@ -34,6 +34,14 @@ macro(strata_quant_layer)
     target_compile_definitions(strata_quant PRIVATE STRATA_SK_X86_TIERS=1)
     if(MSVC)
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(STRATA_CPU_OPT_ZNVER3)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+          set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND
+                       PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c;/clang:-ffp-contract=off")
+        else()
+          set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/favor:AMD64")
+        endif()
+      endif()
       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
         set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
       else()
@@ -42,6 +50,9 @@ macro(strata_quant_layer)
     else()
       set_source_files_properties(${_sq}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      if(STRATA_CPU_OPT_ZNVER3)
+        set_property(SOURCE ${_sq}/src/quant/x86/sk_codecs_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
+      endif()
       set_source_files_properties(${_sq}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES
                                   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
     endif()
@@ -50,6 +61,16 @@ macro(strata_quant_layer)
       # differ from GCC's in the Q5_K and IQ1_S dots, see below.  Under clang-cl (MSVC frontend + Clang compiler), /arch:AVX512 enables Skylake-X only,
       # so pass /clang:-mavx512vnni explicitly so dot_avx512.cpp emits VPDPBUSD.
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      if(STRATA_CPU_OPT_ZNVER3)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
+                       PROPERTY COMPILE_OPTIONS "/clang:-march=znver3;/clang:-mtune=znver3;/clang:-mbmi2;/clang:-mfma;/clang:-mf16c;/clang:-ffp-contract=fast")
+        else()
+          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
+                       PROPERTY COMPILE_OPTIONS "/favor:AMD64")
+          set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_MSVC_BMI2=1)
+        endif()
+      endif()
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
       if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
         set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
@@ -68,6 +89,10 @@ macro(strata_quant_layer)
       # Q5_K and IQ1_S dots differ from GCC's by 1-512 ulp (the golden file's msvc lines).
       set(STRATA_QUANT_AVX2_EXTRA "" CACHE STRING "extra compile options for the AVX2 tier files (experiments), semicolon separated")
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast;${STRATA_QUANT_AVX2_EXTRA}")
+      if(STRATA_CPU_OPT_ZNVER3)
+        set_property(SOURCE ${_sq}/src/quant/x86/dot_avx2.cpp ${_sq}/src/quant/x86/act_avx2.cpp APPEND
+                     PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi2")
+      endif()
       # AVX2, FMA and F16C explicitly off: a -march=native build host must not leak wider code into the AVX-only tier
       set_source_files_properties(${_sq}/src/quant/x86/dot_avx.cpp ${_sq}/src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
       # the 512-bit kernels of the Avx2 contract: F/DQ/BW/VL + VNNI (what Isa::Avx512 means), called only behind caps()
@@ -76,9 +101,9 @@ macro(strata_quant_layer)
     endif()
   endif()
   if(NOT STRATA_CPU_X86 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    # the Arm tier (OWN-2N): ggml's NEON dots and Q8_0 / Q8_1 quantizers ported, compiled as ggml-cpu's arm64 flavour (armv8.2-a + dotprod + fp16 + i8mm, no SVE;
-    # the Spark's STRATA_PORTABLE build and the Mac's native build have those features and no SVE).  The i8mm code of ggml's dots is the two-row form, which the
-    # tier does not call; it is compiled out by constant propagation.  GCC contracts a multiply and an add into an FMA wherever it can in ggml's gnu11 C
+    # the Arm tier (OWN-2N): ggml's NEON dots and Q8_0 / Q8_1 quantizers ported, compiled as armv8.2-a + dotprod + fp16 (no SVE, no i8mm).  The i8mm
+    # code of ggml's dots is the two-row form, which the tier does not call; with +i8mm GCC still auto-vectorises the one-row dots into usdot, which the
+    # M1 does not have (SIGILL in dot_q4_1_q8_1), so the files are built without it.  GCC contracts a multiply and an add into an FMA wherever it can in ggml's gnu11 C
     # (-ffp-contract=fast); Clang's default (contract within one expression) is what ggml-cpu gets there, so only GCC is given the flag.
     # The same goes for ggml-base's scalar references, which the pool's Q8_K quantizer (ggml's Arm Q8_K is `quantize_row_q8_K_ref`), the Q4_0 requantizer and
     # the dequantizers are: on arm64 ggml-base is built with FMA and GCC fuses `iscale * x + 2^23 + 2^22` (nearest_int) and `x * id + 8.5` there, which it does not
@@ -97,10 +122,10 @@ macro(strata_quant_layer)
     set(STRATA_QUANT_NEON_EXTRA "" CACHE STRING "extra compile options for the Arm tier files (experiments), semicolon separated")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=armv8.2-a+dotprod+fp16;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
     else()
       set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;${STRATA_QUANT_NEON_EXTRA}")
+                                  "-march=armv8.2-a+dotprod+fp16;${STRATA_QUANT_NEON_EXTRA}")
     endif()
   endif()
   add_executable(quant_bench ${_sq}/tests/quant/quant_bench.cpp)   # one-thread GB/s of every kernel (no ggml); not a test

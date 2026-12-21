@@ -114,6 +114,20 @@ class Structured(unittest.TestCase):
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
+    def test_fenced_object_with_markdown_in_a_string(self):
+        fmt = {"type": "json_object"}
+        answer = {"example": "```python\nprint(\"hello\")\n```"}
+        script = "```json\n" + json.dumps(answer) + "\n  ```"
+        code, reply = self.chat(script, response_format=fmt)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), answer)
+        _, raw = self.chat(script, response_format=fmt, stream=True)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        content = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        self.assertEqual(json.loads(content), answer)
+        # Text after the first fence cannot turn an invalid answer into a valid one.
+        self.assertEqual(self.chat('```json\ninvalid\n  ```\n{"ok":true}', response_format=fmt)[0], 502)
+
     def test_latex_escape_repair_is_opt_in_and_only_after_a_strict_failure(self):
         # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: one retry after the strict parse failed.
         bad = r'{"answer":"the angle \alpha and \gamma_0"}'
@@ -298,6 +312,8 @@ class Structured(unittest.TestCase):
             {"oneOf": [claim, empty]},
             {"allOf": [claim, {"required": ["claim_text"]}]},
             {"$ref": "#/$defs/claim", "$defs": {"claim": claim}},
+            {"$ref": "#/$defs/claim%20text", "$defs": {"claim text": claim}},
+            {"$ref": "#/$defs/result/oneOf/0", "$defs": {"result": {"oneOf": [claim, {"type": "null"}]}}},
             {"anyOf": [{"$ref": "#/$defs/claim"}, {"anyOf": [empty]}], "$defs": {"claim": claim}},
         ]
         for schema in schemas:
@@ -320,6 +336,11 @@ class Structured(unittest.TestCase):
             {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},   # reference cycle
             {"$ref": "#/$defs/missing", "$defs": {}},
             {"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}},
+            {"$ref": "#/$defs/result/oneOf/1", "$defs": {"result": {"oneOf": [obj, {"type": "null"}]}}},
+            {"$ref": "#/$defs/result/oneOf/-1", "$defs": {"result": {"oneOf": [obj]}}},
+            {"$ref": "#/$defs/result/oneOf/x", "$defs": {"result": {"oneOf": [obj]}}},
+            {"$ref": "#/$defs/result/oneOf/01", "$defs": {"result": {"oneOf": [obj, obj]}}},
+            {"$ref": "#/$defs/result/oneOf/2", "$defs": {"result": {"oneOf": [obj]}}},
         ]
         with mock.patch.object(self.svc, "load") as load:
             for schema in schemas:

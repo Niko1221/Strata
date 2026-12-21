@@ -156,3 +156,53 @@ kernel void loop_copy(device const float* src [[buffer(0)]], device float* dst [
     const uint i = tg * LTG + tid;
     if (i < n) dst[i] = src[i];
 }
+
+// ---- delta_rms_match (Looped-Qwen4-35B-A3B v4 contract, jasontitus/loopedqwen-next docs/SUSHI_QWEN4_35B.md section 3) ----
+// acc[t, j] = sum_r tmp[t, r] * B[j, r]                            grid (ceil(hc_dim / 256), n_tok)
+kernel void loop_proj_b(device const float* tmp [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
+                        constant LoraArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint o = tg.x * LTG + tid, t = tg.y;
+    if (o >= p.out_dim) return;
+    device const float* tr = tmp + t * p.rank;
+    device const float* br = b + (size_t) o * p.rank;
+    float acc = 0.0f;
+    for (uint r = 0; r < p.rank; ++r) acc += tr[r] * br[r];
+    out[(size_t) t * p.y_stride + o] = acc;
+}
+
+// per (stream c, token t): s = rms_target / sqrt(mean(acc^2) + eps), then
+//   mode 0 (entry):  R = base + g1 * (ns * rms[t, c] - base) + g2 * acc * s      rms_target = rms[t, c] (the anchor's)
+//   mode 1 (mixer):  R = base + g2 * base + g1 * acc * s                         rms_target = sqrt(mean(base^2) + eps); R may be base
+//                                                                 grid (hc, n_tok)
+kernel void loop_rm_comb(device const float* base [[buffer(0)]], device const float* ns [[buffer(1)]], device const float* rms [[buffer(2)]],
+                         device const float* acc [[buffer(3)]], device const float* g1 [[buffer(4)]], device const float* g2 [[buffer(5)]],
+                         device float* R [[buffer(6)]], constant HcArgs& p [[buffer(7)]], constant uint& mode [[buffer(8)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[8];
+    const uint c = tg.x, t = tg.y;
+    const size_t row = (size_t) t * p.hc_dim + (size_t) c * p.n_embd;
+    const uint j0 = c * p.n_embd;
+    float sa = 0.0f, sb = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) { const float v = acc[row + i]; sa += v * v; if (mode == 1) { const float x = base[row + i]; sb += x * x; } }
+    sa = tg_sum(sa, sm, tid);
+    if (mode == 1) sb = tg_sum(sb, sm, tid);
+    const float r_acc = sqrt(sa / (float) p.n_embd + p.eps);
+    const float r_tgt = mode == 1 ? sqrt(sb / (float) p.n_embd + p.eps) : rms[t * p.hc + c];
+    const float s = r_acc > 0.0f ? r_tgt / r_acc : 1.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float bv = base[row + i], d = acc[row + i] * s;
+        R[row + i] = mode == 1 ? bv + g2[j0 + i] * bv + g1[j0 + i] * d
+                               : bv + g1[j0 + i] * (ns[row + i] * rms[t * p.hc + c] - bv) + g2[j0 + i] * d;
+    }
+}
+
+// --loop-pullback: R[t, j] += c[j / n_embd] * (R[t, j] - m[t, j])     grid (ceil(hc_dim / 256), n_tok)
+struct PullC { float c[4]; };
+kernel void loop_pullback(device float* R [[buffer(0)]], device const float* m [[buffer(1)]], constant HcArgs& p [[buffer(2)]],
+                          constant PullC& k [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint j = tg.x * LTG + tid, t = tg.y;
+    if (j >= p.hc_dim) return;
+    const size_t idx = (size_t) t * p.hc_dim + j;
+    const float v = R[idx];
+    R[idx] = v + k.c[j / p.n_embd] * (v - m[idx]);
+}

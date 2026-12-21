@@ -168,29 +168,52 @@ def openai_collect(chunks) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
-        for k, v in (c["choices"][0].get("logprobs") or {}).items():
-            lps.setdefault(k, []).extend(v)
-        d = c["choices"][0]["delta"]
-        content.append(d.get("content") or "")
-        reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+        choice0 = c["choices"][0]
+        choice_lp = choice0.get("logprobs")
+        if choice_lp:
+            for k, v in choice_lp.items():
+                lps.setdefault(k, []).extend(v)
+        d = choice0["delta"]
+        piece = d.get("content")
+        if piece:
+            content.append(piece)
+        rpiece = d.get("reasoning_content")
+        if rpiece:
+            reasoning.append(rpiece)
+        tcs = d.get("tool_calls")
+        if tcs:
+            for tc in tcs:                         # streamed calls arrive in pieces: merge them by index (O(N))
+                idx = tc.get("index", len(by_index))
+                cur = by_index.get(idx)
+                if cur is None:
+                    cur = [None, [], []]           # [id, name_parts, arg_parts]
+                    by_index[idx] = cur
+                tc_id = tc.get("id")
+                if tc_id:
+                    cur[0] = tc_id
+                fn = tc.get("function")
+                if fn:
+                    fn_name = fn.get("name")
+                    if fn_name:
+                        cur[1].append(fn_name)
+                    fn_args = fn.get("arguments")
+                    if fn_args:
+                        cur[2].append(fn_args)
         last = c
-    calls = [by_index[i] for i in sorted(by_index)]
+    calls = [{"id": by_index[i][0], "type": "function",
+              "function": {"name": "".join(by_index[i][1]), "arguments": "".join(by_index[i][2])}}
+             for i in sorted(by_index)]
     if last["choices"][0]["finish_reason"] != "tool_calls":
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
-    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
-    if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
-        reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
-    if "".join(reasoning):
-        msg["reasoning_content"] = "".join(reasoning)
+    content_text = "".join(content)
+    reasoning_text = "".join(reasoning)
+    msg = {"role": "assistant", "content": content_text or (None if calls else "")}
+    if reasoning_text and reasoning_text.strip() and reasoning_text.strip() == content_text.strip():
+        reasoning_text = ""         # a turn with no </think>: the text is the answer; it is not also reasoning
+    if reasoning_text:
+        msg["reasoning_content"] = reasoning_text
     if calls:
         msg["tool_calls"] = calls
     if mcp:

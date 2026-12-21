@@ -47,6 +47,13 @@ macro(strata_hip_pf_own)
     if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
       target_compile_definitions(strata_pf_own PRIVATE STRATA_HIP_GFX1150=1)
     endif()
+    # STRATA_HIP_PP890_GFX1103=ON (local, opt-in): the same PP890 sections in a build for the Radeon 780M (gfx1103), and the device check lets
+    # STRATA_PP890_MOE=1 take a gfx1103 too (PP890_ALLOW_GFX1103).  Off: the same translation units as before.
+    option(STRATA_HIP_PP890_GFX1103 "PP890 prompt-expert kernels on gfx1103 (opt-in)" OFF)
+    if(STRATA_HIP_PP890_GFX1103)
+      target_compile_definitions(strata_pf_own PRIVATE STRATA_HIP_GFX1150=1 PP890_ALLOW_GFX1103=1)
+      message(STATUS "Strata: PP890 prompt-expert kernels compiled for gfx1103 (STRATA_HIP_PP890_GFX1103)")
+    endif()
     target_link_libraries(strata_pf_own PUBLIC strata_quant hip::host roc::hipblas)
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)

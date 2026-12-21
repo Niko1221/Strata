@@ -62,4 +62,12 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream);
 
+struct QsaAttnPools;  // qsa_decode_attn.hpp
+
+/// Single-launch indirect Q4_0 KV append across `n_tokens` slots (token `t` reads `pools_d[t]`).
+/// Bit-identical to `n_tokens` calls to `kv_append_q4_step` (VRAM-only, no host spill).
+void kv_append_q4_indirect(const QsaAttnPools* pools_d, const int32_t* steps, int step_stride,
+                           const float* kcur, const float* vcur, int cur_stride, int n_tokens,
+                           const QsaShapes& s, void* stream);
+
 }  // namespace strata::kernels

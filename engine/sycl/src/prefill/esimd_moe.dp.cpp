@@ -59,6 +59,8 @@ void quantize_rows(const uint16_t*, const Layout&, int, int8_t*, float*, void*) 
 bool gate_up(int, const uint8_t* const*, size_t, int, const Layout&, int, const int8_t*, const float*, float*, void*) { return false; }
 void swiglu_quantize(const float*, const Layout&, int, int8_t*, float*, void*) {}
 bool down(int, const uint8_t* const*, size_t, int, const Layout&, int, const int8_t*, const float*, float*, void*) { return false; }
+bool device_project_all(int, int, const uint8_t* const*, const int32_t*, const int32_t*, int, int, int,
+                        size_t, size_t, int, int, const float*, float*, float*, void*) { return false; }
 }  // namespace strata::prefill::i8
 #else
 namespace strata::prefill::i8 {
@@ -158,9 +160,18 @@ SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> ld16(const uint8_t* base, simd<uin
     simd<uint32_t, 16> lo = gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a);
     return (lo >> ((off & 2u) << 3)) & 0xffffu;
 }
-// 4-byte aligned 32-bit read (Q4_K / Q5_K superblocks are 144 / 176 B, 4-byte aligned throughout)
+// 4-byte aligned 32-bit read (Q4_K / Q5_K / IQ4_XS superblocks are 144 / 176 / 136 B, 4-byte aligned throughout)
 SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> ld32a(const uint8_t* base, simd<uint32_t, 16> off) {
     return gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), off);
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 32> ld64a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 32, 2>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 32>(0));
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 64> ld128a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 64>(0));
+}
+SYCL_ESIMD_FUNCTION inline simd<uint32_t, 128> ld256a(const uint8_t* base, simd<uint32_t, 16> off) {
+    return gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), off, simd_mask<16>(1), simd<uint32_t, 128>(0));
 }
 SYCL_ESIMD_FUNCTION inline simd<float, 16> half_of(simd<uint32_t, 16> h16) {
     simd<uint16_t, 16> lo = h16.template bit_cast_view<uint16_t>().template select<16, 2>(0);
@@ -203,16 +214,15 @@ SYCL_ESIMD_FUNCTION inline void load_kq_sb(const uint8_t* We, simd<uint32_t, 16>
     (void) lim;
     if constexpr (F == T_Q4K || F == T_Q5K) {
         const uint32_t P = (uint32_t) sb * blk_bytes<F>();
-        const simd<uint32_t, 16> dm32 = ld32a(We, ro + P);
+        simd<uint32_t, 64> hdr = ld128a(We, ro + P);
+        const simd<uint32_t, 16> dm32 = hdr.template select<16, 1>(0);
         d = half_of(dm32 & 0xffffu);
         dmin = half_of(dm32 >> 16);
-        w0 = ld32a(We, ro + (P + 4u));
-        w1 = ld32a(We, ro + (P + 8u));
-        w2 = ld32a(We, ro + (P + 12u));
+        w0 = hdr.template select<16, 1>(16);
+        w1 = hdr.template select<16, 1>(32);
+        w2 = hdr.template select<16, 1>(48);
         if constexpr (F == T_Q5K) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                qh_sb.template select<16, 1>(16 * r) = ld32a(We, ro + (P + 16u + 4u * (uint32_t) r));
+            qh_sb = ld256a(We, ro + (P + 16u));
         }
     } else if constexpr (F == T_Q6K) {
         const uint32_t P = (uint32_t) sb * 210u;
@@ -263,9 +273,7 @@ SYCL_ESIMD_FUNCTION inline void decode_kq_ib(const uint8_t* We, simd<uint32_t, 1
         mw0 = dmin * simd<float, 16>(simd<int, 16>(mn));
         if ((ib & 1) == 0) {
             const uint32_t qoff = (F == T_Q5K ? 48u : 16u) + 32u * (uint32_t) (ib >> 1);
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                qs_pair.template select<16, 1>(16 * r) = ld32a(We, ro + (P + qoff + 4u * (uint32_t) r));
+            qs_pair = ld256a(We, ro + (P + qoff));
         }
         const uint32_t qsh = (uint32_t) ((ib & 1) * 4);
 #pragma unroll
@@ -325,11 +333,26 @@ struct GArgs {
     int ldy;
     uint32_t lim;                     // byte offset of the last dword of the matrix the clamped reads (ld32c) stay inside
     int dbg;                          // bring-up switches (STRATA_I8_DBG): 1 skip the decode, 2 skip the activation loads, 4 skip the stores, 8 skip the K loop
+    // Optional GPU-grouped all-expert descriptors (null in legacy 16-expert host-grouped calls)
+    const uint8_t* const* dev_weights;
+    const int32_t* dev_offsets;
+    const int32_t* dev_tile0;
+    const int32_t* dev_rb0;
+    const int32_t* dev_rb_exp;
+    const int32_t* dev_nrb;
 };
 
 // The expert a work item belongs to, with constant-index reads of the kernel argument arrays.
 struct Pick { int e, row0, cnt, tile0, rb0; const uint8_t* blob; };
 SYCL_ESIMD_FUNCTION inline Pick pick_expert(const GArgs& a, int rbg) {
+    if (a.dev_rb_exp != nullptr) {
+        const int nrb = a.dev_nrb[0];
+        if (rbg >= nrb) return Pick{0, 0, 0, 0, 0, nullptr};
+        const int e = a.dev_rb_exp[rbg];
+        const int r0 = a.dev_offsets[e];
+        const int r1 = a.dev_offsets[e + 1];
+        return Pick{e, r0, r1 - r0, a.dev_tile0[e], a.dev_rb0[e], a.dev_weights[e]};
+    }
     Pick p{0, a.row0[0], a.row0[1] - a.row0[0], a.tile0[0], a.rb0[0], a.blob[0]};
 #pragma unroll
     for (int i = 1; i < kMaxGroup; ++i)
@@ -368,6 +391,7 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
             const int rbg = (int) id[0], nt = (int) id[1];
             const Pick pk = pick_expert(a, rbg);
             const int cnt = pk.cnt;
+            if (cnt <= 0) return;
             const int ntl = (cnt + 7) >> 3;
             const int tl0 = (rbg - pk.rb0) * MT;
             const int nvalid = (ntl - tl0) < MT ? (ntl - tl0) : MT;
@@ -565,6 +589,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
             const int rbg = (int) id[0], nt = (int) id[1];
             const Pick pk = pick_expert(a, rbg);
             const int cnt = pk.cnt;
+            if (cnt <= 0) return;
             const int ntl = (cnt + 7) >> 3;
             const int tl0 = (rbg - pk.rb0) * MT;
             const int nvalid = (ntl - tl0) < MT ? (ntl - tl0) : MT;
@@ -756,6 +781,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
             const int rbg = (int) it.get_group(0), lt = (int) it.get_local_id(1), nt = (int) it.get_global_id(1);
             const Pick pk = pick_expert(a, rbg);
             const int cnt = pk.cnt;
+            if (cnt <= 0) return;
             const int ntl = (cnt + 7) >> 3;
             const int tl0 = (rbg - pk.rb0) * MT;
             const int nvalid = (ntl - tl0) < MT ? (ntl - tl0) : MT;
@@ -805,13 +831,19 @@ void launch_gu_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                         load_kq_sb<F>(We, ro, a.lim, sb, d, dmin, w0, w1, w2, qh_sb);
                     } else {
                         const uint32_t P = (uint32_t) sb * blk_bytes<F>();
-                        d = half_of(ld16(We, ro + P));
-                        if constexpr (F == T_IQ3S) {
-                            w0 = ld32(We, ro + (P + 106)); w1 = ld32(We, ro + (P + 66)); w2 = ld32(We, ro + (P + 70));
-                        } else if constexpr (F == T_IQ2S) {
-                            w0 = ld32(We, ro + (P + 74)); w1 = ld32(We, ro + (P + 78)); w2 = ld32(We, ro + (P + 66)); w3 = ld32(We, ro + (P + 70));
-                        } else if constexpr (F == T_IQ4XS) {
-                            w0 = ld16(We, ro + (P + 2)); w1 = ld32(We, ro + (P + 4));
+                        if constexpr (F == T_IQ4XS) {
+                            simd<uint32_t, 32> hdr = ld64a(We, ro + P);
+                            const simd<uint32_t, 16> h0 = hdr.template select<16, 1>(0);
+                            d = half_of(h0 & 0xffffu);
+                            w0 = h0 >> 16;
+                            w1 = hdr.template select<16, 1>(16);
+                        } else {
+                            d = half_of(ld16(We, ro + P));
+                            if constexpr (F == T_IQ3S) {
+                                w0 = ld32(We, ro + (P + 106)); w1 = ld32(We, ro + (P + 66)); w2 = ld32(We, ro + (P + 70));
+                            } else if constexpr (F == T_IQ2S) {
+                                w0 = ld32(We, ro + (P + 74)); w1 = ld32(We, ro + (P + 78)); w2 = ld32(We, ro + (P + 66)); w3 = ld32(We, ro + (P + 70));
+                            }
                         }
                     }
                 }
@@ -828,9 +860,10 @@ void launch_gu_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                         } else if constexpr (F == T_IQ4XS) {
                             simd<uint32_t, 16> ls = ((w1 >> (4 * ib)) & 0xfu) | (((w0 >> (2 * ib)) & 3u) << 4);
                             sw0 = d * simd<float, 16>(simd<int, 16>(ls) - 32);
+                            simd<uint32_t, 64> q4 = ld128a(We, ro + (P + 8u + 16u * (uint32_t) ib));
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                simd<uint32_t, 16> qd = ld32(We, ro + (P + 8 + 16 * ib + 4 * j));
+                                simd<uint32_t, 16> qd = q4.template select<16, 1>(16 * j);
                                 simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
                                 simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
                                 simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
@@ -968,6 +1001,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
             const int rbg = (int) it.get_group(0), lt = (int) it.get_local_id(1), nt = (int) it.get_global_id(1);
             const Pick pk = pick_expert(a, rbg);
             const int cnt = pk.cnt;
+            if (cnt <= 0) return;
             const int ntl = (cnt + 7) >> 3;
             const int tl0 = (rbg - pk.rb0) * MT;
             const int nvalid = (ntl - tl0) < MT ? (ntl - tl0) : MT;
@@ -1002,9 +1036,11 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                 } else if constexpr (F == T_IQ4XS) {
                     if ((c & 1) == 0) {
                         const uint32_t P = (uint32_t) (c >> 1) * 136u;
-                        d_sb = half_of(ld16(We, ro + P));
-                        w0_sb = ld16(We, ro + (P + 2u));
-                        w1_sb = ld32c(We, ro + (P + 4u), a.lim);
+                        simd<uint32_t, 32> hdr = ld64a(We, ro + P);
+                        const simd<uint32_t, 16> h0 = hdr.template select<16, 1>(0);
+                        d_sb = half_of(h0 & 0xffffu);
+                        w0_sb = h0 >> 16;
+                        w1_sb = hdr.template select<16, 1>(16);
                     }
                 }
 #pragma unroll 1
@@ -1020,9 +1056,10 @@ void launch_dn_wg(sycl::queue& q, const GArgs a, int nrowblocks) {
                             const uint32_t P = (uint32_t) sb * 136u;
                             simd<uint32_t, 16> ls = ((w1_sb >> (4 * ib)) & 0xfu) | (((w0_sb >> (2 * ib)) & 3u) << 4);
                             sw0 = d_sb * simd<float, 16>(simd<int, 16>(ls) - 32);
+                            simd<uint32_t, 64> q4 = ld128a(We, ro + (P + 8u + 16u * (uint32_t) ib));
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                simd<uint32_t, 16> qd = ld32c(We, ro + (P + 8u + 16u * (uint32_t) ib + 4u * (uint32_t) j), a.lim);
+                                simd<uint32_t, 16> qd = q4.template select<16, 1>(16 * j);
                                 simd<uint32_t, 16> t0 = slm_gather<uint32_t, 16>((qd & 0xffu) << 2);
                                 simd<uint32_t, 16> t1 = slm_gather<uint32_t, 16>(((qd >> 8) & 0xffu) << 2);
                                 simd<uint32_t, 16> t2 = slm_gather<uint32_t, 16>(((qd >> 16) & 0xffu) << 2);
@@ -1132,7 +1169,7 @@ int mt_for(const Layout& lo) {
 
 // register mode per tile height: STRATA_I8_GRF=128 (more threads per EU, spills at MT 8) or 256; default 256
 int wg_for() {
-    static const int v = [] { const char* s = std::getenv("STRATA_I8_WG"); return s ? std::atoi(s) : 1; }();
+    static const int v = [] { const char* s = std::getenv("STRATA_I8_WG"); return s ? std::atoi(s) : 2; }();
     return v;
 }
 int grf_for(int mt) {
@@ -1277,10 +1314,10 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<half, 32> xh = block_load<half, 32>(Xh + ((size_t) (r0e + rl)) * a.ld + kb * 32);
                     simd<float, 32> x = xh;
@@ -1292,11 +1329,11 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Xd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Xd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dx + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
@@ -1322,10 +1359,10 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<float, 64> v = block_load<float, 64>(GU + ((size_t) (r0e + rl)) * a.ld + kb * 64);
                     simd<float, 32> g = v.template select<32, 2>(0);
@@ -1339,11 +1376,11 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Hd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Hd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dh + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
@@ -1484,6 +1521,343 @@ bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, c
             }
         }
     });
+}
+
+// ---- All-resident GPU-grouped ESIMD INT8 DPAS projection across all experts in 1 pass ----
+struct DevLayoutTag;
+struct DevQuantTokTag;
+struct DevPackTileTag;
+struct DevSwigluTag;
+
+struct DevProjWs {
+    int8_t* xq_tok = nullptr;    // [n_tokens][K]
+    float* dx_tok = nullptr;     // [n_tokens][K/32]
+    int8_t* xq = nullptr;        // [max_tiles][K/32][8*32]
+    float* dx = nullptr;         // [max_tiles][K/32][8]
+    int8_t* hq = nullptr;        // [max_tiles][n_ff/32][8*32]
+    float* dh = nullptr;         // [max_tiles][n_ff/32][8]
+    int32_t* tile0 = nullptr;    // [n_experts + 1]
+    int32_t* rb0 = nullptr;      // [n_experts + 1]
+    int32_t* rb_exp = nullptr;   // [max_rb]
+    int32_t* tile_exp = nullptr; // [max_tiles]
+    int32_t* nrb = nullptr;      // [2]: [0]=total_rb, [1]=total_tiles
+    size_t cap_tok_x = 0, cap_tile_x = 0, cap_tile_h = 0, cap_meta_t = 0, cap_meta_rb = 0;
+};
+
+static bool ensure_dev_ws(sycl::queue& q, int n_experts, int n_tokens, int max_tiles, int max_rb,
+                          int K, int n_ff, DevProjWs& out) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::device, DevProjWs> per_dev;
+    std::lock_guard<std::mutex> lk(mu);
+    DevProjWs& ws = per_dev[q.get_device()];
+    const size_t need_tok = static_cast<size_t>(n_tokens) * K;
+    const size_t need_tx = static_cast<size_t>(max_tiles) * 8u * K;
+    const size_t need_th = static_cast<size_t>(max_tiles) * 8u * n_ff;
+    const size_t need_mt = static_cast<size_t>(max_tiles) + 64u;
+    const size_t need_mrb = static_cast<size_t>(max_rb) + 64u;
+    if (need_tok > ws.cap_tok_x || need_tx > ws.cap_tile_x || need_th > ws.cap_tile_h ||
+        need_mt > ws.cap_meta_t || need_mrb > ws.cap_meta_rb) {
+        q.wait();
+        auto fr = [&](auto*& p) { if (p) { sycl::free(p, q); p = nullptr; } };
+        fr(ws.xq_tok); fr(ws.dx_tok); fr(ws.xq); fr(ws.dx); fr(ws.hq); fr(ws.dh);
+        fr(ws.tile0); fr(ws.rb0); fr(ws.rb_exp); fr(ws.tile_exp); fr(ws.nrb);
+        ws.cap_tok_x = std::max(need_tok, ws.cap_tok_x + ws.cap_tok_x / 4);
+        ws.cap_tile_x = std::max(need_tx, ws.cap_tile_x + ws.cap_tile_x / 4);
+        ws.cap_tile_h = std::max(need_th, ws.cap_tile_h + ws.cap_tile_h / 4);
+        ws.cap_meta_t = std::max(need_mt, ws.cap_meta_t + ws.cap_meta_t / 4);
+        ws.cap_meta_rb = std::max(need_mrb, ws.cap_meta_rb + ws.cap_meta_rb / 4);
+        ws.xq_tok = sycl::malloc_device<int8_t>(ws.cap_tok_x, q);
+        ws.dx_tok = sycl::malloc_device<float>(ws.cap_tok_x / 32u + 64u, q);
+        ws.xq = sycl::malloc_device<int8_t>(ws.cap_tile_x, q);
+        ws.dx = sycl::malloc_device<float>(ws.cap_tile_x / 32u + 64u, q);
+        ws.hq = sycl::malloc_device<int8_t>(ws.cap_tile_h, q);
+        ws.dh = sycl::malloc_device<float>(ws.cap_tile_h / 32u + 64u, q);
+        ws.tile0 = sycl::malloc_device<int32_t>(static_cast<size_t>(std::max(n_experts, 512)) + 16u, q);
+        ws.rb0 = sycl::malloc_device<int32_t>(static_cast<size_t>(std::max(n_experts, 512)) + 16u, q);
+        ws.rb_exp = sycl::malloc_device<int32_t>(ws.cap_meta_rb, q);
+        ws.tile_exp = sycl::malloc_device<int32_t>(ws.cap_meta_t, q);
+        ws.nrb = sycl::malloc_device<int32_t>(4, q);
+        if (!ws.xq_tok || !ws.dx_tok || !ws.xq || !ws.dx || !ws.hq || !ws.dh ||
+            !ws.tile0 || !ws.rb0 || !ws.rb_exp || !ws.tile_exp || !ws.nrb) {
+            fr(ws.xq_tok); fr(ws.dx_tok); fr(ws.xq); fr(ws.dx); fr(ws.hq); fr(ws.dh);
+            fr(ws.tile0); fr(ws.rb0); fr(ws.rb_exp); fr(ws.tile_exp); fr(ws.nrb);
+            ws.cap_tok_x = ws.cap_tile_x = ws.cap_tile_h = ws.cap_meta_t = ws.cap_meta_rb = 0;
+            return false;
+        }
+    }
+    out = ws;
+    return true;
+}
+
+bool device_project_all(int gu_type, int d_type,
+                        const uint8_t* const* weights_dev, const int32_t* offsets_dev, const int32_t* tokens_dev,
+                        int n_experts, int n_tokens, int n_entries,
+                        size_t up_off, size_t down_off, int n_embd, int n_ff,
+                        const float* mixed_f32, float* gu_f32, float* dm_f32, void* stream) {
+    if (n_experts <= 0 || n_tokens <= 0 || n_entries <= 0 || !weights_dev || !offsets_dev || !tokens_dev) return false;
+    if ((n_embd % 256) != 0 || (n_ff % 256) != 0 || (up_off & 3) != 0 || (down_off & 3) != 0) return false;
+    auto ok_gu = [&](int t) {
+        return t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_IQ4XS || t == T_Q8_0 || t == T_Q5_1 ||
+               t == T_IQ3S || t == T_IQ3XXS || t == T_IQ2S;
+    };
+    auto ok_dn = [&](int t) {
+        return t == T_Q4K || t == T_Q5K || t == T_Q6K || t == T_IQ4XS || t == T_Q8_0 || t == T_Q5_1 ||
+               t == T_IQ4NL || t == T_Q2_0;
+    };
+    if (!ok_gu(gu_type) || !ok_dn(d_type)) return false;
+
+    sycl::queue& q = *strata::q_of(stream);
+    const int avg_rows = n_entries / std::max(1, n_experts);
+    const int mt = (avg_rows <= 16) ? 2 : (avg_rows <= 32 ? 4 : 8);
+    const int max_tiles = (n_entries + 7) / 8 + n_experts;
+    const int max_rb = (max_tiles + mt - 1) / mt + n_experts;
+    DevProjWs ws{};
+    if (!ensure_dev_ws(q, n_experts, n_tokens, max_tiles, max_rb, n_embd, n_ff, ws)) return false;
+
+    // 1. Build device tile0/rb0/rb_exp/tile_exp layout from offsets_dev[0..n_experts] in 1 micro-kernel (~2 us)
+    {
+        int32_t* tile0 = ws.tile0;
+        int32_t* rb0 = ws.rb0;
+        int32_t* rb_exp = ws.rb_exp;
+        int32_t* tile_exp = ws.tile_exp;
+        int32_t* nrb = ws.nrb;
+        strata::kprof::kp(&q, __FILE__, "esimd_dev_layout", __LINE__)->submit([&](sycl::handler& h) {
+            h.parallel_for<DevLayoutTag>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+                int tl = 0, rb = 0;
+                for (int e = 0; e < n_experts; ++e) {
+                    const int c = offsets_dev[e + 1] - offsets_dev[e];
+                    tile0[e] = tl;
+                    rb0[e] = rb;
+                    if (c > 0) {
+                        const int ntl = (c + 7) >> 3;
+                        const int n_rb = (ntl + mt - 1) / mt;
+                        for (int k = 0; k < ntl; ++k) tile_exp[tl + k] = e;
+                        for (int k = 0; k < n_rb; ++k) rb_exp[rb + k] = e;
+                        tl += ntl;
+                        rb += n_rb;
+                    }
+                }
+                tile0[n_experts] = tl;
+                rb0[n_experts] = rb;
+                nrb[0] = rb;
+                nrb[1] = tl;
+            });
+        });
+    }
+
+    // 2. Quantize T unique input tokens ONCE (mixed_f32 -> xq_tok, dx_tok)
+    const int nkb_in = n_embd / 32;
+    {
+        uint32_t* xq_u32 = reinterpret_cast<uint32_t*>(ws.xq_tok);
+        float* dx_tok = ws.dx_tok;
+        strata::kprof::kp(&q, __FILE__, "esimd_dev_quant_tok", __LINE__)->submit([&](sycl::handler& h) {
+            h.parallel_for<DevQuantTokTag>(
+                sycl::range<2>(static_cast<size_t>(n_tokens), static_cast<size_t>(nkb_in)),
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int t = static_cast<int>(id[0]);
+                    const int kb = static_cast<int>(id[1]);
+                    simd<float, 32> x = block_load<float, 32>(mixed_f32 + static_cast<size_t>(t) * n_embd + kb * 32);
+                    const float amax = hmax<float>(abs(x));
+                    const float dd = amax / 127.f;
+                    const float id127 = amax > 0.f ? 127.f / amax : 0.f;
+                    simd<float, 32> y = x * id127;
+                    simd<float, 32> adj = 0.5f;
+                    adj.merge(simd<float, 32>(-0.5f), y < 0.f);
+                    simd<int, 32> qi = convert<int>(y + adj);
+                    simd<int8_t, 32> q8 = convert<int8_t>(qi);
+                    block_store<uint32_t, 8>(xq_u32 + (static_cast<size_t>(t) * nkb_in + kb) * 8,
+                                             q8.template bit_cast_view<uint32_t>());
+                    dx_tok[static_cast<size_t>(t) * nkb_in + kb] = dd;
+                });
+        });
+    }
+
+    // 3. Gather & pack quantized token blocks into padded 8-row DPAS A-tiles across all active tiles
+    {
+        const uint32_t* xq_tok = reinterpret_cast<const uint32_t*>(ws.xq_tok);
+        const float* dx_tok = ws.dx_tok;
+        uint32_t* xq_dst = reinterpret_cast<uint32_t*>(ws.xq);
+        float* dx_dst = ws.dx;
+        const int32_t* tile0 = ws.tile0;
+        const int32_t* tile_exp = ws.tile_exp;
+        const int32_t* nrb = ws.nrb;
+        strata::kprof::kp(&q, __FILE__, "esimd_dev_pack_tiles", __LINE__)->submit([&](sycl::handler& h) {
+            h.parallel_for<DevPackTileTag>(
+                sycl::range<2>(static_cast<size_t>(max_tiles), static_cast<size_t>(nkb_in)),
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int T = static_cast<int>(id[0]);
+                    if (T >= nrb[1]) return;
+                    const int kb = static_cast<int>(id[1]);
+                    const int e = tile_exp[T];
+                    const int r0e = offsets_dev[e];
+                    const int cnt = offsets_dev[e + 1] - r0e;
+                    const int t0e = tile0[e];
+                    simd<float, 8> dxv = 0.f;
+                    simd<uint32_t, 64> qall = 0u;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int rl = (T - t0e) * 8 + r;
+                        if (rl < cnt) {
+                            const int tok = tokens_dev[r0e + rl];
+                            qall.template select<8, 1>(r * 8) =
+                                block_load<uint32_t, 8>(xq_tok + (static_cast<size_t>(tok) * nkb_in + kb) * 8);
+                            dxv[r] = dx_tok[static_cast<size_t>(tok) * nkb_in + kb];
+                        }
+                    }
+                    block_store<uint32_t, 64>(xq_dst + (static_cast<size_t>(T) * nkb_in + kb) * 64, qall);
+                    block_store<float, 8>(dx_dst + (static_cast<size_t>(T) * nkb_in + kb) * 8, dxv);
+                });
+        });
+    }
+
+    // 4. Single-launch Gate+Up across ALL experts using proven 0-spill launch_gu_wg
+    {
+        GArgs a{};
+        a.sec_off = static_cast<uint32_t>(up_off);
+        a.Xq = ws.xq;
+        a.dx = ws.dx;
+        a.Y = gu_f32;
+        a.tab = tables(q);
+        a.ntiles = 2 * n_ff / 16;
+        a.nkb = nkb_in;
+        a.rowb = (n_embd / block_vals_of(gu_type)) * block_bytes_of(gu_type);
+        a.lim = static_cast<uint32_t>(up_off + static_cast<size_t>(n_ff) * static_cast<size_t>(a.rowb)) - 4u;
+        a.ldy = 2 * n_ff;
+        a.dbg = dbg_flags();
+        a.dev_weights = weights_dev;
+        a.dev_offsets = offsets_dev;
+        a.dev_tile0 = ws.tile0;
+        a.dev_rb0 = ws.rb0;
+        a.dev_rb_exp = ws.rb_exp;
+        a.dev_nrb = ws.nrb;
+        const bool use_wg = wg_for() && gu_type != T_IQ2S && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
+        dispatch_mt(mt, [&](auto mtc) {
+            constexpr int MT = decltype(mtc)::value;
+            if (use_wg) {
+                if (gu_type == T_IQ3S) launch_gu_wg<T_IQ3S, MT, 256>(q, a, max_rb);
+                else if (gu_type == T_IQ3XXS) launch_gu_wg<T_IQ3XXS, MT, 256>(q, a, max_rb);
+                else if (gu_type == T_IQ2S) launch_gu<T_IQ2S, MT, 256>(q, a, max_rb);
+                else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                    if (gu_type == T_Q4K) launch_gu_wg<T_Q4K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q5K) launch_gu_wg<T_Q5K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q6K) launch_gu_wg<T_Q6K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_IQ4XS) launch_gu_wg<T_IQ4XS, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q8_0) launch_gu_wg<T_Q8_0, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q5_1) launch_gu_wg<T_Q5_1, MT, 256>(q, a, max_rb);
+                }
+            } else {
+                if (gu_type == T_IQ3S) launch_gu<T_IQ3S, MT, 256>(q, a, max_rb);
+                else if (gu_type == T_IQ3XXS) launch_gu<T_IQ3XXS, MT, 256>(q, a, max_rb);
+                else if (gu_type == T_IQ2S) launch_gu<T_IQ2S, MT, 256>(q, a, max_rb);
+                else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                    if (gu_type == T_Q4K) launch_gu<T_Q4K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q5K) launch_gu<T_Q5K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q6K) launch_gu<T_Q6K, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_IQ4XS) launch_gu<T_IQ4XS, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q8_0) launch_gu<T_Q8_0, MT, 256>(q, a, max_rb);
+                    else if (gu_type == T_Q5_1) launch_gu<T_Q5_1, MT, 256>(q, a, max_rb);
+                }
+            }
+        });
+    }
+
+    // 5. Single-launch SwiGLU + quantize across ALL active tiles
+    const int nkb_ff = n_ff / 32;
+    {
+        uint32_t* hd = reinterpret_cast<uint32_t*>(ws.hq);
+        float* dh = ws.dh;
+        const int32_t* tile0 = ws.tile0;
+        const int32_t* tile_exp = ws.tile_exp;
+        const int32_t* nrb = ws.nrb;
+        const int ld_gu = 2 * n_ff;
+        strata::kprof::kp(&q, __FILE__, "esimd_dev_swiglu", __LINE__)->submit([&](sycl::handler& h) {
+            h.parallel_for<DevSwigluTag>(
+                sycl::range<2>(static_cast<size_t>(max_tiles), static_cast<size_t>(nkb_ff)),
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int T = static_cast<int>(id[0]);
+                    if (T >= nrb[1]) return;
+                    const int kb = static_cast<int>(id[1]);
+                    const int e = tile_exp[T];
+                    const int r0e = offsets_dev[e];
+                    const int cnt = offsets_dev[e + 1] - r0e;
+                    const int t0e = tile0[e];
+                    simd<float, 8> dxv = 0.f;
+                    simd<uint32_t, 64> qall = 0u;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int rl = (T - t0e) * 8 + r;
+                        if (rl < cnt) {
+                            simd<float, 64> v = block_load<float, 64>(gu_f32 + static_cast<size_t>(r0e + rl) * ld_gu + kb * 64);
+                            simd<float, 32> g = v.template select<32, 2>(0);
+                            simd<float, 32> u = v.template select<32, 2>(1);
+                            simd<float, 32> x = g * u / (1.f + exp(-g));
+                            const float amax = hmax<float>(abs(x));
+                            const float dd = amax / 127.f;
+                            const float id127 = amax > 0.f ? 127.f / amax : 0.f;
+                            simd<float, 32> y = x * id127;
+                            simd<float, 32> adj = 0.5f;
+                            adj.merge(simd<float, 32>(-0.5f), y < 0.f);
+                            simd<int, 32> qi = convert<int>(y + adj);
+                            simd<int8_t, 32> q8 = convert<int8_t>(qi);
+                            qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
+                            dxv[r] = dd;
+                        }
+                    }
+                    block_store<uint32_t, 64>(hd + (static_cast<size_t>(T) * nkb_ff + kb) * 64, qall);
+                    block_store<float, 8>(dh + (static_cast<size_t>(T) * nkb_ff + kb) * 8, dxv);
+                });
+        });
+    }
+
+    // 6. Single-launch Down across ALL experts using proven 0-spill launch_dn_wg
+    {
+        GArgs a{};
+        a.sec_off = static_cast<uint32_t>(down_off);
+        a.Xq = ws.hq;
+        a.dx = ws.dh;
+        a.Y = dm_f32;
+        a.tab = tables(q);
+        a.ntiles = n_embd / 16;
+        a.nkb = nkb_ff;
+        a.rowb = (n_ff / block_vals_of(d_type)) * block_bytes_of(d_type);
+        a.lim = static_cast<uint32_t>(down_off + static_cast<size_t>(n_embd) * static_cast<size_t>(a.rowb)) - 4u;
+        a.ldy = n_embd;
+        a.dbg = dbg_flags();
+        a.dev_weights = weights_dev;
+        a.dev_offsets = offsets_dev;
+        a.dev_tile0 = ws.tile0;
+        a.dev_rb0 = ws.rb0;
+        a.dev_rb_exp = ws.rb_exp;
+        a.dev_nrb = ws.nrb;
+        const bool use_wg = wg_for() && a.nkb % 4 == 0 && a.ntiles % WGT == 0;
+        dispatch_mt(mt, [&](auto mtc) {
+            constexpr int MT = decltype(mtc)::value;
+            if (use_wg) {
+                if (d_type == T_IQ4NL) launch_dn_wg<T_IQ4NL, MT, 256>(q, a, max_rb);
+                else if (d_type == T_Q2_0) launch_dn_wg<T_Q2_0, MT, 256>(q, a, max_rb);
+                else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                    if (d_type == T_Q4K) launch_dn_wg<T_Q4K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q5K) launch_dn_wg<T_Q5K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q6K) launch_dn_wg<T_Q6K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ4XS) launch_dn_wg<T_IQ4XS, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q8_0) launch_dn_wg<T_Q8_0, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q5_1) launch_dn_wg<T_Q5_1, MT, 256>(q, a, max_rb);
+                }
+            } else {
+                if (d_type == T_IQ4NL) launch_dn<T_IQ4NL, MT, 256>(q, a, max_rb);
+                else if (d_type == T_Q2_0) launch_dn<T_Q2_0, MT, 256>(q, a, max_rb);
+                else if constexpr (strata::core::kCompiledGeometry.n_embd != 2560) {
+                    if (d_type == T_Q4K) launch_dn<T_Q4K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q5K) launch_dn<T_Q5K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q6K) launch_dn<T_Q6K, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_IQ4XS) launch_dn<T_IQ4XS, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q8_0) launch_dn<T_Q8_0, MT, 256>(q, a, max_rb);
+                    else if (d_type == T_Q5_1) launch_dn<T_Q5_1, MT, 256>(q, a, max_rb);
+                }
+            }
+        });
+    }
+    return true;
 }
 
 }  // namespace strata::prefill::i8
