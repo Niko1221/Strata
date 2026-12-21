@@ -33,6 +33,18 @@ __global__ void k_rms_norm(const float* x, const float* w, float* out, int n, fl
     }
 }
 
+/// y[r] = dot(W row r, x), one block a row.
+__global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
+    extern __shared__ float sh[];
+    x += (size_t) blockIdx.y * cols;
+    y += (size_t) blockIdx.y * gridDim.x;
+    const float* row = W + (size_t) blockIdx.x * cols;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) s += row[i] * x[i];
+    s = block_sum(s, sh);
+    if (threadIdx.x == 0) y[blockIdx.x] = s;
+}
+
 // Without explicit rounding, contraction can pick a different product
 // on SM86 and SM120. A tiny RoPE discrepancy can change Q8 activation
 // quantization and propagate into a different final distribution.

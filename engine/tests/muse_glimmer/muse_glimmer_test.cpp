@@ -1272,6 +1272,59 @@ int main(int argc, char** argv) {
     }
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
     {
+        // The actual attention shape in a small synthetic residual model.
+        // Cross graph capture boundaries, then return to a short prompt.
+        TempDir tmp;
+        const auto cfg = config_with(tmp.path,"heads.gguf",Dims{4,16,32,2,128,32,2048},8);
+        MapWeights w;
+        fill_from_layout(w,cfg.g);
+        const char* key = "STRATA_MUSE_PARALLEL_ATTN";
+        const char* saved = std::getenv(key);
+        const std::string prior = saved ? saved : "";
+        const bool present = saved != nullptr;
+        auto toggle = [&](const char* value) {
+#ifdef _WIN32
+            _putenv_s(key,value ? value : "");
+#else
+            if (value) setenv(key,value,1); else unsetenv(key);
+#endif
+        };
+        auto exercise = [&](int device,int second,const char* mode,std::vector<float>& result) {
+            toggle(mode);
+            std::string err;
+            auto gpu=strata::muse_glimmer::make_cuda_model(cfg,w,device,err,nullptr,second);
+            if (!gpu) { std::fprintf(stderr,"attention fixture: %s\n",err.c_str()); return false; }
+            int64_t ids[8]={3,1,4,2,5,0,6,7};
+            std::vector<float> scratch;
+            for (int n : {273,9,65,257,281}) {
+                gpu->reset();
+                if (!gpu->prepare_prompt(n,err)) return false;
+                int i=0;
+                for (;i+8<n;i+=8)
+                    if (!gpu->prefill_many({ids,8},scratch,err)) return false;
+                for (;i<n+2;++i) {
+                    if (!gpu->step(ids[i%8],scratch,err)) return false;
+                    result.insert(result.end(),scratch.begin(),scratch.end());
+                }
+            }
+            return true;
+        };
+        const auto devs=strata::muse_glimmer::cuda_devices();
+        for (const auto& dev:devs) {
+            std::vector<float> ref,got;
+            const bool ok=exercise(dev.index,-1,"0",ref) && exercise(dev.index,-1,"1",got);
+            check(ok && !ref.empty() && got==ref,
+                  "D128 32Q/2K parallel attention, graph threshold and reset on "+dev.name);
+        }
+        if (devs.size()>=2) {
+            std::vector<float> ref,got;
+            check(exercise(devs[0].index,devs[1].index,"0",ref) &&
+                  exercise(devs[0].index,devs[1].index,"1",got) && !ref.empty() && got==ref,
+                  "D128 32Q/2K parallel attention and reset on two GPUs");
+        }
+        toggle(present ? prior.c_str() : nullptr);
+    }
+    {
         // ---- GPU parity: the same tiny model on every visible CUDA device against the CPU reference ----
         const std::vector<strata::muse_glimmer::CudaDevice> devices = strata::muse_glimmer::cuda_devices();
         check(!devices.empty(), "a CUDA device is visible to this build");

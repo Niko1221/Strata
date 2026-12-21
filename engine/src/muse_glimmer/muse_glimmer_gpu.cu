@@ -31,8 +31,10 @@
 #include "placement.hpp"
 #include "muse_split.hpp"
 #include "muse_qk.cuh"
+#include "muse_attention.cuh"
 #include "muse_index.hpp"
 #include "muse_index.cuh"
+#include "muse_sparse_index.cuh"
 #include "muse_compact.cuh"
 #include "muse_q4_batch.cuh"
 #include "muse_graph.cuh"
@@ -116,77 +118,6 @@ struct GpuMat {
 };
 
 // ---- kernels ---------------------------------------------------------------------------------------
-
-/// y[r] = dot(W row r, x), one block a row.
-__global__ void k_gemv(const float* W, const float* x, float* y, int cols) {
-    extern __shared__ float sh[];
-    x += (size_t) blockIdx.y * cols;
-    y += (size_t) blockIdx.y * gridDim.x;
-    const float* row = W + (size_t) blockIdx.x * cols;
-    float s = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) s += row[i] * x[i];
-    s = block_sum(s, sh);
-    if (threadIdx.x == 0) y[blockIdx.x] = s;
-}
-
-/// The sum over a warp, on every lane.
-__device__ float warp_all_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    return v;
-}
-
-/// One warp a query head: GQA (KV head = head / (H / KVH)), causal over [lo, pos] (lo is the window's first
-/// position on a sliding layer, 0 on a full one), an online softmax with no score buffer, D <= 256.
-__global__ void k_attention(const float* q, const float* cache, float* out, int H, int KVH, int D, int pos, int lo,
-                            int kvw, const uint8_t* page_mask, const float* gate, int window, const int* cursor = nullptr) {
-    if (cursor) pos = *cursor;
-    const size_t offset = (size_t) blockIdx.y * H * D;
-    q += offset;
-    gate += offset;
-    out += offset;
-    pos += (int) blockIdx.y;
-    if (window > 0) lo = max(0, pos - window + 1);
-    const int h = blockIdx.x, lane = threadIdx.x;
-    const int kvh = h / (H / KVH);
-    const float* qh = q + (size_t) h * D;
-    float m = -INFINITY, s = 0.0f;
-    float acc[8] = {};   // D <= 32 * 8, one value a lane; unrolled so the array lives in registers
-    for (int p = lo; p <= pos; ++p) {
-        if (page_mask && !page_mask[p / 4]) continue;
-        const float* kp = cache + (size_t) p * 2 * kvw + kvh * D;
-        float dot = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int d = lane + 32 * j;
-            if (d < D) dot += qh[d] * kp[d];
-        }
-        const float sc = warp_all_sum(dot) * rsqrtf((float) D);
-        if (sc > m) {
-            const float corr = expf(m - sc);   // the first key: m is -inf, corr 0
-            s *= corr;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) acc[j] *= corr;
-            m = sc;
-        }
-        const float e = expf(sc - m);
-        s += e;
-        const float* vp = kp + kvw;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int d = lane + 32 * j;
-            if (d < D) acc[j] += e * vp[d];
-        }
-    }
-    float* o = out + (size_t) h * D;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int d = lane + 32 * j;
-        if (d < D) {
-            const float z = gate[(size_t) h * D + d];
-            o[d] = (acc[j] / s) * (1.0f / (1.0f + expf(-z)));
-        }
-    }
-}
 
 // Matvec output is token-major. Store K and V interleaved by token
 // before attention, which still ends at the individual query position.
@@ -492,6 +423,21 @@ public:
         }
         const int B = batch_;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        const auto* active = std::getenv("STRATA_MUSE_QSA_PARALLEL");
+        parallel_index_ = !index_.empty() && B > 1 && (sm_ == 86 || sm_ == 120) &&
+                          (!active || std::strcmp(active,"0") != 0);
+        const auto* parallel = std::getenv("STRATA_MUSE_PARALLEL_ATTN");
+        if (B > 1 && g.n_head == 32 && g.n_head_kv == 2 && D == 128 && (sm_ == 86 || sm_ == 120) &&
+            (!parallel || std::strcmp(parallel,"0") != 0)) {
+            const size_t count = size_t(B) * g.n_head * muse_attn_stride;
+            size_t available=0,total=0;
+            cuda_check(cudaMemGetInfo(&available,&total),"attention capacity");
+            if (available > count*sizeof(float) + (64u << 20)) {
+                attn_scores_ = alloc(count);
+                if (parallel_index_) page_ids_ = static_cast<int*>(alloc_bytes(B*512*sizeof(int)));
+                std::fprintf(stderr,"CUDA %d Muse parallel attention 32Q/2K D=128\n",dev_);
+            }
+        }
         const auto* qk = std::getenv("STRATA_MUSE_FUSED_QK");
         if ((!evolve || std::strcmp(evolve,"0") != 0) && (!qk || std::strcmp(qk,"0") != 0) &&
             (sm_ == 86 || sm_ == 120) && fused_qk_width(int(D))) {
@@ -666,12 +612,21 @@ public:
                 done(emb_);
                 prefetch_next();
             }
+            // The batch containing position 2051 takes the scalar path,
+            // which initializes the cone and handles the open prefix page.
+            // Grow all backing arrays before touching a capture stream.
+            const bool sparse = parallel_index_ && pos_ > 2051;
+            if (sparse) {
+                for (auto& entry : index_) reserve_index(entry.second, pos_ + rows - 1);
+                reserve_masks(size_t((pos_ + rows) / 4 + 1));
+            }
             // Keep file I/O, embedding, the two-GPU handoff and host
             // readback outside capture. Each slot has one invariant shape.
             bool submitted = false;
-            if (cursor_ && (rows == 1 || rows == 8) && (index_.empty() || pos_ + rows <= 2051)) {
+            if (cursor_ && (rows == 1 || rows == 8) && (index_.empty() || pos_ + rows <= 2051 || sparse)) {
                 muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
-                const int slot = rows == 8 ? 0 : kv_only ? 1 : best ? 2 : 3;
+                const int shape = sparse ? 8 : use_parallel_attention(rows) ? 4 : 0;
+                const int slot = shape + (rows == 8 ? 0 : kv_only ? 1 : best ? 2 : 3);
                 submitted = graphs_.submit(dev_, slot, [&](cudaStream_t stream) {
                     enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_);
                 });
@@ -742,13 +697,26 @@ private:
             Layer& L = layers_[(size_t) l];
             k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(x_, L.an, h_, (int) N, cfg_.rms_eps);
             const auto it = index_.find(l);
-            // Each index owns a single mutable mask. When pruning is
-            // active, consume each row's mask before producing the next.
+            const bool final_kv = kv_only && l + 1 == g.n_layers;
             const bool indexed = it != index_.end();
-            const bool per_row = indexed && (pos_ + rows) / 4 > 512;
+            const bool sparse = indexed && parallel_index_ && pos_ > 2051;
+            const bool per_row = indexed && !sparse && (pos_ + rows) / 4 > 512;
+            const uint8_t* masks = nullptr;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            if (sparse && !final_kv) {
+                auto& ix = it->second;
+                k_gemv<<<dim3(640, rows), kThreads, kThreads * sizeof(float), stream>>>(
+                    ix.projection, h_, projected_, 6656);
+                active_select_rows(projected_,static_cast<float*>(ix.keys.get()),ix.norms,int(pos_),rows,
+                                   cfg_.rms_eps,cursor,static_cast<uint64_t*>(ranks_.get()),
+                                   static_cast<uint8_t*>(page_mask_.get()),mask_capacity_,ix.cone,
+                                   static_cast<float*>(ix.scores.get()),stream,page_ids_);
+                masks = static_cast<const uint8_t*>(page_mask_.get());
+            } else
+#endif
             if (indexed && !per_row && batch_ > 1) {
-                // Every page is still visible. Project only keys. Graphs can
-                // reuse these fixed addresses until page selection begins.
+                // Before pruning, or if this is a key-only final layer,
+                // project only keys. A future query bounds all new pages.
                 auto& ix = it->second;
                 k_gemv<<<dim3(128, rows), kThreads, kThreads * sizeof(float), stream>>>(
                     ix.projection + 512 * 6656, h_, projected_, 6656);
@@ -757,7 +725,6 @@ private:
             } else if (indexed && (!per_row || (kv_only && l + 1 == g.n_layers))) {
                 for (int j = 0; j < rows; ++j) select_pages(it->second, h_ + j * N, pos_ + j);
             }
-            const bool final_kv = kv_only && l + 1 == g.n_layers;
             // All four projections consume the same normalized hidden state.
             // Keep the activation local to this group so stale Q8 data cannot cross a layer.
             int64_t attn_cols = 0;
@@ -789,6 +756,17 @@ private:
                 k_cache_rows<<<dim3(blocks_of(KVW), rows), kThreads, 0, stream>>>(dst, key_row, value_row, (int) KVW, cursor);
             if (final_kv) return;
             const int window = full_attention_layer(g, l) ? 0 : (int) cfg_.sliding_window;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            // The graph owns one fixed KV capacity. Growing it clears
+            // the graph, so this bound holds for every replay. Long full
+            // attention without a page list retains the scalar kernel.
+            const int64_t limit = sparse ? muse_attn_stride : window > 0 ?
+                                  std::min<int64_t>(window,cap_) : cap_;
+            if (!per_row && use_parallel_attention(rows) && limit <= muse_attn_stride) {
+                const MuseAttentionSpan span{sparse ? page_ids_ : nullptr, cursor, int(pos_), window, int(KVH)};
+                muse_attention_parallel(q_,cache,z_,o_,attn_scores_,int(H),rows,int(limit),span,stream);
+            } else
+#endif
             if (per_row) {
                 for (int j = 0; j < rows; ++j) {
                     const auto* mask = select_pages(it->second, h_ + j * N, pos_ + j);
@@ -797,7 +775,7 @@ private:
                 }
             } else {
                 k_attention<<<dim3(H, rows), kWarp, 0, stream>>>(q_, cache, o_, (int) H, (int) KVH, (int) D,
-                                                     (int) pos_, 0, (int) KVW, nullptr, z_, window, cursor);
+                                                     (int) pos_, 0, (int) KVW, masks, z_, window, cursor, mask_capacity_);
             }
             gemv_t(L.wo, o_, aout_);
             k_rms_norm<<<rows, kThreads, kThreads * sizeof(float), stream>>>(aout_, L.pa, x_, (int) N, 1e-8f, true);
@@ -926,6 +904,13 @@ private:
     float* projected_ = nullptr;
     DevPtr page_mask_;
     size_t mask_capacity_ = 0;
+    bool parallel_index_ = false;
+    float* attn_scores_ = nullptr;
+    int* page_ids_ = nullptr;
+    bool use_parallel_attention(int rows) const {
+        // Two launches only amortize once the prompt is long enough.
+        return attn_scores_ && pos_+1 >= (rows==1 ? 64 : 256);
+    }
 
     float* jt_weights_ = nullptr;
     JuliettaRoute* jt_route_ = nullptr;
@@ -976,12 +961,11 @@ private:
             if (!gate || *gate != '0') ix.cone = static_cast<MuseCone*>(alloc_bytes(sizeof(MuseCone)));
             ix.norms = (const float*) upload_bytes(decoded.data() + weights, 256 * sizeof(float), "QSA norms");
         }
-        projected_ = alloc(128 * kMaxPrefillRows); // also fits a single 640-element query/key projection
+        projected_ = alloc(640 * kMaxPrefillRows);
         std::fprintf(stderr, "CUDA %d Muse QSA loaded %zu layers, 512 pages of 4 tokens\n", dev_, index_.size());
     }
 
-    const uint8_t* select_pages(DeviceIndex& ix, const float* hidden, int64_t position) {
-        const int pages = int((position + 1) / 4);
+    void reserve_index(DeviceIndex& ix, int64_t position) {
         const size_t want = size_t(position / 4) + 1;
         if (want > ix.capacity) {
             graphs_.clear();  // a later request may replay the prefix
@@ -999,18 +983,28 @@ private:
             ix.keys.swap(next);
             ix.capacity = want * 2;
         }
+    }
+    void reserve_masks(size_t required) {
+        if (required <= mask_capacity_) return;
+        graphs_.clear();
+        const size_t capacity = required * 2;
+        DevPtr ranks(alloc_raw(capacity * 2));
+        DevPtr masks(alloc_raw((capacity * (parallel_index_ ? batch_ : 1) + 3)/4));
+        ranks_.swap(ranks);
+        page_mask_.swap(masks);
+        mask_capacity_ = capacity;
+    }
+
+    const uint8_t* select_pages(DeviceIndex& ix, const float* hidden, int64_t position) {
+        const int pages = int((position + 1) / 4);
+        reserve_index(ix, position);
         auto* keys = static_cast<float*>(ix.keys.get());
         k_gemv<<<640, kThreads, kThreads * sizeof(float)>>>(ix.projection, hidden, projected_, 6656);
         muse_index_update<<<1, 5>>>(projected_, keys, ix.norms, (int)position, cfg_.rms_eps);
         if (pages <= 512) return nullptr;
         if (position == 2051 && &ix == &index_.begin()->second)
             std::fprintf(stderr, "CUDA %d Muse QSA active at position 2051, 512 of 513 full pages selected\n", dev_);
-        if (size_t(pages + 1) > mask_capacity_) {
-            const size_t capacity = size_t(pages + 1) * 2;
-            ranks_.reset(alloc_raw(capacity * 2));
-            page_mask_.reset(alloc_raw((capacity + 3) / 4));
-            mask_capacity_ = capacity;
-        }
+        reserve_masks(size_t(pages + 1));
         auto* ranks = static_cast<uint64_t*>(ranks_.get());
         auto* mask = static_cast<uint8_t*>(page_mask_.get());
         if (ix.cone) {

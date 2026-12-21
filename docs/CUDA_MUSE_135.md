@@ -36,6 +36,8 @@ and [5060 Ti](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-
 
 ### Prefill and decode
 
+The rates in this section were collected before the cross-GPU rotary
+rounding change and the long-context attention changes described below.
 A request used 97 input tokens and 16 output tokens. Each process
 discarded the first request from timing and took the median of nine warm
 requests. The table gives the median of two runs in opposite test order.
@@ -112,8 +114,8 @@ host readback stay outside capture. See NVIDIA's
 
 QSA first prunes at zero-based position 2051. Before then only the 128
 key projection rows are needed. The first 512 query projection rows
-are skipped. A batch that reaches pruning consumes each query mask
-before constructing the next one. The standalone CUDA test matched
+are skipped. The reference path consumes each query mask
+before constructing the next one. The parallel path stores per-row masks. The standalone CUDA test matched
 all 513 early page keys across eight starting widths, with 2,043
 replays per GPU. Each GPU also matched 40 CPU masks including ties,
 open pages and resets. The cone skipped 4,028 scores on the random
@@ -137,13 +139,16 @@ layer dumps and diagnostic scoring stay on the scalar path.
 ### Reproduce without model weights
 
 Build the CUDA targets `muse_glimmer_test`, `strata-muse-glimmer`,
-`muse_q4_batch_test`, `muse_index_test` and `muse_transfer_test`.
+`muse_q4_batch_test`, `muse_index_test`, `muse_active_test`, `muse_qk_test`
+and `muse_transfer_test`.
 Use the current guarded engine. The Python commands assume the repository
 root and a new output directory. Replace the paths with local build paths.
 
 ```powershell
 & "$bin/muse_glimmer_test.exe"
 & "$bin/muse_transfer_test.exe"
+& "$bin/muse_active_test.exe"
+& "$bin/muse_qk_test.exe"
 & "$bin/muse_index_test.exe" 0
 & "$bin/muse_index_test.exe" 1
 & "$bin/muse_q4_batch_test.exe"
@@ -157,6 +162,72 @@ python tools/evolution/muse_small_compare.py "$bin/strata-muse-glimmer.exe" fixt
 The scripts retain protocol transcripts and raw scores. Use a fresh
 PowerShell process for the environment changes. Check placements in the
 logs before comparing a different system.
+
+### Long prompts and sparse attention
+
+The batch that crosses position 2051 uses the reference path to finish
+the first 513 pages and initialize the temporal bound. For subsequent
+batches, all projected rows share one launch. Page updates still run
+in causal order. Each query retains its own mask. A stable prefix count
+emits the 512 selected page IDs in ascending position order. Attention
+adds the incomplete page only through the current query position. The
+last prefill layer can update keys alone when it does not need queries.
+
+The 32-query, 2-key, width-128 CUDA path assigns independent dot products
+to different warps. A parallel prefix maximum determines the exact
+rescaling factors. Each output dimension accumulates values in the
+original token order. Passing the width at runtime is intentional. In
+the test, constant folding the reciprocal square root of 128 changed
+the first score and 3,667 of 4,096 output floats. Using the runtime
+operation restored all five recorded intermediates and all 4,096 floats
+on both devices. [NVIDIA's floating-point guide](https://docs.nvidia.com/cuda/floating-point/index.html)
+explains how compiler choices and evaluation order affect rounding.
+
+In this build the split attention kernel starts at 64 available tokens
+for one row or 256 for a batch. It uses at most 2,052 key slots per row.
+Unbounded full attention retains the original kernel if its cache exceeds
+that limit. The graph cache separates short inputs, parallel attention
+and sparse QSA. It drops recordings before a referenced allocation moves.
+`STRATA_MUSE_PARALLEL_ATTN=0` disables the split attention kernel.
+`STRATA_MUSE_QSA_PARALLEL=0` retains the per-row reference after page
+pruning begins.
+
+The optional `muse_active_test` CUDA target needs no weights or files.
+Each card checked 384 individual masks against the CPU reference and
+the previous GPU ranks, normalized queries and keys. It also checked
+128 masks in eight-row graph batches across a key-only gap. Cases include
+ties, changing positions, resets, partial pages and the Lightcone bound
+on and off. In a separate four-layer model with synthetic weights,
+32 query heads and 2 KV heads of width 128, both individual cards and
+the two-card split matched the reference logits across prompt lengths
+273, 9, 65, 257 and 281, in that order.
+
+**Combined QSA microbenchmark.** Each run starts with the same synthetic
+FP32 activations, completed pages and cone state on each path. The
+timed graph includes the 640 × 6,656 projection, key updates, query
+normalization, bound, scores, 512-page selection, stable list creation
+where used and attention through the gated output. It excludes the
+transformer's Q/K/V projection, output matrix, FFN, sampling and transfers.
+The reference performs one row at a time. CUDA events measure three
+warmups and nine alternating samples per process. The figures below
+are medians of three process medians in microseconds. Each sample
+required byte-identical FP32 attention output. These are sublayer
+measurements with a synthetic index. They cannot predict 30B tokens/s.
+
+| GPU | Complete pages | Rows | Reference µs | Parallel µs | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX 3080 | 513 | 1 | 2810.880 | 208.896 | 13.46× |
+| RTX 3080 | 1024 | 1 | 2919.424 | 205.824 | 14.18× |
+| RTX 3080 | 4096 | 1 | 3590.144 | 222.208 | 16.16× |
+| RTX 3080 | 513 | 8 | 22470.656 | 936.960 | 23.98× |
+| RTX 3080 | 1024 | 8 | 23345.152 | 900.096 | 25.94× |
+| RTX 3080 | 4096 | 8 | 28686.336 | 1065.984 | 26.91× |
+| RTX 5060 Ti | 513 | 1 | 1505.760 | 144.640 | 10.41× |
+| RTX 5060 Ti | 1024 | 1 | 1585.888 | 141.920 | 11.17× |
+| RTX 5060 Ti | 4096 | 1 | 2088.672 | 151.104 | 13.82× |
+| RTX 5060 Ti | 513 | 8 | 12036.544 | 804.192 | 14.97× |
+| RTX 5060 Ti | 1024 | 8 | 12692.192 | 794.592 | 15.97× |
+| RTX 5060 Ti | 4096 | 8 | 23591.137 | 1020.448 | 23.12× |
 
 ### Matching rotary positions on the two cards
 

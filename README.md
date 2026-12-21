@@ -4,8 +4,10 @@
 
 [CUDA 13.5 and the two-GPU measurements](docs/CUDA_MUSE_135.md) cover
 Muse prefill, Tensor Core arithmetic, CUDA Graphs, QSA and the FP32 relay.
-The timing tests used a four-layer fixture. The full 30B speed and
-practical quality targets are still open.
+The prefill and decode timings use a four-layer fixture. The long-context
+QSA tests use synthetic page data. The [Basalt, Maya and Yasakani
+comparison](docs/GREEDY_READBACK.md) measures greedy selection only.
+Full-model performance and practical quality remain unverified.
 
 [Reproduce the layer comparison with llama.cpp](docs/MUSE_ORACLE.md). The two small CPU fixtures pass. A 30B prompt matched between Dense and MoE-4 at every layer. Two positions missed the independent reference tolerance. Full chat and speed tests remain open.
 
