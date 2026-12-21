@@ -1371,10 +1371,22 @@ inline bool launch_tc16_wide(int ggml_type, const void* weights, const void* x_q
         //   - LUT-free Q4_K (12), Q2_K (10), Q2_0 (42) gain at BM=32/64 when N>=6144:
         //       Q4_K ffn_gu 921->1255 GB/s, lm_head 1108->1469 GB/s, ffn_dn 772->831 GB/s.
         //   - N=4096 (qkvg) regresses at BM=32 (128 CTAs leaves 42/170 SMs idle): keep BM=16.
-        //   - LUT-based IQ/Q3_K kernels regress at BM=32/64 (register/occupancy): keep BM=16.
+        //   - LUT-based IQ/Q3_K kernels regress at BM=32/64 on RTX 5090 (170 SMs), but win at BM=32
+        //     on smaller Ada/Blackwell parts (e.g. RTX 5080 84 SMs: ISTA 3.25.gguf 30.90 -> 28.86 ms, +6.9%).
         const bool lut_free = (ggml_type == 12 || ggml_type == 10 || ggml_type == 42);
-        if (!lut_free || N < 6144) return false;
-        bm = (N >= 16384) ? 64 : 32;
+        if (N < 6144) return false;
+        if (lut_free) {
+            bm = (N >= 16384) ? 64 : 32;
+        } else {
+            static int cached_sms[16] = {};
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+            if (cached_sms[dev] == 0) {
+                cudaDeviceGetAttribute(&cached_sms[dev], cudaDevAttrMultiProcessorCount, dev);
+            }
+            if (cached_sms[dev] <= 0 || cached_sms[dev] >= 128) return false;
+            bm = 32;
+        }
     }
     const bool t8 = (T <= 8);
     const unsigned grid = static_cast<unsigned>((N + bm - 1) / bm);
