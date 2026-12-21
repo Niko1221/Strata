@@ -14,7 +14,7 @@ const env = {
   STRATA_MUSE_PYTHON: resolve('python'), STRATA_MUSE_SCRIPT: resolve('bench.py'),
   STRATA_MUSE_ENGINE: resolve('runner'), STRATA_MUSE_DENSE: resolve('dense.gguf'),
   STRATA_MUSE_MOE4: resolve('Q4_K.gguf'), STRATA_MUSE_MOE4_Q8_0: resolve('Q8 選択', 'renamed.gguf'),
-  STRATA_MUSE_QSA_INDEX: resolve('previous Q4.qsa'), STRATA_MUSE_DEVICE:'0',
+  STRATA_MUSE_QSA_INDEX: resolve('shared Muse.qsa'), STRATA_MUSE_DEVICE:'0',
   STRATA_MUSE_JULIETTA_LAYER0: resolve('layer0.mgjt'), STRATA_MUSE_JULIETTA_DRAFT: resolve('draft.bin'),
 };
 const cards = [{index:1,name:'A',bus:'0000:04:00.0'}, {index:0,name:'B',bus:'0000:01:00.0'}];
@@ -44,7 +44,22 @@ test('Q8_0 is opt-in, distinct and never inherits the Q4 router or draft', async
   }
   assert.equal(flag(modelArgs('julietta',env),'--model-path'), env.STRATA_MUSE_MOE4);
   assert.equal(flag(modelArgs('moe4',env),'--qsa-index'), env.STRATA_MUSE_QSA_INDEX);
-  assert.equal(flag(modelArgs(key,env),'--qsa-index'), 'off');
+  for (const preset of ['dense','moe4','julietta','dense-draft','moe4-draft',key]) {
+    assert.equal(flag(modelArgs(preset,env),'--qsa-index'), env.STRATA_MUSE_QSA_INDEX);
+    assert.equal(flag(modelArgs(preset,env,false),'--qsa-index'), 'off');
+  }
+  assert.equal(flag(modelArgs(key,{...env,STRATA_MUSE_QSA_INDEX:undefined}),'--qsa-index'), 'auto');
+});
+
+test('Engram follows the chosen proposal and keeps Q4 and Q8 reader paths separate', () => {
+  const q4 = resolve('q4-reader.mge'), q8 = resolve('q8-reader.mge');
+  const local = {...env, STRATA_MUSE_JULIETTA_ENGRAM:q4, STRATA_MUSE_JULIETTA_Q8_DRAFT:resolve('q8-draft.mgd')};
+  assert.equal(flag(modelArgs('moe4-draft',local),'--julietta-engram'),q4);
+  for (const k of ['dense','moe4',key,key+'-draft']) assert.ok(!modelArgs(k,local).includes('--julietta-engram'));
+  local.STRATA_MUSE_JULIETTA_Q8_ENGRAM = q8;
+  assert.equal(flag(modelArgs(key+'-draft',local),'--julietta-engram'),q8);
+  local.STRATA_MUSE_JULIETTA_ENGRAM = 'untrusted.mge';
+  assert.ok(!modelArgs('moe4-draft',local).includes('--julietta-engram'));
 });
 
 test('Q8_0 alone ignores a stale Q4 proposal until the displayed choice is confirmed', () => {

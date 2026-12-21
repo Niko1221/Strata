@@ -405,7 +405,12 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(ST.pre_tokenizer_kind("qwen2"), "qwen2")
         self.assertEqual(ST.pre_tokenizer_kind(None), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
-        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen4")
+        # The upstream splitter is qwen35. Keep the fork's Qwen4 identity
+        # and whole-token behavior independent from that shared regex.
+        model = ST.Tokenizer(["a", "b", "ab"], [], None, "qwen4")
+        self.assertEqual(model.pre, "qwen4")
+        self.assertTrue(model.ignore_merges)
+        self.assertEqual(model.encode("ab"), [2])
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
             self.assertEqual(ST.pre_tokenizer_kind(p), "deepseek3", p)
 

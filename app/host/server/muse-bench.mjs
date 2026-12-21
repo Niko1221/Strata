@@ -42,9 +42,8 @@ export function presets(env = process.env) {
   return [...keys, ...draftKeys];
 }
 
-// Both entry points use the same local allowlist. Never inherit a Q4 index
-// for Q8 without an explicit request from the Q8 control in this launch.
-export function modelArgs(key, env, useQsa = false) {
+// Both entry points share the configured Muse index. A manual off choice wins.
+export function modelArgs(key, env, useQsa = true) {
   if (!presets(env).includes(key)) throw new Error('Unknown Muse-Glimmer preset');
   const dense = key === 'dense' || key === 'dense-draft';
   const model = q8Key(key) ? env.STRATA_MUSE_MOE4_Q8_0 : dense ? env.STRATA_MUSE_DENSE : env.STRATA_MUSE_MOE4;
@@ -53,9 +52,11 @@ export function modelArgs(key, env, useQsa = false) {
   if (key === q8Draft || key === q8Both) args.push('--julietta-draft', env.STRATA_MUSE_JULIETTA_Q8_DRAFT);
   else if (key === 'julietta') args.push('--julietta-layer0', env.STRATA_MUSE_JULIETTA_LAYER0);
   else if (key.endsWith('-draft')) args.push('--julietta-draft', env.STRATA_MUSE_JULIETTA_DRAFT);
+  const engram = q8Key(key) ? env.STRATA_MUSE_JULIETTA_Q8_ENGRAM : env.STRATA_MUSE_JULIETTA_ENGRAM;
+  if (key.endsWith('-draft') && configured(engram)) args.push('--julietta-engram', engram);
   const index = env.STRATA_MUSE_QSA_INDEX;
-  if (q8Key(key)) args.push('--qsa-index', useQsa === true ? index || 'auto' : 'off');
-  else if (index) args.push('--qsa-index', index);
+  if (useQsa === false) args.push('--qsa-index', 'off');
+  else if (index || q8Key(key)) args.push('--qsa-index', index || 'auto');
   return args;
 }
 
@@ -73,7 +74,7 @@ export function placementArgs(env, chosen) {
   return args;
 }
 
-export async function benchmark(key, prompt = '', env = process.env, launch = execute, useQsa = false) {
+export async function benchmark(key, prompt = '', env = process.env, launch = execute, useQsa = true) {
   if (running) throw new Error('Muse-Glimmer benchmark already running');
   const args = ['-I', env.STRATA_MUSE_SCRIPT, '--engine', env.STRATA_MUSE_ENGINE,
     ...modelArgs(key, env, useQsa), ...placementArgs(env)];

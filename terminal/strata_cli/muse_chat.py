@@ -163,8 +163,8 @@ def engine_command(args, engine, model, selected):
     index = muse.qsa_value(args, model)
     if index is not None:
         cmd.extend(["--qsa-index", index])
-    for flag in ("vram_budget_mib", "julietta_layer0", "julietta_draft"):
-        value = getattr(args, flag)
+    for flag in ("vram_budget_mib", "julietta_layer0", "julietta_draft", "julietta_engram"):
+        value = getattr(args, flag, None)
         if value is not None:
             cmd.extend(["--" + flag.replace("_", "-"), str(value)])
     return cmd

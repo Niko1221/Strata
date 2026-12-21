@@ -38,7 +38,7 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
   const [chosen, choose] = useKept('muse.variant','moe4');
   const [prompt, setPrompt] = useKept('muse.prompt','');
   const regularQsa = useKept('muse.qsa',true);
-  const q8Qsa = useKept('muse.qsa.q8_0',false);
+  const q8Qsa = useKept('muse.qsa.q8_0',true);
   const [only, setOnly] = useKept('muse.only',false);
   const [ram, setRam] = useKept('muse.ram','');
   const [vram, setVram] = useKept('muse.vram','');
@@ -60,8 +60,8 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
     {variant === 'julietta' && <small>{t('第1層だけ3つのエキスパートを使う研究機能です。','Experimental three-expert routing on layer 0 only.')}</small>}
     {variant === Q8_ROUTE && <small>{t('Julietta が第1層の処理順を決めます。4つのエキスパートをすべて使います。',
       'Julietta orders all four experts in layer 0. Every expert runs.')}</small>}
-    {q8 && <small>{t('Q8_0 の QSA は未検証のため初期状態ではオフです。上級設定で RAM と VRAM の上限を指定できます。',
-      'QSA is unverified for Q8_0 and starts off. Set RAM and VRAM limits in Expert settings.')}</small>}
+    {q8 && <small>{t('QSA は既定でオンです。Q8_0 の重みが VRAM に収まらない場合は、上級設定で RAM の上限を指定できます。',
+      'QSA is on by default. If Q8_0 exceeds VRAM, set the RAM limit in Expert settings.')}</small>}
     {!gpuOk && <p className="inline-error">{t('NVIDIA GPUを1枚または2枚選んでください。','Select one or two NVIDIA GPUs.')}</p>}
     {(expert || draft) && <section className="stack" id="native-expert-settings">
       <h2 className="h4">{t('上級設定','Expert settings')}</h2>
@@ -79,8 +79,8 @@ export function MuseBench({ options, cards, expert, blocked, onMonitor }: {
               'Julietta proposes tokens using the same vocabulary. Q8_0 verifies them with greedy decoding.')
             : !available ? t('ホストの STRATA_MUSE_JULIETTA_DRAFT に提案ファイルの絶対パスを設定してください。',
               'Set STRATA_MUSE_JULIETTA_DRAFT on the host to the absolute path of the draft file.')
-            : t('Muse が各候補を貪欲法で検証します。チャットとベンチマークの両方で、全重みを SM 86 または SM 120 の GPU に常駐させる必要があります。',
-              'Muse verifies each proposal. Chat and benchmarks use greedy decoding. All weights must fit in VRAM on SM 86 or SM 120 GPUs.')}
+            : t('Muse が提案を検証します。設定済みの Engram も使えます。SM 86 または SM 120 の GPU に全重みが収まる必要があります。',
+              'Muse verifies each proposal, including an optional Engram reader. All weights must fit in VRAM on SM 86 or SM 120 GPUs.')}
         </small>
       </div>
       {expert && <>{[[t('QSAインデックスを使用','Use QSA index'),qsa,setQsa],[t('重みをVRAMに常駐','Keep weights in VRAM'),only,setOnly]].map(([label,value,set]) =>

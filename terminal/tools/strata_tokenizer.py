@@ -338,9 +338,22 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        pre = md.get("tokenizer.ggml.pre", "qwen35")
+        if pre == "llama4" and md.get("general.architecture") == "muse-glimmer":
+            # The Muse 1.5 HF tokenizer at 4bc2b405 uses the o200k split with
+            # ignore_merges=true. Its Q8 GGUF calls the split llama4, whereas
+            # the matching Q4 uses inkling2. Do not change Llama's own rules.
+            tokens = md["tokenizer.ggml.tokens"]
+            controls = {200000: "<|begin_of_text|>", 200001: "<|end_of_text|>",
+                        200008: "<|eot|>", 200018: "<|finetune_right_pad|>"}
+            if (len(tokens) != 202048 or len(md["tokenizer.ggml.merges"]) != 439802
+                    or any(tokens[i] != value for i, value in controls.items())
+                    or any(special.get(f"tokenizer.ggml.{name}_token_id") != idx for name, idx in
+                           (("bos", 200000), ("eos", 200001), ("eot", 200008), ("padding", 200018)))):
+                raise UnknownPreTokenizer("Unrecognized Muse-Glimmer llama4 vocabulary or control IDs")
+            pre = "inkling2"
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   list(md.get("tokenizer.ggml.token_type") or []) or None, pre, special)
 
     @classmethod
     def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":

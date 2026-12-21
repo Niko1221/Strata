@@ -24,7 +24,7 @@ def configure_target(parser, *, required):
     choice.add_argument("--model-path", type=Path)
     choice.add_argument("--preset", choices=tuple(PRESET_ENV),
                         help="local Muse model, e.g. moe4-q8_0 uses STRATA_MUSE_MOE4_Q8_0")
-    parser.add_argument("--qsa-index", help="index path, auto for adjacent muse.qsa, or off (Q8_0 default)")
+    parser.add_argument("--qsa-index", help="shared Muse QSA path (default STRATA_MUSE_QSA_INDEX or adjacent muse.qsa), auto or off")
 
 
 def is_q8(args, model):
@@ -43,12 +43,7 @@ def is_q8(args, model):
 
 
 def qsa_value(args, model):
-    q8 = is_q8(args, model)
-    if args.qsa_index == "auto":
-        return None
-    if q8 and args.qsa_index is None:
-        return "off"
-    return args.qsa_index
+    return None if args.qsa_index == "auto" else args.qsa_index
 
 
 def validate_layer0(path, q8):
@@ -75,6 +70,8 @@ def configure_julietta(parser):
     # Compatibility depends on the target, which may appear after either flag.
     parser.add_argument("--julietta-layer0", type=Path, metavar="FILE",
                         help="Q8_0 MGJQ8001 orders all 4 experts. Q4_K MGJT0001 selects 3.")
+    parser.add_argument("--julietta-engram", type=Path, metavar="FILE",
+                        help="compiled MGENGR01 reader for verified greedy Muse proposals")
     parser.add_argument("--julietta-draft", type=Path, metavar="FILE",
                         help="same-vocabulary MGDRAFT1 file, can combine with the Q8_0 router only")
 
@@ -102,13 +99,27 @@ def prepare_target(args, *, chat=False):
             if not sidecar or not Path(sidecar).is_absolute():
                 raise ValueError(f"{preset} needs an absolute path in {key}")
             setattr(args, field, Path(sidecar))
+    if getattr(args, "julietta_engram", None) is not None:
+        path = Path(args.julietta_engram).expanduser().resolve(strict=True)
+        if args.julietta_layer0 and not q8:
+            raise ValueError("Julietta Engram requires the all-active target")
+        if "STRATA_MUSE_FULL_LOGITS" in os.environ:
+            raise ValueError("Julietta Engram requires greedy decoding")
+        if not path.is_file() or not 44 <= path.stat().st_size <= 262172:
+            raise ValueError("invalid Muse Engram file")
+        with path.open("rb") as stream:
+            magic, vocab, count, order, flags = struct.unpack("<8s4I", stream.read(24))
+        if (magic != b"MGENGR01" or vocab != 202048 or order != 2 or flags or
+                path.stat().st_size != 28 + 16 * count):
+            raise ValueError("invalid MGENGR01 reader")
+        args.julietta_engram = path
     if args.julietta_layer0 is not None:
         if args.julietta_draft is not None and not q8:
             raise ValueError("Julietta routing and draft can only be combined on Q8_0")
         args.julietta_layer0 = validate_layer0(args.julietta_layer0, q8)
+    if args.qsa_index is None:
+        args.qsa_index = os.getenv("STRATA_MUSE_QSA_INDEX") or "auto"
     if not q8:
-        if chat and args.qsa_index is None:
-            args.qsa_index = os.getenv("STRATA_MUSE_QSA_INDEX")
         return
     if getattr(args, "device", None) is None and not args.gpus:
         args.gpus = os.getenv("STRATA_MUSE_GPUS")
@@ -254,8 +265,8 @@ def _run(args):
         index = qsa_value(args, model)
         if index is not None:
             cmd.extend(["--qsa-index", index])
-        for key in ("julietta_layer0", "julietta_draft", "vram_budget_mib"):
-            value = getattr(args, key)
+        for key in ("julietta_layer0", "julietta_draft", "julietta_engram", "vram_budget_mib"):
+            value = getattr(args, key, None)
             if value is not None:
                 cmd.extend(["--" + key.replace("_", "-"), str(value)])
         request = "GEN 4 temperature=0 15,198\n"

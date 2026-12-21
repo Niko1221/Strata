@@ -22,7 +22,7 @@ BUS = "0000:04:00.0,0000:01:00.0"
 ENV = {
     "STRATA_MUSE_ENGINE": NAME, "STRATA_MUSE_MOE4_Q8_0": NAME,
     "STRATA_MUSE_MOE4": str(Path(NAME).with_name("ordinary-q4.gguf")),
-    "STRATA_MUSE_QSA_INDEX": "q4-only.qsa", "STRATA_MUSE_GPUS": BUS,
+    "STRATA_MUSE_QSA_INDEX": "shared-muse.qsa", "STRATA_MUSE_GPUS": BUS,
     "STRATA_MUSE_RAM_BUDGET_MIB": "16384", "STRATA_MUSE_VRAM_BUDGET_MIB": "8192",
 }
 SAMPLE = "READY 128 stop\nT 27\nT 157938\nT 1165\nT 82\nDONE 4 2 1594.4 2179.9 length\n"
@@ -55,11 +55,11 @@ class MuseQ8Tests(unittest.TestCase):
         self.assertEqual(self.flag(command, "--gpus"), BUS)
         self.assertEqual(self.flag(command, "--ram-budget-mib"), "16384")
         self.assertEqual(self.flag(command, "--vram-budget-mib"), "8192")
-        self.assertEqual(self.flag(command, "--qsa-index"), "off")
+        self.assertEqual(self.flag(command, "--qsa-index"), ENV["STRATA_MUSE_QSA_INDEX"])
         self.assertNotIn("--julietta-layer0", command)
         self.assertNotIn("--julietta-draft", command)
 
-    def test_benchmark_raw_path_and_preset_keep_order_and_do_not_inherit_qsa(self):
+    def test_benchmark_raw_path_and_preset_keep_order_and_share_qsa(self):
         reader = SimpleNamespace(GGUFFile=Mock(return_value=header()))
         with patch.dict(sys.modules, {"gguf_reader": reader}), patch.object(bench.subprocess, "run") as launch:
             launch.return_value.stdout = SAMPLE
@@ -97,7 +97,7 @@ class MuseQ8Tests(unittest.TestCase):
         regular = args(chat, "chat")
         bench.prepare_target(regular, chat=True)
         self.assertEqual(regular.model_path, Path(ENV["STRATA_MUSE_MOE4"]))
-        self.assertEqual(bench.qsa_value(regular, regular.model_path), "q4-only.qsa")
+        self.assertEqual(bench.qsa_value(regular, regular.model_path), "shared-muse.qsa")
         for module, prefix in ((bench, []), (chat, ["serve"])):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 args(module, *prefix, "--model-path", NAME, "--preset", KEY)
@@ -172,7 +172,7 @@ class MuseQ8Tests(unittest.TestCase):
                     command = launch.call_args.args[0]
                     self.assertEqual(self.flag(command, flag), str(file.resolve()))
                     self.assertNotIn(other, command)
-                    self.assertEqual(self.flag(command, "--qsa-index"), "off")
+                    self.assertEqual(self.flag(command, "--qsa-index"), ENV["STRATA_MUSE_QSA_INDEX"])
                     self.assertEqual(self.flag(command, "--gpus"), BUS)
                     for mode in ("chat", "serve"):
                         picked = args(chat, mode, *argv)
@@ -182,7 +182,7 @@ class MuseQ8Tests(unittest.TestCase):
                         cmd = chat.engine_command(picked, "engine", NAME, [{"bus": b} for b in BUS.split(",")])
                         self.assertEqual(self.flag(cmd, flag), str(file.resolve()))
                         self.assertNotIn(other, cmd)
-                        self.assertEqual(self.flag(cmd, "--qsa-index"), "off")
+                        self.assertEqual(self.flag(cmd, "--qsa-index"), ENV["STRATA_MUSE_QSA_INDEX"])
             both = KEY + "-julietta-draft"
             for argv in (["--preset", both],
                          ["--preset", KEY + "-julietta", "--julietta-draft", str(draft)],
@@ -199,7 +199,7 @@ class MuseQ8Tests(unittest.TestCase):
                 for cmd in commands:
                     self.assertEqual(self.flag(cmd, "--julietta-layer0"), str(route.resolve()))
                     self.assertEqual(self.flag(cmd, "--julietta-draft"), str(draft.resolve()))
-                    self.assertEqual(self.flag(cmd, "--qsa-index"), "off")
+                    self.assertEqual(self.flag(cmd, "--qsa-index"), ENV["STRATA_MUSE_QSA_INDEX"])
                     self.assertEqual(self.flag(cmd, "--gpus"), BUS)
             del os.environ["STRATA_MUSE_JULIETTA_Q8_DRAFT"]
             with self.assertRaisesRegex(ValueError, "Q8_DRAFT"):
