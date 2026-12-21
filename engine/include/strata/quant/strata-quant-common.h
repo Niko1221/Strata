@@ -456,6 +456,14 @@ typedef struct {
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs: 136 bytes per 256 values");
 
+// block_q4_m: Muse Glimmer packed INT4 (PR #10497): unsigned 4-bit codes (byte j = columns 2j, 2j+1 as low, high nibble), then the fp16 scale and fp16 offset of the 256-group; w = (code + offset) * scale
+typedef struct {
+    uint8_t qs[QK_K/2];
+    ggml_half d;
+    ggml_half off;
+} block_q4_m;
+static_assert(sizeof(block_q4_m) == 132, "block_q4_m: 132 bytes per 256 values");
+
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
 

@@ -5,7 +5,8 @@
     quantize(values, qtype) -> uint8       values: float array whose last axis is a multiple of the block size
 
 Dequantize covers every type a GGUF file of ours can carry: BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, TQ1_0, TQ2_0, MXFP4,
-NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and Q2_0 (Strata's own 2-bit type). Quantize covers BF16, Q8_0, Q4_0,
+NVFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0 (Strata's own 2-bit type) and Q4_M (Muse Glimmer's packed INT4,
+PR #10497). Quantize covers BF16, Q8_0, Q4_0,
 Q4_1, Q5_0, Q5_1 (what the tools and tests use); anything else raises NotImplementedError.
 
 The results are bit-identical to llama.cpp's gguf-py (the pin vendored in third_party/strata-gguf-py): every float32 operation is done in
@@ -23,7 +24,8 @@ BLOCK = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "Q4_0": (32, 18), "Q4_1":
          "Q8_0": (32, 34), "Q2_K": (256, 84), "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210),
          "TQ1_0": (256, 54), "TQ2_0": (256, 66), "MXFP4": (32, 17), "NVFP4": (64, 36),
          "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110),
-         "IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "Q2_0": (64, 18)}
+         "IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ4_NL": (32, 18), "IQ4_XS": (256, 136), "Q2_0": (64, 18),
+         "Q4_M": (256, 132)}
 
 _CHUNK_ELEMS = 1 << 22        # blocks are processed in groups of about 4M values: the temporaries of the IQ types are 8x the output
 f32 = np.float32
@@ -358,10 +360,22 @@ def _q2_0(b):
     return (q.astype(f32) - f32(1.0)) * d
 
 
+def _q4_m(b):
+    """Muse Glimmer packed INT4 (Meta's weight_packed + weight_scale + weight_offset, PR #10497): 256 values per block,
+    128 bytes of unsigned 4-bit codes (byte j = columns 2j in the low nibble, 2j+1 in the high nibble), then fp16 scale
+    and fp16 offset. w = (code + offset) * scale, the affine transform in float32 (offsets may be fractional)."""
+    d, m = _f16(b, 128), _f16(b, 130)
+    qs = b[:, :128]
+    q = np.empty((b.shape[0], 256), dtype=np.uint8)
+    q[:, 0::2] = qs & 0x0F
+    q[:, 1::2] = qs >> 4
+    return (q.astype(f32) + m) * d
+
+
 _DEQ = {"BF16": _bf16, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q5_0": _q5_0, "Q5_1": _q5_1, "Q8_0": _q8_0, "Q2_K": _q2_k, "Q3_K": _q3_k,
         "Q4_K": _q4_k, "Q5_K": _q5_k, "Q6_K": _q6_k, "TQ1_0": _tq1_0, "TQ2_0": _tq2_0, "MXFP4": _mxfp4, "NVFP4": _nvfp4,
         "IQ2_XXS": _iq2_xxs, "IQ2_XS": _iq2_xs, "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s,
-        "IQ1_M": _iq1_m, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q2_0": _q2_0}
+        "IQ1_M": _iq1_m, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q2_0": _q2_0, "Q4_M": _q4_m}
 
 
 def dequantize(data: np.ndarray, qtype) -> np.ndarray:

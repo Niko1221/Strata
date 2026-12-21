@@ -107,6 +107,10 @@ BLOCKS = (
     ("block_iq4_xs", (), "QK_K", "IQ4_XS",
      (("ggml_half", "d", None), ("uint16_t", "scales_h", None), ("uint8_t", "scales_l", "QK_K/64"), ("uint8_t", "qs", "QK_K/2")),
      "4-bit indices into kvalues_iq4nl, 6-bit scales"),
+    ("block_q4_m", (), "QK_K", "Q4_M",
+     (("uint8_t", "qs", "QK_K/2"), ("ggml_half", "d", None), ("ggml_half", "off", None)),
+     "Muse Glimmer packed INT4 (PR #10497): unsigned 4-bit codes (byte j = columns 2j, 2j+1 as low, high nibble), "
+     "then the fp16 scale and fp16 offset of the 256-group; w = (code + offset) * scale"),
 )
 
 
@@ -428,12 +432,12 @@ def main() -> int:
     if a.check:
         have = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
         if have != want:
-            print("%s is out of date: run python tools/gen_quant_header.py" % OUT.relative_to(ROOT).as_posix())
+            print("%s is out of date: run python tools/gen_quant_header.py" % OUT.relative_to(ROOT.parent).as_posix())
             return 1
         print("strata-quant-common.h: ok")
         return 0
     OUT.write_text(want, encoding="utf-8", newline="\n")
-    print("wrote %s (%d bytes)" % (OUT.relative_to(ROOT).as_posix(), len(want.encode())))
+    print("wrote %s (%d bytes)" % (OUT.relative_to(ROOT.parent).as_posix(), len(want.encode())))
     return 0
 
 

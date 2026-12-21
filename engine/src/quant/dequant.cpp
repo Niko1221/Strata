@@ -629,11 +629,31 @@ void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
     }
 }
 
+// Muse Glimmer's packed INT4 (PR #10497): 256 unsigned 4-bit codes (byte j = columns 2j, 2j+1 as low, high
+// nibble), then fp16 scale and fp16 offset. w = (code + offset) * scale in float32 (offsets may be fractional).
+void dequant_q4_m(const block_q4_m* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = fp16_to_fp32(x[i].d);
+        const float m = fp16_to_fp32(x[i].off);
+
+        for (int j = 0; j < QK_K / 2; ++j) {
+            const float w0 = (float) (x[i].qs[j] & 0x0F) + m;
+            const float w1 = (float) (x[i].qs[j] >> 4) + m;
+            y[i * QK_K + 2 * j + 0] = w0 * d;
+            y[i * QK_K + 2 * j + 1] = w1 * d;
+        }
+    }
+}
+
 }  // namespace
 
 bool can_dequant(Type t) noexcept {
     switch (t) {
     case Type::Q2_0:
+    case Type::Q4_M:
     case Type::Q4_0:
     case Type::Q4_1:
     case Type::Q5_0:
@@ -663,6 +683,7 @@ bool can_dequant(Type t) noexcept {
 bool dequant_row(Type t, const void* src, float* dst, int64_t n) {
     switch (t) {
     case Type::Q2_0: dequant_q2_0((const block_q2_0*) src, dst, n); return true;
+    case Type::Q4_M: dequant_q4_m((const block_q4_m*) src, dst, n); return true;
     case Type::Q4_0: dequant_q4_0((const block_q4_0*) src, dst, n); return true;
     case Type::Q4_1: dequant_q4_1((const block_q4_1*) src, dst, n); return true;
     case Type::Q5_0: dequant_q5_0((const block_q5_0*) src, dst, n); return true;

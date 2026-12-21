@@ -183,7 +183,8 @@ bool ut_deq32_parity() {
     const bool q2 = ut_deq32_case<T_Q2_K>("deq32 Q2_K vs dequant_row", strata::quant::Type::Q2_K, 84, {80, 82}, rng);
     const bool q3 = ut_deq32_case<T_Q3_K>("deq32 Q3_K vs dequant_row", strata::quant::Type::Q3_K, 110, {108}, rng);
     const bool iq = ut_deq32_case<T_IQ2_XS>("deq32 IQ2_XS vs dequant_row", strata::quant::Type::IQ2_XS, 74, {0}, rng);
-    return q2 && q3 && iq;
+    const bool q4m = ut_deq32_case<T_Q4_M>("deq32 Q4_M vs dequant_row", strata::quant::Type::Q4_M, 132, {128, 130}, rng);
+    return q2 && q3 && iq && q4m;
 }
 
 // ---- q8 / q4 KV cells -------------------------------------------------------------------------------------------

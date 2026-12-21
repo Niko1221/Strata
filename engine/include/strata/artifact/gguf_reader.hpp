@@ -118,6 +118,9 @@ inline const char* gguf_type_name(uint32_t t) {
         return "Q2_0";
     case 43:
         return "F8_E4M3";
+    // Muse Glimmer's packed INT4 (Meta's weight_packed + weight_scale + weight_offset, PR #10497)
+    case 44:
+        return "Q4_M";
     // Agention's llama.cpp fork: the APR trellis expert types (docs/GYRO.md)
     case 143:
         return "PTQ1_0";
@@ -247,6 +250,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 42:
         elems = 64;
         bytes = 18;
+        return true;
+    case 44:   // Q4_M: 256 unsigned 4-bit codes (128 B) + fp16 scale + fp16 offset; w = (code + offset) * scale
+        elems = 256;
+        bytes = 132;
         return true;
     // APR trellis types: 128 values = fp16 scale + 32 steps of K bits (K = 8 TQ2_T, 6 TQK6, 7 TQK7);
     // PTQ1_0 = 26 B of base-3 digits + fp16 scale

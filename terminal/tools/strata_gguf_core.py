@@ -54,6 +54,7 @@ class GGMLQuantizationType(IntEnum):
     NVFP4 = 40
     Q1_0 = 41
     Q2_0 = 42
+    Q4_M = 44   # Muse Glimmer packed INT4 (PR #10497), past GGML_TYPE_COUNT like F8_E4M3 (43)
     # Strata's private trellis types
     PTQ1_0 = 143
     TQ2_T = 144
@@ -103,6 +104,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     _Q.NVFP4: (64, 36),
     _Q.Q1_0: (128, 18),
     _Q.Q2_0: (64, 18),
+    _Q.Q4_M: (256, 132),
     _Q.PTQ1_0: (128, 28),
     _Q.TQ2_T: (128, 34),
     _Q.TQK6: (128, 26),

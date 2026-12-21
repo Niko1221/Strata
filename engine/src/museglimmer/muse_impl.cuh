@@ -6,6 +6,7 @@
 #include "strata/quant/act.hpp"
 #include "../glimmer/nc_iq_tables.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "q4m_block.cuh"   // Q4_M, Muse Glimmer packed INT4 (PR #10497)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -80,7 +81,7 @@ struct DraftSpan {
 
 namespace {
 
-enum : int { T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30, T_Q4_M = 44 };
 
 int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
 
@@ -116,7 +117,11 @@ __device__ __align__(16) int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, 
 
 /// The 32 values of chunk `c` of one row (`row` = the row's first byte).
 template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
-    if constexpr (T == T_F32) {
+    if constexpr (T == T_Q4_M) {
+        // Muse Glimmer packed INT4 (PR #10497): the shared reader, host-tested bit-exact in tests/q4m_deq_test.cpp
+        strata::museglimmer::q4m::deq32(row, c, out);
+        return;
+    } else if constexpr (T == T_F32) {
         const float* r = (const float*) row + 32 * c;
         for (int l = 0; l < 32; ++l) out[l] = r[l];
     } else if constexpr (T == T_F16) {
@@ -1323,6 +1328,7 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_Q5_K: gemv_t<T_Q5_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_IQ4_XS: gemv_t<T_IQ4_XS>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q4_M: gemv_t<T_Q4_M>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     default:
         std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
         muse_exit(1);
@@ -1540,6 +1546,7 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_Q5_K: go(std::integral_constant<int, T_Q5_K>{}); break;
     case T_Q6_K: go(std::integral_constant<int, T_Q6_K>{}); break;
     case T_IQ4_XS: go(std::integral_constant<int, T_IQ4_XS>{}); break;
+    case T_Q4_M: go(std::integral_constant<int, T_Q4_M>{}); break;
     default:
         std::fprintf(stderr, "strata-muse: no kernel for ggml type %d\n", w.type);
         muse_exit(1);
@@ -1755,7 +1762,7 @@ bool load(const std::string& path, Model& m, std::string& err, int hot_ffn = -1,
             }
             switch (w.type) {   // the projections' kernels (gemv and gemm) read exactly these types
             case T_F32: case T_F16: case T_BF16: case T_Q4_0: case T_Q8_0: case T_Q4_K: case T_Q5_K: case T_Q6_K:
-            case T_IQ4_XS: case T_Q2_K: case T_Q3_K: case T_IQ2_XS:
+            case T_IQ4_XS: case T_Q2_K: case T_Q3_K: case T_IQ2_XS: case T_Q4_M:
                 break;
             default:
                 err = ti.name + ": ggml type " + std::to_string(w.type) + " (" + ti.type_name() + ") has no kernel";
@@ -1996,6 +2003,7 @@ void embed(const Model& m, int tok, float* dst) {
     case T_Q5_K: k_row<T_Q5_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_Q6_K: k_row<T_Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_IQ4_XS: k_row<T_IQ4_XS><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
+    case T_Q4_M: k_row<T_Q4_M><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, dst); break;
     default:
