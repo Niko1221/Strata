@@ -4,7 +4,11 @@
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_GLIMMER_HIP)
+#include "hip/glimmer_hip_compat.hpp"
+#else
 #include <cuda_runtime.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>

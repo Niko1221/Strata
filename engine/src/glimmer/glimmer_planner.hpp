@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace strata::glimmer {
@@ -148,6 +149,29 @@ inline bool glimmer_arch_is_blackwell(GlimmerArchClass a) noexcept {
     }
 }
 
+inline bool glimmer_arch_is_hip(GlimmerArchClass a) noexcept {
+    switch (a) {
+        case GlimmerArchClass::Rdna4:
+        case GlimmerArchClass::Rdna3:
+        case GlimmerArchClass::Rdna35:
+        case GlimmerArchClass::Rdna2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool glimmer_arch_is_hip_wmma(GlimmerArchClass a) noexcept {
+    switch (a) {
+        case GlimmerArchClass::Rdna4:
+        case GlimmerArchClass::Rdna3:
+        case GlimmerArchClass::Rdna35:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Returns true ONLY when the native LM head exceeds the ~4.5 bpw footprint of the
 // 4-bit bit-plane LM head (Q5_0, Q5_1, Q8_0, Q5_K, Q6_K).
 // Mirrors strata::glimmer::bphead::is_beneficial_for_qtype().
@@ -193,7 +217,7 @@ inline GlimmerArchTuning glimmer_arch_tuning(GlimmerArchClass arch) noexcept {
         case GlimmerArchClass::Volta:
             return {arch, "volta",    false, false, true,  true,  256,  8, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Rdna4:
-            return {arch, "rdna4",    false, true,  true,  true,  256, 16, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
+            return {arch, "rdna4",    false, true,  false, true,  256, 16, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Rdna3:
             return {arch, "rdna3",    false, false, true,  true,  256, 16, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Rdna35:
@@ -216,6 +240,19 @@ inline GlimmerArchClass classify_cuda_arch(int sm_major, int sm_minor, int sm_co
     if (sm >= 80)  return GlimmerArchClass::Ampere;
     if (sm >= 75)  return GlimmerArchClass::Turing;
     if (sm >= 70)  return GlimmerArchClass::Volta;
+    return GlimmerArchClass::Unknown;
+}
+
+inline GlimmerArchClass classify_hip_arch(const char* gcn_arch, bool is_uma) noexcept {
+    if (!gcn_arch) return GlimmerArchClass::Unknown;
+    auto is_prefix = [&](const char* p) {
+        const size_t n = std::strlen(p);
+        return std::strncmp(gcn_arch, p, n) == 0;
+    };
+    if (is_prefix("gfx120")) return GlimmerArchClass::Rdna4;
+    if (is_prefix("gfx115")) return GlimmerArchClass::Rdna35;
+    if (is_prefix("gfx110")) return is_uma ? GlimmerArchClass::Rdna35 : GlimmerArchClass::Rdna3;
+    if (is_prefix("gfx103")) return GlimmerArchClass::Rdna2;
     return GlimmerArchClass::Unknown;
 }
 
@@ -274,6 +311,7 @@ struct GlimmerPlacementRequest {
     GlimmerVisionPolicy vision_policy = GlimmerVisionPolicy::Auto;
     bool has_vision = false;
     bool selective_cpu_split = false;  // when true, concentrate CPU FFN groups on fewer layers
+    GlimmerArchClass arch_override = GlimmerArchClass::Unknown;
 };
 
 struct GlimmerPlacementPlan {
@@ -352,7 +390,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
 
-    plan.arch = classify_cuda_arch(req.sm_major, req.sm_minor, req.sm_count, req.is_uma);
+    plan.arch = (req.arch_override != GlimmerArchClass::Unknown)
+                    ? req.arch_override
+                    : classify_cuda_arch(req.sm_major, req.sm_minor, req.sm_count, req.is_uma);
     plan.tuning = glimmer_arch_tuning(plan.arch);
     plan.pinned_soft_reserve_bytes = plan.tuning.pinned_soft_reserve_bytes;
     plan.pinned_hard_reserve_bytes = plan.tuning.pinned_hard_reserve_bytes;
@@ -481,8 +521,15 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         const uint64_t base_need = fixed_vram + sum_ffn + plan.global_kv_total_bytes;
         const uint64_t base_headroom = (total_usable_vram > base_need) ? (total_usable_vram - base_need) : 0ull;
         constexpr int kCandidates[4] = {4096, 2048, 1024, 256};
+        int wddm_chunk_cap = 4096;
+        if (req.is_windows && glimmer_arch_is_hip(plan.arch)) {
+            wddm_chunk_cap = (plan.arch == GlimmerArchClass::Rdna4) ? 1024
+                           : (plan.arch == GlimmerArchClass::Rdna2) ? 256
+                                                                    : 512;
+        }
         int chosen_chunk = 256;
         for (int cand : kCandidates) {
+            if (cand > wddm_chunk_cap) continue;
             const uint64_t min_headroom =
                 (cand == 4096) ? (10ull * kGiB) :
                 (cand == 2048) ? (6ull * kGiB)  :
@@ -508,6 +555,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     //    and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.
     const uint64_t vram_after_fixed = (total_usable_vram > fixed_vram) ? (total_usable_vram - fixed_vram) : 0;
     const bool is_ampere_plus = glimmer_arch_is_ampere_plus(plan.arch);
+    const bool supports_bp_head = is_ampere_plus || glimmer_arch_is_hip_wmma(plan.arch);
     const bool is_blackwell = glimmer_arch_is_blackwell(plan.arch);
     // Gate 4-bit bit-plane LM head on native output.weight > 4.5 bpw when qtype is known;
     // keep legacy auto behavior when output_weight_qtype < 0 (unknown).
@@ -520,7 +568,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         plan.global_kv_vram_bytes = plan.global_kv_total_bytes;
         plan.cpu_ffn_groups.fill(0);
         const uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
-        plan.enable_bitplane_head = is_ampere_plus && bp_qtype_ok && (free_after_all >= 1536ull * kMiB);
+        plan.enable_bitplane_head = supports_bp_head && bp_qtype_ok && (free_after_all >= 1536ull * kMiB);
     } else if (plan.parallel > 1) {
         // Multi-request paged KV batching (C2..C64): keep ALL FFN weights 100% GPU-resident as long as
         // weights + draft + scratch + reserve + SWA rings + min_shared_global_kv fit in VRAM.
@@ -531,7 +579,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         if (vram_after_fixed >= sum_ffn + min_shared_global_kv) {
             plan.cpu_ffn_groups.fill(0);
             uint64_t rem_for_kv = vram_after_fixed - sum_ffn;
-            if (is_ampere_plus && bp_qtype_ok && rem_for_kv >= min_shared_global_kv + 1536ull * kMiB) {
+            if (supports_bp_head && bp_qtype_ok && rem_for_kv >= min_shared_global_kv + 1536ull * kMiB) {
                 plan.enable_bitplane_head = true;
                 rem_for_kv -= kBitplaneHeadBytes;
             }
