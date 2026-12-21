@@ -207,9 +207,6 @@
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-#include "strata/museglimmer/engine.hpp"
-#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4115,17 +4112,15 @@ int main(int argc, char** argv) {
             // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
             // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
             // setup and `strata launch` take as "a model of this family can be downloaded and served".
-            std::string families = "qwen4exp";
-#if defined(STRATA_HAVE_QWEN35)
-            families += " qwen35moe";
+#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe hy_v4_flash\n");
+#elif defined(STRATA_HY4_FLASH_RUNS)
+            std::printf("qwen4exp hy_v4_flash\n");
+#elif defined(STRATA_HAVE_QWEN35)
+            std::printf("qwen4exp qwen35moe\n");
+#else
+            std::printf("qwen4exp\n");
 #endif
-#if defined(STRATA_HY4_FLASH_RUNS)
-            families += " hy_v4_flash";
-#endif
-#if defined(STRATA_MUSE_GLIMMER_RUNS)
-            families += " muse-glimmer";
-#endif
-            std::printf("%s\n", families.c_str());
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
@@ -4293,9 +4288,6 @@ int main(int argc, char** argv) {
         }
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-        if (family == strata::ModelFamily::MuseGlimmer) return strata::museglimmer::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
