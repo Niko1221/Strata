@@ -803,7 +803,8 @@ private:
     // backend's.  expert_tap_open at init, expert_tap_publish after each decode window.
     ExpertTap xtap_;
     ExpertLog xtap_log_;
-    void expert_tap_open(const ExpertLog& log);
+    bool expert_tap_open(const ExpertLog& log);
+    void expert_tap_start(const ExpertLog& log);
     void expert_tap_publish(int rows, int64_t pos) { if (xtap_.on()) xtap_.publish(xtap_log_.ids, rows, pos); }
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;

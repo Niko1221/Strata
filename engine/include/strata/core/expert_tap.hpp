@@ -11,20 +11,24 @@
 //   SYCL             has its own window code and does not read the setting
 // Windows: the file is mapped with POSIX calls, so open() fails there until it has a mapping of its own.
 //
-// The file (little-endian, every field naturally aligned), mapped MAP_SHARED so a reader sees it without a call into the engine:
+// The file (little-endian; every field naturally aligned, which is why open() refuses an odd number of ids), mapped MAP_SHARED so a reader sees it without a call into the engine:
 //   0   char[8]  "STXTAP1\0"
 //   8   uint32   version (1)        12  uint32 n_layers       16  uint32 n_experts      20  uint32 topk
 //   24  uint32   max_rows           28  uint32 last_rows (rows of the last window)
-//   32  uint64   seq    - odd while a window is being written, even when the file is consistent
+//   32  uint64   seq    - odd while the file is being written (a window, or open() laying it out), even when it is consistent.
+//       It never goes back: an engine that opens an existing tap file continues from the seq it finds, so a reader that kept the
+//       file open across an engine restart sees seq change and reads again (the counts start from 0 with each engine).
 //   40  uint64   windows            48  uint64 rows (rows of all windows)                 56  int64 last_pos
 //       last_pos: the context position of the last window's first row (-1: no window yet).  A window of batch slots (--parallel)
-//       has one row for each of several sequences, each at its own position: last_pos is then the highest of them, and row r is
-//       the window's r-th slot, not a later token of one sequence.
+//       has rows of several sequences, each at its own position: last_pos is then the highest of them, and the rows are the
+//       window's rows in the order the engine ran them (one per slot, or a few successive tokens of a slot), not one sequence.
 //   64  int32    last_ids[n_layers * max_rows * topk]   (-1: no id; row r of layer l at (l * max_rows + r) * topk)
 //   ..  uint64   counts[n_layers * n_experts]            (times the pair was routed: every row of every decode window)
 // A reader copies the file and takes the copy when seq was even before and is unchanged after; otherwise it copies again.
 // Any model the decode window routes experts for: the sizes are the model's own and are in the header.
-// Decode windows only: a prompt is read by other kernels and is not counted.  The rows of a window include drafted rows that are
+// Decode windows only: a prompt is not counted, whichever way the engine reads it (the verifier publishes a window only when its
+// tokens are sampled).  A model with a looped core (--loop-adapter) runs a layer several times per window: the last pass is
+// what is recorded.  A reader should not keep a mapping longer than the file: a model with a smaller log shortens it.  The rows of a window include drafted rows that are
 // rejected afterwards, so the counts are "experts computed", a little more than "experts behind the final text".
 #pragma once
 
@@ -73,22 +77,33 @@ public:
 #if defined(_WIN32)
         return false;
 #else
+        if ((((size_t) n_layers * (size_t) max_rows * (size_t) topk) & 1) != 0) return false;   // counts[] would not be 8-aligned
         const size_t len = file_bytes(n_layers, n_experts, topk, max_rows);
-        const int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        // Not O_TRUNC: a reader may have the file mapped (a monitor that outlives the engine), and a file of length 0 under its
+        // mapping is a bus error.  The file is laid out again under the seq protocol instead: odd first, even when it is whole.
+        const int fd = ::open(path, O_RDWR | O_CREAT, 0644);
         if (fd < 0) return false;
+        ExpertTapHead old{};
+        const bool had = ::pread(fd, &old, sizeof old, 0) == (ssize_t) sizeof old && std::memcmp(old.magic, "STXTAP1", 8) == 0;
         if (::ftruncate(fd, (off_t) len) != 0) { ::close(fd); return false; }
         void* m = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
         if (m == MAP_FAILED) return false;
         map_ = (uint8_t*) m; len_ = len;
         nl_ = n_layers; ne_ = n_experts; topk_ = topk; rows_ = max_rows;
-        std::memset(map_, 0, len_);
+        ExpertTapHead* hp = (ExpertTapHead*) map_;
+        const uint64_t odd = (had ? old.seq : 0) | 1;   // continues an existing file's seq, so it never repeats a value a reader saw
+        __atomic_store_n(&hp->seq, odd, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the odd seq is visible before any of the stores below
         ExpertTapHead h{};
         std::memcpy(h.magic, "STXTAP1", 8);
         h.version = 1; h.n_layers = (uint32_t) nl_; h.n_experts = (uint32_t) ne_; h.topk = (uint32_t) topk_; h.max_rows = (uint32_t) rows_;
+        h.seq = odd;
         h.last_pos = -1;
         std::memcpy(map_, &h, sizeof h);
         std::memset(map_ + sizeof h, 0xff, (size_t) 4 * n_ids());   // -1: no id yet
+        std::memset(map_ + sizeof h + (size_t) 4 * n_ids(), 0, (size_t) 8 * nl_ * ne_);
+        __atomic_store_n(&hp->seq, odd + 1, __ATOMIC_SEQ_CST);   // even: consistent
         return true;
 #endif
     }
@@ -116,7 +131,8 @@ public:
         int32_t* last = (int32_t*) (map_ + sizeof(ExpertTapHead));
         uint64_t* cnt = (uint64_t*) (map_ + sizeof(ExpertTapHead) + (size_t) 4 * n_ids());
         const int per = rows_ * topk_, live = rows * topk_;
-        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_RELEASE);   // odd: being written
+        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_SEQ_CST);   // odd: being written
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);                   // ... and visible before the stores below (a release store orders only what came before it)
         for (int l = 0; l < nl_; ++l) {
             const int32_t* s = ids + (size_t) l * per;
             int32_t* d = last + (size_t) l * per;
@@ -130,7 +146,7 @@ public:
         h->last_pos = pos0;
         ++h->windows;
         h->rows += (uint64_t) rows;
-        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_RELEASE);   // even: consistent
+        __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_SEQ_CST);   // even: consistent
 #endif
     }
 

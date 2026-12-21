@@ -1,4 +1,4 @@
-// metal/kernels/expert_tap.metal - the expert tap's one kernel (STRATA_EXPERT_TAP, off by default; src/engine/expert_tap.h).
+// metal/kernels/expert_tap.metal - the expert tap's one kernel (STRATA_EXPERT_TAP, off by default; engine/include/strata/core/expert_tap.hpp).
 // Compiled only when the setting is there, so no other kernel library changes.
 //
 // Every layer's router (moe_route) writes its routed expert ids to the same buffer.  This copies them into that layer's slice of a

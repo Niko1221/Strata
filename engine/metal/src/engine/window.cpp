@@ -588,22 +588,32 @@ private:
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     bool tk_split_now_ = false;   // this window's selection takes qsa_topk_part + qsa_topk_merge (run() sets it; part of the window key)
     // ---- expert tap (STRATA_EXPERT_TAP, off by default; strata/core/expert_tap.hpp): this window's part is the log, every layer's
-    // routed ids of the last decode window.  The shared host code (verify.cpp) turns it on once the window is up (window_expert_log)
+    // routed ids of the last decode window.  The shared host code (verify.cpp) asks its sizes once the window is up, opens the file, and only then turns it on (window_expert_log)
     // and writes the file after each window.
     mtl::Buffer xtap_ids_;            // G_NL x MAXT x TOPK int32: layer l's ids_ after its router (expert_tap.metal)
     bool xtap_on_ = false;
 public:
-    void xtap_log(strata::core::ExpertLog* o) {
+    // enable == false: the log's sizes only, nothing is compiled, allocated or scheduled (o->ids stays null).  enable == true: the log
+    // is on from the next encoded window.  The caller opens the file between the two, so a file that cannot be opened costs no dispatch.
+    void xtap_log(strata::core::ExpertLog* o, bool enable) {
         *o = strata::core::ExpertLog{};
         if (!ready()) return;
+        o->n_layers = G_NL; o->n_experts = nexp_; o->topk = TOPK; o->max_rows = MAXT;
+        if (!enable) return;
         if (!xtap_on_) {   // as the DFlash2 taps (taps_enable): its own library and buffer, and the windows encoded so far have no log dispatches
-            lxtap_ = cx_->compile({"expert_tap.metal"}, "");
+            std::string why;   // an opt-in diagnostic never ends the engine: a kernel file that is missing or does not compile leaves the tap off
+            const std::string xsrc = cx_->kernel_dir + "/expert_tap.metal";   // compile_try ends the process on a file it cannot read
+            if (std::FILE* xf = std::fopen(xsrc.c_str(), "rb")) std::fclose(xf);
+            else { std::fprintf(stderr, "strata metal: cannot read %s\n", xsrc.c_str()); return; }
+            const int lib = cx_->compile_try({"expert_tap.metal"}, "", false, &why);
+            if (lib < 0) { std::fprintf(stderr, "strata metal: expert_tap.metal did not compile: %s\n", why.c_str()); return; }
+            lxtap_ = lib;
             xtap_ids_ = cx_->alloc((size_t) 4 * G_NL * MAXT * TOPK);
             std::memset(xtap_ids_.ptr, 0xff, (size_t) 4 * G_NL * MAXT * TOPK);   // -1: no id yet
             wcache_.clear();
             xtap_on_ = true;
         }
-        o->ids = xtap_ids_.as<int32_t>(); o->n_layers = G_NL; o->n_experts = nexp_; o->topk = TOPK; o->max_rows = MAXT;
+        o->ids = xtap_ids_.as<int32_t>();
     }
 private:
     int lxtap_ = -1;                  // expert_tap.metal, compiled only when the tap is on
@@ -3906,13 +3916,24 @@ bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int6
         return run_rows(rows, S, tokens, pos, out, err, head);
     }
     bool ok = true;
+    // the expert tap: each of these one-token windows writes row 0 of the log.  The caller publishes S rows, so row 0 of window t
+    // is kept aside and the log is rebuilt as rows 0..S-1 once the last window is done (unified memory, nothing runs by then).
+    std::vector<int32_t> xrows;
+    const bool xkeep = xtap_on_ && S > 1 && S <= MAXT;
+    if (xkeep) xrows.assign((size_t) G_NL * S * TOPK, -1);
     for (int t = 0; t < S && ok; ++t) {
         if (rows[t] < 0 || rows[t] >= n_slots()) { err = "metal window: a batch row names a slot that does not exist"; ok = false; break; }
         activate(rows[t] + 1);
         // a one-token window commits its row in its own step; commit(1) adds the PLE history and the session's token pair,
         // which read buffers the next window rewrites
         ok = run(1, tokens + t, pos[t], head, out ? (out + t) : nullptr, err) && commit(1, err);
+        if (ok && xkeep)
+            for (int l = 0; l < G_NL; ++l)
+                std::memcpy(&xrows[((size_t) l * S + t) * TOPK], xtap_ids_.as<int32_t>() + (size_t) l * MAXT * TOPK, (size_t) 4 * TOPK);
     }
+    if (ok && xkeep)
+        for (int l = 0; l < G_NL; ++l)
+            std::memcpy(xtap_ids_.as<int32_t>() + (size_t) l * MAXT * TOPK, &xrows[(size_t) l * S * TOPK], (size_t) 4 * S * TOPK);
     activate(0);
     return ok;
 }
@@ -6283,7 +6304,7 @@ bool window_mtp_ready(void* w) {
 }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
 // The expert tap (STRATA_EXPERT_TAP, verify.cpp): turns the window's log on (the first call) and says where it is.
-void window_expert_log(void* w, strata::core::ExpertLog* log) { ((Window*) w)->xtap_log(log); }
+void window_expert_log(void* w, strata::core::ExpertLog* log, bool enable) { ((Window*) w)->xtap_log(log, enable); }
 const float* window_logits(void* w, int t) { return ((Window*) w)->logits_row(t); }
 
 // the MTP hook (src/core/mtp.cpp under STRATA_GPU_METAL): the drafter lives beside the decode window it reads

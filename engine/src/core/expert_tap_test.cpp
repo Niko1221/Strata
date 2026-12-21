@@ -39,6 +39,8 @@ int main() {
     check(!tap.open("", NL, NE, TOPK, ROWS), "an empty path does not open");
     check(!tap.open((path + ".no-such-dir/x").c_str(), NL, NE, TOPK, ROWS) && !tap.on(), "a path that cannot be created leaves the tap off");
     check(!tap.open(path.c_str(), NL, 0, TOPK, ROWS), "a size of 0 does not open");
+    check(!tap.open(path.c_str(), 1, NE, 1, 1), "an odd number of ids does not open (the counts would not be 8-aligned)");
+    std::remove(path.c_str());
     check(tap.open(path.c_str(), NL, NE, TOPK, ROWS) && tap.on(), "the file opens");
     check(tap.bytes() == 64 + 4 * n_ids + 8 * (size_t) NL * NE && tap.bytes() == ExpertTap::file_bytes(NL, NE, TOPK, ROWS),
           "size: 64-byte header + int32 ids + uint64 counts");
@@ -54,7 +56,7 @@ int main() {
         check(f.size() == tap.bytes(), "the file on disk has the mapped size");
         check(std::memcmp(h.magic, "STXTAP1\0", 8) == 0 && h.version == 1, "magic STXTAP1 and version 1");
         check(h.n_layers == NL && h.n_experts == NE && h.topk == TOPK && h.max_rows == ROWS, "the header carries the four sizes");
-        check(h.seq == 0 && h.windows == 0 && h.rows == 0 && h.last_rows == 0 && h.last_pos == -1, "no window yet: counters 0, last_pos -1");
+        check(h.seq == 2 && h.windows == 0 && h.rows == 0 && h.last_rows == 0 && h.last_pos == -1, "no window yet: seq 2 (a new file is laid out under seq 1), counters 0, last_pos -1");
         bool none = true, zero = true;
         for (int l = 0; l < NL; ++l) {
             for (int r = 0; r < ROWS; ++r) for (int k = 0; k < TOPK; ++k) none = none && id(f, l, r, k) == -1;
@@ -76,7 +78,7 @@ int main() {
     {
         const std::vector<uint8_t> f = slurp(path);
         const ExpertTapHead h = head(f);
-        check(h.seq == 2 && h.windows == 1 && h.rows == 3 && h.last_rows == 3 && h.last_pos == 1000, "one 3-row window: seq 2 (even), windows 1, rows 3, last_pos 1000");
+        check(h.seq == 4 && h.windows == 1 && h.rows == 3 && h.last_rows == 3 && h.last_pos == 1000, "one 3-row window: seq 4 (even), windows 1, rows 3, last_pos 1000");
         bool same = true, cut = true;
         uint64_t total = 0;
         for (int l = 0; l < NL; ++l) {
@@ -96,7 +98,7 @@ int main() {
     {
         const std::vector<uint8_t> f = slurp(path);
         const ExpertTapHead h = head(f);
-        check(h.seq == 4 && h.windows == 2 && h.rows == 4 && h.last_rows == 1 && h.last_pos == 1003, "a second, 1-row window: seq 4, windows 2, rows 4, last_pos 1003");
+        check(h.seq == 6 && h.windows == 2 && h.rows == 4 && h.last_rows == 1 && h.last_pos == 1003, "a second, 1-row window: seq 6, windows 2, rows 4, last_pos 1003");
         check(id(f, 1, 0, 0) == 1 && id(f, 1, 0, 1) == 2 && id(f, 1, 1, 0) == -1 && id(f, 1, 2, 1) == -1, "last_ids holds the last window only");
         check(cnt(f, 0, 0) == 2 && cnt(f, 0, 1) == 2 && cnt(f, 0, 2) == 1, "counts run on across windows");
     }
@@ -113,7 +115,7 @@ int main() {
         check(total == (uint64_t) NL * 4 * TOPK + (uint64_t) (NL - 1) * TOPK, "the other layers of that window are counted");
         tap.publish(bad.data(), 0, 1), tap.publish(bad.data(), ROWS + 1, 1), tap.publish(nullptr, 1, 1);
         f = slurp(path);
-        check(head(f).windows == 3 && head(f).seq == 6 && head(f).last_pos == 1004, "a window of 0 rows, of more than max_rows, or with no log changes nothing");
+        check(head(f).windows == 3 && head(f).seq == 8 && head(f).last_pos == 1004, "a window of 0 rows, of more than max_rows, or with no log changes nothing");
     }
 
     tap.close();
@@ -121,6 +123,17 @@ int main() {
     tap.publish(log.data(), 1, 1);   // must not touch the unmapped file
     check(head(slurp(path)).windows == 3, "publish after close writes nothing");
     check(tap.open(path.c_str(), NL, NE, TOPK, ROWS) && head(slurp(path)).windows == 0, "opening again starts a fresh file (the counts reset with the engine)");
+    {   // a reader that kept the file across the restart: seq went on from 8 (odd 9 while laid out), nothing of the old run is left
+        const std::vector<uint8_t> f = slurp(path);
+        uint64_t total = 0;
+        for (int l = 0; l < NL; ++l) for (int e = 0; e < NE; ++e) total += cnt(f, l, e);
+        bool none = true;
+        for (size_t i = 0; i < n_ids; ++i) { int32_t v; std::memcpy(&v, f.data() + ids_at + 4 * i, 4); none = none && v == -1; }
+        check(head(f).seq == 10 && total == 0 && none && head(f).last_pos == -1, "opening an existing tap file continues its seq (8 -> 10) and clears ids and counts");
+    }
+    tap.close();
+    check(tap.open(path.c_str(), NL + 1, NE, TOPK, ROWS) && slurp(path).size() == ExpertTap::file_bytes(NL + 1, NE, TOPK, ROWS) && head(slurp(path)).n_layers == NL + 1 && head(slurp(path)).seq == 12,
+          "opening with other sizes resizes the file and carries the new sizes");
     tap.close();
     std::remove(path.c_str());
 
