@@ -3177,7 +3177,7 @@ __global__ void k_verify_leviathan(
             }
             const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
             int n_keep = 0;
-            float z = 0.0f;
+            double z = 0.0;
 #pragma unroll 1
             for (int j = 0; j < top_k; ++j) {
                 const DraftCand c = s_wtop[0][j];
@@ -3185,25 +3185,25 @@ __global__ void k_verify_leviathan(
                 if (j > 0 && c.score < min_cut) break;
                 const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
                 s_prob[j] = pw;
-                z += pw;
+                z += static_cast<double>(pw);
                 ++n_keep;
             }
-            if (top_p < 1.0f && z > 0.0f && n_keep > 1) {
-                const float target_p = fmaxf(1e-6f, top_p) * z;
-                float cum = 0.0f;
+            if (top_p < 1.0f && z > 0.0 && n_keep > 1) {
+                const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
+                double cum = 0.0;
                 int keep_p = 0;
 #pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    cum += s_prob[j];
+                    cum += static_cast<double>(s_prob[j]);
                     keep_p = j + 1;
                     if (cum >= target_p) break;
                 }
                 n_keep = keep_p;
-                z = 0.0f;
+                z = 0.0;
 #pragma unroll 1
-                for (int j = 0; j < n_keep; ++j) z += s_prob[j];
+                for (int j = 0; j < n_keep; ++j) z += static_cast<double>(s_prob[j]);
             }
-            const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            const double inv_z = (z > 0.0) ? (1.0 / z) : 0.0;
 
             const uint4 r4 = philox4x32_10(
                 make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
@@ -3217,7 +3217,7 @@ __global__ void k_verify_leviathan(
             if (has_draft && x >= 0 && x < vocab) {
 #pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    if (s_wtop[0][j].id == x) { p_x = s_prob[j] * inv_z; break; }
+                    if (s_wtop[0][j].id == x) { p_x = static_cast<float>(static_cast<double>(s_prob[j]) * inv_z); break; }
                 }
             }
             const bool accepted = (has_draft && q_x > 0.0f && p_x > 0.0f && u_acc * q_x < p_x);
@@ -3243,7 +3243,7 @@ __global__ void k_verify_leviathan(
                 double z_tgt = 0.0;
 #pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    const double pv = static_cast<double>(s_prob[j] * inv_z);
+                    const double pv = static_cast<double>(s_prob[j]) * inv_z;
                     z_tgt += pv;
                     z_res += has_draft ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
                 }
@@ -3253,7 +3253,7 @@ __global__ void k_verify_leviathan(
                 int32_t chosen = -1;
 #pragma unroll 1
                 for (int j = 0; j < n_keep; ++j) {
-                    const double pv = static_cast<double>(s_prob[j] * inv_z);
+                    const double pv = static_cast<double>(s_prob[j]) * inv_z;
                     const double w = use_res ? fmax(0.0, pv - static_cast<double>(lookup_q(s_wtop[0][j].id))) : pv;
                     if (w > 0.0) {
                         chosen = s_wtop[0][j].id;
@@ -3307,21 +3307,6 @@ __global__ void k_verify_leviathan(
     }
     const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : row_min;
     float cutoff = fmaxf(min_cut, row_min);
-
-    auto reduce_sum = [&](float val) {
-        for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
-        if (lane == 0) s_buf[warp] = val;
-        __syncthreads();
-        if (tid == 0) {
-            float t = 0.0f;
-            for (int w = 0; w < 8; ++w) t += s_buf[w];
-            s_res = t;
-        }
-        __syncthreads();
-        const float out_v = s_res;
-        __syncthreads();
-        return out_v;
-    };
 
     auto reduce_sum_d = [&](double val) {
         for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
@@ -3397,16 +3382,16 @@ __global__ void k_verify_leviathan(
     };
 
     auto sum_filtered = [&](float c, int eq_lim) {
-        float s = 0.0f;
+        double s = 0.0;
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (is_kept(i, v, c, eq_lim)) s += safe_logit_weight_f(v, row_max, inv_temp);
+            if (is_kept(i, v, c, eq_lim)) s += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
         }
-        return reduce_sum(s);
+        return reduce_sum_d(s);
     };
-    float z = sum_filtered(cutoff, k_eq_id_lim);
-    if (top_p < 1.0f && z > 0.0f) {
-        const float target_p = fmaxf(1e-6f, top_p) * z;
+    double z = sum_filtered(cutoff, k_eq_id_lim);
+    if (top_p < 1.0f && z > 0.0) {
+        const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
         const float base_cut = cutoff;
         const int base_lim = k_eq_id_lim;
         uint32_t lo_u = float_to_ordered_u32(cutoff);
@@ -3420,27 +3405,27 @@ __global__ void k_verify_leviathan(
         }
         const float new_cut = ordered_u32_to_float(lo_u);
         const int max_eq_lim = (new_cut > base_cut) ? vocab : base_lim;
-        float s_gt_local = 0.0f;
+        double s_gt_local = 0.0;
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (!isnan(v) && v > new_cut) s_gt_local += safe_logit_weight_f(v, row_max, inv_temp);
+            if (!isnan(v) && v > new_cut) s_gt_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
         }
-        const float s_gt = reduce_sum(s_gt_local);
+        const double s_gt = reduce_sum_d(s_gt_local);
         int id_lo = 0, id_hi = max_eq_lim;
         while (id_lo < id_hi) {
             const int id_mid = id_lo + ((id_hi - id_lo) >> 1);
-            float s_eq_local = 0.0f;
+            double s_eq_local = 0.0;
             for (int i = tid; i < id_mid; i += blockDim.x) {
                 const float v = lr[i];
-                if (!isnan(v) && v == new_cut) s_eq_local += safe_logit_weight_f(v, row_max, inv_temp);
+                if (!isnan(v) && v == new_cut) s_eq_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
             }
-            if (s_gt + reduce_sum(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
+            if (s_gt + reduce_sum_d(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
         }
         cutoff = new_cut;
         k_eq_id_lim = id_hi;
         z = sum_filtered(cutoff, k_eq_id_lim);
     }
-    const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    const double inv_z = (z > 0.0) ? (1.0 / z) : 0.0;
 
     const uint4 r4 = philox4x32_10(
         make_uint4(static_cast<uint32_t>(row), step_idx, 0u, 0u),
@@ -3451,19 +3436,19 @@ __global__ void k_verify_leviathan(
     const int32_t x = has_draft ? draft_ids[row + 1] : -1;
     const float q_x = has_draft ? lookup_q(x) : 0.0f;
     const float p_x = (has_draft && x >= 0 && x < vocab && is_kept(x, lr[x], cutoff, k_eq_id_lim))
-        ? (safe_logit_weight_f(lr[x], row_max, inv_temp) * inv_z) : 0.0f;
+        ? static_cast<float>(static_cast<double>(safe_logit_weight_f(lr[x], row_max, inv_temp)) * inv_z) : 0.0f;
     const bool accepted = (has_draft && q_x > 0.0f && p_x > 0.0f && u_acc * q_x < p_x);
     if (tid == 0 && out_accept) out_accept[row] = accepted ? 1 : 0;
     if (accepted) { if (tid == 0) out_ids[row] = x; return; }
 
     auto token_p = [&](int i) {
         const float v = lr[i];
-        return is_kept(i, v, cutoff, k_eq_id_lim) ? (safe_logit_weight_f(v, row_max, inv_temp) * inv_z) : 0.0f;
+        return is_kept(i, v, cutoff, k_eq_id_lim) ? (static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp)) * inv_z) : 0.0;
     };
     double res_local = 0.0;
     double tgt_local = 0.0;
     for (int i = tid; i < vocab; i += blockDim.x) {
-        const double pv = static_cast<double>(token_p(i));
+        const double pv = token_p(i);
         tgt_local += pv;
         res_local += has_draft ? fmax(0.0, pv - static_cast<double>(lookup_q(i))) : pv;
     }
@@ -3482,7 +3467,7 @@ __global__ void k_verify_leviathan(
         const int i = base + tid;
         double w = 0.0;
         if (i < vocab) {
-            const double pv = static_cast<double>(token_p(i));
+            const double pv = token_p(i);
             w = use_res ? fmax(0.0, pv - static_cast<double>(lookup_q(i))) : pv;
         }
         double wp = w;
@@ -3574,6 +3559,8 @@ __global__ void k_verify_exp_race(
     __shared__ float s_buf[8];
     __shared__ float s_res;
     __shared__ int s_ires;
+    __shared__ double s_dbuf[8];
+    __shared__ double s_dres;
     __shared__ double s_best_sc[8];
     __shared__ int32_t s_best_id[8];
     __shared__ int s_best_val[8];
@@ -3591,7 +3578,7 @@ __global__ void k_verify_exp_race(
             } else {
                 const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
                 int n_keep = 0;
-                float z = 0.0f;
+                double z = 0.0;
 #pragma unroll 1
                 for (int j = 0; j < top_k; ++j) {
                     const DraftCand c = s_wtop[0][j];
@@ -3599,16 +3586,16 @@ __global__ void k_verify_exp_race(
                     if (j > 0 && c.score < min_cut) break;
                     const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
                     s_prob[j] = pw;
-                    z += pw;
+                    z += static_cast<double>(pw);
                     ++n_keep;
                 }
-                if (top_p < 1.0f && z > 0.0f && n_keep > 1) {
-                    const float target_p = fmaxf(1e-6f, top_p) * z;
-                    float cum = 0.0f;
+                if (top_p < 1.0f && z > 0.0 && n_keep > 1) {
+                    const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
+                    double cum = 0.0;
                     int keep_p = 0;
 #pragma unroll 1
                     for (int j = 0; j < n_keep; ++j) {
-                        cum += s_prob[j];
+                        cum += static_cast<double>(s_prob[j]);
                         keep_p = j + 1;
                         if (cum >= target_p) break;
                     }
@@ -3719,17 +3706,17 @@ __global__ void k_verify_exp_race(
     const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : row_min;
     float cutoff = fmaxf(min_cut, row_min);
 
-    auto reduce_sum = [&](float val) {
+    auto reduce_sum_d = [&](double val) {
         for (int d = 16; d > 0; d >>= 1) val += __shfl_xor_sync(0xffffffffu, val, d);
-        if (lane == 0) s_buf[warp] = val;
+        if (lane == 0) s_dbuf[warp] = val;
         __syncthreads();
         if (tid == 0) {
-            float t = 0.0f;
-            for (int w = 0; w < 8; ++w) t += s_buf[w];
-            s_res = t;
+            double t = 0.0;
+            for (int w = 0; w < 8; ++w) t += s_dbuf[w];
+            s_dres = t;
         }
         __syncthreads();
-        const float out_v = s_res;
+        const double out_v = s_dres;
         __syncthreads();
         return out_v;
     };
@@ -3792,17 +3779,17 @@ __global__ void k_verify_exp_race(
     };
 
     auto sum_filtered = [&](float c, int eq_lim) {
-        float s = 0.0f;
+        double s = 0.0;
         for (int i = tid; i < vocab; i += blockDim.x) {
             const float v = lr[i];
-            if (is_kept(i, v, c, eq_lim)) s += safe_logit_weight_f(v, row_max, inv_temp);
+            if (is_kept(i, v, c, eq_lim)) s += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
         }
-        return reduce_sum(s);
+        return reduce_sum_d(s);
     };
     if (top_p < 1.0f) {
-        const float z = sum_filtered(cutoff, k_eq_id_lim);
-        if (z > 0.0f) {
-            const float target_p = fmaxf(1e-6f, top_p) * z;
+        const double z = sum_filtered(cutoff, k_eq_id_lim);
+        if (z > 0.0) {
+            const double target_p = static_cast<double>(fmaxf(1e-6f, top_p)) * z;
             const float base_cut = cutoff;
             const int base_lim = k_eq_id_lim;
             uint32_t lo_u = float_to_ordered_u32(cutoff);
@@ -3816,21 +3803,21 @@ __global__ void k_verify_exp_race(
             }
             const float new_cut = ordered_u32_to_float(lo_u);
             const int max_eq_lim = (new_cut > base_cut) ? vocab : base_lim;
-            float s_gt_local = 0.0f;
+            double s_gt_local = 0.0;
             for (int i = tid; i < vocab; i += blockDim.x) {
                 const float v = lr[i];
-                if (!isnan(v) && v > new_cut) s_gt_local += safe_logit_weight_f(v, row_max, inv_temp);
+                if (!isnan(v) && v > new_cut) s_gt_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
             }
-            const float s_gt = reduce_sum(s_gt_local);
+            const double s_gt = reduce_sum_d(s_gt_local);
             int id_lo = 0, id_hi = max_eq_lim;
             while (id_lo < id_hi) {
                 const int id_mid = id_lo + ((id_hi - id_lo) >> 1);
-                float s_eq_local = 0.0f;
+                double s_eq_local = 0.0;
                 for (int i = tid; i < id_mid; i += blockDim.x) {
                     const float v = lr[i];
-                    if (!isnan(v) && v == new_cut) s_eq_local += safe_logit_weight_f(v, row_max, inv_temp);
+                    if (!isnan(v) && v == new_cut) s_eq_local += static_cast<double>(safe_logit_weight_f(v, row_max, inv_temp));
                 }
-                if (s_gt + reduce_sum(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
+                if (s_gt + reduce_sum_d(s_eq_local) >= target_p) id_hi = id_mid; else id_lo = id_mid + 1;
             }
             cutoff = new_cut;
             k_eq_id_lim = id_hi;
@@ -3931,7 +3918,8 @@ __global__ void k_dflash_selector_chain15(
 
         if (warp == 0) {
             const DraftCand lc = (lane < 16) ? cand[r * 16 + lane] : DraftCand{-INFINITY, 0};
-            int bval = (lane < row_cnt && lane < 16 && lc.id >= 0 && lc.id < vocab && !isnan(s_scores[lane])) ? 1 : 0;
+            const bool real_cand = (lane < row_cnt && lane < 16 && lc.id >= 0 && lc.id < vocab && !isnan(lc.score));
+            int bval = (real_cand && !isnan(s_scores[lane])) ? 1 : 0;
             float bv = bval ? s_scores[lane] : -INFINITY;
             int bi = bval ? lane : 0;
             int bid = bval ? lc.id : 0;
@@ -3946,12 +3934,25 @@ __global__ void k_dflash_selector_chain15(
                 }
             }
             const int win_valid = __shfl_sync(0xffffffffu, bval, 0);
-            const int win_lane = __shfl_sync(0xffffffffu, bi, 0);
-            const int win_id = __shfl_sync(0xffffffffu, bid, 0);
-            const int safe_win_id = (win_valid && win_id >= 0 && win_id < vocab) ? win_id : 0;
+            int final_lane = __shfl_sync(0xffffffffu, bi, 0);
+            int final_id = __shfl_sync(0xffffffffu, bid, 0);
+            bool has_q = (win_valid != 0);
+            const uint32_t real_mask = __ballot_sync(0xffffffffu, real_cand);
+            if (!win_valid) {
+                if (real_mask != 0u) {
+                    final_lane = __ffs(static_cast<int>(real_mask)) - 1;
+                    final_id = __shfl_sync(0xffffffffu, lc.id, final_lane);
+                    has_q = true;
+                } else {
+                    final_lane = -1;
+                    final_id = 0;
+                    has_q = false;
+                }
+            }
+            const int safe_win_id = (has_q && final_id >= 0 && final_id < vocab) ? final_id : 0;
             if (out_cand_q && lane < 16) {
                 // Exact one-hot proposal distribution matching deterministic argmax selection.
-                out_cand_q[r * 16 + lane] = (lane == win_lane) ? 1.0f : 0.0f;
+                out_cand_q[r * 16 + lane] = (has_q && lane == final_lane) ? 1.0f : 0.0f;
             }
             if (lane == 0) { out_ids[r + 1] = safe_win_id; s_next_id = safe_win_id; }
         }
