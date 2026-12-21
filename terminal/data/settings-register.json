@@ -103556,6 +103556,83 @@
    "where": {
     "terminal/strata_control/nemochonk_fit.py": "\"peer_device\": \"--peer-device\""
    }
+  },
+  {
+   "name": "STRATA_GLIMMER_SOURCE",
+   "kind": "env",
+   "family": "glimmer",
+   "status": "opt-in",
+   "default": "",
+   "note": "base URL override for Meta Muse-Glimmer 1.5 GGUF target and companion files; shipped sources in data/glimmer-sources.json apply once released is true",
+   "where": {
+    "terminal/strata_control/glimmer_family.py": "STRATA_GLIMMER_SOURCE"
+   }
+  },
+  {
+   "name": "STRATA_GLIMMER_SHOW",
+   "kind": "env",
+   "family": "glimmer",
+   "status": "research",
+   "default": "",
+   "note": "1 lists Muse-Glimmer 1.5 in catalogs before data/glimmer-sources.json flips released to true",
+   "where": {
+    "terminal/strata_control/glimmer_family.py": "STRATA_GLIMMER_SHOW"
+   }
+  },
+  {
+   "name": "--ctx N",
+   "kind": "engine-flag",
+   "family": "glimmer",
+   "status": "default",
+   "default": "131072",
+   "note": "context length in tokens (4096..1048576) for strata-glimmer",
+   "where": {
+    "terminal/strata_control/glimmer_fit.py": "\"ctx\": \"--ctx\""
+   }
+  },
+  {
+   "name": "--parallel N",
+   "kind": "engine-flag",
+   "family": "glimmer",
+   "status": "default",
+   "default": "1",
+   "note": "continuous batching slots (1..64) for strata-glimmer",
+   "where": {
+    "terminal/strata_control/glimmer_fit.py": "\"parallel\": \"--parallel\""
+   }
+  },
+  {
+   "name": "--kv auto/fp16/q8_0/q5_0/q4_1/nvfp4/q4_0",
+   "kind": "engine-flag",
+   "family": "glimmer",
+   "status": "default",
+   "default": "auto",
+   "note": "global attention KV cache format for strata-glimmer (auto selects per VRAM and GPU architecture)",
+   "where": {
+    "terminal/strata_control/glimmer_fit.py": "\"kv\": \"--kv\""
+   }
+  },
+  {
+   "name": "--draft FILE",
+   "kind": "engine-flag",
+   "family": "glimmer",
+   "status": "default",
+   "default": "on when usable VRAM >= 12 GiB (GSQ-RCO-2.5 on 12 GB)",
+   "note": "DFlash-2 speculative drafter GGUF sidecar for strata-glimmer",
+   "where": {
+    "terminal/strata_control/glimmer_fit.py": "\"draft\": \"--draft\""
+   }
+  },
+  {
+   "name": "--mmproj FILE --vision-mode auto/cpu/gpu",
+   "kind": "engine-flag",
+   "family": "glimmer",
+   "status": "default",
+   "default": "cpu under 23.5 GiB discrete, gpu on >= 23.5 GiB or UMA",
+   "note": "ViT-G/14 vision projector GGUF and encoder placement for strata-glimmer",
+   "where": {
+    "terminal/strata_control/glimmer_fit.py": "\"vision_mode\": \"--vision-mode\""
+   }
   }
  ]
 }

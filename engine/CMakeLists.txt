@@ -1410,3 +1410,17 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
   endif()
   add_subdirectory(src/nemochonk nemochonk)
 endif()
+
+# ---- strata-glimmer: Meta Muse-Glimmer 1.5 30B GGUF + DFlash-2 + Vision engine (src/glimmer, CUDA + AVX2/AVX-512) ----
+# OFF by default so existing CI presets stay unchanged; zero llama.cpp / zero GGML dependencies.
+option(STRATA_BUILD_MUSE_GLIMMER "Deprecated alias for STRATA_BUILD_GLIMMER (strata-glimmer)" OFF)
+if(STRATA_BUILD_MUSE_GLIMMER)
+  message(WARNING "STRATA_BUILD_MUSE_GLIMMER is deprecated and merged into strata-glimmer; enable -DSTRATA_BUILD_GLIMMER=ON instead.")
+endif()
+option(STRATA_BUILD_GLIMMER "Build strata-glimmer: Muse-Glimmer 1.5 native CUDA + AVX2/AVX-512 engine" ${STRATA_BUILD_MUSE_GLIMMER})
+if(STRATA_BUILD_GLIMMER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/glimmer/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_GLIMMER requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/glimmer glimmer)
+endif()
