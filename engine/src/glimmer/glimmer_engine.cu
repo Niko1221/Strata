@@ -449,8 +449,9 @@ struct GlimmerEngine::Impl {
     int64_t draft_kv_valid_from = 0;
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
-    CudaEventGuard ev_tap;
+    CudaEventGuard ev_tap[2];
     CudaEventGuard ev_tap_done;
+    CudaEventGuard ev_draft_out;
     CudaEventGuard ev_stage_h2d;
     bool stage_h2d_pending = false;
     bool peer_direct_signal = false;
@@ -768,8 +769,10 @@ struct GlimmerEngine::Impl {
                 p2p_ok = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
                          (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
             }
-            ev_tap.create(0, cudaEventDisableTiming);
+            ev_tap[0].create(0, cudaEventDisableTiming);
+            ev_tap[1].create(1, cudaEventDisableTiming);
             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
+            ev_draft_out.create(model.draft_device, cudaEventDisableTiming);
             ev_stage_h2d.create(1, cudaEventDisableTiming);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * H);
@@ -837,7 +840,7 @@ struct GlimmerEngine::Impl {
             w.ffn_act   = arena_a;
             w.branch    = arena_b;
             w.ffn_u     = arena_b;
-            if (model.num_gpus == 2 && d == 0 && model.df_cfg.enabled) {
+            if (model.num_gpus == 2 && d != model.draft_device && model.df_cfg.enabled) {
                 w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
             }
 
@@ -908,12 +911,25 @@ struct GlimmerEngine::Impl {
                 w.kv_part_l = w.alloc<float>(n_ml);
             }
 
-            if (d == model.num_gpus - 1) {
+            const bool is_tail  = (d == model.num_gpus - 1);
+            const bool is_draft = (model.df_cfg.enabled && d == model.draft_device);
+            if (is_tail || is_draft) {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
+            }
+            if (is_tail) {
                 w.argmax_ids = w.alloc<int32_t>(kMaxDraft);
+                if (model.df_cfg.enabled && !is_draft) {
+                    // Mirror buffers on tail_dev for k_verify_leviathan / verify_tokens_ze
+                    w.df_cands  = w.alloc<kernels::DraftCand>(15 * 16);
+                    w.df_cand_q = w.alloc<float>(15 * 16);
+                    w.df_ids    = w.alloc<int32_t>(kMaxDraft);
+                    w.df_accept = w.alloc<int32_t>(kMaxDraft);
+                }
+            }
+            if (is_draft) {
                 w.topk_part  = w.alloc<kernels::DraftCand>(15 * 16 * 16);
                 w.topk_part_cnt = w.alloc<uint8_t>(15 * 16);
-                if (model.df_cfg.enabled) {
+                {
                     const auto& dc = model.df_cfg;
                     w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
                     w.df_ctx   = w.branch; // aliases Arena B (non-overlapping with attention/FFN; k/v live in Arena A)
@@ -978,8 +994,10 @@ struct GlimmerEngine::Impl {
         }
         ev_op0.reset();
         ev_op1.reset();
-        ev_tap.reset();
+        ev_tap[0].reset();
+        ev_tap[1].reset();
         ev_tap_done.reset();
+        ev_draft_out.reset();
         ev_stage_h2d.reset();
         h_emb.reset();
         h_out_ids.reset();
@@ -1656,9 +1674,9 @@ struct GlimmerEngine::Impl {
                     GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                         w.tap_stage, w.res, static_cast<size_t>(T) * H * sizeof(float),
                         cudaMemcpyDeviceToDevice, w.stream));
-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap.get(), w.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
                     GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap.get(), 0));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
                     GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
                         tw.taps + tap_idx * H, 5ULL * H * sizeof(float),
                         w.tap_stage, static_cast<size_t>(H) * sizeof(float),
@@ -2104,7 +2122,7 @@ struct GlimmerEngine::Impl {
             // Only apply logit_scale / softcap if the draft GGUF specifies them (avoids Hyperflare trap + saves 12 MB pass).
             kernels::launch_rmsnorm(
                 w.df_x + H, model.df_output_norm.d_ptr, w.df_norm, 15, H, dc.rms_eps, w.stream);
-            project(w, model.output_weight, w.df_norm, w.logits, 15, false);
+            project(w, model.output_weight_draft, w.df_norm, w.logits, 15, false);
             if (dc.logit_softcap > 0.0f || dc.logit_scale != 1.0f) {
                 kernels::k_softcap_scale<<<(15 * cfg.vocab_size + 255) / 256, 256, 0, w.stream>>>(
                     w.logits, 15 * cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
@@ -2133,6 +2151,19 @@ struct GlimmerEngine::Impl {
             w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor, dc.selector_rank, cfg.vocab_size,
             w.df_cand_cnt);
 
+        if (model.num_gpus == 2 && model.draft_device != model.num_gpus - 1) {
+            auto& tw = ws[model.num_gpus - 1];
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_draft_out.get(), w.stream));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_draft_out.get(), 0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, w.df_ids, M * sizeof(int32_t),
+                                               cudaMemcpyDefault, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cands, w.df_cands, 15 * 16 * sizeof(kernels::DraftCand),
+                                               cudaMemcpyDefault, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_cand_q, w.df_cand_q, 15 * 16 * sizeof(float),
+                                               cudaMemcpyDefault, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);

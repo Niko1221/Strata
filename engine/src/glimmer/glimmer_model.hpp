@@ -201,8 +201,9 @@ public:
     std::vector<GlimmerLayerWeights> layers;
     GpuVec output_norm;
     GpuMatrix output_weight;
+    GpuMatrix output_weight_draft; // alias of output_weight when draft_device == tail_dev
 
-    // Optional DFlash-2 drafter weights (resident on last device)
+    // Optional DFlash-2 drafter weights (resident on draft_device)
     int draft_device = 0;
     GpuMatrix df_fc;
     GpuVec df_hidden_norm;
@@ -476,8 +477,45 @@ public:
                                  tail_dev, cfg.n_embd, cfg.vocab_size);
 
         if (!draft_gguf.empty()) {
-            load_draft(draft_gguf, tail_dev);
+            const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev);
+            if (chosen_draft_dev != tail_dev) {
+                output_weight_draft = load_mat(
+                    gm, gm.find("output.weight") ? "output.weight" : "token_embd.weight",
+                    chosen_draft_dev, cfg.n_embd, cfg.vocab_size);
+            } else {
+                output_weight_draft = output_weight;
+            }
+            load_draft(draft_gguf, chosen_draft_dev);
         }
+    }
+
+    int pick_draft_device(const std::string& draft_gguf, const strata::GgufModel& gm, int tail_dev) const {
+        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
+        const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
+        if (env && std::strcmp(env, "tail") == 0) return tail_dev;
+        if (env && std::strcmp(env, "0") == 0) return 0;
+        // auto: prefer GPU 0 only when strictly faster than tail GPU and VRAM fits with 512 MiB headroom.
+        int sm0 = 0, sm1 = 0, clk0 = 0, clk1 = 0;
+        cudaDeviceGetAttribute(&sm0, cudaDevAttrMultiProcessorCount, 0);
+        cudaDeviceGetAttribute(&sm1, cudaDevAttrMultiProcessorCount, tail_dev);
+        cudaDeviceGetAttribute(&clk0, cudaDevAttrClockRate, 0);
+        cudaDeviceGetAttribute(&clk1, cudaDevAttrClockRate, tail_dev);
+        if (static_cast<double>(sm0) * clk0 <= static_cast<double>(sm1) * clk1) return tail_dev;
+        auto dm = strata::GgufModel::open(draft_gguf);
+        size_t draft_bytes = 0;
+        for (size_t s = 0; s < dm.size(); ++s) {
+            for (const auto& t : dm.shard(s).tensors()) draft_bytes += strata::tensor_payload_bytes(t);
+        }
+        const char* out_name = gm.find("output.weight") ? "output.weight" : "token_embd.weight";
+        const auto* out_ti = gm.find(out_name);
+        const size_t lm_bytes = out_ti ? strata::tensor_payload_bytes(*out_ti) : 0;
+        constexpr size_t kWsBytes = 128ull * 1024ull * 1024ull;
+        constexpr size_t kSafety  = 512ull * 1024ull * 1024ull;
+        size_t free0 = 0, total0 = 0;
+        if (cudaSetDevice(0) != cudaSuccess || cudaMemGetInfo(&free0, &total0) != cudaSuccess) {
+            return tail_dev;
+        }
+        return (free0 >= draft_bytes + lm_bytes + kWsBytes + kSafety) ? 0 : tail_dev;
     }
 
     void load_draft(const std::string& path, int dev) {
