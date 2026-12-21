@@ -530,6 +530,7 @@ int serve(const Model& m, const State& state0, int chunk) {
             std::fflush(stdout);
             continue;
         }
+        int img_skip = 0;   // positions taken by the picture's rows and its boundary tokens
         if (!r.img.empty()) {
             if (!g_vision) {
                 std::printf("ERR img= needs --mmproj on the engine\n");
@@ -553,7 +554,7 @@ int serve(const Model& m, const State& state0, int chunk) {
                 std::fflush(stdout);
                 continue;
             }
-            if ((int64_t) vis.n_tokens + (int64_t) r.ids.size() + r.max_new > s.ctx) {
+            if ((int64_t) vis.n_tokens + 2 + (int64_t) r.ids.size() + r.max_new > s.ctx) {
                 std::printf("ERR image tokens and the prompt need %d of %d context positions\n",
                             (int) (vis.n_tokens + r.ids.size()) + r.max_new, s.ctx);
                 std::fflush(stdout);
@@ -572,6 +573,7 @@ int serve(const Model& m, const State& state0, int chunk) {
                 forward_batch(m, s, nullptr, n, false, vis.emb.data() + (size_t) off * vis.proj_dim);
             }
             forward_batch(m, s, &b1, 1, false);
+            img_skip = (int) s.pos;   // the prompt continues after the picture; never rewinds over it
         }
         if ((int64_t) r.ids.size() + r.max_new > s.ctx) {
             std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", r.max_new,
@@ -596,8 +598,8 @@ int serve(const Model& m, const State& state0, int chunk) {
             verify.accepted = verify.proposed = 0;
         }
         if (reuse == 0) oldest_swa = 0;
-        s.pos = (int) reuse;
-        cached.resize(reuse);
+        s.pos = (int) reuse + img_skip;
+        cached.resize((size_t) reuse + (size_t) img_skip);
         if (g_dflash && reuse == 0) g_dflash->ingest(r.ids, 0);   // DFlash1's own attention history
 
         const auto t_prompt = std::chrono::steady_clock::now();
