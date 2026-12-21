@@ -313,5 +313,34 @@ class ForceEffortAndBudgetTest(unittest.TestCase):
         self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "The answer.")
 
 
+class DeclaredTypeAndNestedOpenerTest(unittest.TestCase):
+    """An opener inside a parameter value is text, not a second call; a declared string stays text."""
+
+    def _parse(self, body):
+        from serve.frontend import MuseOutputParser
+        tools = [{"name": "echo", "parameters": {"type": "object", "required": ["text"],
+                                                  "properties": {"text": {"type": "string"}}}}]
+        p = MuseOutputParser(tools=tools, declared_only=True, stream_tools=True)
+        text = " to=echo<|message|>" + body + "<|eom|>"
+        events = []
+        for i in range(0, len(text), 7):
+            events.extend(p.feed(text[i:i + 7]))
+        events.extend(p.finish("stop"))
+        return [e.call.arguments for e in events if e.kind == "tool_call"]
+
+    def test_opener_inside_a_value_is_one_call(self):
+        opener = '<atem:invoke name="echo">'
+        body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">Example: ' + opener +
+                '</atem:parameter></atem:invoke></atem:function_calls>')
+        self.assertEqual(self._parse(body), [{"text": 'Example: ' + opener}])
+
+    def test_a_declared_string_stays_text(self):
+        opener = '<atem:invoke name="echo">'
+        for value in ("true", '{"a":1}', "[1]"):
+            body = ('<atem:function_calls>' + opener + '<atem:parameter name="text">' + value +
+                    '</atem:parameter></atem:invoke></atem:function_calls>')
+            self.assertEqual(self._parse(body), [{"text": value}], value)
+
+
 if __name__ == "__main__":
     unittest.main()

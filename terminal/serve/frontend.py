@@ -3545,7 +3545,7 @@ class MuseOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import muse_dialect
-        self._dialect = muse_dialect.MuseDialect()
+        self._dialect = muse_dialect.MuseDialect(tools)
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
         self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
