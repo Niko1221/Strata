@@ -13,6 +13,8 @@ The local tests below cover the listed devices and builds only.
 
 ## Local Windows CUDA build
 
+The [December 22 engineering log](_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) covers QSA, the tokenizer and the two-GPU checks. With QSA enabled, a development MoE-4 runner processed 366.87 prompt tokens/s and generated 163.42 tokens/s on a repetitive prompt. Python generation reached 25.73 tokens/s. Full-vocabulary scores matched Dense at 65 measured positions. Perplexity and matched comparisons against other engines remain open.
+
 [Convert Muse Q8_0 and train its Julietta router](docs/MUSE_MOE4.md#q8_0-on-four-experts).
 The Q8 path uses all four experts and can check draft tokens one at a time.
 Allow RAM for the 29.62 GB model on this two-card configuration.
@@ -22,7 +24,7 @@ desktop app or Terminal. The compact Q4_K model keeps all four experts
 active. QSA selects attention pages. The separate Julietta top-3 probe
 changes the first FFN layer and has not matched Dense logits.
 
-[Resident two-GPU tests](docs/CUDA_MUSE_135.md#resident-30b-on-21-december)
+[Earlier two-GPU tests with QSA off](docs/CUDA_MUSE_135.md#resident-30b-on-21-december)
 on a 10 GiB RTX 3080 and 16 GiB RTX 5060 Ti measured 174.21 tokens/s
 prefill and 26.70 tokens/s decode for the MoE-4 development runner.
 Dense reached 173.14 and 26.59. Both answered a Japanese arithmetic

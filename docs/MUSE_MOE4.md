@@ -89,6 +89,8 @@ pass through the same target verification step. The n-gram index
 does not replace any of the four FFN contributions.
 
 
+An optional `STRATA_MUSE_VERIFY_PIPELINE=1` lets a resident CUDA pair overlap up to four eight-row groups for a long exact suffix match. The target verifies each ID and restores the open QSA page on a rejected suffix. See the [measurement notes](../_docs/2026-12-22_muse-qsa-engram-integration_Codex.md) for the workload and limits.
+
 Before sharing a draft trained on a different GGUF, run the vocabulary
 check below. It compares the original tokenizer metadata, including the
 ordered token and merge tables. Set the draft path only after a match.
@@ -103,7 +105,7 @@ python terminal/strata.py muse chat --engine $env:STRATA_MUSE_ENGINE --preset mo
 In the GUI choose Q8_0 and the Julietta 4/4 option, then enable token
 proposals under advanced settings. The CLI also accepts
 `moe4-q8_0`, `moe4-q8_0-julietta` and `moe4-q8_0-draft`.
-QSA starts off for Q8. Use greedy sampling without penalties. With one
+QSA is on by default for Q4 and Q8. Use the shared `STRATA_MUSE_QSA_INDEX` or place `muse.qsa` beside the weights. Use greedy sampling without penalties. With one
 target row the GPU proposes up to seven IDs, the target checks one at
 a time and discards the suffix on a mismatch. This mode measures
 agreement and still runs the target for every emitted ID. Eight-row
@@ -197,7 +199,7 @@ python tools/evolution/publish_muse_moe4.py new-moe4.gguf --dense $env:STRATA_MU
 python tools/evolution/muse_compare.py $env:STRATA_MUSE_DENSE new-moe4.gguf --engine $env:STRATA_MUSE_ENGINE --device 1 --evidence routed --julietta-layer0 layer0.mgjt
 ```
 
-Choose the device using `--list-devices`. Use fresh evidence directories. QSA is disabled in these checks unless requested. The upload tool without `--publish-sha256` is local only. Publication additionally needs a reviewed model digest, successful validation, bit-identical full-vocabulary logits on matched prefixes, matching generated tokens and median prefill/decode of at least 2,000/150 tokens per second without regression against Dense. Tests use a 512-token prompt and 32 generated tokens, one warmup and three timed runs. These checks cover the measured examples only.
+Choose the device using `--list-devices`. Use fresh evidence directories. The checks use the configured QSA index or look for an adjacent `muse.qsa`. The diagnostic `--qsa-index off` disables it. The upload tool without `--publish-sha256` is local only. Publication additionally needs a reviewed model digest, successful validation, bit-identical full-vocabulary logits on matched prefixes, matching generated tokens and median prefill/decode of at least 2,000/150 tokens per second without regression against Dense. Tests use a 512-token prompt and 32 generated tokens, one warmup and three timed runs. These checks cover the measured examples only.
 
 Confirm redistribution terms for the exact input before publishing. The target is [the existing model repository](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF). The uploader checks the remote size and LFS digest and refuses to replace a different file.
 

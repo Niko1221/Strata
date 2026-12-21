@@ -91,10 +91,20 @@ def import_compare(arm, path):
 
 def verification_counts(record):
     attempts, batches, tokens = (record[k] for k in ("attempts", "batches", "delivered"))
-    require(all(type(v) is int for v in (attempts, batches, tokens))
-            and 0 < batches <= attempts and batches <= tokens <= 8*batches
+    extra = record.get("extra_tiles", 0)
+    require(all(type(v) is int for v in (attempts, batches, tokens, extra))
+            and 0 <= extra <= 3*batches and record.get("target_tiles", batches) == batches + extra
+            and 0 < batches <= attempts and batches <= tokens <= 8*(batches+extra)
             and record["tokens_per_batch"] == tokens / batches,
             "invalid draft verification counts")
+    # Reader-assisted results need separate artifact provenance. Do not
+    # qualify them as measurements of the unmodified MGDRAFT1 checkpoint.
+    require("engram_offers" not in record and "engram_verified" not in record, "unbound Engram artifact")
+    if any(key in record for key in ("ngram_offers", "ngram_backend", "neural_offers")):
+        neural, fallback = record.get("neural_offers"), record.get("ngram_offers")
+        require(type(neural) is int and type(fallback) is int and min(neural, fallback) > 0
+                and neural + fallback == batches and isinstance(record.get("ngram_backend"), str)
+                and record["ngram_backend"].strip(), "invalid mixed proposal counts")
 
 
 def quality(arm, comparison, root):

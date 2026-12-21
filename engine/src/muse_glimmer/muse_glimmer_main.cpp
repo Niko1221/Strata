@@ -19,6 +19,7 @@
 
 #include "forward.hpp"
 #include "muse_dse1.hpp"
+#include "muse_engram.hpp"
 #include "direct_read.hpp"
 #include "muse_io_guard.hpp"
 #include "muse_file_guard.hpp"
@@ -324,6 +325,7 @@ struct Serve {
     int64_t eos;   // -1: none
     std::ofstream* prompt_logits = nullptr;
     int64_t eot = -1;
+    const MuseEngram* engram = nullptr;
     std::atomic<bool> stop{false};
     std::mutex mu;
     std::condition_variable cv;
@@ -421,10 +423,11 @@ struct Serve {
         std::mt19937_64 rng(smp.seed);
         std::vector<int32_t> hist(ids.begin(), ids.end());
         long long produced = 0;
-        int64_t proposal[Runner::kMaxVerifyRows], predicted[Runner::kMaxVerifyRows];
+        int64_t proposal[Runner::kMaxVerifySpan], predicted[Runner::kMaxVerifySpan];
         size_t pending = 0, verified = 0, calls = 0, returned = 0, attempts = 0;
         const bool neural = greedy && m.has_neural_draft();
         const bool serial = neural && m.serial_verification();
+        size_t memory_offers = 0, memory_delivered = 0, extra_tiles = 0;
         size_t candidate = 0, compared = 0, matches = 0, neural_offers = 0, ngrams = 0;
         const char* lookup = std::getenv("STRATA_MUSE_LOOKUP");
         const bool fallback = neural && (!lookup || std::strcmp(lookup, "0") != 0);
@@ -458,8 +461,8 @@ struct Serve {
                 picked = predicted[pending++];
                 continue;
             }
-            const size_t width = serial ? Runner::kMaxVerifyRows : (greedy ? m.verify_width() : 0);
-            bool offered = false;
+            size_t width = serial ? Runner::kMaxVerifyRows : (greedy ? m.verify_width() : 0);
+            bool offered = false, memory_offer = false;
             if (!candidate && width >= 2 && width <= Runner::kMaxVerifyRows &&
                 max_new - produced >= (serial ? 1 : 2) &&
                 (serial ? width == Runner::kMaxVerifyRows && ctx > m.position()
@@ -477,11 +480,32 @@ struct Serve {
                     offered = cache.propose(hist, {proposal, width});
                     if (offered) ++ngrams;
                 }
+                if (!offered && !serial && engram && max_new - produced >= 3) {
+                    memory_offer = engram->propose(hist, {proposal, width});
+                    offered = memory_offer;
+                    if (offered) ++memory_offers;
+                }
             }
             if (offered && serial) {
                 ++calls;
                 candidate = 1;  // proposal[0] is the just-emitted anchor.
             } else if (offered) {
+                // Only extend a long exact suffix match. A neural proposal
+                // must agree on all eight initial rows before extension.
+                if (!memory_offer && (!neural || fallback) && width == Runner::kMaxVerifyRows &&
+                    max_new-produced > int64_t(width)) {
+                    const size_t tiles = std::min({size_t((max_new-produced-1)/width+1),
+                        size_t(ctx-m.position())/width, m.verify_capacity()/width, Runner::kMaxVerifySpan/width});
+                    if (tiles > 1) {
+                        int64_t longer[Runner::kMaxVerifySpan];
+                        if (cache.propose(hist, {longer, tiles*width}, 16) &&
+                            std::equal(proposal,proposal+width,longer)) {
+                            extra_tiles += tiles - 1;
+                            width *= tiles;
+                            std::copy_n(longer,width,proposal);
+                        }
+                    }
+                }
                 if (!m.verify_history({proposal,width}, {predicted,width}, verified, logits, err) ||
                     !verified || verified > width) {
                     std::printf("ERR history verification: %s\n", err.c_str());
@@ -493,6 +517,7 @@ struct Serve {
                 // at a time. A new GEN always resets both KV caches.
                 verified = std::min(verified,size_t(max_new-produced));
                 returned += verified;
+                if (memory_offer) memory_delivered += verified;
                 picked = predicted[0];
                 pending = 1;
                 continue;
@@ -506,8 +531,11 @@ struct Serve {
         if (attempts) std::fprintf(stderr, "Muse Julietta draft: %zu attempts, %zu accepted for verification\n",
                                     attempts,neural_offers);
         if (ngrams) std::fprintf(stderr, "Muse n-gram (%s): %zu continuations offered to target verification\n", muse_ngram_backend, ngrams);
+        if (memory_offers) std::fprintf(stderr, "Muse Engram reader: %zu batches, %zu target predictions verified\n",
+                                        memory_offers, memory_delivered);
         if (serial) std::fprintf(stderr, "Muse Julietta Q8_0 target: %zu checked, %zu matched, %zu rejected\n",
                                  compared, matches, compared - matches);
+        if (extra_tiles) std::fprintf(stderr, "Muse pipelined verification: %zu extra eight-row tiles\n", extra_tiles);
         if (calls && !serial) std::fprintf(stderr, "Muse history verification: %zu batches, %zu predictions delivered\n",
                                 calls,returned-(verified-pending));
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms,
@@ -558,7 +586,7 @@ struct Serve {
 void usage() {
     std::printf("usage: strata-muse-glimmer --model FILE.gguf --tokens IDS[,IDS...] [--n N] [--dump-logits FILE]\n"
                 "                          [--device N | --gpus N[,M]] [--list-devices]\n"
-                "                          [--qsa-index FILE|off] (default: adjacent muse.qsa)\n"
+                "                          [--qsa-index FILE|auto|off] (default: STRATA_MUSE_QSA_INDEX or adjacent muse.qsa)\n"
                 "                          [--vram-budget-mib N] [--reserve-mib N] [--ram-budget-mib N]\n"
                 "                          [--nvme-dir DIR] [--print-placement]\n"
                 "  the Muse-Glimmer (muse-glimmer) reference path: the prompt's ids run through the model one at a\n"
@@ -573,6 +601,7 @@ void usage() {
                 "  spill file.  --print-placement prints the decision table and exits without serving.\n"
                 "  --trace-logits writes every teacher-forced row with --tokens, --n 0 and --dump-logits FILE\n"
                 "  --julietta-draft FILE proposes greedy tokens in CUDA --serve and verifies them on the target\n"
+                "  --julietta-engram FILE adds MGENGR01 proposals to batched greedy CUDA --serve\n"
                 "  --julietta-layer0 FILE uses a Q4_K top-3 projection or a Q8_0 4/4 ranking in layer 0\n"
                 "  --host-map-embedding permits a direct Q4_K token table in pinned Windows RAM when VRAM is short\n"
                 "     requires CUDA, direct loading and room in the pinned part of --ram-budget-mib\n"
@@ -584,7 +613,7 @@ void usage() {
 }  // namespace
 
 int run(int argc, char** argv) {
-    std::string model_path, dump;
+    std::string model_path, dump, engram_path;
     std::vector<int64_t> tokens;
     int64_t max_new = 0, device = -1, ctx_flag = 0;
     int second = -1;
@@ -660,6 +689,11 @@ int run(int argc, char** argv) {
                 std::fprintf(stderr, "expected --device N or --gpus N,M with distinct CUDA indices or PCI bus IDs\n");
                 return 2;
             }
+        } else if (a == "--julietta-engram") {
+            engram_path = next("--julietta-engram");
+            if (engram_path.empty()) return 2;
+            placement.engram = true;
+            placement_flags = true;
         } else if (a == "--julietta-draft") {
             placement.julietta_draft = next("--julietta-draft");
             if (placement.julietta_draft.empty()) return 2;
@@ -725,9 +759,9 @@ int run(int argc, char** argv) {
         return 2;
     }
     try {
-        if (!placement.julietta_draft.empty() &&
+        if ((placement.engram || !placement.julietta_draft.empty()) &&
             (!serve_mode || device < 0 || placement.print_placement)) {
-            std::fprintf(stderr, "--julietta-draft requires CUDA --serve and the all-active target\n");
+            std::fprintf(stderr, "--julietta-draft requires CUDA --serve and the all-active target, as does --julietta-engram\n");
             return 2;
         }
         if (!placement.julietta_layer0.empty() && device < 0) {
@@ -785,7 +819,9 @@ int run(int argc, char** argv) {
                      (long long) cfg.g.n_head, (long long) cfg.g.n_head_kv, (long long) cfg.g.head_dim,
                      (long long) cfg.g.n_ff, (long long) cfg.sliding_window, (long long) cfg.g.n_qsa_layers(),
                      (long long) cfg.g.n_vocab);
-        if (!placement.julietta_draft.empty() && !placement.julietta_layer0.empty() &&
+        MuseEngram memory;
+        if (placement.engram) memory = MuseEngram::read(engram_path, cfg.g.n_vocab);
+        if ((placement.engram || !placement.julietta_draft.empty()) && !placement.julietta_layer0.empty() &&
             cfg.g.n_ff != 4992) {
             std::fprintf(stderr, "Julietta draft and router together require the all-active Q8_0 target\n");
             return 2;
@@ -812,7 +848,12 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "--print-placement requires a single device\n");
             return 2;
         }
-        if (placement.host_map_embedding && placement.print_placement) {
+        if (device >= 0 || placement.print_placement) {
+            if (placement.qsa_path.empty() && cfg.g.n_layers == 52 && cfg.g.n_embd == 6656) {
+                const char* index = std::getenv("STRATA_MUSE_QSA_INDEX");
+                if (index && *index) placement.qsa_path = index;
+            }
+            if (placement.qsa_path == "auto") placement.qsa_path.clear();
             if (placement.qsa_path.empty()) {
                 const auto sidecar = std::filesystem::path(model_path).parent_path() / "muse.qsa";
                 if (std::filesystem::is_regular_file(sidecar)) placement.qsa_path = sidecar.string();
@@ -837,11 +878,6 @@ int run(int argc, char** argv) {
         std::unique_ptr<Runner> backend;
         if (device >= 0) {
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
-            if (placement.qsa_path.empty()) {
-                const auto sidecar = std::filesystem::path(model_path).parent_path() / "muse.qsa";
-                if (std::filesystem::is_regular_file(sidecar)) placement.qsa_path = sidecar.string();
-            }
-            if (placement.qsa_path == "off") placement.qsa_path.clear();
             if (!placement.qsa_path.empty()) placement_flags = true;
             backend = make_cuda_model(cfg, weights, (int) device, err, placement_flags ? &placement : nullptr, second);
             if (!backend) {
@@ -877,6 +913,12 @@ int run(int argc, char** argv) {
                 }
             }
             Serve s{m, ctx, eos, dump.empty() ? nullptr : &prompt_logits};
+            if (placement.engram) {
+                if (!m.verify_width() || m.serial_verification())
+                    throw std::runtime_error("Muse Engram requires the batched verifier");
+                s.engram = &memory;
+                std::fprintf(stderr, "Muse Engram MGENGR01: %zu keys, verified greedy only\n", memory.size());
+            }
             if (const MetaValue* v = model.meta().get("tokenizer.ggml.eot_token_id")) s.eot = (int64_t) v->u;
             return s.run();
         }

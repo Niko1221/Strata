@@ -159,6 +159,12 @@ def test_nn_receipts_must_match_both_measured_runs(evidence, tmp_path):
     hashes["draft"] = "f" * 64
     assert not result()["quality"]["passed"]
     hashes["draft"] = proposal
+    hybrid = dict(record, neural_offers=5, ngram_offers=2, ngram_backend="DSE1")
+    tasks["draft"] = hybrid
+    assert result()["passed"]
+    for incorrect in ({"neural_offers": 7}, {"ngram_offers": -1}, {"ngram_backend": ""}, {"ngram_offers": True}):
+        tasks["draft"] = dict(hybrid, **incorrect)
+        assert not result()["quality"]["passed"]
     tasks["draft"] = dict(record, batches=0)
     assert not result()["quality"]["passed"]
     tasks["draft"] = record

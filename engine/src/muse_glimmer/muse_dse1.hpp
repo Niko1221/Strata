@@ -63,9 +63,10 @@ class MuseNgramCache {
     }
 
 public:
-    bool propose(std::span<const int32_t> h, std::span<int64_t> out) {
+    bool propose(std::span<const int32_t> h, std::span<int64_t> out, size_t minimum = 3) {
+        if (minimum < 3 || minimum > 32) return false;
 #ifndef STRATA_MUSE_D4Q4_AVAILABLE
-        return muse_history_proposal(h, out);
+        return muse_history_proposal(h, out, minimum);
 #endif
         const size_t n = h.size();
         if (n < 4 || out.size() < 2) return false;
@@ -80,7 +81,7 @@ public:
             previous_[end % horizon] = head;
             head = end;
         }
-        size_t best = 2, period = 0;
+        size_t best = minimum - 1, period = 0;
         for (size_t end = latest_[key(h, n)]; end > best && n - end <= horizon;
              end = previous_[end % horizon]) {
             size_t match = 0;

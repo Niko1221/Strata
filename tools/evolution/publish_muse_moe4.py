@@ -249,7 +249,17 @@ def qualify(path, args):
         return
     engine_sha = digest(args.engine)
     publishing = bool(args.publish_sha256)
-    index = Path(args.qsa_index) if publishing and args.qsa_index != "off" else None
+    if publishing and args.qsa_index == "auto":
+        # Pin a shared index for every arm, including when only one
+        # directory has a sidecar.
+        from muse_practical import shared_index
+        selected = shared_index(args.dense, path, None)
+        if selected == "off":
+            raise ValueError("missing Muse QSA index for publication")
+        flags.extend(["--qsa-index", selected])
+        index = Path(selected)
+    else:
+        index = Path(args.qsa_index) if publishing and args.qsa_index != "off" else None
     if index and digest(index) != QSA_SHA:
         raise ValueError("unexpected QSA index")
     result = measure(args.engine, args.dense, path, flags, args.evidence)

@@ -106,15 +106,79 @@ def meets_target(rates):
 
 def draft_counts(log):
     """Check that the CUDA proposal network actually entered target verification."""
-    tries = re.findall(r"Muse Julietta draft: (\d+) attempts, (\d+) accepted for verification", log)
-    checks = re.findall(r"Muse history verification: (\d+) batches, (\d+) predictions delivered", log)
-    a = sum(int(i) for i, _ in tries)
-    b = sum(int(j) for _, j in tries)
-    c = sum(int(i) for i, _ in checks)
-    n = sum(int(j) for _, j in checks)
-    if ("Muse Julietta neural draft" not in log or not a >= b == c > 0 or not c <= n <= 8*c):
+    # The server emits a summary per completed GEN. History verification
+    # includes both accepted neural offers and fallback n-gram proposals.
+    # A sequential Q8 check must never count as a batched verification.
+    summary = re.compile(r"Muse Julietta draft: (\d+) attempts, (\d+) accepted for verification")
+    ngram = re.compile(r"Muse n-gram \(([^)]+)\): (\d+) continuations offered to target verification")
+    verified = re.compile(r"Muse history verification: (\d+) batches, (\d+) predictions delivered")
+    piped = re.compile(r"Muse pipelined verification: (\d+) extra eight-row tiles")
+    reader = re.compile(r"Muse Engram reader: (\d+) batches, (\d+) target predictions verified")
+    attempts = offers = fallback = batches = delivered = 0
+    extra_tiles = memory = reader_verified = 0
+    tiles = active_reader = 0
+    current = None
+    backend = None
+    for line in log.splitlines():
+        line = line.strip()
+        if line.startswith("Muse Julietta draft:"):
+            match = summary.fullmatch(line)
+            if not match or (current and current[1] + current[2]) or tiles or active_reader:
+                raise ValueError("incomplete Julietta verification")
+            count, neural = map(int, match.groups())
+            if not count or neural > count:
+                raise ValueError("invalid Julietta attempts")
+            current = (count, neural, 0)
+            attempts += count
+            offers += neural
+        elif line.startswith("Muse n-gram "):
+            match = ngram.fullmatch(line)
+            if not match or current is None or current[2] or backend not in (None, match[1]):
+                raise ValueError("unmatched Muse n-gram summary")
+            backend, extra = match[1], int(match[2])
+            if not 0 < extra <= current[0] - current[1]:
+                raise ValueError("invalid Muse n-gram offers")
+            current = (current[0], current[1], extra)
+            fallback += extra
+        elif line.startswith("Muse Engram reader:"):
+            match = reader.fullmatch(line)
+            if not match or current is None or active_reader:
+                raise ValueError("missing or duplicate Engram draft summary")
+            active_reader, checked = map(int, match.groups())
+            if not (0 < active_reader <= current[0] - current[1] - current[2]
+                    and active_reader <= checked <= 8*active_reader):
+                raise ValueError("invalid Muse Engram verification")
+            memory += active_reader
+            reader_verified += checked
+        elif line.startswith("Muse pipelined verification:"):
+            match = piped.fullmatch(line)
+            if not match or current is None or tiles or not 0 < int(match[1]) <= 3*(current[1]+current[2]):
+                raise ValueError("invalid Muse verification pipeline")
+            tiles = int(match[1])
+            extra_tiles += tiles
+        elif line.startswith("Muse history verification:"):
+            match = verified.fullmatch(line)
+            if not match or current is None:
+                raise ValueError("unmatched Muse history verification")
+            n, tokens = map(int, match.groups())
+            if not (n == current[1] + current[2] + active_reader <= current[0] and 0 < n <= tokens <= 8*(n+tiles)):
+                raise ValueError("invalid Muse verification counts")
+            batches += n
+            delivered += tokens
+            tiles = active_reader = 0
+            current = None
+        elif line.startswith("Muse Julietta Q8_0 target:"):
+            raise ValueError("sequential verification is not a batched speed measurement")
+    if ("Muse Julietta neural draft" not in log or not offers or tiles or batches != offers + fallback + memory):
         raise ValueError("Julietta proposal verification was not confirmed")
-    return dict(attempts=a, batches=c, delivered=n, tokens_per_batch=n/c)
+    result = dict(attempts=attempts, batches=batches, delivered=delivered, tokens_per_batch=delivered/batches)
+    if fallback or memory:
+        result.update(neural_offers=offers, ngram_offers=fallback, ngram_backend=backend)
+    if memory:
+        result.update(engram_offers=memory, engram_verified=reader_verified)
+    if extra_tiles:
+        result.update(extra_tiles=extra_tiles, target_tiles=batches+extra_tiles)
+    return result
 
 
 def measure(engine, dense, candidate, flags, output, *, vocab=202048, prompts=PROMPTS,
@@ -167,7 +231,7 @@ def add_runner(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--device", type=int)
     group.add_argument("--gpus")
-    parser.add_argument("--qsa-index", default="off")
+    parser.add_argument("--qsa-index", default=os.environ.get("STRATA_MUSE_QSA_INDEX") or "auto")
     parser.add_argument("--vram-only", action="store_true")
 
 
@@ -177,7 +241,7 @@ def flags_for(args):
     flags = ["--device", str(args.device)] if args.device is not None else ["--gpus", args.gpus]
     if args.vram_only:
         flags.append("--vram-only")
-    return flags + ["--qsa-index", args.qsa_index]
+    return flags if args.qsa_index == "auto" else flags + ["--qsa-index", args.qsa_index]
 
 
 if __name__ == "__main__":

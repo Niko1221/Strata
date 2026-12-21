@@ -1,0 +1,68 @@
+{
+  "qdense85": {
+    "runner_sha256": "c3de541f07b8ec1dda20a8972d9289bc7409cd44310f79c12611d8daeba9a5ad",
+    "gpu_layers": [
+      "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,25)",
+      "CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [25,52)"
+    ],
+    "rows": [
+      [
+        2390.8,
+        284.6
+      ],
+      [
+        2399.5,
+        263.7
+      ],
+      [
+        2400.5,
+        263.8
+      ],
+      [
+        2421.0,
+        264.1
+      ]
+    ],
+    "pp": 213.28889814621954,
+    "tg": 117.51326762699014
+  },
+  "pipe85m": {
+    "runner_sha256": "3d14b9f4d036252d7e9115ed570bb782bd9f7289d984878c380e7b5bc94eb509",
+    "gpu_layers": [
+      "CUDA 0 NVIDIA GeForce RTX 3080 layers [0,25)",
+      "CUDA 1 NVIDIA GeForce RTX 5060 Ti layers [25,52)"
+    ],
+    "rows": [
+      [
+        1375.8,
+        210.4
+      ],
+      [
+        1395.6,
+        189.0
+      ],
+      [
+        1409.9,
+        189.9
+      ],
+      [
+        1394.6,
+        189.7
+      ]
+    ],
+    "pp": 366.8672972198338,
+    "tg": 163.41591987348446
+  },
+  "logit_cosines": {
+    "minimum": 1.0,
+    "mean": 1.0
+  },
+  "identical_rows": 65,
+  "ids": 790,
+  "input_sha256": "1be02e3a82713121d7f95c7350eaf0e122c171eb9acc52e3ab48de235bd816b5",
+  "kl_max": 0,
+  "hardware": "Before the CPU change. PCI 04 and 01.",
+  "scope": "Separate runs with different executables and draft settings. Rates do not isolate the effect of changing the model.",
+  "method": "QSA on. The rows are prefill and decode milliseconds. 512 inputs, 32 outputs, one warmup then three trials. Only the last 31 tokens count toward decode.",
+  "qsa_sha256": "6a02b82f7358457c283e3f8273013644b3778cf10bc0aac7bcfe85774287abba"
+}

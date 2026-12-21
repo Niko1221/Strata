@@ -179,7 +179,7 @@ def assess(name, text):
 def shared_index(dense, moe, option):
     if option == "off":
         return "off"
-    if option:
+    if option and option != "auto":
         paths = [Path(option)]
     else:
         paths = list(dict.fromkeys(p.parent / "muse.qsa" for p in (dense, moe)))
@@ -238,7 +238,8 @@ def main():
     ap.add_argument("--pagoda-tokens", type=int, default=LIMITS["pagoda"],
                     help="raise the output cap to finish a long response, never lower the reference limit")
     ap.add_argument("--gpus", default="0,1")
-    ap.add_argument("--qsa-index", help="shared packed index or off, default adjacent muse.qsa")
+    ap.add_argument("--qsa-index", default=os.getenv("STRATA_MUSE_QSA_INDEX") or None,
+                    help="shared packed index or off, default STRATA_MUSE_QSA_INDEX or adjacent muse.qsa")
     ap.add_argument("--prepare", action="store_true")
     args = ap.parse_args()
     if not LIMITS["pagoda"] <= args.pagoda_tokens <= 32768:

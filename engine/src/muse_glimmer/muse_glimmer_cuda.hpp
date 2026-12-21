@@ -25,6 +25,7 @@ struct PlacementOptions {
     bool print_placement = false;
     bool vram_only = false;  ///< prohibit host weight staging and hidden-state relay
     std::string julietta_draft;  ///< optional greedy proposal model, checked by the original target
+    bool engram = false;  ///< enable batch verification for the optional Muse Engram reader
     bool host_map_embedding = false;  ///< Windows CUDA, Q4_K only, under VRAM pressure and within the pinned quota
 };
 

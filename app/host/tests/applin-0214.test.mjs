@@ -65,8 +65,16 @@ test('createControl tells the lock from a serving engine by the text, for both f
   await assert.rejects(serving.update({}), e => e.code === 'engine_serving');
 });
 
-test('the first-run Download waits for the lock the start-up check holds, then installs', async () => {
-  const f = fixture({ update: async (_o, n) => { if (n < 3) throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' }); } });
+// Keep the actual asynchronous polling and job notifications. Only the lock's wall
+// clock is controlled, so unrelated Windows process startup cannot consume the 300 ms budget.
+test('the first-run Download waits for the lock the start-up check holds, then installs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = fixture({ update: async (_o, n) => {
+    if (n < 3) {
+      t.mock.timers.tick(100);
+      throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' });
+    }
+  } });
   try {
     const started = f.native.operation('update-engine', { firstRun: true });
     let sawWaiting = false;
@@ -78,14 +86,18 @@ test('the first-run Download waits for the lock the start-up check holds, then i
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a lock that stays held ends with the lock words, after the wait', async () => {
-  const f = fixture({ update: async () => { throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' }); } });
+test('a lock that stays held ends with the lock words, after the wait', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = fixture({ update: async () => {
+    t.mock.timers.tick(100);
+    throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' });
+  } });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true }).id);
     assert.equal(job.state, 'error');
     assert.match(job.error, /An update is already running/);
     assert.doesNotMatch(job.error, /model is running/);
-    assert.ok(f.calls.length >= 2);
+    assert.equal(f.calls.length, 3, 'retry at 100 and 200 ms, stop at the 300 ms deadline');
   } finally { await f.native.close(); f.cleanup(); }
 });
 

@@ -186,6 +186,7 @@ public:
     static constexpr size_t kDefaultPrefillRows = 8;
     static constexpr size_t kMaxPrefillRows = 128;
     static constexpr size_t kMaxVerifyRows = 8;
+    static constexpr size_t kMaxVerifySpan = 4 * kMaxVerifyRows;
     virtual size_t prefill_width() const { return 1; }
     virtual bool can_finish_prompt(size_t) const { return false; }
     virtual bool finish_prompt(std::span<const int64_t>, std::vector<float>&, int64_t*, std::string& err) {
@@ -195,6 +196,7 @@ public:
     // Exact greedy verification consumes only the accepted input prefix.
     // A zero width disables proposals, including around a QSA phase change.
     virtual size_t verify_width() const { return 0; }
+    virtual size_t verify_capacity() const { return verify_width(); }
     virtual bool has_neural_draft() const { return false; }
     // A streamed Q8 model owns a single target row. No speculative KV writes.
     virtual bool serial_verification() const { return false; }

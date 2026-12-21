@@ -1,6 +1,7 @@
 """Compare two local Muse GGUFs sequentially on one CUDA pair, excluding load and warmup."""
 import argparse
 import json
+import os
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -68,7 +69,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--gpus", default="0,1")
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--qsa-index")
+    parser.add_argument("--qsa-index", default=os.getenv("STRATA_MUSE_QSA_INDEX"))
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("runs must be positive")

@@ -102,3 +102,34 @@ def test_draft_counts():
     for bad in ("", log.replace("2 batches", "3 batches"), log.replace("7 predictions", "17 predictions")):
         with pytest.raises(ValueError):
             draft_counts(bad)
+
+
+def test_mixed_ngram_verification_reports_only_confirmed_batches():
+    from muse_compare import draft_counts
+
+    header = "CUDA 0 Muse Julietta neural draft\n"
+    greedy = "Muse Julietta draft: 3 attempts, 0 accepted for verification\n"
+    neural = "Muse Julietta draft: 4 attempts, 2 accepted for verification\n"
+    fallback = "Muse n-gram (DSV4.1-1214 DSE1 via Qwen4 C bridge): 1 continuations offered to target verification\n"
+    checks = "Muse history verification: 3 batches, 11 predictions delivered\n"
+    sequence = neural + fallback + checks
+    sample = header + greedy + sequence + greedy + fallback + checks.replace("3 batches, 11", "1 batches, 4")
+    assert draft_counts(sample) == dict(
+        attempts=10, neural_offers=2, ngram_offers=2, batches=4, delivered=15,
+        ngram_backend="DSV4.1-1214 DSE1 via Qwen4 C bridge", tokens_per_batch=3.75,
+    )
+    long = sequence.replace("Muse history", "Muse pipelined verification: 3 extra eight-row tiles\nMuse history")
+    piped = draft_counts(header + long.replace("11 predictions", "46 predictions"))
+    assert piped["target_tiles"] == 6 and piped["delivered"] == 46
+    with_memory = sequence.replace("Muse history", "Muse Engram reader: 1 batches, 2 target predictions verified\nMuse history")
+    assert draft_counts(header + with_memory.replace("3 batches", "4 batches"))["engram_offers"] == 1
+    for malformed in (
+        long.replace("11 predictions", "49 predictions"), long.replace("3 extra", "10 extra"), with_memory,
+        sequence + neural, fallback + sequence, neural + checks, sequence + fallback,
+        neural + 2 * fallback + checks, sequence.replace("4 attempts", "2 attempts"),
+        sequence.replace("3 batches", "4 batches"), sequence.replace("11 predictions", "25 predictions"),
+        sequence + "Muse Julietta Q8_0 target: 6 checked, 4 matched, 2 rejected\n",
+        greedy + fallback + checks.replace("3 batches, 11", "1 batches, 4"),
+    ):
+        with pytest.raises(ValueError):
+            draft_counts(header + malformed)

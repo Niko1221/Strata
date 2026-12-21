@@ -22,9 +22,17 @@ test('#10210: a custom version never reaches Control with the base model alone: 
   const page = readFileSync(here('../src/components/NativeModels.tsx'), 'utf8');
   // the custom version is in the list but its installed row is not (a refresh in between): nothing starts, the person is told, no official download is planned
   assert.match(page, /await perform\(async \(\) => \{ if \(selectedSize\.custom === true && !installed\)\s*throw new Error\("This custom model is not in the installed list right now/);
-  // the prepare route follows the SELECTED version, not only the installed row, and always carries the version's own run id
-  assert.match(page, /const prepareValues = installed\?\.custom === true \|\| selectedSize\.custom === true \? \{ \.\.\.downloadValues, customModelId: selectedSize\.id \} : downloadValues;/);
-  // every other install/plan the page makes from downloadValues is for an official version
+  // The fork keeps the selected id, label and folder together. An older import may only have ownGgufDir.
+  assert.match(page, /const custom = installed\?\.custom === true \|\| selectedSize\.custom === true;/);
+  assert.match(page, /const ownFolder = installed && 'ownGgufDir' in installed && typeof installed\.ownGgufDir === 'string' \? installed\.ownGgufDir : undefined;/);
+  assert.match(page, /const source = installed\?\.custom_source \|\| ownFolder;/);
+  assert.match(page, /const label = installed\?\.display_name \|\| selectedSize\.displayName;/);
+  assert.match(page, /if \(custom && \(!source\?\.trim\(\) \|\| !label\?\.trim\(\)\)\) \{\s*throw new Error\(/);
+  assert.match(page, /const prepareValues = custom\s*\? \{ \.\.\.downloadValues, customModelId: selectedSize\.id, custom_label: label, gguf_dir: source \}\s*: downloadValues;/);
+  // Both the disk-space preview and the confirmed install must use that same selection.
+  assert.match(page, /api\.post(?:<[^()]+>)?\('\/api\/native\/plan', prepareValues\)/);
+  assert.match(page, /nativeAction(?:<[^()]+>)?\('operations', \{ kind: 'install', args: prepareValues \}\)/);
+  // Other uses still share the original download fields.
   const uses = [...page.matchAll(/downloadValues/g)].length;
   assert.ok(uses >= 4, 'the page still builds its values in one place');
 });

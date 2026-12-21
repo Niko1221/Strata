@@ -41,9 +41,13 @@
 #include "muse_index.cuh"
 #include "muse_sparse_index.cuh"
 #include "muse_compact.cuh"
+#include "muse_q4_packed86.cuh"
 #include "muse_q4_batch.cuh"
+#include "muse_q4_rows85.cuh"
+#include "muse_q4_factor86.cuh"
 #include "muse_graph.cuh"
 #include "muse_julietta.cuh"
+#include "muse_q8_batch.cuh"
 
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -305,6 +309,17 @@ size_t fit_resident_cut(const Config& cfg, const WeightSource& w, const Placemen
             if (!full_attention_layer(g, i)) continue;
             if (cost[size_t(i)] > UINT64_MAX-bytes) return 0;
             cost[size_t(i)] += bytes;
+        }
+    }
+    // Give a requested wide graph room for activation buffers, QSA scores
+    // and the verification head. Prefer a nearby cut over a silent drop
+    // to eight rows. Never cause a spill when no wide split fits.
+    const int rows = requested_prefill_rows();
+    if (rows > 8 && g.n_embd == 6656 && g.n_layers == 52 && !o.qsa_path.empty()) {
+        const uint64_t extra = (uint64_t(32) + rows) << 20;
+        if (left > extra && right > extra) {
+            const auto fit = resident_cut(cost, left - extra, right - extra, preferred);
+            if (fit) return fit;
         }
     }
     return resident_cut(cost, left, right, preferred);
@@ -628,13 +643,49 @@ public:
                 std::fprintf(stderr, "CUDA %d Muse prefill requested %d rows, admitted %d\n",
                              dev_, requested, batch_);
         }
+        // RAM staging in a batch requires an eligible Q8 shard. Check the source
+        // tag of every matrix on this shard before sharing any staged weight.
+        bool q8_verify = false;
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        static_assert(q8_prompt::max_rows == int(kMaxVerifyRows));
+        if (q8_prompt::enabled("STRATA_MUSE_Q8_BATCH") && batch_ == 1 &&
+            (sm_ == 86 || sm_ == 120) && g.n_expert == 4 && g.n_expert_used == 4 &&
+            N >= 256 && N <= q8_prompt::hidden && N % 256 == 0 && D <= 128 &&
+            QW <= 4096 && KVW <= 256 && V <= INT32_MAX / q8_prompt::max_rows &&
+            FF > 0 && FF <= q8_prompt::width && FF % 32 == 0 && FF % 256 != 0 &&
+            (!evolve || std::strcmp(evolve, "0") != 0) &&
+            !std::getenv("STRATA_MUSE_SERIAL_PREFILL") && !std::getenv("STRATA_MUSE_FULL_PROMPT_HEAD") &&
+            !std::getenv("STRATA_MUSE_GLIMMER_DUMP") && !std::getenv("STRATA_MUSE_EXPERT_PROBE") &&
+            std::all_of(layers_.begin() + first_, layers_.begin() + last_, [](const Layer& l) {
+                return l.moe && l.q8_group && !l.compact && !l.paired && !l.julietta &&
+                       l.fixed_route.experts.size() == 4;
+            }) &&
+            std::all_of(stream_order_.begin(), stream_order_.end(), [](const TieredMat* m) {
+                return m->source_q8 && m->type == 8 &&
+                       (m->tier == Tier::kVram || m->tier == Tier::kRamPinned || m->tier == Tier::kRam);
+            })) {
+            size_t available = 0, total = 0;
+            cuda_check(cudaMemGetInfo(&available, &total), "Q8 prompt capacity");
+            const int requested = requested_prefill_rows();
+            const auto admission = q8_prompt::admit(requested, q8_prompt::enabled("STRATA_MUSE_Q8_VERIFY"),
+                available, V, index_.size(), xq_cols_,
+                sizeof(draft::Network) + draft::window * sizeof(int32_t) + sizeof(draft::Prediction));
+            batch_ = admission.rows;
+            q8_prompt_ = batch_ > 1;
+            q8_verify = admission.verify;
+            if (q8_prompt_ && jt_order_) jt_batch_orders_ = static_cast<int*>(alloc_bytes(batch_ * 4 * sizeof(int)));
+            std::fprintf(stderr, "CUDA %d Muse Q8_0 prompt requested %d rows, admitted %d, staged=%d\n",
+                         dev_, requested, batch_, int(stage_bytes_ > 0));
+        }
+#endif
         const int B = batch_;
         constexpr int verify_rows = int(kMaxVerifyRows);
-        // Allocate the additional head and QSA snapshots only when a
-        // resident runner requests greedy suffix proposals.
+        // Streamed Q8 runners require explicit admission for the extra
+        // verification head and per-token snapshots of the open QSA page.
         const auto* lookup = std::getenv("STRATA_MUSE_LOOKUP");
         const bool neural = placement && !placement->julietta_draft.empty();
-        if (B >= verify_rows && (sm_ == 86 || sm_ == 120) && (neural || (lookup && !std::strcmp(lookup,"1"))) &&
+        if ((!q8_prompt_ || q8_verify) && B >= verify_rows && (sm_ == 86 || sm_ == 120) &&
+            (neural || (placement && placement->engram) || (lookup && !std::strcmp(lookup,"1"))) &&
             V <= INT32_MAX / verify_rows && N >= 256) {
             size_t bytes=0, total=0;
             cuda_check(cudaMemGetInfo(&bytes,&total),"verification head capacity");
@@ -664,10 +715,12 @@ public:
             }
         }
         const auto* active = std::getenv("STRATA_MUSE_QSA_PARALLEL");
-        parallel_index_ = !index_.empty() && B > 1 && (sm_ == 86 || sm_ == 120) &&
+        // Q8 batches retain the chronological QSA selection and one-warp
+        // attention recurrence of the scalar runner, parallel across tokens.
+        parallel_index_ = !q8_prompt_ && !index_.empty() && B > 1 && (sm_ == 86 || sm_ == 120) &&
                           (!active || std::strcmp(active,"0") != 0);
         const auto* parallel = std::getenv("STRATA_MUSE_PARALLEL_ATTN");
-        if (B > 1 && g.n_head == 32 && g.n_head_kv == 2 && D == 128 && (sm_ == 86 || sm_ == 120) &&
+        if (!q8_prompt_ && B > 1 && g.n_head == 32 && g.n_head_kv == 2 && D == 128 && (sm_ == 86 || sm_ == 120) &&
             (!parallel || std::strcmp(parallel,"0") != 0)) {
             const size_t count = size_t(B) * g.n_head * muse_attn_stride;
             size_t available=0,total=0;
@@ -691,14 +744,65 @@ public:
         if (audit_q4_)
             std::fprintf(stderr, "CUDA %d Muse Q4_K audit using FP32 activations\n", dev_);
         allow_imma_ = !audit_q4_ && B >= 8 && (!tensor || std::strcmp(tensor, "0") != 0);
+        if (allow_imma_ && B >= 16 && (sm_ == 86 || sm_ == 120)) {
+            const auto* opt = std::getenv(sm_ == 86 ? "STRATA_MUSE_PACK_86_SM86" : "STRATA_MUSE_PACK_86_SM120");
+            if (opt && *opt && std::strcmp(opt, "0")) {
+                if (!std::strcmp(opt, "pack8")) q4_pack86_ = &q4_batch::tensor8_packed86<false, 1>;
+                else if (!std::strcmp(opt, "packn8")) q4_pack86_ = &q4_batch::tensor8_packed86<true, 1>;
+                else if (!std::strcmp(opt, "pack16")) q4_pack86_ = &q4_batch::tensor8_packed86<false, 2>;
+                else if (!std::strcmp(opt, "packn16")) q4_pack86_ = &q4_batch::tensor8_packed86<true, 2>;
+                else if (!std::strcmp(opt, "triplet")) q4_pack86_ = &q4_batch::tensor8_packed86<false, 2, true>;
+                else if (!std::strcmp(opt, "tripletn")) q4_pack86_ = &q4_batch::tensor8_packed86<true, 2, true>;
+                else throw std::runtime_error("Invalid STRATA_MUSE_PACK_86_SM86/SM120 mode");
+                std::fprintf(stderr, "CUDA %d Muse Q4_K FFN prepack configured: %s\n", dev_, opt);
+            }
+        }
+        // The selected function stays fixed for this runner, including
+        // CUDA graph capture. All other row counts use tensor8.
+        if (allow_imma_ && B >= 32 && (sm_ == 86 || sm_ == 120)) {
+            const char* opt = std::getenv(sm_ == 86 ? "STRATA_MUSE_Q4_85_SM86" : "STRATA_MUSE_Q4_85_SM120");
+            if (opt && *opt && std::strcmp(opt, "0")) {
+                using q4_batch::Kernel85;
+                if (!std::strcmp(opt, "mma")) q4_85_ = &q4_batch::tensor8_85<Kernel85::mma>;
+                else if (!std::strcmp(opt, "direct")) q4_85_ = &q4_batch::tensor8_85<Kernel85::direct>;
+                else if (!std::strcmp(opt, "reuse2")) q4_85_ = &q4_batch::tensor8_85<Kernel85::reuse2>;
+                else if (!std::strcmp(opt, "rows2")) q4_85_ = &q4_batch::tensor8_rows85<false>;
+                else if (!std::strcmp(opt, "rows2direct")) q4_85_ = &q4_batch::tensor8_rows85<true>;
+                else if (!std::strcmp(opt, "bias")) q4_85_ = &q4_batch::tensor8_86<false, false>;
+                else if (!std::strcmp(opt, "biasd")) q4_85_ = &q4_batch::tensor8_86<true, false>;
+                else if (!std::strcmp(opt, "mix")) q4_85_ = &q4_batch::tensor8_86<false, true>;
+                else if (!std::strcmp(opt, "mixd")) q4_85_ = &q4_batch::tensor8_86<true, true>;
+                else if (!std::strcmp(opt, "square")) q4_85_ = &q4_batch::tensor8_86<false, false, 2>;
+                else if (!std::strcmp(opt, "squared")) q4_85_ = &q4_batch::tensor8_86<true, false, 2>;
+                else if (!std::strcmp(opt, "fac8")) q4_85_ = &q4_batch::tensor8_factor86<false, false, 1>;
+                else if (!std::strcmp(opt, "native8")) q4_85_ = &q4_batch::tensor8_factor86<false, true, 1>;
+                else if (!std::strcmp(opt, "fac16")) q4_85_ = &q4_batch::tensor8_factor86<false, false, 2>;
+                else if (!std::strcmp(opt, "native16")) q4_85_ = &q4_batch::tensor8_factor86<false, true, 2>;
+                else if (!std::strcmp(opt, "fac16d")) q4_85_ = &q4_batch::tensor8_factor86<true, false, 2>;
+                else throw std::runtime_error("Invalid STRATA_MUSE_Q4_85_SM86/SM120 mode");
+                std::fprintf(stderr, "CUDA %d Muse Q4_K 32-row experiment enabled: %s\n", dev_, opt);
+            }
+        }
         if (B > 1) {
             const auto* graph = std::getenv("STRATA_MUSE_GRAPH");
-            if ((!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
+            // A replay cannot own the two rotating RAM staging buffers.
+            if (!q8_prompt_ && (!graph || std::strcmp(graph, "0") != 0) && (sm_ == 86 || sm_ == 120))
                 cursor_ = static_cast<int*>(alloc_bytes(sizeof(int)));
+#ifdef STRATA_MUSE_WIN_RELAY
+            const char* pipeline = std::getenv("STRATA_MUSE_VERIFY_PIPELINE");
+            if (history_enabled_ && cursor_ && (first_ || last_ != g.n_layers) &&
+                pipeline && !std::strcmp(pipeline, "1")) {
+                size_t free_b = 0, total_b = 0;
+                cuda_check(cudaMemGetInfo(&free_b, &total_b), "Muse verification capacity");
+                const size_t extra = kMaxVerifySpan * (sizeof(int32_t) + index_.size()*128*sizeof(float));
+                if (free_b > extra + (64u << 20))
+                    queued_ids_ = static_cast<int32_t*>(alloc_bytes(kMaxVerifySpan*sizeof(int32_t)));
+            }
+#endif
             for (auto& [layer, ix] : index_) {
                 // Positions 0..2050 touch pages 0..512. Reserve the partial
                 // page too so its first three keys survive the graph boundary.
-                if (history_enabled_) ix.partial = alloc(verify_rows * 128);
+                if (history_enabled_) ix.partial = alloc((verify_rows + (queued_ids_ ? kMaxVerifySpan : 0)) * 128);
                 ix.capacity = 513;
                 ix.keys.reset(alloc_raw(ix.capacity * 128));
                 if (ix.cone) ix.scores.reset(alloc_raw(ix.capacity));
@@ -706,6 +810,8 @@ public:
             key_batch_ = alloc(B * KVW);
             value_batch_ = alloc(B * KVW);
             std::fprintf(stderr, "CUDA %d Muse prefill batch %d, causal KV\n", dev_, B);
+            if (q8_prompt_ && history_enabled_)
+                std::fprintf(stderr, "CUDA %d Muse Q8_0 eight-row verifier, chronological attention\n", dev_);
         }
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
         const auto* tail = std::getenv("STRATA_MUSE_PP_TAIL");
@@ -738,7 +844,7 @@ public:
         if (xq_cols_ > 0) xq_ = alloc((size_t) (B * xq_cols_ / 32 * 9));   // a q8_1 block is 36 bytes (9 floats)
         if (g.n_expert > 1) {
             rl_ = alloc((size_t) g.n_expert);
-            moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff));
+            moe_fg_ = alloc((size_t) (g.n_expert_used * g.n_ff) * (q8_prompt_ ? B : 1));
             moe_acc_ = (double*) alloc_bytes((size_t) g.n_embd * sizeof(double));
         }
         cuda_check(cudaGetLastError(), "the setup");
@@ -850,13 +956,25 @@ public:
         return kMaxVerifyRows;
     }
 
-    bool serial_verification() const override { return serial_draft_; }
+    // Called when only one half of a split runner admitted an eight-row
+    // verifier. Neither half may submit a speculative KV update alone.
+    void match_serial_q8_draft() {
+        if (q8_prompt_ && history_enabled_) {
+            history_enabled_ = false;
+            serial_draft_ = true;
+            std::fprintf(stderr, "CUDA %d Muse Q8_0 using the peer's serial verifier\n", dev_);
+        }
+    }
+    bool serial_verification() const override {
+        return serial_draft_ || (q8_prompt_ && history_enabled_ && !index_.empty() &&
+                                 pos_ + int64_t(kMaxVerifyRows) > 2051);
+    }
     bool has_neural_draft() const override { return proposal_net_ != nullptr; }
     bool propose(std::span<const int32_t> history, std::span<int64_t> ids,
                  bool& offered, std::string& err) override {
         offered = false;
         if (!proposal_net_ || history.empty() || ids.size() != draft::rows ||
-            (!serial_draft_ && ids.size() != verify_width())) {
+            (!serial_verification() && ids.size() != verify_width())) {
             err = "invalid Julietta proposal request";
             return false;
         }
@@ -895,6 +1013,44 @@ public:
         return forward_step(ids.front(), scratch, err, false, predictions.data(), ids);
     }
 
+    bool pipeline_ready() const {
+        return queued_ids_ && verify_width() == kMaxVerifyRows &&
+               (index_.empty() || pos_ + int64_t(kMaxVerifySpan) <= 2051);
+    }
+
+    // Submit one fixed-size tile. The CUDA graph always writes its normal
+    // eight-row scratch. Preserve the open page after every token separately,
+    // so rejecting a token in an earlier tile also restores that tile's sum.
+    bool queue_history(std::span<const int64_t> ids, size_t offset, std::vector<float>& scratch,
+                       std::string& err) {
+        if (!queued_ids_ || ids.size()!=verify_width() || ids.size()!=kMaxVerifyRows ||
+            offset > kMaxVerifySpan - ids.size()) {
+            err = "invalid pipelined Muse tile";
+            return false;
+        }
+        int64_t unused[kMaxVerifyRows];
+        if (!forward_step(ids.front(), scratch, err, false, unused, ids, false, queued_ids_+offset))
+            return false;
+        for (auto& [layer, ix] : index_) {
+            cuda_check(cudaMemcpyAsync(ix.partial+(kMaxVerifyRows+offset)*128, ix.partial,
+                                       ids.size()*128*sizeof(float), cudaMemcpyDeviceToDevice),
+                       "Muse pipelined QSA snapshot");
+        }
+        return true;
+    }
+    void collect_history(std::span<int64_t> predictions) {
+        if (!queued_ids_ || last_!=cfg_.g.n_layers || predictions.size()>kMaxVerifySpan)
+            throw std::runtime_error("invalid Muse verification output");
+        cuda_check(cudaSetDevice(dev_), "Muse verification output device");
+        int32_t ids[kMaxVerifySpan];
+        cuda_check(cudaMemcpy(ids,queued_ids_,predictions.size()*sizeof(*ids),cudaMemcpyDeviceToHost),
+                   "Muse pipelined predictions");
+        for (size_t i=0; i<predictions.size(); ++i) {
+            if (ids[i]<0 || ids[i]>=cfg_.g.n_vocab) throw std::runtime_error("invalid pipelined token");
+            predictions[i] = ids[i];
+        }
+    }
+
     bool finish_history(size_t submitted, size_t keep, std::string& err) {
         if (!keep || keep>submitted || submitted>size_t(pos_)) {
             err = "invalid Muse verified prefix";
@@ -911,7 +1067,8 @@ public:
             // it. No completed page preceding the split can have changed.
             for (auto& item : index_) {
                 auto& ix = item.second;
-                cuda_check(muse_index_restore(static_cast<float*>(ix.keys.get()), ix.partial,
+                const auto* rows = ix.partial + (submitted > kMaxVerifyRows ? kMaxVerifyRows*128 : 0);
+                cuda_check(muse_index_restore(static_cast<float*>(ix.keys.get()), rows,
                                               pos_>2051 ? ix.cone : nullptr, end, keep, nullptr),
                            "restore verified QSA prefix");
             }
@@ -951,7 +1108,8 @@ public:
         return forward_step(ids.front(), scratch, err, false, best, ids, true);
     }
     bool forward_step(int64_t token, std::vector<float>& logits, std::string& err, bool kv_only,
-                      int64_t* best = nullptr, std::span<const int64_t> batch = {}, bool last_only = false) {
+                      int64_t* best = nullptr, std::span<const int64_t> batch = {}, bool last_only = false,
+                      int32_t* queued = nullptr) {
         try {
             const core::ModelGeometry& g = cfg_.g;
             if (token < 0 || token >= g.n_vocab)
@@ -1055,7 +1213,11 @@ public:
                 step_no_ += rows;
                 return true;
             }
-            if (best) {
+            if (queued) {
+                cuda_check(cudaGetLastError(), "pipelined greedy selection");
+                cuda_check(cudaMemcpyAsync(queued, x_, outputs*sizeof(*queued), cudaMemcpyDeviceToDevice),
+                           "retain Muse predictions");
+            } else if (best) {
                 cuda_check(cudaGetLastError(), "greedy selection");
                 cuda_check(cudaMemcpy(ids, x_, outputs*sizeof(*ids), cudaMemcpyDeviceToHost), "greedy token");
                 for (int j=0; j<outputs; ++j) {
@@ -1208,6 +1370,27 @@ private:
                 const int width = int(L.down_exps.cols);
                 k_compact_swiglu<<<blocks_of(width), kThreads, 0, stream>>>(moe_fg_, moe_up_, compact_fg_, width);
                 gemv_t(L.down_exps, compact_fg_, fd_);
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            } else if (q8_prompt_ && rows > 1) {
+                // Gate/up rows are [token][expert][FF]. fg_ is already
+                // B*19968 for fused MoE and the single-row scratch stays
+                // unchanged. Quantize h once and stage each matrix once.
+                if (L.julietta_q8)
+                    q8_prompt::rank_rows<<<rows, 256, 0, stream>>>(h_, jt_weights_, jt_batch_orders_, jt_mix_);
+                int64_t shared_width = 0;
+                gemv_t(L.gate_exps, h_, moe_fg_, &shared_width);
+                gemv_t(L.up_exps, h_, fg_, &shared_width);
+                const int count = int(rows * 4 * FF);
+                k_swiglu<<<blocks_of(count), kThreads, 0, stream>>>(moe_fg_, fg_, count);
+                kernels::quantize_q8_1_rows(moe_fg_, rows * 4, FF, xq_, stream);
+                const auto& dn = use(L.down_exps);
+                q8_prompt::down_rows<<<dim3(unsigned(N), rows), dim3(32, 4), 0, stream>>>(
+                    static_cast<const uint16_t*>(dn.raw), reinterpret_cast<const uint32_t*>(xq_),
+                    L.julietta_q8 ? jt_batch_orders_ : nullptr, fd_, int(FF / 32), int(N));
+                cuda_check(cudaGetLastError(), "Muse Q8_0 prompt down");
+                done(L.down_exps);
+                prefetch_next();
+#endif
             } else if (L.moe) {
                 Routing dynamic;
                 const bool fixed = !L.fixed_route.experts.empty();
@@ -1290,8 +1473,13 @@ private:
                     gate.raw && up.raw && gate.rows == up.rows && gate.cols == up.cols && FF * N >= (1 << 20)) {
                     kernels::quantize_q8_1_rows(h_, rows, N, xq_, stream);
                     ffn_cols = N;
-                    paired = q4_batch::tensor8(gate.raw, xq_, fg_, (int) N, (int) FF, sm_, stream,
-                                               up.raw, fu_, rows / 8);
+                    packed_current_ = false;
+                    if (q4_pack86_ && rows % 16 == 0 && pack_space())
+                        paired = q4_pack86_(gate.raw,xq_,fg_,int(N),int(FF),sm_,stream,up.raw,fu_,
+                                             rows/8,attn_scores_,pack_space(),false);
+                    if (!paired)
+                        paired = (rows == 32 ? q4_85_ : &q4_batch::tensor8)(
+                            gate.raw, xq_, fg_, (int) N, (int) FF, sm_, stream, up.raw, fu_, rows / 8);
                     if (paired && !logged_pair_) {
                         cuda_check(cudaGetLastError(), "paired Dense Q4_K launch");
                         std::fprintf(stderr, "CUDA %d Muse Dense Q4_K IMMA 16x8x16 paired gate/up\n", dev_);
@@ -1354,6 +1542,7 @@ private:
     JuliettaRoute* jt_route_ = nullptr;
 
     int* jt_order_ = nullptr;
+    int* jt_batch_orders_ = nullptr;
     bool jt_mix_ = true;
     void load_julietta_q8(const std::string& path) {
         constexpr size_t n = 4 * 6656;
@@ -1985,16 +2174,33 @@ private:
         }
 #endif
         if (!shared_cols || *shared_cols != W.cols) {
+            packed_current_ = false;
             kernels::quantize_q8_1_rows(x, batch, W.cols, xq_, stream);
             if (shared_cols) *shared_cols = W.cols;
         }
         const auto* ptr = (const uint8_t*) W.raw + (size_t) row0 * kernels::iq_row_bytes(W.type, (int) W.cols);
+        // One activation transform for all Q/K/V/gate products. Attention
+        // scores use the same storage only after the projections finish.
+        const size_t work = pack_space();
+        if (q4_pack86_ && W.type == 12 && batch >= 16 && !(batch % 16) &&
+            nrows % 16 == 0 && nrows / 16 <= 65535 && W.cols % 256 == 0 &&
+            work >= q4_batch::packed86::bytes(int(W.cols),batch/8) &&
+            q4_pack86_(ptr,xq_,y,int(W.cols),int(nrows),sm_,stream,nullptr,nullptr,batch/8,
+                       attn_scores_,work,packed_current_ && shared_cols)) {
+            packed_current_ = true;
+            if (!logged_pack86_) {
+                cuda_check(cudaGetLastError(),"Q4_K packed projection");
+                std::fprintf(stderr,"CUDA %d Muse Q4_K packed prefill active, %d rows\n",dev_,batch);
+                logged_pack86_ = true;
+            }
+            return;
+        }
         // Run all complete eight-token groups in one grid. Tail rows and
         // unsupported matrices use MMVQ with at most the original eight rows.
         int done_rows = 0;
         if (allow_imma_ && batch >= 8 && W.type == 12 && W.cols * nrows >= (1 << 20) &&
-            q4_batch::tensor8(ptr, xq_, y, (int) W.cols, (int) nrows, sm_, stream,
-                              nullptr, nullptr, batch / 8)) {
+            (batch == 32 ? q4_85_ : &q4_batch::tensor8)(
+                ptr, xq_, y, (int) W.cols, (int) nrows, sm_, stream, nullptr, nullptr, batch / 8)) {
             done_rows = (batch / 8) * 8;
             if (!logged_imma_) {
                 cuda_check(cudaGetLastError(), "Q4_K Tensor Core launch");
@@ -2065,7 +2271,9 @@ private:
     float* key_batch_ = nullptr;
     float* value_batch_ = nullptr;
     int batch_ = 1;
+    bool q8_prompt_ = false;
     bool history_enabled_ = false;
+    int32_t* queued_ids_ = nullptr;
     bool serial_draft_ = false;
     draft::Network* proposal_net_ = nullptr;
     int32_t* proposal_in_ = nullptr;
@@ -2080,6 +2288,21 @@ private:
     bool graph_input_ = false, packed_ids_ = false, prompt_tail_ = false;
     bool audit_q4_ = false;
     bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;
+    decltype(&q4_batch::tensor8_packed86<false, 2>) q4_pack86_ = nullptr;
+    bool logged_pack86_ = false;
+    // The first projection in a group always requantizes. Reuse is
+    // limited to that group and the same stream, never across layers.
+    bool packed_current_ = false;
+    size_t pack_space() const {
+        // Scores are dead before Q/K/V/gate and after attention consumes
+        // them. The loader charges this allocation in the existing plan.
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        return attn_scores_ ? size_t(batch_) * 32 * muse_attn_stride * sizeof(float) : 0;
+#else
+        return 0;
+#endif
+    }
+    decltype(&q4_batch::tensor8) q4_85_ = &q4_batch::tensor8;
     float* peer_out_ = nullptr;
     int peer_device_ = -1;
     bool peer_input_ = false;
@@ -2268,6 +2491,10 @@ public:
 #endif
         a_ = std::make_unique<CudaModel>(cfg, w, a, &local, 0, cut);
         b_ = std::make_unique<CudaModel>(cfg, w, b, &local, cut, layers);
+        if (a_->serial_verification() || b_->serial_verification()) {
+            a_->match_serial_q8_draft();
+            b_->match_serial_q8_draft();
+        }
         if (peer) {
             cuda_check(cudaSetDevice(a), "enable peer device");
             const auto status = cudaDeviceEnablePeerAccess(b, 0);
@@ -2332,6 +2559,13 @@ public:
         if (pending_.valid() || a_->position()!=b_->position()) return 0;
         return std::min(a_->verify_width(),b_->verify_width());
     }
+    size_t verify_capacity() const override {
+#ifdef STRATA_MUSE_WIN_RELAY
+        if (relay_ && !pending_.valid() && a_->position()==b_->position() &&
+            a_->pipeline_ready() && b_->pipeline_ready()) return kMaxVerifySpan;
+#endif
+        return verify_width();
+    }
     bool serial_verification() const override {
         return a_->serial_verification() || b_->serial_verification();
     }
@@ -2343,6 +2577,25 @@ public:
     bool verify_history(std::span<const int64_t> ids, std::span<int64_t> predictions,
                         size_t& keep, std::vector<float>& scratch, std::string& err) override {
         if (!drain(err)) return false;
+        if (ids.size() > kMaxVerifyRows && ids.size() <= verify_capacity() &&
+            ids.size() % kMaxVerifyRows == 0 && predictions.size() == ids.size()) {
+            // FIFO per-device default streams plus the relay's two pinned
+            // slots let GPU A start tile j+1 while GPU B finishes tile j.
+            // Do not read any ID back until the whole span is available.
+            try {
+                for (size_t j=0; j<ids.size(); j+=kMaxVerifyRows) {
+                    const auto tile = ids.subspan(j,kMaxVerifyRows);
+                    if (!a_->queue_history(tile,j,scratch,err) || !b_->queue_history(tile,j,scratch,err))
+                        return false;
+                }
+                b_->collect_history(predictions);
+                keep = muse_verified_prefix(ids,predictions);
+                return a_->finish_history(ids.size(),keep,err) && b_->finish_history(ids.size(),keep,err);
+            } catch (const std::exception& e) {
+                err = e.what();
+                return false;
+            }
+        }
         if (ids.empty() || ids.size()!=verify_width()) {
             err = "reset required before split verification";
             return false;

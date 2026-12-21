@@ -57,7 +57,7 @@ __global__ void jt_route(const float* h, const float* router, JuliettaRoute* rou
 // MGJQ8001 scores all four Q8 experts. Only the work assignment changes.
 // Each lane sees exactly the same 8-byte parts as iq_mmvq<8>, including
 // the final partial 256-value tile. We never round the 4992-wide row up.
-__global__ void jt_q8_rank(const float* h, const float* router, int* order, bool mix) {
+__device__ __forceinline__ void jt_q8_rank_one(const float* h, const float* router, int* order, bool mix) {
     float score[4];
     for (int e = 0; e < 4; ++e) {
         float value = 0;
@@ -76,6 +76,10 @@ __global__ void jt_q8_rank(const float* h, const float* router, int* order, bool
     }
 }
 
+__global__ void jt_q8_rank(const float* h, const float* router, int* order, bool mix) {
+    jt_q8_rank_one(h, router, order, mix);
+}
+
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 __device__ __forceinline__ int jt_dp4a(int a, int b, int c) {
 #if __CUDA_ARCH__ >= 610
@@ -91,9 +95,9 @@ __device__ __forceinline__ int jt_dp4a(int a, int b, int c) {
 
 // One CTA per hidden row. Four warps dispatch by rank and commit by
 // expert ID. A block is 34 bytes, so a weight vector may be 2-byte aligned.
-__global__ void jt_q8_down(const uint16_t* __restrict__ weights,
-                            const uint32_t* __restrict__ x, const int* order,
-                            float* out, int blocks, int rows) {
+__device__ __forceinline__ void jt_q8_down_one(const uint16_t* __restrict__ weights,
+                                             const uint32_t* __restrict__ x, const int* order,
+                                             float* out, int blocks, int rows) {
     __shared__ float values[4];
     const int lane = threadIdx.x;
     const int e = order ? order[threadIdx.y] : int(threadIdx.y);
@@ -121,6 +125,11 @@ __global__ void jt_q8_down(const uint16_t* __restrict__ weights,
         for (int i = 0; i < 4; ++i) total += 0.25 * double(values[i]);
         out[row] = float(total);
     }
+}
+__global__ void jt_q8_down(const uint16_t* __restrict__ weights,
+                            const uint32_t* __restrict__ x, const int* order,
+                            float* out, int blocks, int rows) {
+    jt_q8_down_one(weights, x, order, out, blocks, rows);
 }
 #endif
 
