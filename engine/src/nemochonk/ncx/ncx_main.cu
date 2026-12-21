@@ -4379,11 +4379,15 @@ void Engine::forward(const int* ids, int T) {
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
-                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+                // DualGPU fast hybrid prefill (NCX_HYBRID_FAST_PREFILL): a prefill chunk passes the routing weights (the peer returns partial sums)
+                // and asks for its router ids now; its RAM experts are copied + computed after the mixer and the shared expert are queued (stage_finish below)
+                const bool hyb_fp = tier.full && peer->has_cpu() && peer->fast_prefill(T);
+                peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st, tier.full ? d_topk_wts : nullptr);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
                 else {
+                    if (hyb_fp) peer->stage_request(l.moe_slot, T, d_topk_ids, st);
                     peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
-                    if (peer->has_cpu()) peer->run_cpu(l.moe_slot, T, d_topk_ids, d_latent, xs, st, CLAMP, d_e8p);  // DualGPU hybrid plan: the experts left in host RAM
+                    if (peer->has_cpu() && !hyb_fp) peer->run_cpu(l.moe_slot, T, d_topk_ids, d_latent, xs, st, CLAMP, d_e8p);  // DualGPU hybrid plan: the experts left in host RAM
                 }
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
@@ -4468,6 +4472,7 @@ void Engine::forward(const int* ids, int T) {
                 pmark("moe_norm_up");
             }
             if (peer) {
+                if (tier.full) peer->stage_finish(l.moe_slot, T, d_topk_ids, xs, st, CLAMP, d_e8p);  // fast hybrid prefill: RAM experts of this chunk (no-op otherwise)
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
