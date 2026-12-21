@@ -569,6 +569,19 @@ __device__ __forceinline__ float kv_ld(const __half& v) { return __half2float(v)
 // ---- q8 KV (--kv q8): int8 values with one fp16 scale per 32, a position's cell is q[HKV*D] then the scales, so
 // 272 bytes at HKV 2 / D 128 (half of fp16), and 200k+ positions fit beside the resident model.
 __host__ __device__ __forceinline__ int kv8_stride(int HKV, int D) { return HKV * D + (HKV * D / 32) * 2; }
+
+// Split-KV GQA-16 targets the Muse attention shape exactly (32 heads over 2 KV heads at width 128); 0 disables it.
+__host__ __device__ __forceinline__ int kv_splits_max(int H, int HKV, int D) {
+    return (H == 32 && HKV == 2 && D == 128) ? 64 : 0;
+}
+
+inline bool kv_split_enabled(int H, int HKV, int D) {
+    static const bool on = [] {
+        const char* e = std::getenv("MUSE_KV_SPLIT");
+        return e == nullptr || (*e && *e != '0');
+    }();
+    return on && kv_splits_max(H, HKV, D) > 0;
+}
 __device__ __forceinline__ float kv8_ld(const int8_t* cell, int nv, int i) {
     return (float) cell[i] * __half2float(((const __half*) (cell + nv))[i >> 5]);
 }
@@ -772,6 +785,195 @@ __global__ void k_attn8_w(const float* q, const int8_t* kc, const int8_t* vc, co
         for (int w = 0; w < kWarps; ++w) v += sh[w][d] * sw[w];
         out[qoff + d] = v / sl[0] * sigm(gate[qoff + d]);
     }
+}
+
+// Split-KV GQA-16 for the Q8_0 cache, ported from the glimmer subtree (cobra91). Stage 1 splits the
+// window across blocks and publishes each split's online-softmax state; stage 2 merges the splits. This is
+// the decode attention the pulled engine measured ~30% faster at shallow context.
+
+// Split-KV + GQA-16 Q8_0 attention (Stage 1).
+// Grid:  (n_kv, (T + 3) / 4, num_splits)   Block: 256 (8 warps)
+// Each warp owns 2 query heads x 4 rows = 8 query vectors; all 8 warps share K/V via SMEM.
+__global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
+    const float* __restrict__ q,
+    const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
+    float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
+    int pos0, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, int ring, bool causal, float scale, int num_splits) {
+    constexpr int kWarps = 8, kWidth = 128, kRowTile = 4, kHeadsPerWarp = 2, kTileP = 16;
+    const int kvh  = blockIdx.x;
+    const int row0 = blockIdx.y * kRowTile;
+    const int sp   = blockIdx.z;
+    const int tile_r = min(kRowTile, T - row0);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int nv = n_kv * head_dim; // 256
+    const int stride = kv8_stride(n_kv, head_dim); // 272 (16-B aligned)
+    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
+    const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
+    const int n_pos_tile = max(0, max_end_p - min_p0);
+    const int chunk_sz = (n_pos_tile + num_splits - 1) / num_splits;
+    const int sp_start = sp * chunk_sz;
+    const int sp_end   = min(sp_start + chunk_sz, n_pos_tile);
+
+    // Empty split fast-exit (CUDA Graph safe): publish -INF / 0 for Stage 2.
+    if (sp_start >= sp_end) {
+        if (lane == 0) {
+#pragma unroll
+            for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+                for (int r = 0; r < kRowTile; ++r) {
+                    if (r < tile_r) {
+                        const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * num_splits + sp;
+                        part_m[ml_off] = -INFINITY;
+                        part_l[ml_off] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    float qv[kHeadsPerWarp][kRowTile][4];
+    float acc[kHeadsPerWarp][kRowTile][4];
+    float m[kHeadsPerWarp][kRowTile];
+    float ls[kHeadsPerWarp][kRowTile];
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            m[hq][r] = -INFINITY;
+            ls[hq][r] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qv[hq][r][j] = (r < tile_r)
+                    ? q[(static_cast<size_t>(row0 + r) * n_head + h) * kWidth + 4 * lane + j]
+                    : 0.0f;
+                acc[hq][r][j] = 0.0f;
+            }
+        }
+    }
+
+    // 16 KiB total SMEM (no bank conflicts on float4 loads across lanes).
+    __shared__ __align__(16) float s_k[kTileP][kWidth];
+    __shared__ __align__(16) float s_v[kTileP][kWidth];
+
+    const int ld_warp = tid >> 5;
+    const int ld_lane = tid & 31;
+    const int ld_grp  = (kvh * kWidth + 4 * ld_lane) >> 5;
+    const int k_base  = kvh * kWidth + 4 * ld_lane;
+
+    for (int p_base = sp_start; p_base < sp_end; p_base += kTileP) {
+        const int tile_n = min(kTileP, sp_end - p_base);
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int tp = sub * kWarps + ld_warp;
+            if (tp < tile_n) {
+                const int abs_k = min_p0 + p_base + tp;
+                const int c = (ring > 0) ? (abs_k % ring) : abs_k;
+                const int8_t* kcell = cache_k8 + static_cast<size_t>(c) * stride;
+                const int8_t* vcell = cache_v8 + static_cast<size_t>(c) * stride;
+                const char4 kq = *reinterpret_cast<const char4*>(kcell + k_base);
+                const char4 vq = *reinterpret_cast<const char4*>(vcell + k_base);
+                const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[ld_grp]);
+                const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[ld_grp]);
+                float4 kf, vf;
+                kf.x = static_cast<float>(kq.x) * ks; kf.y = static_cast<float>(kq.y) * ks;
+                kf.z = static_cast<float>(kq.z) * ks; kf.w = static_cast<float>(kq.w) * ks;
+                vf.x = static_cast<float>(vq.x) * vs; vf.y = static_cast<float>(vq.y) * vs;
+                vf.z = static_cast<float>(vq.z) * vs; vf.w = static_cast<float>(vq.w) * vs;
+                *reinterpret_cast<float4*>(&s_k[tp][4 * ld_lane]) = kf;
+                *reinterpret_cast<float4*>(&s_v[tp][4 * ld_lane]) = vf;
+            }
+        }
+        __syncthreads();
+
+        for (int tp = 0; tp < tile_n; ++tp) {
+            const int abs_k = min_p0 + p_base + tp;
+            const float4 kf = *reinterpret_cast<const float4*>(&s_k[tp][4 * lane]);
+            const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
+#pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
+                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+#pragma unroll
+                for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+                    const float d = qv[hq][r][0] * kf.x + qv[hq][r][1] * kf.y +
+                                    qv[hq][r][2] * kf.z + qv[hq][r][3] * kf.w;
+                    const float s = lane_sum(d) * scale;
+                    const float nm = fmaxf(m[hq][r], s);
+                    const float corr = (m[hq][r] > -INFINITY) ? expf(m[hq][r] - nm) : 0.0f;
+                    const float e = expf(s - nm);
+                    ls[hq][r] = ls[hq][r] * corr + e;
+                    m[hq][r]  = nm;
+                    acc[hq][r][0] = acc[hq][r][0] * corr + e * vf.x;
+                    acc[hq][r][1] = acc[hq][r][1] * corr + e * vf.y;
+                    acc[hq][r][2] = acc[hq][r][2] * corr + e * vf.z;
+                    acc[hq][r][3] = acc[hq][r][3] * corr + e * vf.w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
+        const int h = kvh * 16 + warp * kHeadsPerWarp + hq;
+#pragma unroll
+        for (int r = 0; r < kRowTile; ++r) {
+            if (r >= tile_r) continue;
+            const size_t ml_off = (static_cast<size_t>(row0 + r) * n_head + h) * num_splits + sp;
+            if (lane == 0) {
+                part_m[ml_off] = m[hq][r];
+                part_l[ml_off] = ls[hq][r];
+            }
+            float4 ov = {acc[hq][r][0], acc[hq][r][1], acc[hq][r][2], acc[hq][r][3]};
+            *reinterpret_cast<float4*>(part_o + ml_off * kWidth + 4 * lane) = ov;
+        }
+    }
+}
+
+// Split-KV online-softmax merge (Stage 2).
+// Grid: (n_head, T)   Block: 128 (1 thread per output dim d). Supports num_splits <= 64.
+__global__ void k_gqa_attention_q8_split_s2(
+    const float* __restrict__ part_o, const float* __restrict__ part_m,
+    const float* __restrict__ part_l, float* __restrict__ out, const float* __restrict__ gate,
+    int n_head, int head_dim, int num_splits) {
+    const int h   = blockIdx.x;
+    const int row = blockIdx.y;
+    const int d   = threadIdx.x;
+    const size_t base = (static_cast<size_t>(row) * n_head + h) * num_splits;
+
+    __shared__ float sm[64], sl[64], sw[64], inv_denom;
+    if (d < num_splits) {
+        sm[d] = part_m[base + d];
+        sl[d] = part_l[base + d];
+    }
+    __syncthreads();
+    if (d == 0) {
+        float mx = -INFINITY;
+        for (int s = 0; s < num_splits; ++s) mx = fmaxf(mx, sm[s]);
+        float denom = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            const float ws = (mx > -INFINITY && sm[s] > -INFINITY) ? expf(sm[s] - mx) : 0.0f;
+            sw[s] = ws;
+            denom += sl[s] * ws;
+        }
+        inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
+    float v = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        if (sw[s] != 0.0f) v += part_o[(base + s) * head_dim + d] * sw[s];
+    }
+    const size_t oi = (static_cast<size_t>(row) * n_head + h) * head_dim + d;
+    out[oi] = v * inv_denom * (gate ? sigm(gate[oi]) : 1.0f);   // the attention output gate rides here as it does in k_attn8_w
 }
 
 /// The batched form of the same blocked-prefill attention: grid = heads x tokens, the warp reduction of the score.
@@ -1587,6 +1789,10 @@ struct State {
     // the batched-prefill workspace, batch rows of each (unused, one row deep, when the engine prefills per token)
     int batch = 1;
     float *xb, *hb, *yb, *qb, *kb, *vb, *gateb, *attb, *fgb, *fub, *fhb;
+    // Split-KV scratch: [batch, n_head, splits] partial output / max / denominator
+    float* kvp_o = nullptr;
+    float* kvp_m = nullptr;
+    float* kvp_l = nullptr;
     std::vector<void*> kc, vc;
     std::vector<int> ring;   // cells per layer (a sliding-window layer keeps its window only); 0 = all ctx positions
 };
@@ -1625,6 +1831,11 @@ void init_state(const Model& m, State& s, int batch = 1) {
     s.fgb = dalloc(B * FF);
     s.fub = dalloc(B * FF);
     s.fhb = dalloc(B * FF);
+    const int kv_splits = std::max(kv_splits_max(H, HKV, D), 1);
+    const size_t rows_s = std::min<size_t>(B, 16);   // the split path never runs wider than 16 rows
+    s.kvp_o = dalloc(rows_s * (size_t) H * kv_splits * D);
+    s.kvp_m = dalloc(rows_s * (size_t) H * kv_splits);
+    s.kvp_l = dalloc(rows_s * (size_t) H * kv_splits);
     CK(cudaMalloc(&g_xqb, B * (size_t) m.n_ff));
     CK(cudaMalloc(&g_dxqb, B * (size_t) (m.n_ff / 32) * 4));
     g_xqb_rows = B;
@@ -1806,6 +2017,14 @@ void forward(const Model& m, State& s, int tok, bool want_logits = true) {
         if (s.kv4)
             k_attn4<<<H, kThreads, sc_bytes>>>((const float*) s.q, (const uint8_t*) s.kc[l], (const uint8_t*) s.vc[l],
                                                s.gate, s.att, H, HKV, D, s.pos, p0, s.ctx, ring, 1.0f / sqrtf((float) D));
+        else if (s.kv8 && D == 128 && kv_split_enabled(H, HKV, D)) {
+            const int splits = kv_splits_max(H, HKV, D);
+            const int sw = windowed && m.swa > 0 ? (int) m.swa : 0;
+            k_gqa_attention_q8_split_s1<<<dim3(HKV, 1, splits), 256>>>(
+                (const float*) s.q, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l], s.kvp_o, s.kvp_m, s.kvp_l,
+                s.pos, 1, H, HKV, D, sw, ring, true, 1.0f / sqrtf((float) D), splits);
+            k_gqa_attention_q8_split_s2<<<dim3(H, 1), 128>>>(s.kvp_o, s.kvp_m, s.kvp_l, s.att, s.gate, H, D, splits);
+        }
         else if (s.kv8 && D == 128)
             k_attn8_w<<<H, 256>>>((const float*) s.q, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l], s.gate,
                                   s.att, H, HKV, D, s.pos, windowed && m.swa > 0 ? (int) m.swa : 0, ring,
@@ -1981,6 +2200,13 @@ struct BTime {
             k_attn4_b<<<dim3(H, n), kThreads, sc_bytes>>>((const float*) s.qb, (const uint8_t*) s.kc[l],
                                                           (const uint8_t*) s.vc[l], s.gateb, s.attb, H, HKV, D, pos0, swa,
                                                           ring, 1.0f / sqrtf((float) D));
+        else if (s.kv8 && D == 128 && kv_split_enabled(H, HKV, D) && n <= 16) {
+            const int splits = std::min(32, kv_splits_max(H, HKV, D));
+            k_gqa_attention_q8_split_s1<<<dim3(HKV, (n + 3) / 4, splits), 256>>>(
+                (const float*) s.qb, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l], s.kvp_o, s.kvp_m, s.kvp_l,
+                pos0, n, H, HKV, D, swa, ring, true, 1.0f / sqrtf((float) D), splits);
+            k_gqa_attention_q8_split_s2<<<dim3(H, n), 128>>>(s.kvp_o, s.kvp_m, s.kvp_l, s.attb, s.gateb, H, D, splits);
+        }
         else if (s.kv8 && D == 128)
             k_attn8_w<<<dim3(H, n), 256>>>((const float*) s.qb, (const int8_t*) s.kc[l], (const int8_t*) s.vc[l],
                                            s.gateb, s.attb, H, HKV, D, pos0, swa, ring, 1.0f / sqrtf((float) D));
