@@ -30,3 +30,10 @@ Windows 用候補の配布物を確認してから `docs/data/hakua-v0.13.1.SHA2
 - [Docs](https://github.com/zapabob/Strata/actions/runs/50864103885) が指摘した `STRATA_MUSE_QSA_INDEX` と `STRATA_MUSE_VERIFY_PIPELINE` の2項目を設定台帳に追加した。後者は Windows CUDA のオプション。グラフ再生無効時にはグラフ用の候補処理も無効になる。
 - 今回の Hakua では Windows x64 と Ubuntu 24.04 の CUDA 13.5.1 に絞る。HIP、SYCL、Intel 専用ランナー、Metal、macOS の実行はこのフォークでは対象外。ソースと上流向けの定義は残す。両OSの CLI、Host、CPU、設定、ドキュメント検査は維持する。Windows の専用 Q38 エンジンには Windows API が必要。
 - [NVIDIA 再配布一覧](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.1.json) の SHA-256 と [Ubuntu イメージ](https://hub.docker.com/r/nvidia/cuda/tags?name=13.5.1-devel-ubuntu24.04) のダイジェストを固定。SM86 と SM120、5ジョブで統合版をビルドする。DSV4.1 本体だけに残っていた 0.12.6 の固定値は撤去し、CMake の共通定義を使う。ビルドとモデルなしの起動検査は実機速度の評価には含めない。
+
+## Windows アプリのビルド
+
+- 旧アプリは 0.13.0、旧 Control は 0.8.2。移行先は C ドライブ。既存プロファイルを配布物には含めず、利用者の設定と起動先の移行はローカルで行う。
+- 公開済み v0.13.0a にある全体 ZIP と内部のポータブル ZIP の SHA-256 を個別に検査し、固定された Node、Harness、ライセンス通知だけを取り出す。Host、Control、Tauri の実行ファイルは現行ソースからビルドする。
+- Python はハッシュ付きロックに一致するパッケージだけを受け入れる。Control が記録する実行パッケージとビルド時に除去した pip を分けた。起動検査には Muse の CLI、ベンチマーク、ファイル排他、PCI、トークナイザーの確認を含む。
+- Windows シェルのコンパイル、GPU エンジンのリンク入力の検査、実際の配布パッケージ認定を区別する。シェルのコンパイルだけで配布を許可しない。

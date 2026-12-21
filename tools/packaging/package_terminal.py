@@ -357,12 +357,14 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     for name in ("PYTHONHOME", "PYTHONPATH", "PIP_REQUIRE_VIRTUALENV", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"):
         env.pop(name, None)
     source = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse else []
-    # Select the reviewed repository wheel explicitly: PyPI may have another
-    # build of the same version. --find-links alone does not prefer local bytes.
+    # A clean checkout carries only the receipt. The lock pins the published
+    # wheel by hash, whether pip reads it from PyPI, the wheelhouse or this copy.
     vendor = PKG / "vendor/hakua-memory/hakua_memory-0.5.1-py3-none-any.whl"
-    resolved = re.sub(r"^hakua-memory==0[.]5[.]1(?=\s)",
-                      lambda _match: f"hakua-memory @ {vendor.resolve().as_uri()}",
-                      lock.read_text(encoding="utf-8"), flags=re.M)
+    resolved = lock.read_text(encoding="utf-8")
+    if vendor.is_file():
+        resolved = re.sub(r"^hakua-memory==0[.]5[.]1(?=\s)",
+                          lambda _match: f"hakua-memory @ {vendor.resolve().as_uri()}",
+                          resolved, flags=re.M)
     with tempfile.TemporaryDirectory(prefix="strata-runtime-lock-") as work:
         build_lock = Path(work) / "runtime.txt"
         build_lock.write_text(resolved, encoding="utf-8")
@@ -607,11 +609,13 @@ def main() -> int:
 
         installed: dict[str, str] = {}
         removed: list[str] = []
+        pip_removed = None
         if not args.skip_deps:
             print("installing the locked runtime wheels into the bundled interpreter (build time only)")
             installed = install_locked(py, lock, root, Path(args.wheelhouse).resolve() if args.wheelhouse else None)
             removed = drop_build_path_launchers(root, staging, target)
             pip_removed = drop_pip(root, target)            # #5303: the build's tool, not the bundle's
+            installed.pop("pip", None)
             print(f"  removed pip {pip_removed['version']} and its spare wheel ({len(pip_removed['paths'])} paths)")
             print(f"  wrote {add_sitecustomize(root, target)} (no _wmi in a Strata process)")
         stdlib_pruned = prune_python_stdlib(root, target)
@@ -667,6 +671,7 @@ def main() -> int:
             "lock": {"file": lock.relative_to(ROOT).as_posix(), "sha256": sha256(lock),
                      "install": "pip install --require-hashes --no-deps --only-binary=:all: (build time only)"},
             "installed": installed,
+            "pip_removed": pip_removed,
             "launchers_removed": removed,
             "payload": list(PAYLOAD),
             "tools_subset": list(TOOLS_SUBSET),

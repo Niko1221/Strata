@@ -1,0 +1,132 @@
+name: Hakua Windows application
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hakua-windows-app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'zapabob/Strata' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '5'
+      CMAKE_BUILD_PARALLEL_LEVEL: '5'
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      STRATA_PUBLIC_PACKAGE: '1'
+      STRATA_NATIVE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: npm
+          cache-dependency-path: |
+            app/desktop/package-lock.json
+            app/host/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate the version and the requested build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/bump_hakua_product_version.py --check
+          python tools/release/manual_windows_gate.py --manifest docs/data/release.json --candidate
+          "PRODUCT_VERSION=$((Get-Content VERSION -Raw).Trim())" >> $env:GITHUB_ENV
+          "STRATA_PUBLIC_ASSETS=$env:RUNNER_TEMP\public-assets" >> $env:GITHUB_ENV
+          "STRATA_PUBLIC_ASSETS_RECEIPT=$env:RUNNER_TEMP\asset-sources\provenance.json" >> $env:GITHUB_ENV
+          git config --global core.longpaths true
+          rustc --version
+          cargo --version
+      - name: Reuse only pinned third-party runtime files from the public 0.13.0 bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $seed = Join-Path $env:RUNNER_TEMP 'prior-public.zip'
+          $url = 'https://github.com/zapabob/Strata/releases/download/v0.13.0a/Strata-All-in-One-v0.13.0a-windows-x64-cuda135.zip'
+          curl.exe --fail --silent --show-error --retry 3 -L $url -o $seed
+          if ((Get-FileHash -LiteralPath $seed).Hash -ne 'db290cf2c88b8e33ccaf8919f952559b84bead8e91c3ba5c13b98fcf3e37e412') { throw 'Previous release digest mismatch' }
+          $code = @'
+          import hashlib, os, shutil, zipfile
+          from pathlib import Path
+          folder = Path(os.environ["RUNNER_TEMP"])
+          root = Path("app/desktop/src-tauri/resources").resolve()
+          with zipfile.ZipFile(folder/"prior-public.zip") as archive, archive.open("allinone-0130/Strata-0.13.0-windows-x64-portable.zip") as member, (folder/"prior.zip").open("xb") as out:
+              shutil.copyfileobj(member, out, 1 << 20)
+          with (folder/"prior.zip").open("rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != "b21f3f0d5c2bd0b692128c8009e08330e7c7a576f6054eafa8319100a3871fe3":
+                  raise ValueError("portable digest mismatch")
+          with zipfile.ZipFile(folder/"prior.zip") as prior:
+              files = [p for p in prior.infolist() if not p.is_dir()]
+              desktop, = [f.filename for f in files if Path(f.filename).name == "strata-desktop.exe"]
+              prefix = Path(desktop).parent
+              seen = set()
+              for member in files:
+                  rel = Path(member.filename).relative_to(prefix)
+                  if rel.parts[0] not in ("node", "notices", "harness"):
+                      continue
+                  target = (root/rel).resolve()
+                  if not target.is_relative_to(root/rel.parts[0]) or target in seen:
+                      raise ValueError("unsafe entry")
+                  target.parent.mkdir(exist_ok=True, parents=True)
+                  with prior.open(member) as src, target.open("wb") as dst:
+                      shutil.copyfileobj(src, dst, 1 << 20)
+                  seen.add(target)
+              print("Staged", len(seen), "files. No previous Control, shell or Host was copied.")
+          '@
+          $code | python -B -
+          node app/desktop/scripts/prepare-harness-bundle.mjs
+      - name: Build the current Host and stage public icons
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --prefix app/desktop --no-audit --no-fund
+          npm ci --prefix app/host --no-audit --no-fund
+          python tools/packaging/full_assets.py --output "$env:STRATA_PUBLIC_ASSETS" --sources "$env:RUNNER_TEMP\asset-sources"
+          foreach ($icon in 'icon.ico','icon.png') {
+            Copy-Item -LiteralPath (Join-Path $env:STRATA_PUBLIC_ASSETS $icon) -Destination "app/desktop/src-tauri/icons/$icon" -Force
+          }
+          npm --prefix app/host run typecheck
+          node app/host/scripts/build.mjs
+      - name: Build and probe bundled Control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B app/desktop/scripts/stage-control.py
+          python -B app/desktop/scripts/stage-control.py --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/desktop/src-tauri/target
+          key: hakua-shell-win-v1-${{ hashFiles('app/desktop/src-tauri/Cargo.lock') }}
+      - name: Compile the current Windows shell
+        working-directory: app/desktop/src-tauri
+        run: cargo build --locked --release --features native-only,tauri/custom-protocol --jobs 5
+      - name: Inspect staged version and application inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = Get-Item 'app/desktop/src-tauri/target/release/strata-desktop.exe'
+          if ($app.VersionInfo.ProductVersion -ne $env:PRODUCT_VERSION) { throw "Unexpected application version $($app.VersionInfo.ProductVersion)" }
+          $control = (Get-Content 'app/desktop/src-tauri/resources/control/VERSION' -Raw).Trim()
+          if ($control -ne $env:PRODUCT_VERSION) { throw 'Incorrect Control build' }
+          "Windows shell $($app.VersionInfo.ProductVersion), Control $control, source $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY

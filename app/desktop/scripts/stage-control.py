@@ -126,15 +126,22 @@ def dedupe_python(folder: Path) -> list[str]:
 def write_bundle_record(folder: Path, archive: Path) -> dict:
     manifest_path = archive.with_name(archive.name.rsplit(".", 2 if archive.name.endswith(".tar.gz") else 1)[0] + ".manifest.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
-    target = manifest.get("target") or pt.host_target()
+    target = pt.host_target()
+    version = (folder / "VERSION").read_text(encoding="utf-8").strip()
+    origin = {"name": archive.name, "sha256": sha256(archive), "bytes": archive.stat().st_size}
+    if manifest and (manifest.get("target") != target or manifest.get("version") != version or
+                     manifest.get("archive") != archive.name or manifest.get("sha256") != origin["sha256"] or
+                     manifest.get("bytes") != origin["bytes"]):
+        raise SystemExit(f"Terminal archive does not match {manifest_path}")
     record = {
         "schema_version": 1, "component": "strata-control",
-        "version": (folder / "VERSION").read_text(encoding="utf-8").strip(),
+        "version": version,
         "target": target,
         "python": {"version": pt.PYTHON_VERSION, "build": pt.PBS_RELEASE, "sha256": pt.PYTHON_PINS[target]["sha256"]},
         "lock": manifest.get("lock"),
         "installed": manifest.get("installed"),
-        "archive": {"name": archive.name, "sha256": sha256(archive), "bytes": archive.stat().st_size},
+        "pip_removed": manifest.get("pip_removed"),
+        "archive": origin,
         "acquires_at_runtime": False,
         "installer": add_installer(folder),
     }
@@ -143,26 +150,43 @@ def write_bundle_record(folder: Path, archive: Path) -> dict:
 
 
 def check(folder: Path) -> int:
+    folder = folder.resolve()
     target = pt.host_target()
     python = folder / pt.PYTHON_PINS[target]["python"]
     problems = []
     for need in (python, folder / "strata.py", folder / "strata_control", folder / "serve" / "server.py", folder / "BUNDLE.json",
-                 folder / "serve" / "memory_harness.py", folder / "serve" / "llama_memory.py",
+                 folder / "VERSION", folder / "serve" / "memory_harness.py", folder / "serve" / "llama_memory.py",
                  folder / "setup.py", folder / "tools" / "strata_mcp.py", folder / "tools" / "iq_pack.py", folder / "data" / "draft_vocab.bin"):
         if not need.exists():
             problems.append(f"missing {need}")
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 1
-    env = {"PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "STRATA_NO_ACQUIRE": "1", "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", "")}
+    record = json.loads((folder / "BUNDLE.json").read_text(encoding="utf-8"))
+    version = pt._source_version()
+    if record.get("target") != target or record.get("version") != version or (folder / "VERSION").read_text(encoding="utf-8").strip() != version:
+        print(f"Expected Control {version} for {target}", file=sys.stderr)
+        return 1
+    env = {"PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "STRATA_NO_ACQUIRE": "1",
+           "STRATA_NO_HANDOVER": "1", "SYSTEMROOT": __import__("os").environ.get("SYSTEMROOT", "")}
     done = subprocess.run([str(python), str(folder / "strata.py"), "--version"], capture_output=True, text=True, env=env,
                           cwd=str(folder), timeout=60)
     print(done.stdout.strip() or done.stderr.strip())
     if done.returncode:
         return done.returncode
+    if f"(build {version}; python {pt.PYTHON_VERSION} " not in done.stdout:
+        print("Unexpected Control or bundled Python version", file=sys.stderr)
+        return 1
+    # The Host runs these workers as standalone scripts in isolated mode.
+    # Parse their arguments without starting a model or probing the GPU.
+    for worker in ("muse_chat.py", "muse_bench.py"):
+        subprocess.run([str(python), "-I", "-B", str(folder / "strata_cli" / worker), "--help"],
+                       stdout=subprocess.DEVNULL, env=env, cwd=str(folder), timeout=60, check=True)
     # the installer: its catalog, a GPU probe and its imports work on the bundled Python alone (nothing is installed or fetched)
     probe = ("import sys; sys.path.insert(0, %r); import importlib.util as u; s = u.spec_from_file_location('s', %r); m = u.module_from_spec(s); "
              "s.loader.exec_module(m); import iq_pack, strata_pack, pack_index, mtp_fetch; "
+             "from strata_cli.muse_io_guard import guarded_run; from strata_control import nvidia_pci; "
+             "from gguf_reader import GGUFFile; from strata_tokenizer import Tokenizer; "
              "print('installer ok: %%d models, %%d families' %% (len(m.MODELS), len(m.FAMILIES)))") % (str(folder / "tools"), str(folder / "setup.py"))
     env["STRATA_CONTROL_INSTALL"] = "1"
     again = subprocess.run([str(python), "-c", probe], capture_output=True, text=True, env=env, cwd=str(folder), timeout=120)
