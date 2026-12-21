@@ -7478,6 +7478,7 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
+#endif
 #if defined(STRATA_GPU_METAL)
     const char* const keep_metal_host_weights = std::getenv("STRATA_METAL_KEEP_HOST_WEIGHTS");
     const bool metal_window_slim = !multi_gpu && !o.native_shards.empty() &&
@@ -28444,7 +28445,7 @@ int main(int argc, char** argv) {
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     sl.pad_ready = false;
                     ver.set_slot_sampling(b, rd_sp);
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {
+                    if (!ver.set_slot_logit_bias(b, effective_bias, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -28452,7 +28453,7 @@ int main(int argc, char** argv) {
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
-                    sl.pad_bias_free = !req_bias_present;
+                    sl.pad_bias_free = effective_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
@@ -31941,7 +31942,7 @@ int main(int argc, char** argv) {
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
-                req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && !req_bias_present && req_sp.greedy &&
+                req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && effective_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
@@ -34506,9 +34507,9 @@ int main(int argc, char** argv) {
                 : S;
             if (batch_direct_slot && !cancelled && produced_n < cap_now()) {
                 bs[(size_t) direct_slot].pad_ready = false;
-                bs[(size_t) direct_slot].pad_bias_free = req_bias.empty();
+                bs[(size_t) direct_slot].pad_bias_free = effective_bias.empty();
                 ver.set_slot_sampling(direct_slot, req_sp);
-                if (!ver.set_slot_logit_bias(direct_slot, req_bias, err)) {
+                if (!ver.set_slot_logit_bias(direct_slot, effective_bias, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
