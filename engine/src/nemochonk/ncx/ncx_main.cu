@@ -688,8 +688,10 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
-    void shrink_hot_pool_for_kv(size_t want_free);
-    void restore_hot_pool_after_kv();
+    void shrink_hot_pool_for_kv(size_t want_free, const char* reason = "KV growth");
+    void restore_hot_pool_after_kv(size_t target_bytes = 0);
+    bool encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
+                              std::string& err);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
@@ -2628,7 +2630,7 @@ void Engine::setup_experts() {
                  now_s() - t0);
 }
 
-void Engine::shrink_hot_pool_for_kv(size_t want_free) {
+void Engine::shrink_hot_pool_for_kv(size_t want_free, const char* reason) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
     CK(cudaStreamSynchronize(st));
     if (stc) CK(cudaStreamSynchronize(stc));
@@ -2672,14 +2674,16 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
         CK(cudaStreamSynchronize(st));
     }
     if (nh < old_nhot) {
-        std::fprintf(stderr, "[kv] elastic pool shrink: hot slots %d -> %d (freed %.3f GiB VRAM for KV growth)\n",
-                     old_nhot, nh, freed / 1073741824.0);
+        std::fprintf(stderr, "[kv] elastic pool shrink: hot slots %d -> %d (freed %.3f GiB VRAM for %s)\n",
+                     old_nhot, nh, freed / 1073741824.0, reason ? reason : "KV growth");
     }
 }
 
-void Engine::restore_hot_pool_after_kv() {
+void Engine::restore_hot_pool_after_kv(size_t target_bytes) {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
-    const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
+    const size_t goal = target_bytes > 0 ? std::min(target_bytes, pool_arena.reserved_bytes()) : pool_arena.reserved_bytes();
+    if (goal <= pool_arena.mapped_bytes()) return;
+    const size_t mapped = pool_arena.grow_to(goal);
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -2687,6 +2691,60 @@ void Engine::restore_hot_pool_after_kv() {
                      tier.nhot_active, nh, mapped / 1073741824.0);
         tier.nhot_active = nh;
     }
+}
+
+bool Engine::encode_image_elastic(NcxVision& vis, const float* chw, int h, int w, std::vector<uint16_t>& out, int& gh, int& gw,
+                                  std::string& err) {
+    if (!vis.on_gpu() || !pool_elastic || pp_on) {
+        return vis.encode(chw, h, w, out, gh, gw, err);
+    }
+    const size_t need = vis.scratch_bytes_for(h, w);
+    const size_t held = vis.scratch_bytes_held();
+    const size_t margin = 128ull << 20;
+    const size_t prev_mapped = pool_arena.mapped_bytes();
+    bool borrowed = false;
+
+    auto cleanup = [&]() {
+        vis.release_scratch();
+        if (borrowed) {
+            restore_hot_pool_after_kv(prev_mapped);
+            borrowed = false;
+        }
+    };
+
+    if (need > held) {
+        if (held > 0) vis.release_scratch();
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        if (fb < need + margin) {
+            shrink_hot_pool_for_kv(need + margin - fb, "GPU vision");
+            borrowed = (pool_arena.mapped_bytes() < prev_mapped);
+        }
+    }
+
+    if (vis.encode(chw, h, w, out, gh, gw, err)) {
+        cleanup();
+        return true;
+    }
+
+    if (err.find("out of memory") != std::string::npos) {
+        vis.release_scratch();
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        const size_t extra = (need > 0 ? need : (512ull << 20)) + (256ull << 20);
+        const size_t want = fb < extra ? (extra - fb) : (256ull << 20);
+        const size_t before_retry = pool_arena.mapped_bytes();
+        shrink_hot_pool_for_kv(want, "GPU vision retry");
+        if (pool_arena.mapped_bytes() < prev_mapped) borrowed = true;
+        if (pool_arena.mapped_bytes() < before_retry) {
+            err.clear();
+            const bool ok = vis.encode(chw, h, w, out, gh, gw, err);
+            cleanup();
+            return ok;
+        }
+    }
+    cleanup();
+    return false;
 }
 
 bool Engine::ensure_kv_for(int tokens) {
@@ -4887,7 +4945,7 @@ int main(int argc, char** argv) {
         if (!ncx_load_image_rgb(image_path, 0, 0, chw, &ih, &iw)) { std::fprintf(stderr, "cannot read image %s\n", image_path.c_str()); return 1; }
         int gh = 0, gw = 0;
         double te = now_s();
-        if (!vision_enc.encode(chw.data(), ih, iw, e.img_emb, gh, gw, err)) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
+        if (!e.encode_image_elastic(vision_enc, chw.data(), ih, iw, e.img_emb, gh, gw, err)) { std::fprintf(stderr, "vision encode: %s\n", err.c_str()); return 1; }
         size_t n10 = 0;
         for (int t : ids) n10 += (t == 10);
         std::fprintf(stderr, "[ncx] vision %s: image %dx%d -> %dx%d merged grid = %d tokens in %.3fs (load %.1fs); vision VRAM %.2f GiB RAM %.2f GiB; prompt has %zu [IMG] tokens\n",
