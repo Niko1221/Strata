@@ -1940,6 +1940,7 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)
     const int pos0 = *d_pos;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2060,6 +2061,10 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
             out_r[lane + 96] = o3[j] * inv_l;
         }
     }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
+    (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)kv_cap; (void)scale;
+#endif
 }
 
 // FP32 online-softmax tiled GQA prefill for Q5_0/Q4_0 KV cache (pre-Ampere fallback; no TC).
