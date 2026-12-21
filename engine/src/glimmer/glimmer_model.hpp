@@ -210,12 +210,14 @@ public:
     }
 
     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
+        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        vec.reserve(vec.size() + 1);
         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
         void* d = nullptr;
         GLIMMER_CUDA_CHECK(cudaMalloc(&d, bytes));
-        GLIMMER_CUDA_CHECK(cudaMemcpy(d, host_ptr, bytes, cudaMemcpyHostToDevice));
-        (dev == 0 ? allocs_dev0_ : allocs_dev1_).push_back(d);
+        vec.push_back(d);
         vram_bytes[dev] += bytes;
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d, host_ptr, bytes, cudaMemcpyHostToDevice));
         return d;
     }
 
@@ -312,10 +314,29 @@ public:
         {
             const strata::TensorInfo* ti = nullptr;
             read_gguf_tensor_bytes(gm, "token_embd.weight", tok_embd.data, &ti);
+            if (ti->shape.size() != 2) {
+                throw std::runtime_error("Expected 2D matrix: token_embd.weight");
+            }
+            if (ti->shape[0] != static_cast<uint64_t>(cfg.n_embd) ||
+                ti->shape[1] == 0 || ti->shape[1] > static_cast<uint64_t>(INT32_MAX)) {
+                throw std::runtime_error("Unexpected shape for token_embd.weight: [" +
+                                         std::to_string(ti->shape[0]) + ", " +
+                                         std::to_string(ti->shape[1]) +
+                                         "] expected n_embd=" + std::to_string(cfg.n_embd));
+            }
             tok_embd.ggml_type = static_cast<int>(ti->type);
             tok_embd.n_embd = static_cast<int>(ti->shape[0]);
             tok_embd.vocab_size = static_cast<int>(ti->shape[1]);
             tok_embd.row_bytes = row_byte_size(ti->type, tok_embd.n_embd);
+            if (tok_embd.row_bytes == 0 ||
+                tok_embd.data.size() % tok_embd.row_bytes != 0 ||
+                tok_embd.data.size() / tok_embd.row_bytes != static_cast<size_t>(tok_embd.vocab_size)) {
+                throw std::runtime_error("Unexpected token_embd.weight payload size");
+            }
+            // Validate embedding quant type is supported by convert_to_f32 up front.
+            std::vector<float> probe_row(static_cast<size_t>(tok_embd.n_embd));
+            convert_to_f32(static_cast<uint32_t>(tok_embd.ggml_type), tok_embd.data.data(),
+                           probe_row.data(), tok_embd.n_embd);
             cfg.vocab_size = tok_embd.vocab_size;
         }
 
@@ -422,6 +443,12 @@ public:
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
         df_sel_pred    = load_mat(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
         df_sel_succ    = load_mat(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
+        const size_t min_sel_bytes = static_cast<size_t>(df_cfg.selector_rank) *
+                                     static_cast<size_t>(cfg.vocab_size) * sizeof(uint16_t);
+        if (df_sel_pred.ggml_type != 30 || df_sel_succ.ggml_type != 30 ||
+            df_sel_pred.bytes < min_sel_bytes || df_sel_succ.bytes < min_sel_bytes) {
+            throw std::runtime_error("Expected BF16 (type 30) selector_predecessor/selector_successor tables");
+        }
 
         const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
         const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;
