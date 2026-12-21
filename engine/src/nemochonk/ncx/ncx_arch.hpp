@@ -361,6 +361,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
+        case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
