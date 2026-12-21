@@ -44,7 +44,7 @@ try:
 except ImportError:  # Windows has no qualified owner transport yet.
     fcntl = None
 
-from strata_control import owner_transport, paths, posix_owner, private_files, procs, profiles, readiness, winproc
+from strata_control import owner_transport, paths, posix_owner, procs, profiles, readiness, winproc
 from serve import launch_identity
 from strata_control.profiles import ProfileError
 
@@ -609,7 +609,7 @@ def _refuse_deepseek(name: str) -> None:
 
 
 CHILD_EXIT_GRACE = 10.0     # seconds a host whose server ended on its own keeps answering "failed" (a waiting client reads why), then leaves (#4574 #4824)
-DIE_WITH_MISSES = 3         # consecutive looks, a second apart, at a process that cannot be found before the owner calls it gone (#4973)
+DIE_WITH_MISSES = 3         # consecutive looks, a second apart, before a missing --die-with-pid process stops the owner (#4973)
 STATUS_RPC_TIMEOUT = 10.0   # seconds one status question may take; a busy owner is asked again until the start's wait is over (#5177)
 VERIFY_BUDGET = 180.0       # seconds an engine that says it is up may take to answer its first token, whatever is left of the load wait (#5177 #5059)
 STOP_KILL_GRACE = 8.0       # seconds past shutdown_timeout the host waits for its server to end before it kills the tree (Host._stop_child)
@@ -1255,7 +1255,7 @@ class Host:
         try:
             host = self.args[self.args.index("--host") + 1]
             port = int(self.args[self.args.index("--port") + 1])
-            host = "*********" if host in ("*******", "::", "") else host
+            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
         except (ValueError, IndexError, TypeError):
             return False
         end = time.monotonic() + wait
@@ -1469,7 +1469,8 @@ class Host:
                 return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
                         "error": str(exc), "exit_code": 6}
             except (OSError, ValueError):
-                return {"ok": False, "error": "probe_invalid_ready_file", "exit_code": 6}
+                return {"ok": False, "state": current["state"], "instance_id": current["instance_id"],
+                        "error": "probe_invalid_ready_file", "exit_code": 6}
             if self.probe_key == (self.child.pid, current["instance_id"]):
                 self.probe_result = result
             return {**self._status(), "verified_now": True}
