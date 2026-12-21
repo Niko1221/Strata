@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -73,6 +74,22 @@ bool mem_credit_inactive_only(const char* env_value) {
     return env_value != nullptr && env_value[0] == '1';
 }
 
+bool mem_guard_subtract_ple(const char* env_value) {
+    if (env_value == nullptr || env_value[0] == '\0') return false;
+    return !(env_value[0] == '0' && env_value[1] == '\0') &&
+           std::strcmp(env_value, "off") != 0 && std::strcmp(env_value, "OFF") != 0 &&
+           std::strcmp(env_value, "false") != 0 && std::strcmp(env_value, "FALSE") != 0;
+}
+
+bool mem_guard_subtract_ple_enabled() {
+    return mem_guard_subtract_ple(std::getenv("STRATA_MEM_GUARD_SUBTRACT_PLE"));
+}
+
+uint64_t adjust_available_for_unlocked_ple(uint64_t available, uint64_t unlocked_ple, bool subtract_enabled) {
+    if (!subtract_enabled || unlocked_ple == 0) return available;
+    return available > unlocked_ple ? available - unlocked_ple : 0;
+}
+
 uint64_t cache_credit_for_limit(const CacheCredit& credit, uint64_t limit, std::optional<uint64_t> mem_total, bool inactive_only,
                                 std::optional<uint64_t> own_mapped) {
     if (inactive_only || !mem_total || limit >= *mem_total || !own_mapped) return credit.inactive;
@@ -106,10 +123,14 @@ ArenaCgroupRoom arena_cgroup_room_v1(uint64_t limit, uint64_t usage, const std::
 
 namespace {
 std::atomic<uint64_t> g_locked_own_file_bytes{0};
+std::atomic<uint64_t> g_unlocked_ple_bytes{0};
 }
 
 void set_locked_own_file_bytes(uint64_t bytes) { g_locked_own_file_bytes.store(bytes, std::memory_order_relaxed); }
 uint64_t locked_own_file_bytes() { return g_locked_own_file_bytes.load(std::memory_order_relaxed); }
+
+void set_unlocked_ple_bytes(uint64_t bytes) { g_unlocked_ple_bytes.store(bytes, std::memory_order_release); }
+uint64_t unlocked_ple_bytes() { return g_unlocked_ple_bytes.load(std::memory_order_acquire); }
 
 std::optional<uint64_t> own_evictable_mapped_bytes(const std::string& status_text, uint64_t locked_file_bytes) {
     std::istringstream in(status_text);
@@ -382,6 +403,9 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     if (!available) return {};
     if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)   // #5519: the ZFS ARC gives its share back
         available = *available > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : *available + arc;
+    // Opt-in: Linux MemAvailable counts unlocked file-backed PLE pages as reclaimable; subtract before combine() so
+    // cgroup limits (which already deduct own_evictable_mapped_bytes) are never double-subtracted.
+    available = adjust_available_for_unlocked_ple(*available, unlocked_ple_bytes(), mem_guard_subtract_ple_enabled());
     std::ifstream total_file(paths.meminfo);
     std::optional<uint64_t> total;
     if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");
