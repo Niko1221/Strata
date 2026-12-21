@@ -11185,6 +11185,9 @@ int main(int argc, char** argv) {
         if (cudaGetDevice(&rtx30_cur_dev) != cudaSuccess) { (void) cudaGetLastError(); rtx30_cur_dev = 0; }
         const int64_t rtx30_lazy_headroom = strata::core::rtx30_lazy_module_headroom_mib(rtx30_cur_dev, rtx30_lazy_mod);
         const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) + rtx30_lazy_headroom;
+#elif defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // Linux HIP: post-cache allocations are ~94 MiB vs 256 MiB CUDA estimate; honor explicit --vram-reserve-mib without +256 MiB cliff
+        const int64_t late_mib = o.vram_reserve_given ? 0 : strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
 #else  // not STRATA_RTX30_CUDA: the base text
         const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
 #endif  // STRATA_RTX30_CUDA
