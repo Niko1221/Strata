@@ -78,7 +78,7 @@ static void turns() {
     std::mt19937 random(1);
     for (size_t turn = 0; turn < 128; ++turn) {
         const size_t match = random() % (expected.size() + 1);
-        const size_t length = turn % 16 ? match + random() % (context - match) + 1 : context;
+        const size_t length = turn % 16 && match < context ? match + random() % (context - match) + 1 : context;
         const size_t pos = cp.rewind(match, oldest, window, transfer);
         assert(pos <= match);
         if (!pos) oldest = 0;

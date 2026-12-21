@@ -1,5 +1,6 @@
 // engine/src/glimmer/glimmer_engine.cu - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
 
+#include "glimmer_model.hpp"
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
 #include "glimmer_suffix.hpp"

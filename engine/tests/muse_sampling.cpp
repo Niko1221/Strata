@@ -1,6 +1,6 @@
 // From the repository root:
 // c++ -std=c++17 -O2 -Iengine/include engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
-#include "../src/museglimmer/muse_sampling.hpp"
+#include "../src/glimmer/hip/muse_sampling.hpp"
 
 #include <cassert>
 #include <cstdio>

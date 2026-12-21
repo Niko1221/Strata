@@ -1,4 +1,4 @@
-#include "../src/museglimmer/muse_tier.hpp"
+#include "../src/glimmer/hip/muse_tier.hpp"
 #include <algorithm>
 #include <cassert>
 

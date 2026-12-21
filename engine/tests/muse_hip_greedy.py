@@ -2,26 +2,45 @@
 import argparse
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
 
 def run(args, prompt, draft):
-    command = [args.binary, "--model", args.model, "--kv", args.kv, "--ctx", "8192",
-               "--chunk", "256", "--tier-hot", str(args.hot), "--ids-file", prompt, "--n", "33"]
+    command = [args.binary, "--serve", "--model", args.model, "--kv", args.kv,
+               "--capacity", str(args.capacity), "--chunk", str(args.chunk), "--tier-hot", str(args.hot)]
     if draft:
-        command.extend(["--dflash", args.draft, "--draft-tokens", str(draft)])
-    output = subprocess.check_output(command, text=True,
-                                     env=dict(os.environ, MUSE_HOST_EMBED="1", MUSE_HIP_Q4="1"))
-    ids = list(map(int, re.search(r"^gen:([ 0-9]+)$", output, re.M)[1].split()))
-    if len(ids) != 33:
-        raise ValueError("short decode")
-    if draft:
-        stats = re.search(r"dflash proposed=(\d+) accepted=(\d+)", output)
-        if not stats or not 0 <= int(stats[2]) <= int(stats[1]) or not int(stats[1]):
-            raise ValueError("invalid speculation counters")
-        print(stats[0])
+        command.extend(["--draft", args.draft, "--draft-tokens", str(draft)])
+    tokens = ",".join(str(int(i)) for i in prompt.read_text().strip().split(","))
+    ids = []
+    with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=dict(os.environ, MUSE_HOST_EMBED="1", MUSE_HIP_Q4="1")) as proc:
+        try:
+            if not proc.stdout.readline().startswith(f"READY {args.capacity} "):
+                raise RuntimeError("engine did not become ready")
+            print(f"GEN 33 temperature=0 ignore_eos=1 {tokens}", file=proc.stdin, flush=True)
+            for line in proc.stdout:
+                fields = line.split()
+                if line.startswith("T "):
+                    ids.append(int(fields[1]))
+                elif line.startswith("DONE "):
+                    if len(ids) != 33 or fields[1] != "33" or fields[5] != "length":
+                        raise ValueError("short decode")
+                    accepted, proposed = map(int, fields[6:8])
+                    if not 0 <= accepted <= proposed or bool(proposed) != bool(draft):
+                        raise ValueError("invalid speculation counters")
+                    break
+                elif not line.startswith("PP "):
+                    raise RuntimeError(line)
+            else:
+                raise RuntimeError("engine exited before DONE")
+            print("QUIT", file=proc.stdin, flush=True)
+            proc.stdin.close()
+            if proc.wait(timeout=15):
+                raise RuntimeError("engine failed to exit cleanly")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
     return ids
 
 
@@ -32,6 +51,8 @@ def main():
     parser.add_argument("draft", type=Path)
     parser.add_argument("prompt", type=Path, help="comma-separated token IDs, e.g. a real prompt from llama.cpp")
     parser.add_argument("--hot", type=int, default=40)
+    parser.add_argument("--capacity", type=int, default=8192)
+    parser.add_argument("--chunk", type=int, default=128)
     parser.add_argument("--kv", default="q8")
     parser.add_argument("--boundary", action="store_true")
     args = parser.parse_args()

@@ -1,9 +1,10 @@
 #pragma once
 // engine/src/glimmer/glimmer_engine.hpp - Inference engine interface for Muse-Glimmer 1.5 GGUF
 
-#include "glimmer_model.hpp"
+#include "glimmer_config.hpp"
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -24,6 +25,11 @@ struct SampleOptions {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
     }
+#ifdef STRATA_GLIMMER_HIP
+    // The HIP engine can keep generating past EOS when the request says ignore_eos=1
+    // (PR #60); the CUDA engine stops at EOS and only the DONE finish label honours it.
+    bool ignore_eos = false;
+#endif
 };
 
 struct RunStats {
@@ -41,6 +47,17 @@ struct RunStats {
 };
 
 enum class KvMode { Fp16, Q8_0, Q5_0, Q4_0 };
+
+#ifdef STRATA_GLIMMER_HIP
+// Machine-class tuning knobs of the single-GPU HIP engine (PR #60), exposed as
+// --tier-hot / --tier-slots / --chunk / --draft-tokens instead of hard-coded constants.
+struct HipOptions {
+    int hot_layers = -1;
+    int slots = 4;
+    int chunk = 128;
+    int draft_tokens = 4;
+};
+#endif
 
 struct BatchReq {
     int slot = 0;
@@ -67,7 +84,11 @@ public:
                   int image_cache_disk_mib = 2048,
                   int image_cache_disk_days = 30,
                   int split_layer = 0,
-                  int max_batch = 1);
+                  int max_batch = 1
+#ifdef STRATA_GLIMMER_HIP
+                  , HipOptions hip = {}
+#endif
+                  );
     ~GlimmerEngine();
 
     const GlimmerConfig& config() const;
