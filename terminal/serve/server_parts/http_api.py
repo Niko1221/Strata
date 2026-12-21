@@ -346,7 +346,8 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False,
+                         ling32: bool = False, nemochonk: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,7 +372,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4, ling32=ling32, nemochonk=nemochonk))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
