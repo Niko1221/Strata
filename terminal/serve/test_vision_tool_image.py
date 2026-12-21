@@ -70,6 +70,21 @@ class ToolImage(unittest.TestCase):
             v.encode(b"bytes")
         self.assertIn("picture reader is not running", str(cm.exception))
 
+    def test_nemochonk_omits_truncated_and_oversized_png_tool_images(self):
+        import struct
+        svc = self.service(None)
+        svc.nemochonk = True
+        trunc_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00"
+        big_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 10000, 10000) + b"\x08\x02\x00\x00\x00" + b"\x00" * 4
+        for name, data in (("trunc", trunc_png), ("oversized", big_png)):
+            messages = [{"role": "user", "content": "look"},
+                        {"role": "tool", "tool_call_id": name, "content": [{"type": "image", "source": "x.png"}]}]
+            with mock.patch.object(Vision, "load", return_value=data):
+                svc._note_unreadable_tool_images(messages)
+            part = messages[1]["content"][0]
+            self.assertEqual(part["type"], "text", name)
+            self.assertIn("[image omitted:", part["text"], name)
+
 
 if __name__ == "__main__":
     unittest.main()

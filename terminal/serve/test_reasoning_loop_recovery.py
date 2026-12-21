@@ -451,6 +451,55 @@ class NemochonkReasoningGuards(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertIn('reached max tokens while still thinking', buf.getvalue())
 
+    def test_nemochonk_recover_mode_wraps_up_with_answer(self):
+        engine, service = self._service([self.loop, 'Recovered answer.</s>'])
+        service.reasoning_loop_recovery = 'recover'
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Recovered answer.')
+        self.assertIn('[/THINK]', self.tok.decode(engine.calls[1][0]))
+
+    def test_stop_mode_wraps_up_during_soft_landing_grace_window(self):
+        # Soft landing writes a note around 86% of budget (2160/2500); the second pass hits budget=2500
+        # mid-sentence (inside the grace window) while the loop detector fires at n=2560.
+        engine, service = self._service([self.loop, self.loop, 'Wrapped answer.</s>'])
+        service.reasoning_loop_recovery = 'stop'
+        service.reasoning_budget_tokens = 2500
+        service.reasoning_soft_landing = True
+        events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 3)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Wrapped answer.')
+        self.assertIn('[/THINK]', self.tok.decode(engine.calls[-1][0]))
+
+    def test_inkling_is_not_stopped_by_nemochonk_reasoning_now_loop_guard(self):
+        from serve.frontend import InklingOutputParser
+        from serve.test_inkling_reasoning_budget import InkTokenizer
+        tok = InkTokenizer()
+        # Use Inkling-style hidden thinking channel that repeats enough to trigger LOOP_COVERAGE (at n=2560),
+        # with reasoning_budget_tokens=8192 so it finishes naturally at the answer instead of aborting at 2560.
+        ink_loop = ('<|message_model|><|content_thinking|>' + ('Need maybe Agent support agent seven b. ' * 90)
+                    + '<|end_message|><|message_model|><|content_text|>Inkling answer.<|end_message|><|content_model_end_sampling|>')
+        engine = RecordingEngine(tok, [ink_loop])
+        service = Service(engine, tok, None)
+        service.parser_cls = InklingOutputParser
+        service.inkling = True
+        service.nemochonk = False
+        service.stop_ids = {tok.encode('<|content_model_end_sampling|>', parse_special=True)[0]}
+        service.reasoning_loop_recovery = 'stop'
+        service.reasoning_budget_tokens = 8192
+        service.answer_room = False
+        ids = tok.encode('Task', parse_special=False)
+        events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Inkling answer.')
+
 
 if __name__ == '__main__':
     unittest.main()

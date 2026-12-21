@@ -113,6 +113,7 @@ def _scan_object(s: str, tags=(CALLS, THINK, THINK_END)) -> tuple[int, str | Non
         return -2, None, -1
     stack: list[str] = []
     inserts: list[tuple[int, str]] = []
+    counts = {"{": 0, "[": 0}
     in_str, esc = False, False
     pair = {"}": "{", "]": "["}
     close = {"{": "}", "[": "]"}
@@ -132,12 +133,15 @@ def _scan_object(s: str, tags=(CALLS, THINK, THINK_END)) -> tuple[int, str | Non
             if c == "[" and any(s.startswith(t, k) for t in tags):
                 return -3, None, k
             stack.append(c)
+            counts[c] += 1
         elif c in "}]":
-            if pair[c] not in stack:
+            if not counts[pair[c]]:
                 return -2, None, -1
             while stack[-1] != pair[c]:                      # the other kind is open on top: close it here (the repair)
-                inserts.append((k, close[stack.pop()]))
-            stack.pop()
+                popped = stack.pop()
+                counts[popped] -= 1
+                inserts.append((k, close[popped]))
+            counts[stack.pop()] -= 1
             if not stack:
                 if not inserts:
                     return k + 1, None, -1
@@ -148,6 +152,10 @@ def _scan_object(s: str, tags=(CALLS, THINK, THINK_END)) -> tuple[int, str | Non
                 fixed.append(s[last:k + 1])
                 return k + 1, "".join(fixed), -1
     return -1, None, -1
+
+
+def _reject_nonfinite(tok: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {tok}")
 
 
 def call_text(name: str, args_json: str) -> str:
@@ -339,10 +347,19 @@ class NemochonkDialect:
                 self.buf = ""
                 self._abort(out)
             return False
+        if fixed is not None:
+            tail = self.buf[end:].lstrip()
+            if not tail and not final and len(self.buf) - end <= MAX_GAP_CHARS:
+                return False
+            if tail and tail[0] in ",]}":
+                self._call_text += self.buf[:end]
+                self.buf = self.buf[end:]
+                self._abort(out)
+                return True
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         args = fixed.strip() if fixed is not None else raw
         try:
-            ok = isinstance(json.loads(args), dict)
+            ok = isinstance(json.loads(args, parse_constant=_reject_nonfinite), dict)
         except ValueError:
             ok = False
         if not ok:
@@ -375,7 +392,7 @@ class NemochonkDialect:
             return False
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         try:
-            items = json.loads(raw)
+            items = json.loads(raw, parse_constant=_reject_nonfinite)
         except ValueError:
             items = None
         if not isinstance(items, list) or not items or not all(isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("arguments", {}), (dict, str)) for x in items):
@@ -386,7 +403,7 @@ class NemochonkDialect:
             args = x.get("arguments", {})
             if isinstance(args, str):
                 try:
-                    args = json.loads(args)
+                    args = json.loads(args, parse_constant=_reject_nonfinite)
                 except ValueError:
                     args = None
                 if not isinstance(args, dict):
@@ -886,15 +903,23 @@ def coalesce_adjacent_text(messages):
 
 
 def mark_tool_json_keys(messages, tags: dict[str, str], mark_json):
-    """Mark literal control-token dict keys inside non-string `role == "tool"` content without mutating `messages`."""
+    """Mark literal control-token dict keys inside non-string `role == "tool"` content and `added_tools` without mutating `messages`."""
     if not isinstance(messages, list):
         return messages, False
     out, changed = [], False
     for m in messages:
-        if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), (list, dict)):
-            marked, m_changed = mark_json(m["content"], tags)
-            if m_changed:
-                out.append({**m, "content": marked})
+        if isinstance(m, dict):
+            nm = None
+            if m.get("role") == "tool" and isinstance(m.get("content"), (list, dict)):
+                marked, m_changed = mark_json(m["content"], tags)
+                if m_changed:
+                    nm = {**m, "content": marked}
+            if isinstance(m.get("added_tools"), list):
+                marked_tools, t_changed = mark_json(m["added_tools"], tags)
+                if t_changed:
+                    nm = {**(nm or m), "added_tools": marked_tools}
+            if nm is not None:
+                out.append(nm)
                 changed = True
                 continue
         out.append(m)

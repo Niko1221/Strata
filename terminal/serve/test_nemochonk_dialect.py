@@ -435,6 +435,58 @@ class MultimodalToolTemplateTest(unittest.TestCase):
         out = self.t.render(mixed_msgs)
         self.assertIn('[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, {"type": "npc", "hp": 10}, "[IMG]", "metadata"]', out)
 
+    def test_scan_object_is_linear_and_aborts_premature_root_close_repair(self):
+        import time
+        t0 = time.perf_counter()
+        res = D._scan_object("{" * 20000 + "[]" * 20000)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(res, (-1, None, -1))
+        self.assertLess(elapsed, 0.5)
+
+        # Premature root-close repair followed by `,` must abort instead of silently dropping remaining params
+        bad = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}, "dry_run": true}'
+        evs = chunks(bad)
+        self.assertEqual([t for k, t in evs if "<tool_call>" in t], [])
+        self.assertIn("dry_run", "".join(t for _, t in evs))
+        # Chunk-streamed across `}` and `,`
+        evs_c = chunks(bad, 1)
+        self.assertEqual([t for k, t in evs_c if "<tool_call>" in t], [])
+        self.assertIn("dry_run", "".join(t for _, t in evs_c))
+
+        # Valid unbalanced repair at EOF or before next [TOOL_CALLS] still repairs
+        good_eof = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}'
+        self.assertEqual(len([t for _, t in chunks(good_eof, 1) if "<tool_call>" in t]), 1)
+        good_next = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}[TOOL_CALLS]ping[ARGS]{}'
+        self.assertEqual(len([t for _, t in chunks(good_next, 1) if "<tool_call>" in t]), 2)
+
+        # Non-finite JSON constants (NaN / Infinity) must be rejected as text, not emitted as tool calls
+        for bad_const in ('[TOOL_CALLS]fn[ARGS]{"x":[NaN}', '[TOOL_CALLS]fn[ARGS]{"x":Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":-Infinity}'):
+            evs_nf = chunks(bad_const, 1)
+            self.assertEqual([t for _, t in evs_nf if "<tool_call>" in t], [], bad_const)
+
+    def test_mark_tool_json_keys_marks_added_tools_on_all_roles(self):
+        tags = frontend.literal_tags(["[IMG]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]"])
+        tool_def = {"type": "function", "function": {"name": "fn", "parameters": {"type": "object", "properties": {"[IMG]": {"type": "string"}, "[/AVAILABLE_TOOLS]": {"type": "string"}}}}}
+        raw_block = "<tools>\n" + json.dumps(tool_def) + "\n</tools>"
+        msgs = [
+            {"role": "system", "content": raw_block, "added_tools": [tool_def]},
+            {"role": "user", "content": raw_block, "added_tools": [tool_def]},
+            {"role": "tool", "content": [{"[IMG]": 1}], "added_tools": [tool_def]},
+        ]
+        pre = D.prepare_messages(msgs)
+        marked, _, _ = frontend.mark_think_literals(pre, None, tags)
+        marked, changed = D.mark_tool_json_keys(marked, tags, frontend.mark_json_literals)
+        self.assertTrue(changed)
+        # Verify added_tools keys are marked on all roles (system, user, tool) without leaving unmarked literals
+        for m in marked:
+            if m.get("added_tools"):
+                self.assertNotIn('"[IMG]"', json.dumps(m["added_tools"]))
+                self.assertNotIn('"[/AVAILABLE_TOOLS]"', json.dumps(m["added_tools"]))
+        rendered = self.t.render(marked)
+        unmarked, spans = frontend.unmark_think_literals(rendered, tags)
+        self.assertNotIn("<tools>", unmarked)
+        self.assertTrue(spans)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,27 @@ class KindTest(unittest.TestCase):
             self.assertNotIn("--dmtp5", got)                                           # RDNA2: the detected arch does not make it draft
             said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
 
+        # Named RDNA2 on a mixed-GPU host must NOT inherit another card's gfx1100
+        rdna2 = {"vendor": "amd", "index": 0, "name": "AMD Radeon RX 6900 XT", "vram_total_mib": 16384, "vram_used_mib": 0, "driver": None}
+        with mock.patch("strata_control.tune_machine.gpus", return_value=[rdna2]), \
+                mock.patch("strata_control.qwen4_family._hip_archs_detected", return_value=["gfx1100", "gfx1030"]) as probe:
+            card = K._lead_card({"gpu": 0, "backend": "hip"}, amd=True)
+            self.assertEqual(card, {"vendor": "amd", "name": "AMD Radeon RX 6900 XT"})
+            probe.assert_not_called()
+            with mock.patch.object(K, "_card_gib", return_value=16.0), mock.patch("builtins.print") as said:
+                got = K.engine_args(cfg)
+            self.assertNotIn("--dmtp5", got)
+            said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+
+        # Generic AMD name with no detected arch returns None so config's --dmtp5 stays intact
+        with mock.patch("strata_control.tune_machine.gpus", return_value=[generic]), \
+                mock.patch("strata_control.qwen4_family._hip_archs_detected", return_value=[]):
+            self.assertIsNone(K._lead_card({"gpu": 0, "backend": "hip"}, amd=True))
+            with mock.patch.object(K, "_card_gib", return_value=23.6), mock.patch("builtins.print") as said:
+                got = K.engine_args(cfg)
+            self.assertIn("--dmtp5", got)
+            said.assert_not_called()
+
     def _keys_case(self):
         pack = "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata"
         base = ["--model", pack, "--ctx", "32768"]

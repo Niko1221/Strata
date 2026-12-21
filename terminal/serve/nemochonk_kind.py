@@ -31,6 +31,7 @@ picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from strata_control import nemochonk_family
@@ -274,6 +275,10 @@ def _plain_vision_hold(cfg: dict, args: list[str], model: str, amd: bool = False
         return 0.0
 
 
+_GENERIC_AMD_NAME_RE = re.compile(r"^\s*amd\s+gpu\s+\d+\s*$", re.I)
+_NON_DRAFT_AMD_NAME_RE = re.compile(r"\b(?:rx\s*[56]\d{3}|w\s*6\d{3}|vega|radeon\s+vii|polaris|gfx(?:90\d|101\d|103\d))\b", re.I)
+
+
 def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
     """The lead card of this start as {vendor, name} (strata_control.tune_machine.gpus: nvidia-smi, or the amdgpu files on Linux), for its engine class (nemochonk_family.draft_arch); None when it
     cannot be read (an AMD card on Windows, no driver tool): then the run config's drafting key is taken as it is."""
@@ -284,6 +289,9 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
             if int(g.get("index", -1)) == want and str(g.get("vendor") or "") == ("amd" if amd else "nvidia") and g.get("name"):
                 card = {"vendor": g.get("vendor"), "name": g.get("name")}
                 if amd and nemochonk_family.draft_arch(card, "hip") is None:
+                    name = str(card.get("name") or "")
+                    if _NON_DRAFT_AMD_NAME_RE.search(name):
+                        return card
                     # Linux amdgpu does not always name the card (product_name missing -> "AMD GPU N"), and tune_machine's
                     # index can pick the integrated Radeon beside the discrete one: the detected gfx arch is the engine's
                     # own class then (the same probe the launcher's plan uses).
@@ -292,8 +300,11 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
                         archs = qwen4_family._hip_archs_detected(None)
                         if archs:
                             card["gfx"] = " ".join(str(a) for a in archs)
+                        elif _GENERIC_AMD_NAME_RE.match(name):
+                            return None
                     except Exception:  # noqa: BLE001 - not knowing the card keeps the name as it is
-                        pass
+                        if _GENERIC_AMD_NAME_RE.match(name):
+                            return None
                 return card
     except Exception:  # noqa: BLE001 - not knowing the card keeps the key's word
         return None

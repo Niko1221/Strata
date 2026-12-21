@@ -1633,7 +1633,7 @@ class StrataEngine:
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
                 keys += f" seed={seed}"
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
@@ -1655,7 +1655,7 @@ class StrataEngine:
             if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
                 keys += f" top_k={tk if 1 <= tk <= 64 else 64}"      # the engine's sampled path keeps at most 64 candidates
             seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (serve/ling32_kind.py), one key each, in prompt order
                 keys += " image=" + ling32_kind.encode_path(p)
@@ -6714,7 +6714,11 @@ class Service:
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            norm = Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            if getattr(self, "nemochonk", False):
+                                w, h = nemochonk_images.image_size(norm)
+                                if w <= 0 or h <= 0 or w * h > nemochonk_images.MAX_PIXELS:
+                                    raise ValueError(f"unreadable or oversized picture ({w}x{h})")
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -7611,13 +7615,16 @@ class Service:
                                                 note = True
                                                 break
                                 if (self.reasoning_loop_recovery and not recovery_count
-                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                        and (parser.state == "reasoning" or (getattr(self, "nemochonk", False) and getattr(parser, "reasoning_now", False)))
                                         and n >= next_loop_check and parser.clean and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
+                                            if budget and thought >= budget:
+                                                wrap = True
+                                                break
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
                                         if not emb:              # "recover": not for a request with pictures
@@ -7761,7 +7768,7 @@ class Service:
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not self.inkling and not answered and not wrap and not opens
-                                and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                and (parser.state == "reasoning" or (getattr(self, "nemochonk", False) and getattr(parser, "reasoning_now", False)))
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and not parser.has_tool_markup_to_finalize):
@@ -11587,10 +11594,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
-    if recovery == "recover" and svc.nemochonk:
-        print("[strata] reasoning_loop_recovery \"recover\" is not supported for nemochonk; using \"stop\" instead",
-              flush=True)
-        recovery = "stop"
     svc.reasoning_loop_recovery = recovery
     monitor_env = env if a.engine == "strata" else None
     telemetry_backend = monitor_backend(cfg, monitor_env)

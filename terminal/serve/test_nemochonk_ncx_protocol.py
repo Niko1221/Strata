@@ -62,5 +62,15 @@ class Info(unittest.TestCase):
         self.assertIsNone(view["images"])
 
 
+class SeedForwarding(unittest.TestCase):
+    def test_seed_zero_is_forwarded_and_bool_is_ignored(self):
+        keys = server.StrataEngine.sampling_keys({"seed": 0, "temperature": 1.0}, nemochonk=True)
+        self.assertIn("seed=0", keys.split())
+        keys_bool = server.StrataEngine.sampling_keys({"seed": False, "temperature": 1.0}, nemochonk=True)
+        self.assertNotIn("seed=", keys_bool)
+        keys_omit = server.StrataEngine.sampling_keys({"temperature": 1.0}, nemochonk=True)
+        self.assertNotIn("seed=", keys_omit)
+
+
 if __name__ == "__main__":
     unittest.main()
