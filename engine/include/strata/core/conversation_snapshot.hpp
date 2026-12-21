@@ -154,6 +154,9 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 /// thread has one for the card or a finished thread left one in the pool. A restore writes into buffers that exist
 /// already; a new stream is the one thing it can allocate (see program/conv_cache.hpp restore_fits).
 bool conversation_copy_stream_ready(int device);
+/// Synchronize only this thread's private non-blocking snapshot copy stream on the current device.
+/// Used by opt-in targeted sync in single-GPU direct_slot_copy() instead of cudaDeviceSynchronize().
+bool conversation_copy_sync(std::string& error);
 // Prepared only for an exclusive, host-authoritative whole-session take.
 // The incoming image remains untouched until all ranges and allocations pass.
 struct ConversationKvSwapLayer {

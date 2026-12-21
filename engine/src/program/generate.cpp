@@ -78,6 +78,7 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
+#include "strata/core/slot_copy_sync_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -20458,6 +20459,10 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
+        // Opt-in (default OFF): STRATA_SLOT_COPY_STREAM_SYNC=1 replaces double cudaDeviceSynchronize() in
+        // single-GPU shared-KV direct_slot_copy() with targeted stream syncs (see slot_copy_sync_policy.hpp).
+        static const bool slot_copy_stream_sync =
+            strata::core::slot_copy_stream_sync_enabled(std::getenv("STRATA_SLOT_COPY_STREAM_SYNC"));
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
             auto sync_all = [&]() {
@@ -20468,12 +20473,49 @@ int main(int argc, char** argv) {
                 }
                 return ok;
             };
+            strata::core::SlotCopySyncInputs sync_in;
+            sync_in.flag_on = slot_copy_stream_sync;
+#if defined(STRATA_GPU_METAL)
+            sync_in.metal = true;
+#endif
+            if (bslot_ss.size() == 1 && b >= 0 && (size_t) b < bslot_ss[0].size() && bslot_ss[0][(size_t) b]) {
+                const strata::core::SessionState& slot0 = *bslot_ss[0][(size_t) b];
+                sync_in.single_stage = !split_same && stages.empty();
+                sync_in.shared_kv_same_arena =
+                    ss.shared_kv != nullptr && slot0.shared_kv != nullptr &&
+                    ss.shared_kv->arena != nullptr && ss.shared_kv->arena == slot0.shared_kv->arena;
+                sync_in.gdn_defer_any = ss.gdn_defer || slot0.gdn_defer;
+            }
+            sync_in.use_mtp = use_mtp;
+            sync_in.slot_kv_elastic = slot_kv_elastic;
+            const bool targeted_sync = strata::core::slot_copy_targeted_sync_allowed(sync_in);
+            auto sync_entry = [&]() -> bool {
+                if (!targeted_sync) return sync_all();
+#if !defined(STRATA_GPU_METAL)
+                const strata::core::OnDevice on_0(0);
+                if (main_stream != nullptr && cudaStreamSynchronize(main_stream) != cudaSuccess) return false;
+                if (ver.stream() != nullptr && ver.stream() != main_stream &&
+                    cudaStreamSynchronize(ver.stream()) != cudaSuccess) return false;
+                if (green_pf_streams.cs != nullptr && cudaStreamSynchronize(green_pf_streams.cs) != cudaSuccess) return false;
+                if (green_pf_streams.side != nullptr && cudaStreamSynchronize(green_pf_streams.side) != cudaSuccess) return false;
+                if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+                std::string cs_err;
+                if (!strata::core::conversation_copy_sync(cs_err)) { e = std::move(cs_err); return false; }
+#endif
+                return true;
+            };
+            auto sync_exit = [&]() -> bool {
+                if (!targeted_sync) return sync_all();
+                std::string cs_err;
+                if (!strata::core::conversation_copy_sync(cs_err)) { e = std::move(cs_err); return false; }
+                return true;
+            };
             // a copy that fails part-way leaves earlier residency refreshes queued on the legacy stream: drain them
             // before the caller reuses the sessions (its zeroing runs on non-blocking streams, not ordered against these)
             auto failed = [&]() { (void) sync_all(); return false; };
-            if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
-            // STRATA_SLOT_COPY_BATCHSYNC: every copy is only queued, and the sync_all below is the one wait per device
-            const bool queued = slot_copy_batchsync_env();
+            if (!sync_entry()) { if (e.empty()) e = "batch slot copy: device sync failed"; return false; }
+            // STRATA_SLOT_COPY_BATCHSYNC / STRATA_SLOT_COPY_STREAM_SYNC: queue copies on private_stream and sync once at exit
+            const bool queued = slot_copy_batchsync_env() || targeted_sync;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
                 strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
@@ -20486,7 +20528,7 @@ int main(int argc, char** argv) {
                                                             to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
                         return failed();
             }
-            if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
+            if (!sync_exit()) { if (e.empty()) e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
         auto shrink_slot_kv = [&](int b, int64_t keep_cells) {

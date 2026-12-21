@@ -815,6 +815,24 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
 
+bool conversation_copy_sync(std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    (void) error;
+    return true;
+#else
+    cudaStream_t s = nullptr;
+    cudaError_t e = conversation_detail::private_stream(s);
+    if (e != cudaSuccess) {
+        error = std::string("conversation snapshot copy stream: ") + cudaGetErrorString(e);
+        return false;
+    }
+    e = cudaStreamSynchronize(s);
+    if (e == cudaSuccess) return true;
+    error = std::string("conversation snapshot copy stream sync: ") + cudaGetErrorString(e);
+    return false;
+#endif
+}
+
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                         const ConversationView& active, const SessionState& ss,
                                         const ModelGeometry& g, const QsaState* draft, size_t block_bytes,
