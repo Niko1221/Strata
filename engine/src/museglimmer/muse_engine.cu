@@ -538,11 +538,6 @@ int serve(const Model& m, const State& state0, int chunk) {
                 std::fflush(stdout);
                 continue;
             }
-            if (g_dflash) {
-                std::printf("ERR img= does not run with --dflash\n");
-                std::fflush(stdout);
-                continue;
-            }
             strata::glimmer::VisionImageResult vis;
             std::string verr;
             if (!encode_cached(r.img, vis, verr)) {
@@ -1256,10 +1251,6 @@ int run(int argc, char** argv) {
     if (!image_path.empty()) {
         if (mmproj_path.empty()) {
             std::fprintf(stderr, "strata-muse: --image needs --mmproj\n");
-            return 2;
-        }
-        if (!assistant.empty()) {
-            std::fprintf(stderr, "strata-muse: --image does not run with --dflash yet\n");
             return 2;
         }
         std::string verr;
