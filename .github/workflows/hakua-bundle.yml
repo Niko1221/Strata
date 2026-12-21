@@ -1,0 +1,406 @@
+name: Hakua manual release bundle
+
+# Assemble reviewed outputs only. A separate approval freezes the receipt for hakua-tag.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      native_run:
+        description: Successful backends.yml run ID for both CUDA geometries on Windows and Ubuntu
+        required: true
+        type: string
+      windows_run:
+        description: Successful hakua-windows.yml run ID with the installer and portable application
+        required: true
+        type: string
+      native_commit:
+        description: Reviewed 40-character source commit of the CUDA run
+        required: true
+        type: string
+      windows_commit:
+        description: Reviewed 40-character source commit of the Windows app run
+        required: true
+        type: string
+      windows_flash_manifest:
+        description: SHA-256 of the Windows flash_next engine-component.json
+        required: true
+        type: string
+      windows_q4_manifest:
+        description: SHA-256 of the Windows q4_lite engine-component.json
+        required: true
+        type: string
+      ubuntu_flash_manifest:
+        description: SHA-256 of the Ubuntu flash_next engine-component.json inside the tar.gz
+        required: true
+        type: string
+      ubuntu_q4_manifest:
+        description: SHA-256 of the Ubuntu q4_lite engine-component.json inside the tar.gz
+        required: true
+        type: string
+      windows_sums_sha256:
+        description: SHA-256 of the original two-row Windows SHA256SUMS
+        required: true
+        type: string
+      ubuntu_archives:
+        description: 'Reviewed Ubuntu archive SHA-256 values separated by a comma, flash_next first, q4_lite second'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hakua-bundle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: github.repository == 'zapabob/Strata' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/hakua-0131-0237-release')
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      NATIVE_RUN: ${{ inputs.native_run }}
+      WINDOWS_RUN: ${{ inputs.windows_run }}
+      NATIVE_COMMIT: ${{ inputs.native_commit }}
+      WINDOWS_COMMIT: ${{ inputs.windows_commit }}
+      WINDOWS_FLASH_MANIFEST: ${{ inputs.windows_flash_manifest }}
+      WINDOWS_Q4_MANIFEST: ${{ inputs.windows_q4_manifest }}
+      UBUNTU_FLASH_MANIFEST: ${{ inputs.ubuntu_flash_manifest }}
+      UBUNTU_Q4_MANIFEST: ${{ inputs.ubuntu_q4_manifest }}
+      WINDOWS_SUMS_SHA256: ${{ inputs.windows_sums_sha256 }}
+      UBUNTU_ARCHIVES: ${{ inputs.ubuntu_archives }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      STRATA_NATIVE_ONLY: '1'
+      STRATA_NO_ACQUIRE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Bind both successful workflow runs to the reviewed source and artifact IDs
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/release')
+          import manual_windows_gate as gate
+
+          env = os.environ
+          repo = env['GITHUB_REPOSITORY']
+          def check(condition, why):
+              if not condition:
+                  raise SystemExit(why)
+
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + '/' + path]))
+
+          def tree(sha):
+              commit = api('git/commits/' + sha)
+              check(commit['sha'] == sha, 'Commit lookup mismatch')
+              listing = api('git/trees/' + commit['tree']['sha'])
+              check(not listing.get('truncated'), 'Truncated source listing')
+              return {item['path']: item['sha'] for item in listing['tree']}
+
+          def source(kind, workflow, events, expected_jobs, artifacts):
+              run_id, sha = env[kind + '_RUN'], env[kind + '_COMMIT']
+              url = 'actions/runs/' + run_id
+              run = api(url)
+              check(str(run['id']) == run_id and run['path'] == '.github/workflows/' + workflow
+                    and run['repository']['full_name'] == repo and run['head_repository']['full_name'] == repo
+                    and run['event'] in events and run['head_sha'] == sha
+                    and run['head_branch'] in ('main', 'codex/hakua-0131-0237-release')
+                    and run['status'] == 'completed' and run['conclusion'] == 'success',
+                    'Unexpected or unsuccessful ' + workflow + ' run')
+              jobs = api(url + '/attempts/' + str(run['run_attempt']) + '/jobs?per_page=100')
+              check(jobs['total_count'] == len(jobs['jobs']), 'Incomplete job listing')
+              for label in expected_jobs:
+                  matches = [job for job in jobs['jobs'] if job['name'] == label]
+                  check(len(matches) == 1 and matches[0]['conclusion'] == 'success'
+                        and matches[0]['head_sha'] == sha, 'Missing successful job ' + label)
+                  if kind == 'WINDOWS':
+                      for step in ('Validate the independently pinned engine and build NSIS', 'Assemble and check the Windows downloads'):
+                          check(any(s['name'] == step and s['conclusion'] == 'success' for s in matches[0]['steps']),
+                                'The Windows run did not complete ' + step)
+              listing = api(url + '/artifacts?per_page=100')
+              check(listing['total_count'] == len(listing['artifacts']), 'Incomplete artifact listing')
+              for key, name in artifacts.items():
+                  matches = [a for a in listing['artifacts'] if a['name'] == name]
+                  check(len(matches) == 1, 'Missing or ambiguous artifact ' + name)
+                  item = matches[0]
+                  check(not item['expired'] and item['size_in_bytes'] > 0 and type(item['id']) is int
+                        and item['id'] > 0 and str(item['workflow_run']['id']) == run_id
+                        and item['workflow_run']['head_sha'] == sha, 'Unexpected or expired artifact ' + name)
+                  outputs[key] = str(item['id'])
+              print(workflow, run_id, 'attempt', run['run_attempt'], sha)
+              return tree(sha)
+
+          for key in ('NATIVE_RUN', 'WINDOWS_RUN'):
+              check(re.fullmatch('[1-9][0-9]*', env[key]), 'Invalid run ID ' + key)
+          check(env['NATIVE_RUN'] != env['WINDOWS_RUN'], 'Two distinct source runs are required')
+          for key in ('NATIVE_COMMIT', 'WINDOWS_COMMIT'):
+              check(re.fullmatch('[a-f0-9]{40}', env[key]), 'Invalid commit ' + key)
+          for key in ('WINDOWS_FLASH_MANIFEST', 'WINDOWS_Q4_MANIFEST', 'UBUNTU_FLASH_MANIFEST',
+                      'UBUNTU_Q4_MANIFEST', 'WINDOWS_SUMS_SHA256'):
+              check(re.fullmatch('[a-f0-9]{64}', env[key]), 'Invalid digest ' + key)
+          check(re.fullmatch('[a-f0-9]{64},[a-f0-9]{64}', env['UBUNTU_ARCHIVES']), 'Expected two Ubuntu archive hashes')
+          manifest = gate.load_manifest(Path('docs/data/release.json'))
+          version = Path('VERSION').read_text().strip()
+          payloads = gate.contract(manifest, 'v' + version, candidate=True)
+          check(len(payloads) == 5 and manifest['additional_assets_qualified'] is False,
+                'Only an unqualified combined candidate may be assembled')
+          outputs = {'version': version, 'installer': payloads[0]}
+          native = source('NATIVE', 'backends.yml', ('push', 'workflow_dispatch'),
+                          ['Hakua CUDA 13.5 / ' + system + suffix for system in ('Windows x64', 'Ubuntu 24.04')
+                           for suffix in ('', '-q4-lite')],
+                          {'win_flash': 'hakua-cuda-component-windows', 'win_q4': 'hakua-cuda-component-windows-q4-lite',
+                           'linux_flash': 'hakua-cuda-component-ubuntu', 'linux_q4': 'hakua-cuda-component-ubuntu-q4-lite'})
+          windows = source('WINDOWS', 'hakua-windows.yml', ('workflow_dispatch',), ['windows'],
+                           {'app': 'hakua-windows-' + version + '-' + env['WINDOWS_COMMIT']})
+          checkout = tree(env['GITHUB_SHA'])
+          check(native['engine'] == windows['engine'] == checkout['engine'], 'The engine tree differs between runs')
+          check(all(windows[p] == checkout[p] for p in ('app','terminal','VERSION','CONTROL_VERSION')),
+                'The application, terminal or version changed after the reviewed Windows run')
+          check(native['VERSION'] == checkout['VERSION'], 'Native version source changed')
+          profile = 'contents/terminal/data/spin8/reference.profile?ref='
+          check(api(profile + env['NATIVE_COMMIT'])['sha'] == api(profile + env['GITHUB_SHA'])['sha'],
+                'The embedded Spin8 profile changed')
+          outputs['engine_tree'] = native['engine']
+          print('Reviewed engine tree', native['engine'])
+          staging = Path(env['RUNNER_TEMP']) / 'hakua-bundle'
+          staging.mkdir()
+          with open(env['GITHUB_ENV'], 'a', encoding='utf-8') as stream:
+              print('BUNDLE_DIR=' + str(staging), file=stream)
+          with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+              for key, value in outputs.items():
+                  print(key + '=' + value, file=stream)
+          '@ | python -B -
+
+      - name: Download verified windows-flash artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run }}
+          artifact-ids: ${{ steps.source.outputs.win_flash }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/windows-flash
+
+      - name: Download verified windows-q4 artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run }}
+          artifact-ids: ${{ steps.source.outputs.win_q4 }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/windows-q4
+
+      - name: Download verified ubuntu-flash artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run }}
+          artifact-ids: ${{ steps.source.outputs.linux_flash }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/ubuntu-flash
+
+      - name: Download verified ubuntu-q4 artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run }}
+          artifact-ids: ${{ steps.source.outputs.linux_q4 }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/ubuntu-q4
+
+      - name: Download verified app artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.windows_run }}
+          artifact-ids: ${{ steps.source.outputs.app }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/app
+
+      - name: Verify all four component manifests and the original application receipt
+        env:
+          ENGINE_TREE: ${{ steps.source.outputs.engine_tree }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import hashlib, os, sys, tarfile
+          from pathlib import Path
+          sys.path.insert(0, 'tools/release')
+          import manual_windows_gate as gate
+
+          env = os.environ
+          root = Path(env['BUNDLE_DIR'])
+          version = Path('VERSION').read_text().strip()
+          commit = env['NATIVE_COMMIT']
+          gate.verify(root / 'app', env['WINDOWS_SUMS_SHA256'], gate.payload_names('v' + version))
+          for index, (geometry, short, suffix) in enumerate((('flash_next','flash',''), ('q4_lite','q4','-q4-lite'))):
+              windows = root / ('windows-' + short)
+              gate.plain_dir(windows)
+              path = windows / gate.COMPONENT_JSON
+              win_pin = env['WINDOWS_' + short.upper() + '_MANIFEST']
+              if gate.digest_path(path) != win_pin:
+                  raise SystemExit('Windows manifest pin mismatch for ' + geometry)
+              manifest = gate.load_manifest(path)
+              proof = windows / 'native-build.json'
+              entry, = [f for f in manifest['files'] if f['path'] == proof.name]
+              if gate.digest_path(proof) != entry['sha256']:
+                  raise SystemExit('Windows build proof changed')
+              native = gate.load_manifest(proof)
+              if (manifest['build_id'] != commit or native['sourceCommit'] != commit or native['engineTree'] != env['ENGINE_TREE']
+                      or native['recipe']['flags']['STRATA_GEOMETRY'] != geometry):
+                  raise SystemExit('Incorrect Windows source or geometry')
+              ubuntu = root / ('ubuntu-' + short)
+              archive = ubuntu / ('hakua-cuda-component-ubuntu' + suffix + '.tar.gz')
+              sha = env['UBUNTU_ARCHIVES'].split(',')[index]
+              expected = f'{sha}  {archive.name}\n'.encode('ascii')
+              gate.verify(ubuntu, hashlib.sha256(expected).hexdigest(), (archive.name,))
+              with gate.open_input(archive) as src, tarfile.open(fileobj=src, mode='r|gz') as bundle:
+                  for member in bundle:
+                      if member.name != gate.COMPONENT_JSON:
+                          continue
+                      if not member.isfile() or member.size > gate.MAX_META:
+                          raise SystemExit('Invalid Ubuntu manifest member')
+                      payload = bundle.extractfile(member).read()
+                      linux_pin = env['UBUNTU_' + short.upper() + '_MANIFEST']
+                      if hashlib.sha256(payload).hexdigest() != linux_pin or gate.parse_json(payload)['build_id'] != commit:
+                          raise SystemExit('Ubuntu manifest or source mismatch for ' + geometry)
+                      break
+                  else:
+                      raise SystemExit('Ubuntu component manifest missing from archive root')
+              print('Pinned', geometry, 'Windows', win_pin, 'Ubuntu', linux_pin, 'archive', sha)
+          '@ | python -B -
+
+      - name: Assemble the verified Windows All-in-One ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $parameters = @{
+            AppStage = Join-Path $env:BUNDLE_DIR 'app'
+            AppSumsSha256 = $env:WINDOWS_SUMS_SHA256
+            FlashComponent = Join-Path $env:BUNDLE_DIR 'windows-flash'
+            FlashManifestSha256 = $env:WINDOWS_FLASH_MANIFEST
+            Q4Component = Join-Path $env:BUNDLE_DIR 'windows-q4'
+            Q4ManifestSha256 = $env:WINDOWS_Q4_MANIFEST
+            OutputDir = Join-Path $env:BUNDLE_DIR 'aio'
+          }
+          & ./tools/packaging/all_in_one_release.ps1 @parameters
+          if ($LASTEXITCODE -ne 0) { throw 'All-in-One assembly failed' }
+
+      - name: Verify all five staged payloads without granting release approval
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import hashlib, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'tools/release')
+          import manual_windows_gate as gate
+
+          env = os.environ
+          root = Path(env['BUNDLE_DIR'])
+          gate.plain_dir(root)
+          stage = root / 'stage'
+          stage.mkdir()
+          release = gate.load_manifest(Path('docs/data/release.json'))
+          names = gate.contract(release, release['tag'], candidate=True)
+          setup, portable, aio, flash, q4 = names
+          app = root / 'app'
+          original = (app / gate.SUMS).read_bytes()
+          if gate.validate_receipt(original, names[:2]) != env['WINDOWS_SUMS_SHA256']:
+              raise SystemExit('Application receipt changed')
+          hashes = {line[66:]:line[:64] for line in original.decode('ascii').splitlines()}
+          hashes[flash], hashes[q4] = env['UBUNTU_ARCHIVES'].split(',')
+          hashes[aio] = gate.digest_path(root / 'aio' / aio)
+          # Keep the original per-platform receipts out of the final directory.
+          # Same-volume renames avoid another copy of every large download.
+          for source, name in [(app / setup, setup), (app / portable, portable), (root / 'aio' / aio, aio),
+                               (root / 'ubuntu-flash/hakua-cuda-component-ubuntu.tar.gz', flash),
+                               (root / 'ubuntu-q4/hakua-cuda-component-ubuntu-q4-lite.tar.gz', q4)]:
+              gate.plain_dir(source.parent)
+              gate.inspect_path(source)
+              if source.parent.parent != root or (stage / name).exists():
+                  raise SystemExit('Unexpected staging path')
+              source.rename(stage / name)
+          receipt = ''.join(f'{hashes[name]}  {name}\n' for name in names).encode('ascii')
+          with (stage / gate.SUMS).open('xb') as stream:
+              stream.write(receipt)
+          pin = gate.validate_receipt(receipt, names)
+          gate.verify(stage, pin, names)
+          for name in names:
+              if gate.inspect_path(stage / name).st_size >= 2**31:
+                  raise SystemExit('GitHub release asset too large: ' + name)
+          print(receipt.decode('ascii'), end='')
+          print('Candidate SHA256SUMS SHA-256', pin)
+          with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print('### Unpublished Hakua candidate ' + release['tag'], file=summary)
+              print('The five payloads passed offline checks. The receipt still requires independent review.', file=summary)
+              print('CUDA run', env['NATIVE_RUN'], 'at', env['NATIVE_COMMIT'], file=summary)
+              print('Windows app run', env['WINDOWS_RUN'], 'at', env['WINDOWS_COMMIT'], file=summary)
+              print('\n    ' + receipt.decode('ascii').strip().replace('\n', '\n    '), file=summary)
+              print('\n    ' + pin + '  SHA256SUMS', file=summary)
+          '@ | python -B -
+
+      - name: Upload the six-file candidate for independent review
+        id: bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hakua-manual-v${{ steps.source.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hakua-bundle/stage/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Upload the exact receipt separately for low-bandwidth review
+        uses: actions/upload-artifact@v4
+        with:
+          name: hakua-receipt-v${{ steps.source.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hakua-bundle/stage/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the pins for the separate draft request
+        env:
+          BUNDLE_ID: ${{ steps.bundle.outputs.artifact-id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:BUNDLE_ID -notmatch '^[1-9][0-9]*$') { throw 'Missing candidate artifact ID' }
+          $pin = (Get-FileHash -LiteralPath "$env:BUNDLE_DIR/stage/SHA256SUMS" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $pins = [ordered]@{
+            bundle_run = $env:GITHUB_RUN_ID
+            bundle_attempt = $env:GITHUB_RUN_ATTEMPT
+            bundle_sha = $env:GITHUB_SHA
+            bundle_artifact_id = $env:BUNDLE_ID
+            sums_sha256 = $pin
+          } | ConvertTo-Json -Compress
+          Write-Host $pins
+          "    $pins" >> $env:GITHUB_STEP_SUMMARY
+      - name: Offer the same verified installer as a smaller download
+        uses: actions/upload-artifact@v4
+        with:
+          name: hakua-installer-v${{ steps.source.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hakua-bundle/stage/${{ steps.source.outputs.installer }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

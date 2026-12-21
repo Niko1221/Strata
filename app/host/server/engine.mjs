@@ -7,6 +7,9 @@ import { nowIso } from './util.mjs';
 import {localBackendChoice} from './local-backends.mjs';
 import { kvMemoryFactor, resolveKvSettings, requireModelKvCompatible } from './kv-settings.mjs';
 
+// Keep a previous adapter choice on disk without applying it in the native edition.
+const retainedBackend = id => id === 'runtime.backend' && localBackendChoice() === 'NativeOnly';
+
 const engineState = {
   running: false,
   startedAt: null,
@@ -51,7 +54,7 @@ export function params() {
   return [...catalog.map((p) => ({
     ...p,
     applies: p.id.startsWith('sample.') ? 'Next request' : mapped.has(p.id) ? 'Next model load' : 'Preserved only · adapter does not apply this value',
-    value: Object.hasOwn(overrides, p.id) ? overrides[p.id] : p.value,
+    value: !retainedBackend(p.id) && Object.hasOwn(overrides, p.id) ? overrides[p.id] : p.value,
   })), ...Object.entries(overrides).filter(([id]) => !known.has(id)).map(([id, value]) => ({
     id, value, recommended: value, group: 'Additional settings', label: id,
     effect: 'Preserved; no verified engine mapping in this build.', applies: 'Preserved only',
@@ -170,8 +173,11 @@ export async function patch(body) {
   }
   if (Array.isArray(body.expert)) {
     const overrides = body.replaceExpert ? {} : { ...(next.expert ?? {}) };
+    if (retainedBackend('runtime.backend') && Object.hasOwn(s.expert ?? {}, 'runtime.backend')) {
+      overrides['runtime.backend'] = s.expert['runtime.backend'];
+    }
     for (const item of body.expert) {
-      if (!item || typeof item.id !== 'string') continue;
+      if (!item || typeof item.id !== 'string' || retainedBackend(item.id)) continue;
       overrides[item.id] = item.value;
     }
     next.expert = overrides;
@@ -243,7 +249,7 @@ export async function validate(draft = {}) {
   const v = variant(draft?.variantId ?? s.loaded ?? s.current);
   const issues = [];
   const values = Object.fromEntries(params().map(p => [p.id, p.value]));
-  for (const p of draft?.expert ?? []) values[p.id] = p.value;
+  for (const p of draft?.expert ?? []) if (!retainedBackend(p.id)) values[p.id] = p.value;
   const addError = (key, message) => issues.push({ level: 'error', key, message: `${key}: ${message}` });
   const enums = { priority: ['speed', 'balanced', 'quality', 'coding'], contextLength: Object.keys(CONTEXT_TOKENS), gpuIdle: ['never'] };
   for (const [key, options] of Object.entries(enums)) if (!options.includes(beginner[key])) addError(key, 'choose a supported value.');

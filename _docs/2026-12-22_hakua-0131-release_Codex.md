@@ -58,3 +58,11 @@ Windows 用候補の配布物を確認してから `docs/data/hakua-v0.13.1.SHA2
 - 上流とローカルで同名だった Q8_0 をファミリー別に管理する。Unsloth の6シャードと Qwen4 Lite の2シャードを混同しない。OS 用の24 GiBの余裕を維持し、公称 RAM の補正は上流のロジックを使う。
 - [HF モデルカード](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF/commit/9d19b2301ffdac5fcff928a1275d0b0c9941c921) と [課題別の履歴探索データ](https://huggingface.co/zapabobouj/Muse-Glimmer-1.5-30B-MoE4-GGUF/blob/main/benchmarks/ngram.json) に DSV4.1-Flash-1214 の DSE1 利用を明記した。重みの変更はない。
 - Windows と Ubuntu の CUDA 統合エンジンを Flash-Next と Q4 Lite の形状別に構成する。NemoChonk の GGUF と NCX 専用パックは異なる読み込み先を用いる。先行ビルドで発生した Ubuntu の Inkling リンク順と CPU 版 NemoChonk 検査の量子化ライブラリ依存を修正した。
+
+## Windows ローカル実装と配布準備
+
+- 3-way 統合コミット `b3e586780` の後に SM86 での QSA の属性照会を修正した。実際の起動と同じテンプレート引数を使う。統合処理では既定値とリクエストの両方を含むバイアスを直接デコードとバッチ処理で使う。Flash-Next と Q4 Lite の両方で MSVC の構文検査を実行した。
+- モデル画面から MoE-4 を選び、QSA をオン、RAM 配置を 512 MiB に設定して常駐を確認した。Windows の RTX 3080 と RTX 5060 Ti の両方に同じプロセスが載り、日本語の 1+1 に GUI と CLI が 2 を返した。GUI は入力 163、停止記号を含む出力 2、137.263 / 24.331 tok/s。既設エンジンを使った短い動作確認であり、最終配布版の速度や他社比を示す値ではない。DeepSeek 1214 は 4 ファイルの事前確認までを実施した。
+- 外部のリンクからローカル画面を開く場合は、変更リクエストを送る前に同じオリジンからページを一度だけ取得する。変更リクエストの再送は行わない。ネイティブ版は Control の Python と検証した CUDA コンポーネントを使う。以前保存された外部アダプターの指定はネイティブ版で適用せず保持する。
+- RustXNG 1.2.0 の Full プロファイルでループバック起動と 43 エンジンの構成を確認した。speech.cpp 0.20.0 の実行ファイル、ライブラリと帰属表示を照合し、旧版に紛れた 404 応答を正規のライセンスで置き換えた。Irodori CPU 0.2.0 の v5 PDD、Hakua Memory 0.5.1 とスキルを維持した。
+- 8 言語で 0.13.1 のバナーを共通化した。Windows の通常版と All-in-One、Ubuntu の Flash-Next と Q4 Lite の配布物を個別に検証する。配布物と照合表の準備を終えてからタグを作る。

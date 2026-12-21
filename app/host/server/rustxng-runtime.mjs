@@ -8,8 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { findFreePort } from './ports.mjs';
 import { boundedJson } from './web-search-rustxng.mjs';
 
-export const RUSTXNG_VERSION = '0.70.1';
-export const RUSTXNG_SHA256 = '104ca96c156beaa1939985216a7a5ca32d4096ba382cb4c4fa117f1f951669de';
+export const RUSTXNG_VERSION = '1.2.0';
+export const RUSTXNG_COMMIT = '7de1960bd7ac8765dfec101305fad62ad78da6ad';
+export const RUSTXNG_SHA256 = '96b03b175ecf50c04b4207eb555a13910571619534bd8f6e3bd1b40664feca99';
 const RUSTXNG_GIT_URLS = new Set([
   'https://github.com/RustXNG/RustXNG',
   'https://github.com/sahenjp/RustXNG',

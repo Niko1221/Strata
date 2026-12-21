@@ -23,9 +23,22 @@ export function needsToken(input: RequestInfo | URL, init: RequestInit | undefin
 export function installHostToken(): void {
   if (typeof window === 'undefined' || (window.fetch as { strataToken?: boolean }).strataToken) return;
   const original = window.fetch.bind(window);
-  const wrapped = ((input: RequestInfo | URL, init?: RequestInit) => {
-    const token = hostToken();
-    if (!token || !needsToken(input, init, window.location.href)) return original(input, init);
+  // A link from another site opens the app without its launch token. Once
+  // loaded, the page itself can request a fresh copy from its own origin.
+  // Share that read across simultaneous actions. Never replay a write.
+  let pending: Promise<string> | undefined;
+  async function readOwnPage(): Promise<string> {
+    const page = await original('/index.html', { mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+    if (!page.ok || !page.headers.get('content-type')?.startsWith('text/html')) return '';
+    return /<meta name="strata-token" content="([a-f0-9]{64})">/.exec(await page.text())?.[1] ?? '';
+  }
+  const wrapped = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!needsToken(input, init, window.location.href)) return original(input, init);
+    const token = hostToken() || await (pending ??= readOwnPage().catch(() => ''));
+    if (!token) {
+      pending = undefined;
+      return original(input, init);
+    }
     const headers = new Headers(init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined));
     headers.set(TOKEN_HEADER, token);
     return original(input, { ...init, headers });

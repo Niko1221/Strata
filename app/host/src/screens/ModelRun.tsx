@@ -18,7 +18,7 @@ import { IMAGE_GENERATION_VISIBLE } from '../lib/features';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { ModelsScreen } from './Models';
 import { configDocument, configPatch, readConfig, type ConfigDocument } from '../lib/config';
-import { pinStrataEngineBackend } from '../lib/strata-engine-backend';
+import { offersExternalBackends, pinStrataEngineBackend } from '../lib/strata-engine-backend';
 import { useRequestOwner } from '../lib/use-request-owner';
 import { RUN_VARIANT_KEY, readLastLocalModel, rememberRunSelection, resolveLocalRunSelection, runModelSettings, type RunModelDraft } from '../lib/run-selection';
 import { contextTokens, estimate, execution } from '../lib/experience';
@@ -77,6 +77,7 @@ function LegacyModelRunScreen({ importFirst = false, importPath, preferredBacken
     selectionMissing?: boolean;
 }) {
     const engine = useStore(s => s.engine), hardware = useStore(s => s.hardware), library = useStore(s => s.library);
+    const allowExternal = offersExternalBackends(engine);
     const runtime = useStore(s => s.runtime);
     const [deviceChoice, setDeviceChoice] = useState('auto');
     const [customGpus, setCustomGpus] = useState<string[]>([]);
@@ -258,10 +259,10 @@ function LegacyModelRunScreen({ importFirst = false, importPath, preferredBacken
     useEffect(() => {
         if (!config || !model?.local || selectionPending || missingVariant)
             return;
-        const pinned = pinStrataEngineBackend(config, model, importBackendTarget.current === model.id ? preferredBackend : undefined);
+        const pinned = pinStrataEngineBackend(config, model, importBackendTarget.current === model.id ? preferredBackend : undefined, allowExternal);
         if (pinned !== config)
             update(pinned, false);
-    }, [preferredBackend, model?.id, model?.local, model?.quant, config?.expert?.['runtime.backend'], selectionPending, missingVariant]);
+    }, [allowExternal, preferredBackend, model?.id, model?.local, model?.quant, config?.expert?.['runtime.backend'], selectionPending, missingVariant]);
     useEffect(() => {
         if (!config || !model || !connected || selectionPending || missingVariant)
             return;
@@ -372,7 +373,7 @@ function LegacyModelRunScreen({ importFirst = false, importPath, preferredBacken
             navigate('models', next.local ? 'local' : undefined, { variant: id });
         if (id === model?.id) {
             if (config && model?.local) {
-                const pinned = pinStrataEngineBackend(config, model, hint);
+                const pinned = pinStrataEngineBackend(config, model, hint, allowExternal);
                 if (pinned !== config)
                     update(pinned, false);
             }

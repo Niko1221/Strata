@@ -107,6 +107,13 @@ jobs:
           '@
           $code | python -B -
           node app/desktop/scripts/prepare-harness-bundle.mjs
+          node app/desktop/scripts/stage-rustxng.mjs --execute
+          node app/desktop/scripts/stage-speech.mjs --execute
+          $ledger = 'app/desktop/scripts/irodori-source.json'
+          $installed = 'app/desktop/src-tauri/resources/harness/irodori-cpu/SOURCE.json'
+          if ((Get-Content -Raw $ledger).Replace("`r`n","`n") -cne (Get-Content -Raw $installed).Replace("`r`n","`n")) { throw 'Irodori provenance mismatch' }
+          Copy-Item -LiteralPath $ledger -Destination $installed -Force
+          node --input-type=module -e "import {verifyIrodori} from './app/desktop/scripts/stage-irodori.mjs'; verifyIrodori('app/desktop/src-tauri/resources/harness/irodori-cpu')"
       - name: Build the current Host and stage public icons
         shell: pwsh
         run: |

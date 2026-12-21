@@ -4,6 +4,13 @@
 
 > Windows 版の `Strata-0.13.1-windows-x64-setup.exe` は未公開のテスト候補です。
 
+## この版で使えるローカル機能
+
+- モデル画面で **Muse MoE / DeepSeek V4.1** を開き、**MoE-4** または **DeepSeek V4.1 Flash · 1214** を選びます。モデルを読み込む前に、GPU の役割と必要なファイルを確認できます。
+- 対応する Qwen3.8 Dense モデルの PQ2_0 と PTQ1_0、Spin8 と F16-K/Turbo-V は独自 CUDA エンジンで扱います。Windows のネイティブ版で外部の llama-server を起動する必要はありません。
+- [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1) と保存済みスキルを使用できます。[RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) は必要なときにこの PC で起動します。ウェブ検索の実行時には選択した検索先へ問い合わせます。
+- 読み上げは [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) と [Irodori CPU Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0) に対応します。Irodori では音声設定で v5 PDD の GGUF を選びます。以前の 866M MF v4.1 では読み上げが休止します。`strata tts --engine irodori --status` で構成を確認できます。
+
 ## Windows と Ubuntu の CUDA 版
 
 [Strata v0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) の Qwen4 更新をベースに、Hakua のモデル選択、GPU の割り当て、ローカルチャットを統合しています。アプリ、Terminal、Control、エンジンのリリース番号は共通です。

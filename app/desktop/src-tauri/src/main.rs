@@ -307,6 +307,31 @@ fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
                 cmd.env_remove(key);
             }
         }
+        // Local model data can be selected by the machine owner. In particular,
+        // do not inherit a Python executable, worker script or engine path here.
+        for name in [
+            "STRATA_MUSE_DENSE", "STRATA_MUSE_MOE4", "STRATA_MUSE_MOE4_Q8_0",
+            "STRATA_MUSE_QSA_INDEX", "STRATA_MUSE_DSV41_1214",
+            "STRATA_MUSE_JULIETTA_LAYER0", "STRATA_MUSE_JULIETTA_Q8_LAYER0",
+            "STRATA_MUSE_JULIETTA_DRAFT", "STRATA_MUSE_JULIETTA_Q8_DRAFT",
+            "STRATA_MUSE_JULIETTA_ENGRAM", "STRATA_MUSE_JULIETTA_Q8_ENGRAM",
+            "STRATA_MUSE_Q8_OVERLAY", "STRATA_IRODORI_MODEL",
+            "STRATA_WORKSPACE", "STRATA_MODELS_DIR", "STRATA_DOCUMENTS_DIR",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                if Path::new(&value).is_absolute()
+                    || (name == "STRATA_MUSE_QSA_INDEX" && (value == "off" || value == "auto"))
+                {
+                    cmd.env(name, value);
+                }
+            }
+        }
+        // A Windows install may have a separately installed component tree.
+        // Control remains responsible for selecting and validating the binaries.
+        #[cfg(windows)]
+        if res.join("components").join("engine").is_dir() {
+            cmd.env("STRATA_COMPONENTS_DIR", res.join("components"));
+        }
         cmd.env("STRATA_NATIVE_ONLY", "1");
     }
     cmd.env("STRATA_NO_ACQUIRE", "1");

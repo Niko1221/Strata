@@ -1,13 +1,37 @@
 {
-  "version": "0.19.0",
+  "version": "0.20.0",
   "source": "https://github.com/nyosegawa/speech.cpp",
-  "commit": "c659394d7",
+  "commit": "f1e4765a8d2d4c73f5393df331561af8be32b3f4",
+  "tree": "6c4ead7f0f4c28503e775f44c437282a5f8073bf",
+  "sourceArchiveSHA256": "8e890d4d70e7355e7b1e97a3947679894044cbe4b24dc251463ed5538c263152",
   "ggml": "2e0321200c448d94b3528ff69e432125967a8430",
-  "sha256": "48fd5f92e91ab8b67bb71881b5a85c96f9d770fde4911aa6bbb313c81653a44a",
+  "asset": "speech-0.20.0-windows-x64-vulkan.zip",
+  "assetSHA256": "cf375bfb105aa46ec982c041cd03826d7ff8aff98e31d2cc5cb103bafa3f30c2",
+  "checksumsSHA256": "b1825e9597f9476f183fa05cdb5014ad70f47329dc33849dbd3b6b0d5e1660fa",
+  "sha256": "2c8a1399d440f9d442f7177f0d5c8f7617f84362de9bcd2f684d16215706a7c9",
+  "libraries": {
+    "ggml-base.dll": "3329a7a8663d449446838387cd104c6080b6585fda2b99d6aa434f6dfd5d4c8a",
+    "ggml-cpu-alderlake.dll": "c9b178b9122a6b4d3ae3c1a8d558b9659f93ede8f483e937e77db4e008fb3f70",
+    "ggml-cpu-cannonlake.dll": "79bc65e77f826b2771dedfb1eaf6feaf81d73c1181474565e61c2178948fd3f7",
+    "ggml-cpu-cascadelake.dll": "18fb2b0806ffd894595b4e614ac8f4da28cbb1c97ea0b498a7da404a24035b4b",
+    "ggml-cpu-haswell.dll": "81a29e216edd88d2e8999473472ee2ea994000099a11a2ea3c62678630ebc6b3",
+    "ggml-cpu-icelake.dll": "8ee1f03110723876aaf8efe2ddc9029d9d008b1b60466bab565ea87ae2f09230",
+    "ggml-cpu-sandybridge.dll": "4fad157dcdc7e77a097987292120dcf2b8688a41d808ca3be9d3c3cdbcaaf483",
+    "ggml-cpu-skylakex.dll": "a6d3741f94e5321c4a59a3c7e22e91b801b9980aa8149868d1e2db685a759a30",
+    "ggml-cpu-sse42.dll": "e795bdbc6da423d031d4bebbb829502aba15782be3ffdac921210987569f74ea",
+    "ggml-cpu-x64.dll": "716613751e8eef9f1af0fd86f8ddac219e6a2c930ed7836651b9559cf4929935",
+    "ggml-vulkan.dll": "fa2a696e1e0683fff3b735e0e27f57632ff1dc9cf460968f3954afd1732bb4b0",
+    "ggml.dll": "cdcb2607487b50c45b54e9568202cc1e1cd7adbfbe28c3ee8dd3d9ae32f44883",
+    "speech.dll": "7a5fe06359b6e7e3c06aee60c57faa1ffa87f7cd5ad330f5a8b8df320d9543df"
+  },
+  "support": {
+    "speech.lib": "44b8918e63c45312cd623c58c255de8db62dd56a33c6505131c1897aafe095ed",
+    "speech.h": "d9954fb427168d18f0ba060ce8c492ec8dfb232cf21f7b7fc6f7ef3d2ec46157"
+  },
   "licenses": {
     "LICENSE": "688f8aca0abe167966d277ed00bd594a5a51b028a4fbc1516ff9de7ef05c521a",
-    "ggml/LICENSE": "d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed",
     "vendor/cpp-httplib/LICENSE": "4b45cbe16d7b71b89ae6127e26e0d90a029198ca5e958ad8e3d0b8bbed364d8b",
-    "vendor/miniaudio/LICENSE": "bde09ed161fef45da2194cba70601aab33ca6fdfe6eed2e3d95efd15b48561f9"
+    "vendor/miniaudio/LICENSE": "bde09ed161fef45da2194cba70601aab33ca6fdfe6eed2e3d95efd15b48561f9",
+    "ggml/LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
   }
 }

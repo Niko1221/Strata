@@ -2,7 +2,24 @@ import {useEffect, useRef, useState} from 'react';
 import {api, synthesizeSpeech} from './client';
 
 export const readAloudPath = '/api/speech/read-aloud';
-export type ReadAloud = {enabled:boolean;engine?:'speech'|'pdd';model?:string;voice?:string;voiceFile?:string;language?:string};
+export type ReadAloud = {
+  enabled:boolean;engine?:'speech'|'pdd';model?:string;voice?:string;voiceFile?:string;language?:string;
+  unavailable?:'model'|'voice'|'pdd';
+  irodori?:{available:boolean;version:string;modelConfigured:boolean};
+};
+
+export function canReadAloud(prefs:ReadAloud):boolean {
+  if (!prefs.enabled || prefs.unavailable) return false;
+  if (prefs.engine==='pdd') {
+    return prefs.irodori?.available!==false && Boolean(prefs.model || prefs.irodori?.modelConfigured);
+  }
+  return Boolean(prefs.model && prefs.voice);
+}
+
+// Older Hosts expose raw filesystem errors. Keep a missing audio file out of chat.
+export function missingSpeechFile(message:string):boolean {
+  return /\b(?:ENOENT|ENOTDIR)\b|Choose an existing local model or voice file|Choose a local file with a full path/i.test(message);
+}
 
 // Speak only the visible answer. Preserve Unicode characters at chunk boundaries.
 export function speechChunks(text:string): string[] {
@@ -49,16 +66,17 @@ export function useReadAloud(scope:string|undefined) {
     setProblem('');
     try {
       const prefs = await api.get<ReadAloud>(readAloudPath,task.signal);
-      if (!prefs.enabled || !prefs.model || !prefs.voice) return;
+      if (!canReadAloud(prefs)) return;
       setReading(true);
       for (const part of speechChunks(text)) {
         task.signal.throwIfAborted();
-        const audio = await synthesizeSpeech({engine:prefs.engine??'speech',model:prefs.model,voice:prefs.voice,voiceFile:prefs.voiceFile??'',
+        const audio = await synthesizeSpeech({engine:prefs.engine??'speech',model:prefs.model??'',voice:prefs.voice??'none',voiceFile:prefs.voiceFile??'',
           language:prefs.language??'',text:part},task.signal);
         await play(audio,task.signal);
       }
     } catch (error) {
-      if (!task.signal.aborted) setProblem(error instanceof Error ? error.message : String(error));
+      const message=error instanceof Error ? error.message : String(error);
+      if (!task.signal.aborted && !missingSpeechFile(message)) setProblem(message);
     } finally {
       if (active.current===task) {active.current=null;setReading(false);}
     }

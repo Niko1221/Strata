@@ -6,6 +6,7 @@ import re
 import os
 import stat
 import tempfile
+import tarfile
 import zipfile
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -22,7 +23,14 @@ def payload_names(tag: str) -> tuple[str, str]:
     return prefix + 'setup.exe', prefix + 'portable.zip'
 
 
-def contract(manifest: dict, tag: str, *, candidate: bool = False) -> tuple[str, str]:
+def additional_names(tag: str) -> tuple[str, str, str]:
+    payload_names(tag)  # validate before deriving any filenames
+    linux = f'Strata-{tag[1:]}-ubuntu-x86_64-cuda135-'
+    return (f'Strata-All-in-One-{tag}-windows-x64-cuda135.zip',
+            linux + 'flash-next.tar.gz', linux + 'q4-lite.tar.gz')
+
+
+def contract(manifest: dict, tag: str, *, candidate: bool = False) -> tuple[str, ...]:
     names = payload_names(tag)
     if (manifest.get('tag') != tag or manifest.get('product_version') != tag[1:]
             or manifest.get('distribution') != 'unsigned-manual'
@@ -34,32 +42,46 @@ def contract(manifest: dict, tag: str, *, candidate: bool = False) -> tuple[str,
     qualified = manifest.get('windows_qualified')
     if not isinstance(qualified, bool) or (not candidate and qualified is not True):
         raise ValueError('Windows release not qualified')
+    if 'additional_assets' in manifest or 'additional_assets_qualified' in manifest:
+        extra = additional_names(tag)
+        approved = manifest.get('additional_assets_qualified')
+        if manifest.get('additional_assets') != list(extra) or type(approved) is not bool:
+            raise ValueError('expected exactly the All-in-One and both Ubuntu assets with a separate approval')
+        if any(manifest.get(key) != tag[1:] for key in ('engine_version', 'engine_source_version', 'control_version', 'terminal_version')):
+            raise ValueError('additional assets require matching engine, Control and Terminal versions')
+        if not candidate and approved is not True:
+            raise ValueError('additional assets not qualified')
+        return (*names, *extra)
     return names
 
 
-def validate_receipt(data: bytes, names: tuple[str, str]) -> str:
+def validate_receipt(data: bytes, names: tuple[str, ...]) -> str:
     lines = data.splitlines(keepends=True)
-    if len(lines) != 2 or not all(
+    if len(data) > 1024 or len(lines) != len(names) or not all(
         any(re.fullmatch(rb'[0-9a-f]{64}  ' + re.escape(name.encode('ascii')) + b'\n', line) for line in lines)
         for name in names
     ):
-        raise ValueError('expected one strict checksum row for each Windows payload')
+        raise ValueError('expected one strict checksum row for each release payload')
     return hashlib.sha256(data).hexdigest()
 
 
 def load_manifest(path: Path) -> dict:
+    return parse_json(path.read_text(encoding='utf-8'))
+
+
+def parse_json(text: str | bytes) -> dict:
     def unique(items):
         if len(items) != len(dict(items)):
             raise ValueError('duplicate release manifest key')
         return dict(items)
 
-    data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+    data = json.loads(text, object_pairs_hook=unique)
     if not isinstance(data, dict):
         raise ValueError('release manifest must be an object')
     return data
 
 
-def verify_set(names: Iterable[str], opener: Callable[[str], BinaryIO], pin: str, payloads: tuple[str,str] = PAYLOADS) -> None:
+def verify_set(names: Iterable[str], opener: Callable[[str], BinaryIO], pin: str, payloads: tuple[str, ...] = PAYLOADS) -> None:
     expected = {*payloads, SUMS}
     if sorted(names) != sorted(expected):
         raise ValueError(f'expected only {sorted(expected)}')
@@ -67,6 +89,7 @@ def verify_set(names: Iterable[str], opener: Callable[[str], BinaryIO], pin: str
         receipt = stream.read(1025)
     if len(receipt) > 1024 or hashlib.sha256(receipt).hexdigest() != pin:
         raise ValueError('SHA256SUMS does not match independent pin')
+    validate_receipt(receipt, payloads)
     rows = []
     for name in payloads:
         with opener(name) as stream:
@@ -77,7 +100,7 @@ def verify_set(names: Iterable[str], opener: Callable[[str], BinaryIO], pin: str
             for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                 digest.update(chunk)
         rows.append(f'{digest.hexdigest()}  {name}\n'.encode('ascii'))
-    if receipt not in (b''.join(rows), b''.join(reversed(rows))):
+    if sorted(receipt.splitlines(keepends=True)) != sorted(rows):
         raise ValueError('invalid SHA256SUMS rows or payload mismatch')
 
 
@@ -93,7 +116,7 @@ def inspect_path(path: Path, directory: bool = False) -> os.stat_result:
     return info
 
 
-def verify(stage: Path, pin: str, payloads: tuple[str,str] = PAYLOADS) -> None:
+def verify(stage: Path, pin: str, payloads: tuple[str, ...] = PAYLOADS) -> None:
     if '..' in stage.parts:
         raise ValueError('parent traversal refused')
     stage = stage.absolute()
@@ -116,6 +139,8 @@ def verify(stage: Path, pin: str, payloads: tuple[str,str] = PAYLOADS) -> None:
     verify_set(os.listdir(stage), checked_open, pin, payloads)
     if set(os.listdir(stage)) != {*payloads, SUMS}:
         raise ValueError('stage changed')
+    if len(payloads) == 5:
+        verify_additional(stage, payloads)
 
 
 ROOT = Path(__file__).absolute().parents[2]
@@ -252,7 +277,8 @@ def build_stage(stage: Path, manifest_path: Path, installed: Path) -> str:
     plain_dir(manifest_path.absolute().parent)
     inspect_path(manifest_path)
     manifest = load_manifest(manifest_path)
-    names = contract(manifest, manifest.get('tag'), candidate=True)
+    # The app candidate always has its own two-payload receipt, even for a combined release.
+    names = contract(manifest, manifest.get('tag'), candidate=True)[:2]
     if manifest['windows_qualified'] is not False:
         raise ValueError('only an unqualified candidate may be staged')
     if not stage.is_absolute() or '..' in stage.parts or os.path.lexists(stage):
@@ -323,6 +349,374 @@ def build_stage(stage: Path, manifest_path: Path, installed: Path) -> str:
     return pin
 
 
+
+CUDA_DLLS = ('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
+GEOMETRIES = ('flash_next', 'q4_lite')
+COMPONENT_JSON = 'engine-component.json'
+Q4_FEATURES = {'strata_on_main', 'strata_q4s_tier', 'strata_spec_long_ctx'}
+FAMILIES = {'qwen4exp', 'qwen35moe', 'hy_v4_flash', 'qwen35', 'nemochonk', 'muse-glimmer',
+            'deepseek41', 'ncx', 'ling32', 'hy4', 'inkling2', 'ergo'}
+MAX_META = 12 * 1024 * 1024
+
+
+def component_dirs(version: str) -> tuple[str, str]:
+    folder = f'{version}-windows-x86_64-cuda-cuda13'
+    return f'components/engine/{folder}', f'components/shapes/q4_lite/engine/{folder}'
+
+
+def launch_files(version: str, portable_hash: str, pins: tuple[str, str]) -> dict[str, bytes]:
+    """A fresh per-user portable copy. Never modify an existing Strata installation."""
+    app = 'Strata-' + version + '-windows-x64-portable.zip'
+    identity = hashlib.sha256((portable_hash + ''.join(pins)).encode('ascii')).hexdigest()[:16]
+    destination = version + '-' + identity
+    roots = dict(zip(component_dirs(version), pins, strict=True))
+    prepare = '''# Run with the bundled isolated Python, after the application archive is verified.
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+
+source = Path(__file__).resolve().parent
+app = Path(sys.executable).resolve().parents[2]
+if not (app / 'strata-desktop.exe').is_file() or (app / 'components').exists():
+    raise SystemExit('Expected a fresh Strata portable installation')
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+for folder, pin in @@ROOTS@@.items():
+    target = app / folder
+    target.mkdir(parents=True)
+    manifest = target / 'engine-component.json'
+    shutil.copyfile(source / folder / manifest.name, manifest)
+    if digest(manifest) != pin:
+        raise SystemExit('Unexpected engine manifest')
+    for entry in json.loads(manifest.read_bytes())['files']:
+        name = entry['path']
+        path = target / name
+        if not path.resolve().is_relative_to(target):
+            raise SystemExit('Unexpected component path')
+        origin = source / ('cuda' if name in @@DLLS@@ else folder) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(origin, path)
+        if path.stat().st_size != entry['bytes'] or digest(path) != entry['sha256']:
+            raise SystemExit('Engine component verification failed: ' + name)
+(app / 'AIO-READY').write_text('@@ID@@', encoding='ascii')
+'''.replace('@@ROOTS@@', repr(roots)).replace('@@DLLS@@', repr(CUDA_DLLS)).replace('@@ID@@', destination).encode('ascii')
+    script = r'''@echo off
+setlocal DisableDelayedExpansion
+if not defined LOCALAPPDATA goto failed
+set "AIO_SRC=%~dp0"
+set "AIO_APP=%LOCALAPPDATA%\Strata\AIO\@@ID@@"
+if exist "%AIO_APP%\AIO-READY" goto launch
+if exist "%AIO_APP%" goto failed
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if ((Get-FileHash -LiteralPath (Join-Path $env:AIO_SRC '@@ZIP@@') -Algorithm SHA256).Hash -ne '@@HASH@@' -or (Get-FileHash -LiteralPath (Join-Path $env:AIO_SRC 'prepare.py') -Algorithm SHA256).Hash -ne '@@HELPER@@') { throw 'Strata input verification failed' }"
+if errorlevel 1 goto failed
+set "AIO_TMP=%AIO_APP%.partial-%RANDOM%-%RANDOM%"
+mkdir "%AIO_TMP%" || goto failed
+"%SystemRoot%\System32\tar.exe" -xf "%AIO_SRC%@@ZIP@@" -C "%AIO_TMP%" || goto failed
+"%AIO_TMP%\control\python\python.exe" -I -B "%AIO_SRC%prepare.py" || goto failed
+ren "%AIO_TMP%" "@@ID@@" || goto failed
+:launch
+if not exist "%AIO_APP%\strata-desktop.exe" goto failed
+set "STRATA_NATIVE_ONLY=1"
+set "STRATA_NO_ACQUIRE=1"
+start "" /D "%AIO_APP%" "%AIO_APP%\strata-desktop.exe"
+exit /b %errorlevel%
+:failed
+echo Strata could not start. Check the SHA256SUMS file, free space and the extracted files.
+pause
+exit /b 1
+'''.replace('@@ID@@', destination).replace('@@ZIP@@', app).replace('@@HASH@@', portable_hash).replace(
+        '@@HELPER@@', hashlib.sha256(prepare).hexdigest()).replace('\n', '\r\n').encode('ascii')
+    guide = f"""# Strata Hakua {version} for Windows x64
+
+Verify the downloaded ZIP against the release SHA256SUMS. Extract all files to a short local path.
+Close Strata and double-click Start-Strata.cmd. Windows 10 or 11 with tar.exe and Windows PowerShell is required.
+The first start verifies the portable ZIP and copies both CUDA 13.5 components to
+%LOCALAPPDATA%\\Strata\\AIO\\{destination}. Later starts reuse that copy.
+The regular installer is also included. It installs the app by itself.
+The files are unsigned. NVIDIA drivers and model weights are not included.
+
+## 日本語
+
+公開された SHA256SUMS と ZIP のハッシュを照合し、短いパスにすべて展開します。
+起動中の Strata を閉じて Start-Strata.cmd をダブルクリックしてください。
+初回起動時にポータブル版と CUDA 13.5 の両形状を検証してユーザー用フォルダーに配置します。
+同梱の通常インストーラーはアプリ本体用です。配布物は未署名です。ドライバーとモデルは含まれません。
+"""
+    return {'Start-Strata.cmd': script, 'prepare.py': prepare, 'INSTALL.md': guide.encode('utf-8')}
+
+
+def digest_path(path: Path) -> str:
+    with open_input(path) as src:
+        return hashlib.file_digest(src, 'sha256').hexdigest()
+
+
+def checksum_rows(hashes: dict[str, str]) -> bytes:
+    return ''.join(f'{hashes[name]}  {name}\n' for name in sorted(hashes)).encode('utf-8')
+
+
+def file_hashes(files: dict[str, Path]) -> dict[str, tuple[int, str]]:
+    return {name: (inspect_path(path).st_size, digest_path(path)) for name, path in files.items()}
+
+
+def verify_component(version: str, geometry: str, members: dict[str, tuple[int, str]],
+                     manifest_bytes: bytes, record_bytes: bytes, *, windows: bool) -> str:
+    m = parse_json(manifest_bytes)
+    r = parse_json(record_bytes)
+    q4 = geometry == 'q4_lite'
+    exe = 'strata.exe' if windows else 'strata'
+    platform = 'windows-x86_64' if windows else 'linux-x86_64'
+    proof = 'native-build.json' if windows else 'BUILD.json'
+    features = m.get('features', [])
+    if (m.get('id') != ('strata-q4-lite' if q4 else 'strata-engine')
+            or m.get('shape') != (geometry if q4 else None) or m.get('entrypoint') != exe
+            or m.get('version') != version or m.get('platform') != platform
+            or m.get('backend') != 'cuda' or m.get('variant') != 'cuda13'
+            or sorted(m.get('archs', [])) != ['sm_120', 'sm_86']
+            or not isinstance(features, list) or (set(features) & Q4_FEATURES) != (Q4_FEATURES if q4 else set())):
+        raise ValueError('wrong CUDA component identity or shape')
+    allowed = {exe, proof, *CUDA_DLLS} if windows else {
+        exe, proof, 'libcudart.so.13', 'libcublas.so.13', 'libcublasLt.so.13', 'SYSTEM-LIBS.txt'}
+    if not allowed.issubset(members):
+        raise ValueError('missing component files or CUDA runtime')
+    files = m.get('files')
+    if not isinstance(files, list):
+        raise ValueError('missing component inventory')
+    expected = {}
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
+            raise ValueError('invalid component file')
+        name = entry['path']
+        check_name(name)
+        if (name not in allowed and not re.fullmatch(r'(?:licenses|notices)/[\w.-]+\.(?:txt|md|json)', name)
+                and not (windows and re.fullmatch(r'(?:msvcp140(?:_atomic_wait)?|vcruntime140(?:_1)?)\.dll', name, re.I))
+                and not (not windows and re.fullmatch(r'lib(?:atomic|gomp)\.so\.1', name))):
+            raise ValueError(f'unapproved component file: {name}')
+        if name in expected or type(entry.get('bytes')) is not int or entry['bytes'] <= 0:
+            raise ValueError('duplicate or empty component file')
+        expected[name] = (entry['bytes'], entry.get('sha256'))
+    if members != expected:
+        raise ValueError('component content differs from its manifest')
+    commit = m.get('build_id')
+    recipe = r.get('recipe') if windows else r
+    if not isinstance(recipe, dict) or not isinstance(recipe.get('flags'), dict):
+        raise ValueError('missing native build recipe')
+    families = recipe.get('families')
+    if (not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit)
+            or r.get('sourceCommit') != commit or r.get('version') != version or r.get('sha256') != members[exe][1]
+            or recipe['flags'].get('STRATA_GEOMETRY') != geometry
+            or not isinstance(families, list) or sorted(families) != sorted(FAMILIES | ({geometry} if q4 else set()))):
+        raise ValueError('stale native build or mismatched family list')
+    if windows:
+        link = r.get('linkProvenance')
+        if (r.get('entrypoint') != exe or recipe.get('cudaToolkit') != '13.5'
+                or recipe.get('cudaArchs') != '86;120' or recipe.get('nativeOnly') is not True
+                or recipe.get('autoAcquire') is not False or recipe.get('externalDependencies') is not False
+                or not isinstance(link, dict) or link.get('complete') is not True
+                or any(link.get(k) is not False for k in ('ggml', 'llamaCpp', 'mmq'))
+                or not isinstance(link.get('inputs'), list) or not link['inputs']):
+            raise ValueError('missing native-only provenance')
+    elif (r.get('geometry') != geometry or r.get('archs') != '86-real;120-real'
+          or not re.search(r'release 13\.5,', r.get('nvcc', ''))):
+        raise ValueError('incorrect Ubuntu CUDA build')
+    return commit
+
+
+def zip_members(archive: zipfile.ZipFile, *, portable: bool = False) -> dict[str, zipfile.ZipInfo]:
+    items = {}
+    for entry in archive.infolist():
+        name = entry.filename
+        if (entry.is_dir() or entry.flag_bits & 1 or entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                or entry.orig_filename != name or name.casefold() in items):
+            raise ValueError(f'unsafe or duplicate ZIP member: {name}')
+        if not portable or name != VECTOR:
+            check_name(name)
+        items[name.casefold()] = entry
+    return {item.filename: item for item in items.values()}
+
+
+def verify_portable(archive_path: Path, version: str) -> None:
+    with open_input(archive_path) as src, zipfile.ZipFile(src) as archive:
+        files = zip_members(archive, portable=True)
+        required = {SHELL, 'control/python/python.exe', 'node/node.exe', 'host/package.json',
+                    'host/dist/index.html', 'host/server/index.mjs', 'control/VERSION'}
+        if not required.issubset(files) or any(name.casefold().startswith('components/') for name in files):
+            raise ValueError('portable app is incomplete or contains embedded components')
+        if (archive.read('control/VERSION').decode('utf-8').strip() != version
+                or parse_json(archive.read('host/package.json')).get('version') != version):
+            raise ValueError('portable application version differs')
+        for name in (SHELL, 'control/python/python.exe', 'node/node.exe'):
+            with archive.open(name) as member:
+                if member.read(2) != b'MZ':
+                    raise ValueError('invalid portable executable')
+        if VECTOR in files and hashlib.sha256(archive.read(VECTOR)).hexdigest() != VECTOR_SHA256:
+            raise ValueError('unapproved portable projection')
+        if archive.testzip() is not None:
+            raise ValueError('corrupt portable ZIP')
+
+
+def verify_all_in_one(path: Path, version: str, app_hashes: dict[str, str],
+                      expected_pins: tuple[str, str] | None = None) -> str:
+    with open_input(path) as src, zipfile.ZipFile(src) as archive:
+        entries = zip_members(archive)
+        def metadata(name: str) -> bytes:
+            if name not in entries or entries[name].file_size > MAX_META:
+                raise ValueError(f'missing or oversize bundle metadata: {name}')
+            return archive.read(name)
+
+        hashes = {}
+        for name, entry in entries.items():
+            if name == SUMS:
+                continue
+            with archive.open(entry) as stream:
+                hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if metadata(SUMS) != checksum_rows(hashes):
+            raise ValueError('wrong internal All-in-One checksums')
+        if any(hashes.get(k) != v for k, v in app_hashes.items()):
+            raise ValueError('All-in-One does not contain the approved Windows app')
+        paths = component_dirs(version)
+        pins = tuple(hashes.get(f'{p}/{COMPONENT_JSON}') for p in paths)
+        if None in pins or (expected_pins and pins != expected_pins):
+            raise ValueError('wrong Windows component manifest pins')
+        startup = launch_files(version, app_hashes[payload_names('v' + version)[1]], pins)
+        if any(metadata(name) != data for name, data in startup.items()):
+            raise ValueError('unapproved All-in-One startup files')
+        shared = {f'cuda/{dll}' for dll in CUDA_DLLS}
+        roots = set(app_hashes) | set(startup) | shared
+        if not roots.issubset(hashes) or any(n not in roots and not n.startswith(tuple(p + '/' for p in paths)) for n in hashes):
+            raise ValueError('unexpected All-in-One inventory')
+        commits = set()
+        for geometry, directory in zip(GEOMETRIES, paths, strict=True):
+            prefix = directory + '/'
+            members = {name[len(prefix):]: (entries[name].file_size, hashes[name])
+                       for name in hashes if name.startswith(prefix) and name != prefix + COMPONENT_JSON}
+            if any(n in members for n in CUDA_DLLS):
+                raise ValueError('expected exactly one shared CUDA DLL set')
+            members.update({dll: (entries['cuda/' + dll].file_size, hashes['cuda/' + dll]) for dll in CUDA_DLLS})
+            commits.add(verify_component(version, geometry, members, metadata(prefix + COMPONENT_JSON),
+                                         metadata(prefix + 'native-build.json'), windows=True))
+        if len(commits) != 1:
+            raise ValueError('Windows engine source mismatch')
+        return commits.pop()
+
+
+def verify_ubuntu(path: Path, version: str, geometry: str) -> str:
+    members, metadata, names = {}, {}, set()
+    with open_input(path) as source, tarfile.open(fileobj=source, mode='r|gz') as archive:
+        for item in archive:
+            name = item.name
+            check_name(name)
+            if not item.isfile() or name.casefold() in names:
+                raise ValueError('unsafe or duplicate Ubuntu archive member')
+            names.add(name.casefold())
+            with archive.extractfile(item) as stream:
+                if name in (COMPONENT_JSON, 'BUILD.json'):
+                    if item.size > MAX_META:
+                        raise ValueError('oversize component metadata')
+                    metadata[name] = stream.read()
+                    data = hashlib.sha256(metadata[name])
+                else:
+                    head = stream.read(4)
+                    if name == 'strata' and (not item.mode & 0o111 or head != b'\x7fELF'):
+                        raise ValueError('Ubuntu entry point is not executable ELF')
+                    data = hashlib.sha256(head)
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        data.update(chunk)
+                if name != COMPONENT_JSON:
+                    members[name] = (item.size, data.hexdigest())
+    if set(metadata) != {COMPONENT_JSON, 'BUILD.json'}:
+        raise ValueError('missing Ubuntu manifest or build record')
+    return verify_component(version, geometry, members, metadata[COMPONENT_JSON], metadata['BUILD.json'], windows=False)
+
+
+def verify_additional(stage: Path, names: tuple[str, ...]) -> None:
+    setup, portable, aio, flash, q4 = names
+    version = setup[len('Strata-'):-len('-windows-x64-setup.exe')]
+    verify_portable(stage / portable, version)
+    commit = verify_all_in_one(stage / aio, version, {name: digest_path(stage / name) for name in (setup, portable)})
+    for name, geometry in zip((flash, q4), GEOMETRIES, strict=True):
+        if verify_ubuntu(stage / name, version, geometry) != commit:
+            raise ValueError('Ubuntu and Windows engine source mismatch')
+
+
+def build_all_in_one(output: Path, manifest_path: Path, app: Path, app_pin: str,
+                     components: tuple[Path, Path], pins: tuple[str, str], dry_run: bool = False) -> tuple[str, str]:
+    manifest = load_manifest(manifest_path)
+    names = contract(manifest, manifest.get('tag'), candidate=True)
+    if len(names) != 5 or manifest['additional_assets_qualified'] is not False:
+        raise ValueError('declare the unqualified additional release assets before packaging')
+    if not output.is_absolute() or '..' in output.parts or os.path.lexists(output):
+        raise ValueError('provide a fresh absolute All-in-One output directory')
+    plain_dir(output.parent)
+    roots = (ROOT, app, *components, output)
+    for i, path in enumerate(roots):
+        if path != output:
+            plain_dir(path)
+        if any(path.is_relative_to(other) or other.is_relative_to(path) for other in roots[:i]):
+            raise ValueError('all input and output trees must be separate')
+    version = manifest['product_version']
+    verify(app, app_pin, names[:2])
+    verify_portable(app / names[1], version)
+    with open_input(app / names[0]) as stream:
+        if stream.read(2) != b'MZ':
+            raise ValueError('invalid Windows installer')
+    inputs = {name: app / name for name in names[:2]}
+    commits = set()
+    for directory, geometry, component, pin in zip(component_dirs(version), GEOMETRIES, components, pins, strict=True):
+        members = inventory(component)
+        if COMPONENT_JSON not in members or 'native-build.json' not in members or digest_path(members[COMPONENT_JSON]) != pin:
+            raise ValueError('missing or unapproved component manifest')
+        hashes = file_hashes(members)
+        hashes.pop(COMPONENT_JSON)
+        commits.add(verify_component(version, geometry, hashes, members[COMPONENT_JSON].read_bytes(),
+                                     members['native-build.json'].read_bytes(), windows=True))
+        for name, source in members.items():
+            if name in CUDA_DLLS:
+                shared = 'cuda/' + name
+                if shared in inputs and digest_path(inputs[shared]) != hashes[name][1]:
+                    raise ValueError('Windows components disagree on a CUDA DLL')
+                inputs[shared] = source
+            else:
+                inputs[directory + '/' + name] = source
+    if len(commits) != 1:
+        raise ValueError('Windows engine source mismatch')
+    if dry_run:
+        return names[2], ''
+    app_hashes = {name: digest_path(app / name) for name in names[:2]}
+    if validate_receipt((app / SUMS).read_bytes(), names[:2]) != app_pin:
+        raise ValueError('application receipt changed during packaging')
+    for name, digest in app_hashes.items():
+        if f'{digest}  {name}\n'.encode('ascii') not in (app / SUMS).read_bytes().splitlines(keepends=True):
+            raise ValueError('application bytes changed during packaging')
+    with tempfile.TemporaryDirectory(prefix='aio-', dir=output.parent) as scratch:
+        ready = Path(scratch) / 'ready'
+        ready.mkdir()
+        path = ready / names[2]
+        with zipfile.ZipFile(path, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            hashes = {}
+            for name in sorted(inputs):
+                with open_input(inputs[name]) as src, archive.open(name, 'w') as member:
+                    hashes[name] = stream_copy(src, member)
+            for name, content in launch_files(version, app_hashes[names[1]], pins).items():
+                archive.writestr(name, content)
+                hashes[name] = hashlib.sha256(content).hexdigest()
+            archive.writestr(SUMS, checksum_rows(hashes))
+        verify_all_in_one(path, version, app_hashes, pins)
+        digest = digest_path(path)
+        if os.path.lexists(output):
+            raise ValueError('All-in-One output already exists')
+        ready.rename(output)
+    return names[2], digest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', type=Path, nargs='?')
@@ -332,7 +726,23 @@ def main() -> None:
     parser.add_argument('--candidate', action='store_true', help='check the candidate declaration without qualifying a release')
     parser.add_argument('--build-stage', type=Path, help='assemble a fresh unsigned candidate outside this checkout')
     parser.add_argument('--installed', type=Path, help='isolated current NSIS installation for byte comparison')
+    parser.add_argument('--build-all-in-one', type=Path, help='assemble a fresh native-only Windows bundle')
+    parser.add_argument('--app-stage', type=Path)
+    parser.add_argument('--app-sums-sha256')
+    parser.add_argument('--flash-component', type=Path)
+    parser.add_argument('--flash-manifest-sha256')
+    parser.add_argument('--q4-component', type=Path)
+    parser.add_argument('--q4-manifest-sha256')
+    parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
+    bundle_inputs = (args.app_stage, args.app_sums_sha256, args.flash_component, args.flash_manifest_sha256,
+                     args.q4_component, args.q4_manifest_sha256)
+    if args.build_all_in_one:
+        if (not args.manifest or not all(bundle_inputs) or args.stage or args.tag or args.candidate or args.sums_sha256
+                or args.installed or args.build_stage):
+            parser.error('All-in-One requires a manifest, an app stage, both engine components and independent pins')
+    elif any(value is not None for value in bundle_inputs) or args.dry_run:
+        parser.error('All-in-One options require --build-all-in-one')
     if args.build_stage:
         if not args.installed or not args.manifest or args.stage or args.tag or args.candidate or args.sums_sha256:
             parser.error('--build-stage requires only --installed and --manifest')
@@ -343,6 +753,12 @@ def main() -> None:
     if args.tag and not args.manifest:
         parser.error('--tag requires --manifest')
     try:
+        if args.build_all_in_one:
+            name, digest = build_all_in_one(args.build_all_in_one, args.manifest, args.app_stage, args.app_sums_sha256,
+                                            (args.flash_component, args.q4_component),
+                                            (args.flash_manifest_sha256, args.q4_manifest_sha256), args.dry_run)
+            print(f'{digest}  {name}' if digest else f'Inputs verified for {name}. Nothing written.')
+            return
         if args.build_stage:
             digest = build_stage(args.build_stage, args.manifest, args.installed)
             print(f'Unsigned candidate staged. SHA256SUMS digest {digest}. No release qualification or publication.')
@@ -367,10 +783,10 @@ def main() -> None:
             parser.error('legacy verification requires a stage and independent --sums-sha256')
         if args.stage:
             verify(args.stage, pin, names)
-            print('Verified unsigned Windows payloads. Updater approval is separate.')
+            print('Verified unsigned manual release payloads. Updater approval is separate.')
         else:
             print(f'Verified qualified manifest and frozen checksums for {tag}. Payloads still need verification.')
-    except (OSError, ValueError, TypeError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, TypeError, zipfile.BadZipFile, tarfile.TarError) as exc:
         parser.exit(1, f'FAIL: {exc}\n')
 
 

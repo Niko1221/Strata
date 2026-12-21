@@ -14,6 +14,26 @@ const q8Key = key => key === q8 || key === q8Route || key === q8Draft || key ===
 const configured = path => typeof path === 'string' && !path.includes('\0') && isAbsolute(path);
 const identity = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
 
+// A native-only packaged app deliberately drops inherited executable paths.
+// Derive both workers from the selected Control and use its verified CUDA engine.
+export async function localRuntime(bundle, control, env = process.env) {
+  if (env.STRATA_PACKAGED !== '1' || env.STRATA_NATIVE_ONLY !== '1') return env;
+  const local = {...env};
+  for (const key of ['STRATA_MUSE_SCRIPT','STRATA_MUSE_PYTHON','STRATA_MUSE_ENGINE']) delete local[key];
+  if (!configured(bundle?.dir) || !configured(bundle?.python) || !control ||
+      ![local.STRATA_MUSE_DENSE,local.STRATA_MUSE_MOE4,local.STRATA_MUSE_MOE4_Q8_0,local.STRATA_MUSE_DSV41_1214].some(configured)) return local;
+  const status = await control.engine({backend:'cuda'}).catch(()=>null);
+  const engine = status?.engine;
+  if (!status?.usable || engine?.backend !== 'cuda' || engine.id !== 'strata-engine' ||
+      !configured(engine.exe) || !configured(engine.root) ||
+      !['strata.exe','strata'].includes(engine.entrypoint) ||
+      identity(engine.exe) !== identity(join(engine.root,engine.entrypoint))) return local;
+  local.STRATA_MUSE_PYTHON = bundle.python;
+  local.STRATA_MUSE_SCRIPT = join(bundle.dir,'strata_cli','muse_bench.py');
+  local.STRATA_MUSE_ENGINE = engine.exe;
+  return local;
+}
+
 // Only the local operator can configure paths. HTTP clients select a preset.
 export function presets(env = process.env) {
   if (![env.STRATA_MUSE_PYTHON, env.STRATA_MUSE_SCRIPT, env.STRATA_MUSE_ENGINE].every(configured)) return [];

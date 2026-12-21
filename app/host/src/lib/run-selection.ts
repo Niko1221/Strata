@@ -1,6 +1,6 @@
 import { readConfig } from './config';
 import { defaultProfileKey, recommendedConfig, type RunProfiles } from './run-profiles';
-import { pinStrataEngineBackend } from './strata-engine-backend';
+import { offersExternalBackends, pinStrataEngineBackend } from './strata-engine-backend';
 import type { EngineConfig, Hardware, ImageModelChoice, ModelVariant } from './types';
 
 /** The viewed local model is independent of the Host's current/loaded engine. */
@@ -43,11 +43,12 @@ export interface RunModelDraft {
 
 /** Restore this identity's draft/default without applying settings or starting an engine. */
 export function runModelSettings(model: ModelVariant, engine: EngineConfig, hardware: Hardware, profiles: RunProfiles, computer: string | null, previous?: RunModelDraft, backendHint?: string): RunModelDraft {
+    const allowExternal = offersExternalBackends(engine);
     if (previous) {
         let restored;
         try { restored = previous.draft ? readConfig(previous.draft) : null; }
         catch { return previous; } // Keep invalid JSON available for correction in its own model.
-        const pinned = restored ? pinStrataEngineBackend(restored, model, backendHint) : null;
+        const pinned = restored ? pinStrataEngineBackend(restored, model, backendHint, allowExternal) : null;
         return { ...previous, draft: pinned ? JSON.stringify(pinned, null, 2) : previous.draft };
     }
     const profileId = computer === null ? undefined : profiles.defaults[defaultProfileKey(computer, model.id)];
@@ -59,5 +60,5 @@ export function runModelSettings(model: ModelVariant, engine: EngineConfig, hard
         config.beginner.contextLength = `${context}k`;
         config.expert['ctx.length'] = `${context}K`;
     }
-    return { draft: JSON.stringify(pinStrataEngineBackend(config, model, backendHint), null, 2), profile: profile?.id ?? 'current', image: profile?.imageModel ?? 'off' };
+    return { draft: JSON.stringify(pinStrataEngineBackend(config, model, backendHint, allowExternal), null, 2), profile: profile?.id ?? 'current', image: profile?.imageModel ?? 'off' };
 }

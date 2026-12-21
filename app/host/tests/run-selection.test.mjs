@@ -99,3 +99,16 @@ test('a default pointing at another identity or computer cannot supply its setti
     }
     assert.equal(runModelSettings(q36, engine, hardware, { ...profiles, defaults: { 'other\nq36': 'daily' } }, 'other').profile, 'current');
 });
+
+test('native-only import and draft restore keep the saved profile and never choose a legacy adapter', () => {
+    const nativeEngine = { expert: engine.expert.map(field => field.id === 'runtime.backend'
+        ? { ...field, options: ['Automatic'], value: 'PrismML' } : field) };
+    for (const [quant, hint] of [['PQ2_0', 'PrismML'], ['PTQ1_0', 'TurboQuant']]) {
+        const variant = { ...hikari, quant };
+        const first = runModelSettings(variant, nativeEngine, hardware, profiles, 'pc', undefined, hint);
+        assert.equal(JSON.parse(first.draft).expert['runtime.backend'], 'Automatic');
+        const previous = { ...first, draft: JSON.stringify(config) };
+        const restored = runModelSettings(variant, nativeEngine, hardware, profiles, 'pc', previous, 'BasinKV');
+        assert.deepEqual(JSON.parse(restored.draft), config);
+    }
+});

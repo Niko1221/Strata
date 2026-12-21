@@ -1,6 +1,23 @@
 import {spawn} from 'node:child_process';
-import {existsSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync,lstatSync,readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
+
+// zapabob/irodori-CPU-windows v0.2.0, reviewed in desktop/scripts/irodori-source.json.
+export const PDD_VERSION = '0.2.0';
+export const PDD_WORKER_SHA256 = 'e256d1a39b6b6d70771ed74c9164e6be6a5549473f1d817ece89a0cc9e861096';
+
+export function findPddWorker() {
+  if (process.platform !== 'win32' || process.arch !== 'x64') return;
+  const path = ['../../harness','../../desktop/src-tauri/resources/harness']
+    .map(root=>resolve(import.meta.dirname,root,'irodori-cpu/bin/irodori-cpu-worker.exe')).find(existsSync);
+  if (!path) return;
+  try {
+    const file = lstatSync(path);
+    if (file.isFile() && file.size === 1589760 &&
+        createHash('sha256').update(readFileSync(path)).digest('hex') === PDD_WORKER_SHA256) return path;
+  } catch { /* A missing or unreadable worker is unavailable. */ }
+}
 
 function wave(rate, chunks, size) {
   const h = Buffer.alloc(44);
@@ -12,11 +29,10 @@ function wave(rate, chunks, size) {
   return Buffer.concat([h,...chunks]);
 }
 
-// Windows launcher at 2e1cc463: CPU only, no --device or --add-voice.
+// The Windows worker accepts JSONL over stdin. No server, model pull or reference voice.
 export async function runPdd(model,text,signal,launch=spawn) {
-  const binary = ['../../harness','../../desktop/src-tauri/resources/harness']
-    .map(root=>resolve(import.meta.dirname,root,'irodori-cpu/bin/irodori-cpu-worker.exe')).find(existsSync);
-  if (!binary && launch===spawn) throw new Error('Irodori PDD startup failed: irodori-cpu-worker.exe missing.');
+  const binary = findPddWorker();
+  if (!binary && launch===spawn) throw new Error('Irodori TTS for Windows is missing or its worker has changed.');
   signal.throwIfAborted();
   return new Promise((resolveAudio,reject)=>{
     const child = launch(binary,['worker',model,'--threads','2','--precision','int8','--low-memory'],

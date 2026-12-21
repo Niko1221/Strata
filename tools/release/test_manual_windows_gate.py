@@ -4,6 +4,8 @@ import json
 import os
 import sys
 import tempfile
+import runpy
+import tarfile
 import zipfile
 import stat
 import unittest
@@ -328,12 +330,190 @@ class CandidateStage(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
+    def test_combined_manifest_still_stages_only_the_normal_app(self):
+        self.data.update(additional_assets=list(gate.additional_names('v0.13.1')), additional_assets_qualified=False,
+                         engine_version='0.13.1', engine_source_version='0.13.1', control_version='0.13.1', terminal_version='0.13.1')
+        self.write(self.manifest, json.dumps(self.data).encode())
+        pin = self.build()
+        gate.verify(self.stage, pin, self.names)
+        self.assertEqual(set(os.listdir(self.stage)), {*self.names, gate.SUMS})
+
     def test_no_mixed_cli_modes(self):
         argv = ['gate', '--build-stage', str(self.stage), '--manifest', str(self.manifest), '--installed', str(self.installed)]
         for flags in (['--candidate'], ['--tag', 'v0.13.1'], ['--sums-sha256', 'a' * 64], ['check']):
             with patch.object(sys, 'argv', argv + flags), patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
                 gate.main()
         self.assertFalse(self.stage.exists())
+
+
+
+class AdditionalAssets(unittest.TestCase):
+    """Inert file and archive fixtures. No CUDA image or installer is launched."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.tag = 'v0.13.1'
+        self.version = self.tag[1:]
+        self.commit = 'a' * 40
+        self.base = gate.payload_names(self.tag)
+        self.extra = gate.additional_names(self.tag)
+        self.data = dict(tag=self.tag, product_version=self.version, distribution='unsigned-manual',
+                         engine_version=self.version, engine_source_version=self.version, control_version=self.version,
+                         terminal_version=self.version, installer_names=[self.base[0]], assets=[*self.base, gate.SUMS],
+                         windows_qualified=False, additional_assets=list(self.extra), additional_assets_qualified=False)
+        self.declaration = self.root / 'release.json'
+        self.declaration.write_text(json.dumps(self.data), encoding='utf-8')
+        self.app = self.root / 'app'
+        self.app.mkdir()
+        (self.app / self.base[0]).write_bytes(b'MZsetup')
+        with zipfile.ZipFile(self.app / self.base[1], 'x') as app:
+            for name in (gate.SHELL, 'node/node.exe', 'control/python/python.exe'):
+                app.writestr(name, b'MZinert')
+            app.writestr('host/package.json', json.dumps({'version': self.version}))
+            app.writestr('host/server/index.mjs', b'host')
+            app.writestr('host/dist/index.html', b'UI')
+            app.writestr('control/VERSION', self.version)
+        self.app_hashes = {name: digest((self.app / name).read_bytes()) for name in self.base}
+        receipt = gate.checksum_rows(self.app_hashes)
+        (self.app / gate.SUMS).write_bytes(receipt)
+        self.app_pin = digest(receipt)
+        self.components = tuple(self.root / shape for shape in gate.GEOMETRIES)
+        self.pins = []
+        for folder, shape in zip(self.components, gate.GEOMETRIES, strict=True):
+            folder.mkdir()
+            contents = self.component(shape)
+            for name, body in contents.items():
+                (folder / name).write_bytes(body)
+            self.pins.append(digest(contents[gate.COMPONENT_JSON]))
+        self.output = self.root / 'bundle'
+
+    def component(self, shape, windows=True, commit=None, alter_dll=False):
+        commit = commit or self.commit
+        q4 = shape == 'q4_lite'
+        exe = 'strata.exe' if windows else 'strata'
+        contents = {exe: (b'MZ' if windows else b'\x7fELF') + shape.encode()}
+        recipe = dict(flags=dict(STRATA_GEOMETRY=shape),
+                      families=sorted(gate.FAMILIES | ({shape} if q4 else set())))
+        record = dict(version=self.version, sha256=digest(contents[exe]), sourceCommit=commit)
+        if windows:
+            for dll in gate.CUDA_DLLS:
+                contents[dll] = b'MZ' + dll.encode() + (b'changed' if alter_dll else b'')
+            record.update(entrypoint=exe, recipe=dict(recipe, cudaToolkit='13.5', cudaArchs='86;120',
+                          nativeOnly=True, autoAcquire=False, externalDependencies=False),
+                          linkProvenance=dict(complete=True, ggml=False, llamaCpp=False, mmq=False,
+                                              inputs=[dict(name='build/fixture.obj', sha256='1' * 64)]))
+            contents['native-build.json'] = json.dumps(record).encode()
+        else:
+            for so in ('libcudart.so.13', 'libcublas.so.13', 'libcublasLt.so.13'):
+                contents[so] = b'\x7fELF' + so.encode()
+            contents['SYSTEM-LIBS.txt'] = b'libc.so.6\n'
+            record.update(**recipe, geometry=shape, archs='86-real;120-real', nvcc='release 13.5, fixture')
+            contents['BUILD.json'] = json.dumps(record).encode()
+        manifest = dict(id='strata-q4-lite' if q4 else 'strata-engine', version=self.version,
+                        backend='cuda', variant='cuda13', platform=('windows' if windows else 'linux') + '-x86_64',
+                        archs=['sm_86', 'sm_120'], build_id=commit, entrypoint=exe, signature=None,
+                        files=[dict(path=name, bytes=len(body), sha256=digest(body)) for name, body in contents.items()])
+        if q4:
+            manifest.update(shape=shape, features=sorted(gate.Q4_FEATURES))
+        contents[gate.COMPONENT_JSON] = json.dumps(manifest).encode()
+        return contents
+
+    def build(self, dry_run=False):
+        return gate.build_all_in_one(self.output, self.declaration, self.app, self.app_pin, self.components,
+                                     tuple(self.pins), dry_run)
+
+    def write_linux(self, path, shape, *, mode=0o755, commit=None):
+        with tarfile.open(path, 'w:gz') as archive:
+            for name, body in self.component(shape, windows=False, commit=commit).items():
+                member = tarfile.TarInfo(name)
+                member.size = len(body)
+                member.mode = mode if name == 'strata' else 0o644
+                archive.addfile(member, io.BytesIO(body))
+
+    def test_distinct_explicit_approval(self):
+        names = (*self.base, *self.extra)
+        self.assertEqual(gate.contract(self.data, self.tag, candidate=True), names)
+        qualified = dict(self.data, windows_qualified=True)
+        with self.assertRaisesRegex(ValueError, 'additional assets not qualified'):
+            gate.contract(qualified, self.tag)
+        self.assertEqual(gate.contract(dict(qualified, additional_assets_qualified=True), self.tag), names)
+        for bad in [dict(additional_assets_qualified=1), dict(additional_assets_qualified='true'),
+                    dict(additional_assets=[]), dict(additional_assets=[*self.extra, 'unexpected']),
+                    dict(additional_assets=[self.extra[0]] * 3), dict(engine_version='0.12.7')]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.contract(dict(qualified, **bad), self.tag, candidate=True)
+        del qualified['additional_assets']
+        with self.assertRaises(ValueError):
+            gate.contract(qualified, self.tag, candidate=True)
+
+    def test_single_click_extracts_both_complete_component_layouts(self):
+        self.assertEqual(self.build(dry_run=True), (self.extra[0], ''))
+        self.assertFalse(self.output.exists())
+        name, sha = self.build()
+        self.assertEqual(name, self.extra[0])
+        self.assertEqual(sha, digest((self.output / name).read_bytes()))
+        extracted = self.root / 'extracted'
+        target = self.root / 'portable'
+        with zipfile.ZipFile(self.output / name) as bundle:
+            self.assertEqual(len([p for p in bundle.namelist() if p.endswith('.dll')]), 3)
+            self.assertIn('Start-Strata.cmd', bundle.namelist())
+            bundle.extractall(extracted)
+        with zipfile.ZipFile(extracted / self.base[1]) as portable:
+            portable.extractall(target)
+        with patch.object(sys, 'executable', str(target / 'control/python/python.exe')):
+            runpy.run_path(str(extracted / 'prepare.py'))
+        self.assertTrue((target / 'AIO-READY').is_file())
+        for source, destination in zip(self.components, gate.component_dirs(self.version), strict=True):
+            self.assertEqual(gate.file_hashes(gate.inventory(source)), gate.file_hashes(gate.inventory(target / destination)))
+        with self.assertRaises(ValueError):
+            self.build()
+
+    def test_wrong_pin_or_component_rejected_before_writing(self):
+        originals = list(self.pins)
+        self.pins.reverse()
+        with self.assertRaises(ValueError):
+            self.build()
+        self.pins = originals
+        changed = self.component('q4_lite', alter_dll=True)
+        self.pins[1] = digest(changed[gate.COMPONENT_JSON])
+        for name, body in changed.items():
+            (self.components[1] / name).write_bytes(body)
+        with self.assertRaisesRegex(ValueError, 'CUDA DLL'):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_repacked_launcher_refused_even_with_updated_inner_hash(self):
+        name, _ = self.build()
+        with zipfile.ZipFile(self.output / name) as bundle:
+            files = {entry: bundle.read(entry) for entry in bundle.namelist() if entry != gate.SUMS}
+        files['Start-Strata.cmd'] = b'changed'
+        files[gate.SUMS] = gate.checksum_rows({k: digest(v) for k, v in files.items()})
+        path = self.root / 'repacked.zip'
+        with zipfile.ZipFile(path, 'x') as altered:
+            for member, data in files.items():
+                altered.writestr(member, data)
+        with self.assertRaisesRegex(ValueError, 'startup files'):
+            gate.verify_all_in_one(path, self.version, self.app_hashes)
+
+    def test_strict_combined_release_and_replaced_tar(self):
+        self.build()
+        stage = self.output
+        for name in self.base:
+            (stage / name).write_bytes((self.app / name).read_bytes())
+        for name, geometry in zip(self.extra[1:], gate.GEOMETRIES, strict=True):
+            self.write_linux(stage / name, geometry)
+        names = (*self.base, *self.extra)
+        def verify():
+            receipt = gate.checksum_rows({name: digest((stage / name).read_bytes()) for name in names})
+            (stage / gate.SUMS).write_bytes(receipt)
+            gate.verify(stage, digest(receipt), names)
+        verify()
+        for opts in (dict(shape='flash_next'),dict(shape='q4_lite', mode=0o644),dict(shape='q4_lite', commit='b' * 40)):
+            self.write_linux(stage / names[-1], **opts)
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                verify()
 
 
 if __name__ == '__main__':

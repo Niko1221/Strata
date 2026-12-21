@@ -1,5 +1,6 @@
 import { useMuseChat, museTitle, phaseName, museControl, museText } from '../lib/muse-run';
 import { tr } from '../lib/i18n';
+import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useId, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
@@ -31,7 +32,7 @@ export function ChatModelPicker() {
     const [apiTab, setApiTab] = useState(!!remote);
     const current = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready');
     const backend = engine?.expert?.find(field => field.id === 'runtime.backend')?.value;
-    const explicitBackend = backend === 'PrismML' || backend === 'TurboQuant';
+    const explicitBackend = offersExternalBackends(engine) && (backend === 'PrismML' || backend === 'TurboQuant');
     const groups = library ? pickerGroups(library.mode !== 'real' ? library : {
         ...library, variants: library.variants.filter(v => v.local && (v.id === library.loaded ||
             (explicitBackend && library.served?.some(item => item.id === v.id))))

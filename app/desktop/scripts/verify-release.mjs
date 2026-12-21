@@ -11,9 +11,9 @@ import {HARNESS_SEARCH_PATCH} from './harness-search-partial.mjs';
 import {HARNESS_MCP_SESSION_PATCH} from './harness-mcp-session.mjs';
 import {missingHarnessImports} from './harness-prune.mjs';
 import {LOCAL_BACKENDS,PRISM_DUAL_SHA256,findLocalBackend,verifyLocalBackend} from '../../host/server/local-backends.mjs';
-import {SPEECH_SHA256} from '../../host/server/speech.mjs';
+import {SPEECH_SHA256,verifySpeechBundle} from '../../host/server/speech.mjs';
 import {verifyIrodori} from './stage-irodori.mjs';
-import {RUSTXNG_VERSION,RUSTXNG_SHA256} from '../../host/server/rustxng-runtime.mjs';
+import {RUSTXNG_VERSION,RUSTXNG_SHA256,RUSTXNG_COMMIT} from '../../host/server/rustxng-runtime.mjs';
 const root=resolve(import.meta.dirname,'../../..');
 const resources=join(root,'app/desktop/src-tauri/resources');
 const control=join(resources,'control');
@@ -88,13 +88,12 @@ function verifySeparateWindowsRuntimes(release){
   }
  }
  // SHA-256 of LF-joined, sorted "resource/path digest" records from the verified
- // v0.12.7 payload. Its 194 binaries and archives contain no inference runtime.
- // Reviewed 2026-12-19 against the 193-member record 8290fd6a…: Control restaged
- // from the current Terminal sources, speech.cpp upgraded 0.18.1 -> 0.19.0,
- // rustxng.exe and corresponding-source.tar.gz restaged 2026-12-18, and one added
- // member, harness/speech/speech.lib (a static import library, not a runtime binary).
+ // v0.13.1 desktop payload. The reviewed 194-member predecessor digest
+ // 1fb36b73… matched before replacing the 15 speech.cpp 0.20.0 binary
+ // entries and RustXNG 1.2.0 executable and corresponding source archive.
+ // The LLM engine is verified as a separate component.
  const digest=createHash('sha256').update(binaries.sort().join('\n')).digest('hex');
- if(binaries.length!==194||digest!=='1fb36b732218c21236624e96849ce96b3dbcc20da60f21adeae01b1234b1c27c')
+ if(binaries.length!==194||digest!=='56b68b67a14629234c60a0465f43f2f0be41b891b357df912d0f7d52f5e510fc')
   throw new Error('The Windows binary and archive inventory changed');
  console.log('Verified Windows resource mappings and all 194 binary and archive digests');
 }
@@ -151,7 +150,7 @@ if(missingHarnessImports(harness).length)throw new Error('Missing Harness runtim
 if(process.platform==='win32') {
  verifyIrodori(join(harness,'irodori-cpu'));
  const speech=join(harness,'speech'),source=json(join(import.meta.dirname,'speech-source.json'));
- if(source.sha256!==SPEECH_SHA256 || sha256(join(speech,'speech.exe'))!==SPEECH_SHA256 ||
+ if(!await verifySpeechBundle(join(speech,'speech.exe')) || source.sha256!==SPEECH_SHA256 ||
     JSON.stringify(json(join(speech,'SOURCE.json')))!==JSON.stringify(source) ||
     !read(join(control,'strata_cli/tts.py')).includes(SPEECH_SHA256))throw new Error('Stage the verified speech.cpp bundle');
  for(const [name,hash] of Object.entries(source.licenses))
@@ -159,7 +158,7 @@ if(process.platform==='win32') {
  const speechVersion=spawnSync(join(speech,'speech.exe'),['--version'],{encoding:'utf8',timeout:15000,windowsHide:true,env:{...process.env,PATH:join(process.env.SystemRoot??'C:/Windows','System32')}});
  if(speechVersion.status!==0 || !(speechVersion.stdout+speechVersion.stderr).includes('speech.cpp '+source.version))throw new Error('Speech version check failed');
  const search=join(harness,'rustxng'),searchSource=json(join(search,'SOURCE.json'));
- if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!=='883a3c6e7d8c4286de65f249738b3e821ff3d5fb' || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
+ if(searchSource.version!==RUSTXNG_VERSION || searchSource.profile!=='full' || searchSource.sourceCommit!==RUSTXNG_COMMIT || searchSource.unmodifiedOfficialBinary!==true || sha256(join(search,'rustxng.exe'))!==RUSTXNG_SHA256)throw new Error('Stage the pinned RustXNG Full distribution');
  for(const name of ['LICENSE','NOTICE','corresponding-source.tar.gz'])if(!searchSource.files?.[name] || sha256(join(search,name))!==searchSource.files[name].sha256)throw new Error('RustXNG source or attribution changed: '+name);
  const node=join(resources,'node/node.exe');
  if(sha256(join(resources,'node/LICENSE'))!=='ed34dd8e3f0a78dbaf00d0444ce8e285b015b765379c2e17880455f70370f8e9')throw new Error('Stage the official Node 24.22.3 licence');

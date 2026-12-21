@@ -6,6 +6,26 @@ import { benchmark, presets } from '../server/muse-bench.mjs';
 const env = { STRATA_MUSE_PYTHON: resolve('python'), STRATA_MUSE_SCRIPT: resolve('muse_bench.py'),
   STRATA_MUSE_ENGINE: resolve('runner'), STRATA_MUSE_MOE4: resolve('a model.gguf'), STRATA_MUSE_DEVICE: '1' };
 
+test('the installed native client resolves both worker paths inside Control and the selected CUDA component', async () => {
+  const {localRuntime} = await import('../server/muse-bench.mjs');
+  const options = {...env, STRATA_PACKAGED:'1', STRATA_NATIVE_ONLY:'1', STRATA_MUSE_DSV41_1214:resolve('pack')};
+  const bundle = {dir:resolve('control'),python:resolve('control/python/python.exe')};
+  const engine = {id:'strata-engine',backend:'cuda',root:resolve('cuda'),exe:resolve('cuda/strata.exe'),entrypoint:'strata.exe'};
+  const control = {engine:async ({backend})=>{ assert.equal(backend,'cuda'); return {usable:true,engine}; }};
+  const resolved = await localRuntime(bundle,control,options);
+  assert.deepEqual(presets(resolved),['moe4','dsv41-1214']);
+  assert.equal(resolved.STRATA_MUSE_ENGINE,engine.exe);
+  assert.equal(resolved.STRATA_MUSE_SCRIPT,resolve('control/strata_cli/muse_bench.py'));
+  assert.equal(resolved.STRATA_MUSE_PYTHON,bundle.python);
+  assert.equal(options.STRATA_MUSE_ENGINE,env.STRATA_MUSE_ENGINE);
+  for (const bad of [{exe:resolve('other/strata.exe')},{backend:'cpu'},{id:'external'},{entrypoint:'../strata.exe'}]) {
+    const runtime=await localRuntime(bundle,{engine:async()=>({usable:true,engine:{...engine,...bad}})},options);
+    assert.deepEqual(presets(runtime),[]);
+  }
+  const runtime=await localRuntime(bundle,{engine:async()=>({usable:false,engine})},options);
+  assert.deepEqual(presets(runtime),[]);
+});
+
 test('Muse benchmark exposes only configured local presets', async () => {
   assert.deepEqual(presets({}), []);
   assert.deepEqual(presets(env), ['moe4']);

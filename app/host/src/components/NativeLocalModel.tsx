@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Screen } from './layout';
 import { Btn, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
+import { useStore } from '../lib/store';
+import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { parseLocation } from '../lib/router';
 import { isNativeJobBusy, nativeAction, useNative, type NativeJob } from '../lib/native';
 import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog';
@@ -18,15 +20,17 @@ import { useImeKeys } from '../lib/ime-keys';
 interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null; local_runtime?: string | null } }
 
 /** The model families Strata's own engines run, in the words of the unsupported-variant message. */
-export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .strata or .gguf files.';
+export const SUPPORTED_FAMILIES_TEXT = 'Choose a supported .strata or .gguf model, such as Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash or Inkling-2-Mini. Q38 Dense also supports compatible 9B and 27B GGUF files with PQ2_0 or PTQ1_0 weights.';
 
 /** The words for why a folder of model files cannot be used: a sentence and what to do, the checker's own codes under Details. */
-export function problem(issues: string[]): { message: string; next: string } {
+export function problem(issues: string[], allowExternal = true): { message: string; next: string } {
     const has = (re: RegExp) => issues.some(i => re.test(i));
     if (has(/multiple_model_groups/))
         return { message: 'This folder holds more than one model.', next: 'Type the full path of the .gguf file of the one you want, or choose the folder of that model.' };
     if (has(/incomplete_or_invalid_shard_set/))
         return { message: 'Some parts of this model are missing.', next: 'Put every part of one model (all the -0000N-of-0000M files) in one folder, then check again.' };
+    if (!allowExternal && has(/unsupported_architecture|unsupported_or_missing_architecture|unrecognized_or_unsupported_model_variant|expert_quantization/))
+        return { message: 'Strata can’t run these files with its native engine.', next: SUPPORTED_FAMILIES_TEXT };
     if (has(/unsupported_architecture|unsupported_or_missing_architecture/))
         return { message: 'This model type isn’t supported by the Strata engine.', next: 'Try the local llama-server backend below. Its compatibility is checked when the model loads.' };
     if (has(/unrecognized_or_unsupported_model_variant|expert_quantization/))
@@ -47,9 +51,10 @@ function CustomLocalModel({ onBack, onAlternative, initialPath = '' }: { onBack:
     const ime = useImeKeys();
     const selection = checked?.preview.candidate_selection;
     const dense = selection?.family === 'qwen38_dense';
+    const allowExternal = useStore(s => offersExternalBackends(s.engine));
     const [denseContext,setDenseContext] = useState(''), [denseLanguage,setDenseLanguage] = useState(''), [denseKv,setDenseKv] = useState('');
     const [label, setLabel] = useState('');
-    const isCustom = selection?.custom === true;
+    const isCustom = !dense && selection?.custom === true;
     const usable = !!checked && checked.preview.file_set_status === 'plausible' && !!selection;
     /* Hy4-Flash GGUF files (NVIDIA builds): the checker accepts them but this release starts them from the terminal only (`strata launch`, the line is in the checker's messages), so there is no Prepare and load here. */
     const launchOnly = selection?.launch_only === true;
@@ -102,11 +107,10 @@ function CustomLocalModel({ onBack, onAlternative, initialPath = '' }: { onBack:
         catch (e) { setError(e instanceof Error ? e.message : String(e)); }
         finally { setPending(false); }
     }
-    const found = checked ? problem(checked.preview.issues) : null;
-    const strataEngine = checked?.preview.local_runtime === 'PrismML' || checked?.preview.local_runtime === 'TurboQuant'
-      ? checked.preview.local_runtime
-      : null;
-    const alternative = !!checked && !usable && !strataEngine && checked.preview.issues.some(i => /unsupported_architecture|unsupported_or_missing_architecture|unrecognized_or_unsupported_model_variant|expert_quantization/.test(i));
+    const found = checked ? problem(checked.preview.issues, allowExternal) : null;
+    const hint = allowExternal && !dense ? checked?.preview.local_runtime : null;
+    const strataEngine = hint === 'PrismML' || hint === 'TurboQuant' ? hint : null;
+    const alternative = allowExternal && !!checked && !usable && !strataEngine && checked.preview.issues.some(i => /unsupported_architecture|unsupported_or_missing_architecture|unrecognized_or_unsupported_model_variant|expert_quantization/.test(i));
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
@@ -116,7 +120,7 @@ function CustomLocalModel({ onBack, onAlternative, initialPath = '' }: { onBack:
      <div className="native-settings-actions"><Btn icon="folder" disabled={pending} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim()} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
     </section>
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
-      <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
+      <h2 className="h3">{tr(dense ? 'Strata · Q38 Dense' : selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
       <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
       {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [checked.preview.file_count, sizeGb(checked.preview.total_bytes / 1024 ** 3)])}</p>
@@ -127,7 +131,7 @@ function CustomLocalModel({ onBack, onAlternative, initialPath = '' }: { onBack:
        <label>{tr('Conversation memory')}<select aria-label={tr('Conversation memory')} className="st-input" value={denseKv} onChange={e=>setDenseKv(e.target.value)}><option value="">Keep saved choice (new model: auto)</option>{['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'].map(k=><option key={k} value={k}>{k==='spin8_k8v4'?'Spin8 K8V4':k}</option>)}</select></label>
        <p className="small muted">98,304 / 131,072-token full-input quality and five-minute first response remain unqualified. Native admission keeps the selected context or reports failure. MTP and native private KV persistence are unavailable.</p>
       </div> : null}
-      {!launchOnly && <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(selection?.family === 'qwen36' ? <>
+      {!launchOnly && <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn>{tr(allowExternal && selection?.family === 'qwen36' ? <>
           <Btn disabled={pending || !!active} onClick={() => onAlternative(checked!.path, 'PrismML')}>{tr("Try with llama-server")}</Btn>
           {checked?.preview.file_kind === 'gguf' && <Btn disabled={pending || !!active} onClick={() => onAlternative(checked.path, 'BasinKV')}>{tr("Try with BasinKV")}</Btn>}
       </> : null)}</div>}
@@ -142,7 +146,7 @@ function CustomLocalModel({ onBack, onAlternative, initialPath = '' }: { onBack:
       <p className="small muted">{tr(found!.next)}</p>
       {tr(alternative ? <Btn icon="models" onClick={() => onAlternative(checked!.path)}>{tr("Try with llama-server")}</Btn> : null)}
       {tr(checked.preview.plain_issues?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
-      {tr(checked.preview.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {tr(checked.preview.messages?.filter(m => allowExternal || !m.startsWith('These model files run on Strata’s PrismML engine')).map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
       {tr(checked.preview.issues.length ? <details><summary className="small">{tr("Details")}</summary><pre className="small muted error-detail-text">{checked.preview.issues.join(String.fromCharCode(10))}</pre></details> : null)}
      </>)}</section> : null)}
     {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}

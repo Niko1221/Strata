@@ -8,9 +8,37 @@ on:
   workflow_dispatch:
     inputs:
       audit_draft:
-        description: Verify the pinned Windows draft without creating a tag or publishing
+        description: Verify the existing pinned draft without creating a tag or publishing
         type: boolean
         default: false
+      prepare_draft:
+        description: Create an unpublished draft on the approved main commit from a previously reviewed six-file bundle
+        type: boolean
+        default: false
+      release_sha:
+        description: Full 40-character main commit containing both approvals and the frozen receipt
+        type: string
+        default: ''
+      bundle_run:
+        description: Successful hakua-bundle.yml run ID
+        type: string
+        default: ''
+      bundle_attempt:
+        description: Exact run attempt that uploaded the approved six-file artifact
+        type: string
+        default: ''
+      bundle_sha:
+        description: Reviewed 40-character commit used to assemble the bundle
+        type: string
+        default: ''
+      bundle_artifact_id:
+        description: Artifact ID of the complete hakua-manual bundle
+        type: string
+        default: ''
+      sums_sha256:
+        description: Reviewed SHA-256 of the complete five-row SHA256SUMS file
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -19,7 +47,10 @@ jobs:
   manual_preflight:
     if: github.repository == 'zapabob/Strata' && !github.event.deleted
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     outputs:
       manual: ${{ steps.route.outputs.manual }}
       tag: ${{ steps.route.outputs.tag }}
@@ -39,10 +70,24 @@ jobs:
         id: route
         env:
           AUDIT_DRAFT: ${{ inputs.audit_draft }}
+          PREPARE_DRAFT: ${{ inputs.prepare_draft }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          BUNDLE_RUN: ${{ inputs.bundle_run }}
+          BUNDLE_ATTEMPT: ${{ inputs.bundle_attempt }}
+          BUNDLE_SHA: ${{ inputs.bundle_sha }}
+          ARTIFACT_ID: ${{ inputs.bundle_artifact_id }}
+          RECEIPT_PIN: ${{ inputs.sums_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           file=docs/data/release.json
+          if [[ "$PREPARE_DRAFT" == true ]]; then
+            [[ "$AUDIT_DRAFT" != true && "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+            [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_SHA" == "$GITHUB_SHA" && "$RECEIPT_PIN" =~ ^[0-9a-f]{64}$ ]]
+          elif [[ -n "$RELEASE_SHA$BUNDLE_RUN$BUNDLE_ATTEMPT$BUNDLE_SHA$ARTIFACT_ID$RECEIPT_PIN" ]]; then
+            echo 'Bundle inputs require an explicit prepare_draft request' >&2
+            exit 1
+          fi
           if jq -e '.distribution == "unsigned-manual"' "$file" >/dev/null; then
             python -B tools/bump_hakua_product_version.py --check
             echo 'manual=true' >> "$GITHUB_OUTPUT"
@@ -50,7 +95,7 @@ jobs:
             if [[ "$GITHUB_REF_TYPE" == tag ]]; then
               test "$tag" = "$GITHUB_REF_NAME"
             fi
-            if [[ "$GITHUB_REF_TYPE" == tag || $AUDIT_DRAFT == true ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag || $AUDIT_DRAFT == true || $PREPARE_DRAFT == true ]]; then
               python -B tools/release/manual_windows_gate.py --manifest "$file" --tag "$tag"
             else
               python -B tools/release/manual_windows_gate.py --manifest "$file" --candidate
@@ -58,24 +103,204 @@ jobs:
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           else
             test "$AUDIT_DRAFT" != true
+            test "$PREPARE_DRAFT" != true
             echo 'manual=false' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Confirm the immutable bundle, its source and the approved receipt
+        if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.route.outputs.tag }}
+          BUNDLE_RUN: ${{ inputs.bundle_run }}
+          BUNDLE_ATTEMPT: ${{ inputs.bundle_attempt }}
+          BUNDLE_SHA: ${{ inputs.bundle_sha }}
+          ARTIFACT_ID: ${{ inputs.bundle_artifact_id }}
+          RECEIPT_PIN: ${{ inputs.sums_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+          env = os.environ
+          def check(ok, why):
+              if not ok:
+                  raise SystemExit(why)
+          def api(path):
+              return json.loads(subprocess.check_output(['gh','api','repos/' + env['GITHUB_REPOSITORY'] + '/' + path]))
+
+          tag, sha = env['TAG'], env['BUNDLE_SHA']
+          run_id, attempt, artifact_id = env['BUNDLE_RUN'], env['BUNDLE_ATTEMPT'], env['ARTIFACT_ID']
+          check(all(re.fullmatch('[1-9][0-9]*', v) for v in (run_id, attempt, artifact_id)), 'Invalid run, attempt or artifact ID')
+          check(re.fullmatch('[a-f0-9]{40}',sha), 'Invalid bundle commit')
+          check(api('git/ref/heads/main')['object']['sha'] == env['GITHUB_SHA'], 'main moved before verification')
+          manifest = json.loads(Path('docs/data/release.json').read_text())
+          check(manifest['windows_qualified'] is True and manifest['additional_assets_qualified'] is True
+                and len(manifest['additional_assets']) == 3, 'Both explicit release approvals are required')
+          receipt = Path(f'docs/data/hakua-{tag}.SHA256SUMS').read_bytes()
+          check(hashlib.sha256(receipt).hexdigest() == env['RECEIPT_PIN'], 'Reviewed receipt differs from release commit')
+
+          run = api('actions/runs/' + run_id)
+          check(run['repository']['full_name'] == run['head_repository']['full_name'] == env['GITHUB_REPOSITORY']
+                and run['path'] == '.github/workflows/hakua-bundle.yml' and run['event'] == 'workflow_dispatch'
+                and run['head_branch'] in ('main','codex/hakua-0131-0237-release')
+                and str(run['id']) == run_id and str(run['run_attempt']) == attempt and run['head_sha'] == sha
+                and run['status'] == 'completed' and run['conclusion'] == 'success', 'Unexpected bundle run')
+          artifact = api('actions/artifacts/' + artifact_id)
+          check(str(artifact['id']) == artifact_id and artifact['name'] == f'hakua-manual-{tag}-{run_id}-{attempt}'
+                and str(artifact['workflow_run']['id']) == run_id and artifact['workflow_run']['head_sha'] == sha
+                and not artifact['expired'] and artifact['size_in_bytes'] > 0, 'Incorrect bundle artifact')
+          source = api('git/commits/' + sha)
+          tree = api('git/trees/' + source['tree']['sha'])
+          check(not tree.get('truncated'), 'Incomplete bundle tree')
+          trees = {entry['path']:entry['sha'] for entry in tree['tree']}
+          for name in ('engine','terminal','app','VERSION','CONTROL_VERSION'):
+              head = subprocess.check_output(['git','rev-parse','HEAD:' + name],text=True).strip()
+              check(trees[name] == head, 'Rebuild required: ' + name + ' changed after bundling')
+          print('Reviewed bundle', artifact_id, 'at', sha, 'for', tag, 'on', env['GITHUB_SHA'])
+          PY
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.bundle_run }}
+          artifact-ids: ${{ inputs.bundle_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/reviewed
+      - name: Inspect the five payloads and their exact frozen receipt without release access
+        if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+        env:
+          TAG: ${{ steps.route.outputs.tag }}
+          RECEIPT_PIN: ${{ inputs.sums_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B tools/release/manual_windows_gate.py "$RUNNER_TEMP/reviewed" \
+            --manifest docs/data/release.json --tag "$TAG" --sums-sha256 "$RECEIPT_PIN"
+          for file in "$RUNNER_TEMP"/reviewed/*; do
+            test "$(stat -c %s "$file")" -lt 2147483648
+          done
+
   verify_manual:
     needs: manual_preflight
-    if: needs.manual_preflight.outputs.manual == 'true' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.audit_draft))
+    if: needs.manual_preflight.outputs.manual == 'true' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.audit_draft || inputs.prepare_draft)))
     # Draft listing needs push access. No checkout or repository code in this job.
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    concurrency:
+      group: hakua-manual-draft-${{ needs.manual_preflight.outputs.tag }}
+      cancel-in-progress: false
     outputs:
       release_id: ${{ steps.proof.outputs.release_id }}
       snapshot: ${{ steps.proof.outputs.snapshot }}
+      sums_sha256: ${{ steps.proof.outputs.sums_sha256 }}
     steps:
-      - name: Verify the exact Windows draft or published release
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.bundle_run }}
+          artifact-ids: ${{ inputs.bundle_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/reviewed
+      - name: Create one new unpublished draft and upload the six frozen assets
+        if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          tag: ${{ needs.manual_preflight.outputs.tag }}
+          EXPECTED_SHA: ${{ inputs.release_sha }}
+          RECEIPT_PIN: ${{ inputs.sums_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          bundle="$RUNNER_TEMP/reviewed"
+          [[ $GITHUB_REF == refs/heads/main && $GITHUB_SHA == "$EXPECTED_SHA" && $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/release.json?ref=$GITHUB_SHA" > approved.json
+          jq -e --arg tag "$tag" '.tag==$tag and .distribution=="unsigned-manual" and .windows_qualified==true and
+            .additional_assets_qualified==true and (.assets|length)==3 and (.additional_assets|length)==3' approved.json >/dev/null
+          gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/hakua-$tag.SHA256SUMS?ref=$GITHUB_SHA" > approved.sums
+          test "$(sha256sum approved.sums | cut -d' ' -f1)" = "$RECEIPT_PIN"
+          cmp approved.sums "$bundle/SHA256SUMS"
+          jq -r '.assets[], .additional_assets[]' approved.json | LC_ALL=C sort > approved.names
+          diff -u approved.names <(find "$bundle" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          test "$(find "$bundle" -mindepth 1 | wc -l)" -eq 6
+          (cd "$bundle" && sha256sum --strict --check SHA256SUMS)
+
+          # Never update or reuse a draft, overwrite an asset or create a Git ref.
+          no_tag() {
+            gh api "$api/git/matching-refs/tags/$tag" | jq -e --arg ref "refs/tags/$tag" '
+              type=="array" and all(.[]; .ref!=$ref)' >/dev/null
+          }
+          matching_releases() {
+            gh api --paginate --slurp "$api/releases?per_page=100" | jq -c --arg tag "$tag" 'flatten|map(select(.tag_name==$tag))'
+          }
+          test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED_SHA"
+          no_tag
+          matching_releases | jq -e 'length==0' >/dev/null
+
+          cat > notes.md <<'NOTES'
+          ## Windows x64
+
+          Download the All-in-One ZIP for the app and both CUDA 13.5 engines. Verify the download against SHA256SUMS, extract the ZIP and open Start-Strata.cmd. The standalone installer and portable ZIP contain the app only.
+
+          ## Ubuntu x86_64
+
+          Choose the Flash-Next or Q4 Lite archive for the model geometry. Both archives include the CUDA runtime.
+
+          ## 日本語
+
+          Windows では All-in-One ZIP を SHA256SUMS と照合し、すべて展開して Start-Strata.cmd を開いてください。通常のセットアップ版とポータブル版はアプリ本体用です。Ubuntu ではモデルに合う Flash-Next 版または Q4 Lite 版を選びます。
+
+          Unsigned manual distribution. NVIDIA drivers and model weights are separate. CUDA targets are SM86 and SM120.
+          NOTES
+          jq -n --arg tag "$tag" --arg sha "$EXPECTED_SHA" --rawfile body notes.md '
+            {tag_name:$tag, target_commitish:$sha, name:("Strata Hakua "+$tag), body:$body,
+             draft:true, prerelease:false, generate_release_notes:false}' > draft.json
+          test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$EXPECTED_SHA"
+          gh api -X POST "$api/releases" --input draft.json > created.json
+          id=$(jq -er --arg tag "$tag" --arg sha "$EXPECTED_SHA" '
+            select(.tag_name==$tag and .target_commitish==$sha and .draft==true and .prerelease==false and
+                   (.assets|length)==0) | .id' created.json)
+          [[ $id =~ ^[0-9]+$ ]]
+          echo "Created draft $id for $tag at $EXPECTED_SHA"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          unique_draft() {
+            no_tag
+            matching_releases | jq -e --argjson id "$id" --arg sha "$EXPECTED_SHA" '
+              length==1 and .[0].id==$id and .[0].draft==true and .[0].prerelease==false and
+              .[0].target_commitish==$sha' >/dev/null
+          }
+          unique_draft
+          while IFS= read -r name; do
+            [[ $name =~ ^[a-zA-Z0-9._-]+$ ]]
+            gh api "$api/releases/$id" | jq -e --arg tag "$tag" --arg sha "$EXPECTED_SHA" --arg name "$name" '
+              .tag_name==$tag and .target_commitish==$sha and .draft==true and .prerelease==false and
+              all(.assets[]; .name!=$name)' >/dev/null
+            src="$bundle/$name"
+            size=$(stat -c %s "$src")
+            [[ $size -gt 0 && $size -lt 2147483648 ]]
+            sha=$(sha256sum "$src" | cut -d' ' -f1)
+            # POST to this numeric draft ID only. No clobber, retry or delete.
+            curl --fail --silent --show-error --request POST --upload-file "$src" \
+              --header "Authorization: Bearer $GH_TOKEN" --header 'Content-Type: application/octet-stream' \
+              "https://uploads.github.com/$api/releases/$id/assets?name=$name" > uploaded.json
+            jq -e --arg name "$name" --arg digest "sha256:$sha" --argjson size "$size" '
+              .name==$name and .size==$size and .state=="uploaded" and .digest==$digest' uploaded.json >/dev/null
+            echo "$sha  $name"
+          done < approved.names
+          unique_draft
+      - name: Verify the exact manual draft or published release
         id: proof
         env:
+          CREATED_ID: ${{ steps.create.outputs.release_id }}
           GH_TOKEN: ${{ github.token }}
           tag: ${{ needs.manual_preflight.outputs.tag }}
         shell: bash
@@ -92,31 +317,151 @@ jobs:
             gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/$f?ref=$GITHUB_SHA" > "$f"
           done
           gh api --paginate --slurp "$api/releases?per_page=100" | jq -er --arg tag "$tag" --arg sha "$GITHUB_SHA" '
-            flatten | map(select(.tag_name==$tag and .prerelease==false and .target_commitish==$sha)) |
-            if length==1 then .[0].id else error("expected one pinned release") end' > id
+            flatten | map(select(.tag_name==$tag)) |
+            if length==1 and .[0].prerelease==false and .[0].target_commitish==$sha
+            then .[0].id else error("expected one pinned release") end' > id
           id=$(cat id)
           [[ $id =~ ^[0-9]+$ ]]
+          if [[ -n "$CREATED_ID" ]]; then test "$id" = "$CREATED_ID"; fi
           endpoint="$api/releases/$id"
           gh api "$endpoint" > meta
           draft=$(jq -r .draft meta)
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then test "$draft" = true; fi
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch || $GITHUB_EVENT_NAME == push ]]; then test "$draft" = true; fi
           if [[ $GITHUB_EVENT_NAME == release ]]; then test "$draft" = false; fi
           jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --slurpfile m "$manifest" '
             .tag_name==$tag and .target_commitish==$sha and .prerelease==false and
-            ([.assets[].name]|sort)==($m[0].assets|sort) and
+            ([.assets[].name]|sort)==(($m[0].assets + ($m[0].additional_assets // []))|sort) and
             all(.assets[]; .size>0 and .state=="uploaded" and (.id|type=="number"))' meta >/dev/null
           mkdir files
-          while read -r asset name; do
+          jq -r '.assets[]|[.id,.name,.size,.digest]|@tsv' meta > assets.tsv
+          while read -r asset name size digest; do
+            [[ $asset =~ ^[1-9][0-9]*$ && $name =~ ^[a-zA-Z0-9._-]+$ && $digest =~ ^sha256:[a-f0-9]{64}$ ]]
             gh api -H 'Accept: application/octet-stream' "$api/releases/assets/$asset" > "files/$name"
-          done < <(jq -r '.assets[]|[.id,.name]|@tsv' meta)
+            test "$(stat -c %s "files/$name")" = "$size"
+            test "sha256:$(sha256sum "files/$name" | cut -d' ' -f1)" = "$digest"
+          done < assets.tsv
           cmp "$pin" files/SHA256SUMS
           (cd files && sha256sum --strict --check SHA256SUMS)
           unzip -tq "files/Strata-${tag#v}-windows-x64-portable.zip"
+          if jq -e 'has("additional_assets")' "$manifest" >/dev/null; then
+            jq -e '.windows_qualified==true and .additional_assets_qualified==true' "$manifest" >/dev/null
+            # Inspect the frozen archives as data. No checkout, scripts from
+            # the candidate, or downloaded binaries are run with release access.
+            env -u GH_TOKEN python3 -I -B - <<'PY'
+          import hashlib, json, re, stat, tarfile, zipfile
+          from pathlib import Path
+
+          release = json.loads(Path('release.json').read_text())
+          version = release['product_version']
+          folder = Path('files')
+          aio, ubuntu_flash, ubuntu_q4 = release['additional_assets']
+          package = version + '-windows-x86_64-cuda-cuda13'
+          geometries = ['flash_next', 'q4_lite']
+          cuda = ['cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll']
+          sources = set()
+
+          def check(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def read(stream, name, size):
+              meta = name.rsplit('/', 1)[-1] in ('engine-component.json', 'native-build.json', 'BUILD.json', 'SHA256SUMS')
+              check(not meta or size <= 12 * 1024 * 1024, 'oversize metadata')
+              digest = hashlib.sha256()
+              data = bytearray()
+              for block in iter(lambda: stream.read(1024 * 1024), b''):
+                  digest.update(block)
+                  if meta:
+                      data.extend(block)
+              return (size, digest.hexdigest()), bytes(data)
+
+          def component(members, metadata, geometry, platform):
+              windows = platform == 'windows'
+              q4 = geometry == 'q4_lite'
+              m = json.loads(metadata['engine-component.json'])
+              proof = json.loads(metadata['native-build.json' if windows else 'BUILD.json'])
+              program = 'strata.exe' if windows else 'strata'
+              check(m['version'] == version == proof['version'] and m['backend'] == 'cuda'
+                    and m['platform'] == platform + '-x86_64' and m['variant'] == 'cuda13'
+                    and m['entrypoint'] == program and sorted(m['archs']) == ['sm_120','sm_86']
+                    and m['id'] == ('strata-q4-lite' if q4 else 'strata-engine')
+                    and m.get('shape') == (geometry if q4 else None), 'wrong component identity')
+              if q4:
+                  check({'strata_on_main','strata_q4s_tier','strata_spec_long_ctx'} <= set(m['features']), 'missing Q4 capabilities')
+              check(m['build_id'] == proof['sourceCommit'] and re.fullmatch('[0-9a-f]{40}', m['build_id']), 'wrong source')
+              sources.add(m['build_id'])
+              expected = {f['path']: (f['bytes'],f['sha256']) for f in m['files']}
+              check(len(expected) == len(m['files']) and members == expected and proof['sha256'] == members[program][1],
+                    'component hash or inventory mismatch')
+              recipe = proof['recipe'] if windows else proof
+              check(recipe['flags']['STRATA_GEOMETRY'] == geometry and ('q4_lite' in recipe['families']) == q4, 'wrong geometry')
+              if windows:
+                  link = proof['linkProvenance']
+                  check(recipe['nativeOnly'] is True and recipe['autoAcquire'] is False and recipe['externalDependencies'] is False
+                        and recipe['cudaToolkit'] == '13.5' and link['complete'] is True and link['inputs']
+                        and all(link[k] is False for k in ('ggml','llamaCpp','mmq')), 'invalid link evidence')
+              else:
+                  check(proof['geometry'] == geometry and 'release 13.5,' in proof['nvcc']
+                        and {'libcudart.so.13','libcublas.so.13','libcublasLt.so.13'} <= members.keys(), 'wrong Ubuntu runtime')
+
+          def safe(name, seen):
+              check(name.casefold() not in seen and not re.search(r'[\\:\x00-\x1f]', name)
+                    and not {'', '.', '..'}.intersection(name.split('/')), 'duplicate or unsafe archive path')
+              seen.add(name.casefold())
+
+          members, meta, seen = {}, {}, set()
+          with zipfile.ZipFile(folder / aio) as bundle:
+              for entry in bundle.infolist():
+                  name = entry.filename
+                  safe(name, seen)
+                  check(stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG), 'linked ZIP member')
+                  with bundle.open(entry) as stream:
+                      members[name], meta[name] = read(stream, name, entry.file_size)
+          del members['SHA256SUMS']
+          check(meta['SHA256SUMS'] == ''.join(f'{members[n][1]}  {n}\n' for n in sorted(members)).encode(),
+                'invalid internal receipt')
+          apps = set(release['assets']) - {'SHA256SUMS'}
+          for name in apps:
+              digest = hashlib.sha256()
+              with (folder / name).open('rb') as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b''):
+                      digest.update(block)
+              check(digest.hexdigest() == members[name][1], 'All-in-One application mismatch')
+          expected = apps | {'Start-Strata.cmd','prepare.py','INSTALL.md'} | {'cuda/' + dll for dll in cuda}
+          for shape, part in zip(geometries, ['engine/', 'shapes/q4_lite/engine/']):
+              prefix = 'components/' + part + package + '/'
+              expected.update(n for n in members if n.startswith(prefix))
+              files = {n[len(prefix):]: v for n,v in members.items() if n.startswith(prefix)}
+              del files['engine-component.json']
+              check(not set(cuda).intersection(files), 'duplicate CUDA runtime')
+              files.update({dll: members['cuda/' + dll] for dll in cuda})
+              component(files, {n[len(prefix):]: v for n,v in meta.items() if n.startswith(prefix)}, shape, 'windows')
+          check(expected == members.keys(), 'unexpected All-in-One content')
+          for shape, name in zip(geometries, [ubuntu_flash, ubuntu_q4]):
+              files, meta, seen = {}, {}, set()
+              with tarfile.open(folder / name, 'r|gz') as archive:
+                  for entry in archive:
+                      safe(entry.name, seen)
+                      check(entry.isfile() and (entry.name != 'strata' or entry.mode & 0o111), 'invalid Ubuntu archive entry')
+                      with archive.extractfile(entry) as stream:
+                          files[entry.name], meta[entry.name] = read(stream, entry.name, entry.size)
+              del files['engine-component.json']
+              component(files, meta, shape, 'linux')
+          check(len(sources) == 1, 'mixed engine revisions')
+          print('Verified the Windows bundle and both Ubuntu components from', sources.pop())
+          PY
+          fi
           snapshot=$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' meta | sha256sum | cut -d' ' -f1)
           gh api "$endpoint" > after
           jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" --argjson draft "$draft" '
             .draft==$draft and .tag_name==$tag and .target_commitish==$sha and .prerelease==false' after >/dev/null
           test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' after | sha256sum | cut -d' ' -f1)" = "$snapshot"
+          if [[ -n "$CREATED_ID" ]]; then
+            test "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+            gh api "$api/git/matching-refs/tags/$tag" | jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref!=$ref)' >/dev/null
+            echo "Verified draft $id for $tag at $GITHUB_SHA. No tag created. Publication requires a separate tag push." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "sums_sha256=$(sha256sum "$pin" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
@@ -141,19 +486,60 @@ jobs:
           api="repos/$GITHUB_REPOSITORY"
           endpoint="$api/releases/$RELEASE_ID"
           verify() {
-            test "$(gh api "$api/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+            # Resolve the tag itself, never another branch with the same short name.
+            ref=$(gh api "$api/git/ref/tags/$GITHUB_REF_NAME" --jq '.object')
+            if [[ $(jq -r .type <<< "$ref") == tag ]]; then
+              ref=$(gh api "$api/git/tags/$(jq -r .sha <<< "$ref")" --jq '.object')
+            fi
+            jq -e --arg sha "$GITHUB_SHA" '.type=="commit" and .sha==$sha' <<< "$ref" >/dev/null
+            gh api --paginate --slurp "$api/releases?per_page=100" |
+              jq -e --arg tag "$GITHUB_REF_NAME" --argjson id "$RELEASE_ID" '
+                [flatten[] | select(.tag_name==$tag) | .id] == [$id]' >/dev/null
             gh api "$endpoint" > meta
             jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$GITHUB_SHA" '
               .tag_name==$tag and .target_commitish==$sha and .prerelease==false' meta >/dev/null
             test "$(jq -cS '[.assets[]|{id,name,size,digest,state}]|sort_by(.name)' meta | sha256sum | cut -d' ' -f1)" = "$SNAPSHOT"
           }
           verify
-          if [[ $(jq -r .draft meta) == true ]]; then
-            gh api -X PATCH "$endpoint" -F draft=false --silent
-          fi
+          jq -e '.draft==true' meta >/dev/null
+          gh api -X PATCH "$endpoint" -F draft=false --silent
           verify
           jq -e '.draft==false' meta >/dev/null
           jq -r .html_url meta
+
+  verify_public:
+    needs: [verify_manual, publish_manual]
+    if: >-
+      !cancelled() && needs.verify_manual.result == 'success' &&
+      (needs.publish_manual.result == 'success' || github.event_name == 'release')
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download the release anonymously and verify every published byte
+        env:
+          RECEIPT_PIN: ${{ needs.verify_manual.outputs.sums_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $RECEIPT_PIN =~ ^[a-f0-9]{64}$ ]]
+          base="https://github.com/$GITHUB_REPOSITORY/releases"
+          download() {
+            curl --disable --fail --silent --show-error --location --proto '=https' \
+              --retry 4 --retry-all-errors --retry-max-time 180 --connect-timeout 30 --max-time 900 \
+              "$base/download/$GITHUB_REF_NAME/$1" --output "$1"
+          }
+          download SHA256SUMS
+          test "$(sha256sum SHA256SUMS | cut -d' ' -f1)" = "$RECEIPT_PIN"
+          echo "[$GITHUB_REF_NAME]($base/tag/$GITHUB_REF_NAME) at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "SHA256SUMS $RECEIPT_PIN"
+          while read -r hash name; do
+            [[ $name =~ ^Strata-[a-zA-Z0-9._-]+$ && $hash =~ ^[a-f0-9]{64}$ ]]
+            download "$name"
+            printf '%s  %s\n' "$hash" "$name" | sha256sum --strict --check -
+            echo "$hash  $base/download/$GITHUB_REF_NAME/$name"
+            echo "- [$name]($base/download/$GITHUB_REF_NAME/$name) — $hash" >> "$GITHUB_STEP_SUMMARY"
+          done < SHA256SUMS
 
   verify:
     needs: manual_preflight

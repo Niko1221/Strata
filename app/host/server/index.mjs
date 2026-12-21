@@ -1636,9 +1636,10 @@ async function api(req, res, path, method, url) {
   if(path==='/api/muse/dsv41/info' && method==='POST') {
     res.removeHeader('access-control-allow-origin');
     if (!localReferenceControl(req)) return error(res,403,'Local model only');
-    if (!museBench.presets().includes(museBench.dsv41)) return error(res,404,'DeepSeek preset unavailable');
+    const runtime = await museBench.localRuntime(CONTROL,control);
+    if (!museBench.presets(runtime).includes(museBench.dsv41)) return error(res,404,'DeepSeek preset unavailable');
     if (museChat.active() || museBench.busy()) return error(res,409,'Stop the active model first');
-    try { return json(res,200,await museBench.deepSeekPackInfo()); }
+    try { return json(res,200,await museBench.deepSeekPackInfo(runtime)); }
     catch { return error(res,400,'Check the local DeepSeek pack and engine.'); }
   }
   if(path==='/api/muse/chat') {
@@ -1648,25 +1649,26 @@ async function api(req, res, path, method, url) {
       const {action,key,options} = await readBody(req);
       if (action==='stop') museChat.stop();
       else if (action==='start') {
-        try { museChat.start(key,await museSelection(options)); }
+        try { museChat.start(key,await museSelection(options,await museBench.localRuntime(CONTROL,control))); }
         catch { return error(res,409,'Check Muse settings or stop the current run.'); }
       } else return error(res,400,'Unknown action');
     }
     return json(res,200,{resident:museChat.status()});
   }
-  if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets());
+  if(path==='/api/benchmarks/muse' && method==='GET') return json(res,200,museBench.presets(await museBench.localRuntime(CONTROL,control)));
   if(path==='/api/benchmarks/muse' && method==='POST'){
     const {key,prompt,options}=await readBody(req);
     if (key===museBench.dsv41 && !localReferenceControl(req)) return error(res,403,'Local model only');
-    if(!museBench.presets().includes(key)) return json(res,400,{error:'Unknown Muse-Glimmer preset'});
+    const runtime = await museBench.localRuntime(CONTROL,control);
+    if(!museBench.presets(runtime).includes(key)) return json(res,400,{error:'Unknown Muse-Glimmer preset'});
     let selection;
     if (options !== undefined) {
-      try { selection = await museSelection(options); }
+      try { selection = await museSelection(options,runtime); }
       catch { return json(res,400,{error:'Invalid GPU selection or memory budget'}); }
     }
     try {
       if (museChat.active()) return error(res,409,'Stop Muse chat first');
-      const result = await museBench.benchmark(key,prompt,selection?.local,undefined,selection?.qsa);
+      const result = await museBench.benchmark(key,prompt,selection?.local ?? runtime,undefined,selection?.qsa);
       return json(res,200,selection ? {...result, cards:selection.chosen} : result);
     }
     catch { return json(res,500,{error:'Muse-Glimmer benchmark failed. Check the local paths and memory budgets.'}); }
@@ -2194,7 +2196,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/speech/read-aloud' && (method === 'GET' || method === 'POST')) {
     if (!localReferenceControl(req)) return error(res,403,'Open speech synthesis in the local Strata app.');
     try {
-      return json(res,200,method === 'GET' ? readAloud.get() : readAloud.save(await readBody(req)));
+      return json(res,200,method === 'GET' ? {...readAloud.get(), irodori: readAloud.irodori()} : readAloud.save(await readBody(req)));
     } catch (err) { return error(res,400,err.message); }
   }
   if (path === '/api/speech' && method === 'POST') {
@@ -2353,6 +2355,9 @@ async function api(req, res, path, method, url) {
             return json(res,200,{...runtimeModels.libraryState(models.library()),nativeJob:job});
           }
         }catch(err){return error(res,409,err.message);}
+        if (localBackendChoice(loadConfig.expert) === 'NativeOnly') {
+          return error(res, 409, 'The native engine cannot load this model. Check the model family, quantization and required files.');
+        }
         return error(res, 409, 'Strata runs models on its own engine. Choose a verified llama-server adapter explicitly for this imported model.');
       }
       try{requireModelKvCompatible(candidate,loadConfig.expert);}catch(err){return error(res,409,err.message);}

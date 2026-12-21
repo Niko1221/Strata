@@ -8,8 +8,17 @@
 # existing output ZIP):
 #   powershell -File tools/packaging/all_in_one_release.ps1
 
+# For the combined release, supply the verified app stage and the two raw
+# native component directories, their three independent pins, and a fresh
+# -OutputDir. No installed toolkit, alternate runner or model is collected.
 [CmdletBinding()]
 param(
+    [string]$AppStage,
+    [string]$AppSumsSha256,
+    [string]$FlashComponent,
+    [string]$FlashManifestSha256,
+    [string]$Q4Component,
+    [string]$Q4ManifestSha256,
     [string]$EngineBuildDir,
     [string]$Installer,
     [string]$PortableZip,
@@ -33,6 +42,66 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
     $manifest.engine_version -cne $Version -or $manifest.engine_source_version -cne $Version) {
     throw 'Use a single stable version for Hakua, Control, Terminal and every engine.'
 }
+if ($null -ne $manifest.additional_assets -or $AppStage -or $AppSumsSha256 -or
+    $FlashComponent -or $FlashManifestSha256 -or $Q4Component -or $Q4ManifestSha256) {
+    if ($EngineBuildDir -or $Installer -or $PortableZip -or $CudaDllDir -or $CudaVersion -cne '13.5') {
+        throw 'The combined release accepts only independently checked native CUDA 13.5 components.'
+    }
+    if (!$AppStage -or !$FlashComponent -or !$Q4Component -or !$OutputDir) {
+        throw 'Provide -AppStage, -FlashComponent, -Q4Component and a fresh -OutputDir.'
+    }
+    foreach ($pin in @($AppSumsSha256, $FlashManifestSha256, $Q4ManifestSha256)) {
+        if ($pin -cnotmatch '^[a-f0-9]{64}$') { throw 'Each input requires a lowercase SHA-256 pin.' }
+    }
+    $AppStage = (Resolve-Path -LiteralPath $AppStage).Path
+    $FlashComponent = (Resolve-Path -LiteralPath $FlashComponent).Path
+    $Q4Component = (Resolve-Path -LiteralPath $Q4Component).Path
+    $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+    Push-Location -LiteralPath $root
+    try {
+        # Verify the same source closure, component membership, native-only link
+        # proof and entry points as the individual Windows staging process.
+        $verify = @'
+import {readFileSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {verifyEngine,verifyNativeBuild} from './app/host/scripts/release-integrity.mjs';
+import {auditNative,nativeProfile} from './app/desktop/scripts/native-only.mjs';
+import {geometryProfile,checkGeometryManifest,probeUnified} from './tools/build_hakua_engine.mjs';
+const [version,flash,flashPin,q4,q4Pin]=process.argv.slice(2);
+nativeProfile(['--native-only']);
+let source;
+for(const [geometry,folder,pin] of [['flash_next',flash,flashPin],['q4_lite',q4,q4Pin]]){
+  const manifest=verifyEngine(folder,version,geometryProfile(geometry).id);
+  const record=JSON.parse(readFileSync(join(folder,'native-build.json'),'utf8'));
+  auditNative(folder,manifest,record,pin);
+  verifyNativeBuild(folder,resolve('engine'),manifest);
+  checkGeometryManifest(manifest,geometry);
+  if(record.sourceCommit!==manifest.build_id || !/^[a-f0-9]{40}$/.test(record.engineTree) ||
+     (source && (record.sourceCommit!==source.sourceCommit || record.engineTree!==source.engineTree)))
+    throw Error('Mismatched native source identity');
+  source=record;
+  probeUnified(join(folder,manifest.entrypoint),geometry,version,record.sourceCommit);
+  console.log('Verified '+geometry+' '+manifest.id+' '+pin);
+}
+'@
+        $verify | node --input-type=module - $Version $FlashComponent $FlashManifestSha256 $Q4Component $Q4ManifestSha256
+        if ($LASTEXITCODE -ne 0) { throw 'Native-only component verification failed.' }
+        $arguments = @(
+            '-B', 'tools/release/manual_windows_gate.py', '--manifest', 'docs/data/release.json',
+            '--build-all-in-one', $OutputDir, '--app-stage', $AppStage, '--app-sums-sha256', $AppSumsSha256,
+            '--flash-component', $FlashComponent, '--flash-manifest-sha256', $FlashManifestSha256,
+            '--q4-component', $Q4Component, '--q4-manifest-sha256', $Q4ManifestSha256
+        )
+        if ($DryRun) { $arguments += '--dry-run' }
+        & python @arguments
+        if ($LASTEXITCODE -ne 0) { throw 'All-in-One assembly failed.' }
+    } finally {
+        Pop-Location
+    }
+    return
+}
+
+# Retain the older development-only layout for manifests without the extra assets.
 $releaseDir = Join-Path (Split-Path -Parent $root) "output\release-$Version"
 if (!$OutputDir) { $OutputDir = Join-Path $releaseDir 'allinone' }
 if (!$EngineBuildDir) { $EngineBuildDir = Join-Path $releaseDir 'engines' }

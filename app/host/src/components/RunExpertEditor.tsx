@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { useRef, useState } from 'react';
 import { Btn, Icon, Select } from './ui';
 import { draftParams, readConfig, type ConfigDocument } from '../lib/config';
@@ -19,7 +20,8 @@ export function RunExpertEditor({ engine, config, text, onChange, onText, onRest
     const [unsupported, setUnsupported] = useState(false);
     const [descriptions, setDescriptions] = useState(false);
     const file = useRef<HTMLInputElement>(null);
-    const params = config ? draftParams(engine, config) : [];
+    const allowExternal = offersExternalBackends(engine);
+    const params = config ? draftParams(engine, config).filter(p => allowExternal || p.id !== 'runtime.backend') : [];
     const changed = params.filter(p => p.value !== p.recommended);
     const groups = [...new Set(params.map(p => p.group))];
     const rows = params.filter(p => p.id !== 'server.host' && (unsupported || !!p.applies && !p.applies.startsWith('Preserved')))

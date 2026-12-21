@@ -185,6 +185,40 @@ test('the page adds the token to its own /api changes and to nothing else', asyn
   delete globalThis.window; delete globalThis.document;
 });
 
+test('a page opened from another origin recovers once locally before concurrent changes', async () => {
+  const { code } = await transform(await readFile(new URL('../src/lib/host-token.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
+  const sent = [];
+  const secret = 'e'.repeat(64);
+  globalThis.document = { querySelector: () => null };
+  globalThis.window = {
+    location: { href: 'http://127.0.0.1:4180/#/models' },
+    fetch: async (url, init) => {
+      sent.push({url,init});
+      if (url === '/index.html') {
+        assert.equal(init.mode,'same-origin');
+        assert.equal(init.redirect,'error');
+        assert.equal(init.cache,'no-store');
+        return new Response('<meta name="strata-token" content="' + secret + '">',{headers:{'content-type':'text/html; charset=utf-8'}});
+      }
+      return new Response('{}');
+    },
+  };
+  try {
+    const {installHostToken} = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+    installHostToken();
+    await window.fetch('http://127.0.0.1:4181/api/other', {method:'POST'});
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].init.headers, undefined);
+    await Promise.all(['/api/shell/prefs','/api/muse/dsv41/info'].map(url => window.fetch(url,{method:'POST',body:'{}'})));
+    assert.equal(sent.filter(c => c.url==='/index.html').length,1);
+    assert.equal(sent.length,4);
+    for (const c of sent.slice(2)) assert.equal(c.init.headers.get('x-strata-token'),secret);
+  } finally {
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});
+
 test('the served page markup keeps the token slot and the server routes ask for it', async () => {
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /<\/head>/i, 'the token is placed before </head>');

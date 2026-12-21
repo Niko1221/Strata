@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from strata_cli.tts import _binary                    # the one speech.cpp pin: tts.SHA256 checks speech.exe
+from strata_cli.tts import _binary, speech_env
 
 MODEL_ENV = "STRATA_ASR_MODEL"
 DEFAULT_MODEL = "haas-ja-v1.0"                        # a name of `speech models`, fetched on first use
@@ -57,7 +57,7 @@ def transcribe(wav_path, model=None, language=None) -> str:
     args.append(str(wav))
     exe = _binary()
     done = subprocess.run([str(exe), *args], capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=600, check=False)
+                          errors="replace", env=speech_env(), timeout=600, check=False)
     if done.returncode not in (0, 3):                 # 3: the most the model writes, with every file's text written
         raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
     return done.stdout.strip()

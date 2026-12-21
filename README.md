@@ -4,6 +4,13 @@
 
 > The Windows build `Strata-0.13.1-windows-x64-setup.exe` is an unpublished test candidate.
 
+## Local features
+
+- Open **Muse MoE / DeepSeek V4.1** in Models. Choose **MoE-4** or **DeepSeek V4.1 Flash · 1214**. The app shows which GPUs will run the model and checks the DeepSeek pack before loading.
+- Supported Qwen3.8 Dense models use the native CUDA engine for PQ2_0 and PTQ1_0 weights and for Spin8 or F16-K/Turbo-V caches. The native Windows build runs without an external llama-server.
+- Keep using saved skills and [Hakua Memory 0.5.1](https://github.com/zapabob/hakua-memory/releases/tag/v0.5.1). [RustXNG 1.2.0](https://github.com/RustXNG/RustXNG/releases/tag/v1.2.0) starts locally on demand. Web searches send queries to the selected search providers.
+- Speech supports [speech.cpp 0.20.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.20.0) and [Irodori CPU for Windows 0.2.0](https://github.com/zapabob/irodori-CPU-windows/releases/tag/v0.2.0). Select a v5 PDD GGUF in the voice settings. The older 866M MF v4.1 model pauses read-aloud. To inspect the configuration, run `strata tts --engine irodori --status`.
+
 ## Windows and Ubuntu with CUDA
 
 Hakua combines the [Strata v0.2.37 Qwen4 changes](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) with local chat, model placement and GPU role selection. The desktop app, Terminal, Control and native engine share one release number. Start with the [Windows guide](docs/HAKUA_INSTALL.md), [model list](docs/MODELS.md) or [multi-GPU guide](docs/MULTI_GPU.md).
