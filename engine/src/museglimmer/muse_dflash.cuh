@@ -204,7 +204,7 @@ struct DFlash {
         const auto* ti = file.find(name);
         if (!ti || !same_shape(ti->shape, shape)) fail("missing or incompatible tensor " + name);
         const int type = (int) ti->type;
-        if (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
+        if ((type != T_Q2_K && type != T_Q3_K) && type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_F16 && type != T_BF16 && type != T_Q8_0)
             fail(name + ": unsupported draft type " + ti->type_name());
         return load(name, type, shape);
     }
@@ -313,7 +313,16 @@ struct DFlash {
                 } else if (ti->type == T_Q8_0) {
                     dequant_q8_0(src, dst.data(), dst.size());   // one Q8_0 block per 32 values
                 } else {
-                    fail(std::string(name) + ": unsupported selector codebook type " + ti->type_name());
+                    // any quant the tree can dequantize: the selector chain reads BF16 regardless of the pack's dtype
+                    std::vector<float> f(dst.size());
+                    auto qt = static_cast<strata::quant::Type>(ti->type);
+                    if (!strata::quant::dequant_row(qt, src, f.data(), (int64_t) dst.size()))
+                        fail(std::string(name) + ": unsupported selector codebook type " + ti->type_name());
+                    for (size_t i = 0; i < dst.size(); ++i) {
+                        uint32_t b;
+                        std::memcpy(&b, &f[i], 4);
+                        dst[i] = (uint16_t) ((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+                    }
                 }
             };
             codebook("selector_predecessor.weight", predecessor_host);

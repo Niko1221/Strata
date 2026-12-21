@@ -2,6 +2,7 @@
 // (muse_ref.cu) and the serve engine (muse_engine.cu) share.  Included by one translation unit each.
 #pragma once
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/quant/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cuda_fp16.h>
@@ -77,7 +78,7 @@ struct DraftSpan {
 
 namespace {
 
-enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q2_K = 10, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_XS = 23, T_BF16 = 30 };
 
 int g_dump = 0;   // MUSE_DUMP=1 prints the first values of each stage
 
@@ -127,6 +128,47 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const float d = h2f(ld16(b));
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) out[l] = d * (float) q[l];
+    } else if constexpr (T == T_Q2_K) {
+        // 84-byte superblock: d, dmin, 16 (scale|min<<4) bytes, 64 bytes of 2-bit quants.
+        // Within a 128-value half the byte index runs over l and l+16 at shift 2*j.
+        const uint8_t* b = row + 84 * (c >> 3);
+        const uint8_t* sc = b;              // the GGUF layout: scales, quants, then d / dmin
+        const uint8_t* qs = b + 16;
+        const float d = h2f(ld16(b + 80)), dmin = h2f(ld16(b + 82));
+        for (int l = 0; l < 32; ++l) {
+            const int e = 32 * c + l;
+            const int n = (e >> 7) & 1, j = (e >> 5) & 3, h = (e >> 4) & 1, li = e & 15;
+            const uint8_t s = sc[n * 8 + 2 * j + h];
+            const int q = (qs[n * 32 + h * 16 + li] >> (2 * j)) & 3;
+            out[l] = d * (float) (s & 0xF) * (float) q - dmin * (float) (s >> 4);
+        }
+    } else if constexpr (T == T_Q3_K) {
+        // 110-byte superblock: d, hmask[32], qs[64] of 2-bit, 12 bytes packing 16 4-bit scales
+        const uint8_t* b = row + 110 * (c >> 3);
+        const uint8_t* hm = b;              // hmask, quants, packed scales, then d
+        const uint8_t* qs = b + 32;
+        const float d = h2f(ld16(b + 108));
+        uint8_t sc[16];
+        {
+            const uint8_t* raw = b + 96;
+            uint32_t a0, a1, a2;
+            std::memcpy(&a0, raw, 4);
+            std::memcpy(&a1, raw + 4, 4);
+            std::memcpy(&a2, raw + 8, 4);
+            uint32_t o[4];
+            o[0] = (a0 & 0x0f0f0f0fu) | (((a2 >> 0) & 0x03030303u) << 4);
+            o[1] = (a1 & 0x0f0f0f0fu) | (((a2 >> 2) & 0x03030303u) << 4);
+            o[2] = ((a0 >> 4) & 0x0f0f0f0fu) | (((a2 >> 4) & 0x03030303u) << 4);
+            o[3] = ((a1 >> 4) & 0x0f0f0f0fu) | (((a2 >> 6) & 0x03030303u) << 4);
+            std::memcpy(sc, o, 16);
+        }
+        for (int l = 0; l < 32; ++l) {
+            const int e = 32 * c + l;
+            const int n = (e >> 7) & 1, j = (e >> 5) & 3, h = (e >> 4) & 1, li = e & 15;
+            const int q2 = (qs[n * 32 + h * 16 + li] >> (2 * j)) & 3;
+            const int q = (hm[h * 16 + li] & (1 << (n * 4 + j))) ? q2 : q2 - 4;
+            out[l] = d * (float) (sc[n * 8 + 2 * j + h] - 32) * (float) q;
+        }
     } else if constexpr (T == T_Q4_K) {
         const uint8_t* b = row + 144 * (c >> 3);
         const int j = c & 7;
@@ -1244,6 +1286,8 @@ void gemv_rows(const Tensor& w, const float* x, float* y) {
     case T_F16: gemv_t<T_F16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_BF16: gemv_t<T_BF16>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q8_0: gemv_t<T_Q8_0>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q2_K: gemv_t<T_Q2_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
+    case T_Q3_K: gemv_t<T_Q3_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q4_K: gemv_t<T_Q4_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q5_K: gemv_t<T_Q5_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
     case T_Q6_K: gemv_t<T_Q6_K>(w.d, w.row_bytes, w.shape[0], w.shape[1], x, y); break;
@@ -1456,6 +1500,8 @@ void gemm_rows(const Tensor& w, const float* x, float* y, int nt) {
     case T_F16: go(std::integral_constant<int, T_F16>{}); break;
     case T_BF16: go(std::integral_constant<int, T_BF16>{}); break;
     case T_Q8_0: go(std::integral_constant<int, T_Q8_0>{}); break;
+    case T_Q2_K: go(std::integral_constant<int, T_Q2_K>{}); break;
+    case T_Q3_K: go(std::integral_constant<int, T_Q3_K>{}); break;
     case T_Q4_K: go(std::integral_constant<int, T_Q4_K>{}); break;
     case T_Q5_K: go(std::integral_constant<int, T_Q5_K>{}); break;
     case T_Q6_K: go(std::integral_constant<int, T_Q6_K>{}); break;

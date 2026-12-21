@@ -754,9 +754,15 @@ int run(int argc, char** argv) {
     std::unique_ptr<DFlash> draft;
     if (!assistant.empty()) {
         CK(cudaMemGetInfo(&free_b, &total_b));
+        // The fit check scales with the drafter actually named: its weights plus a fixed workbook margin.
+        size_t draft_need = size_t(2100) << 20;
+        std::error_code ec;
+        if (const auto dsz = std::filesystem::file_size(assistant, ec); !ec && dsz > 0)
+            draft_need = dsz + (size_t(72) << 20);
         if (chunk < 16 || chunk > 65535 || draft_tokens < 1 || draft_tokens > 15 ||
-            m.n_ff != df::F || free_b < (size_t(2100) << 20) + size_t(chunk) * 2 * df::N * sizeof(float)) {
-            std::fprintf(stderr, "DFlash requires --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and 2.1 GiB free\n");
+            m.n_ff != df::F || free_b < draft_need + size_t(chunk) * 2 * df::N * sizeof(float)) {
+            std::fprintf(stderr, "DFlash needs --chunk 16..65535, --draft-tokens 1..15, Muse 1.5 and %zu MiB free (drafter + workspace; %zu MiB free now)\n",
+                         draft_need >> 20, free_b >> 20);
             return 2;
         }
         try {
