@@ -22,14 +22,17 @@ so the reply starts inside the reasoning (the parser starts in "reasoning"); OFF
 """
 from __future__ import annotations
 
+THINK, THINK_END = "<think>", "</think>"
 CALL, CALL_END = "<tool_call>", "</tool_call>"
 KEY, KEY_END = "<arg_key>", "</arg_key>"
 VAL, VAL_END = "<arg_value>", "</arg_value>"
+MAX_NAME_CHARS = 256
 
 #: the tags each state looks for (anything else is text; a `<` in a value is part of the value)
 _TAGS = {
-    "text": (CALL,),
-    "name": (KEY, CALL_END),
+    "think": (THINK_END,),
+    "text": (THINK, CALL),
+    "name": (KEY, CALL_END, CALL, THINK_END),
     "key": (KEY_END,),
     "afterkey": (VAL,),
     "value": (VAL_END,),
@@ -41,8 +44,8 @@ _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 class Ling32Dialect:
     """Stateful: one per reply."""
 
-    def __init__(self):
-        self.state = "text"
+    def __init__(self, *, thinking: bool = False):
+        self.state = "think" if thinking else "text"
         self.buf = ""
         self.name = ""
         self.acc = ""
@@ -51,6 +54,18 @@ class Ling32Dialect:
         self.calls = 0
 
     # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _valid_name(raw: str) -> str:
+        name = raw.strip()
+        if not name or len(name) > MAX_NAME_CHARS or any(c.isspace() or c in "<>" for c in name):
+            return ""
+        return name
+
+    def _abort_name(self, out: list) -> None:
+        out.append(CALL + self.acc)
+        self.acc = ""
+        self.state = "text"
+
     def _open(self) -> str:
         self.opened = True
         self.calls += 1
@@ -79,7 +94,8 @@ class Ling32Dialect:
         self.buf += text
         out: list[str] = []
         while True:
-            tags = _TAGS[self.state]
+            prev = self.state
+            tags = _TAGS[prev]
             i, tag, hold = self._split(tags)
             if tag is None:
                 end = len(self.buf) if (hold < 0 or final) else hold
@@ -88,6 +104,9 @@ class Ling32Dialect:
                 break
             chunk, self.buf = self.buf[:i], self.buf[i + len(tag):]
             self._text(chunk, out)
+            if self.state != prev:
+                self.buf = tag + self.buf
+                continue
             self._tag(tag, out)
         if final:
             out.append(self._finish())
@@ -96,19 +115,42 @@ class Ling32Dialect:
     def _text(self, chunk: str, out: list) -> None:
         if not chunk:
             return
-        if self.state in ("text", "value"):
+        if self.state in ("think", "text", "value"):
             out.append(chunk)
-        elif self.state in ("name", "key"):
+        elif self.state == "name":
+            self.acc += chunk
+            if len(self.acc) > MAX_NAME_CHARS:
+                self._abort_name(out)
+        elif self.state == "key":
             self.acc += chunk
         # "afterkey" / "args": the whitespace between the tags is dropped
 
     def _tag(self, tag: str, out: list) -> None:
         s = self.state
-        if s == "text":
-            if tag == CALL:
+        if s == "think":
+            out.append(THINK_END)
+            self.state = "text"
+        elif s == "text":
+            if tag == THINK:
+                out.append(THINK)
+                self.state = "think"
+            elif tag == CALL:
                 self.state, self.acc, self.name, self.opened = "name", "", "", False
         elif s == "name":
-            self.name, self.acc = self.acc, ""
+            if tag == CALL:
+                self._abort_name(out)
+                self.state, self.acc, self.name, self.opened = "name", "", "", False
+                return
+            if tag == THINK_END:
+                self._abort_name(out)
+                out.append(THINK_END)
+                return
+            name = self._valid_name(self.acc)
+            if not name:
+                self._abort_name(out)
+                out.append(tag)
+                return
+            self.name, self.acc = name, ""
             out.append(self._open())
             if tag == KEY:
                 self.state = "key"
@@ -134,8 +176,13 @@ class Ling32Dialect:
         """The reply ended inside a call: say what was open, so the parser sees a cut call the way it would see a cut Qwen call."""
         tail = ""
         if self.state == "name":
-            self.name, self.acc = self.acc, ""
-            tail = self._open().rstrip("\n")
+            name = self._valid_name(self.acc)
+            if name:
+                self.name, self.acc = name, ""
+                tail = self._open().rstrip("\n")
+            else:
+                tail = CALL + self.acc
+                self.acc = ""
         # a cut value: the parser's own rules for a cut value apply to the text that was passed on
         self.state = "text"
         return tail
@@ -153,9 +200,9 @@ def force_text(force):
     return CALL + (m.group(1) or "") + ("\n" if m.group(1) else "")
 
 
-def translate(text: str) -> str:
+def translate(text: str, *, thinking: bool = False) -> str:
     """The whole text at once (tests, the Monitor's views)."""
-    return Ling32Dialect().feed(text, final=True)
+    return Ling32Dialect(thinking=thinking).feed(text, final=True)
 
 
 # ---- thinking: the template defaults to ON when `enable_thinking` is missing, so serve always passes it ----

@@ -64,6 +64,33 @@ class DialectTest(unittest.TestCase):
         text = "<think>reason about <tool_x> and </think>answer <arg_key> alone"
         self.assertEqual(D.translate(text), text)
 
+    def test_tool_call_mention_inside_think_stays_plain_text(self):
+        # thinking=False with an explicit <think>...</think> block
+        explicit = f"<think>Do not emit <tool_call> yet.</think>Sure.\n{CALL}"
+        want_explicit = f"<think>Do not emit <tool_call> yet.</think>Sure.\n{QWEN}"
+        self.assertEqual(D.translate(explicit), want_explicit)
+        for size in (1, 2, 3, 5, 9):
+            self.assertEqual(feed_by(explicit, size), want_explicit, size)
+        # thinking=True: prompt already ended with <think>
+        opened = f"I will use <tool_call> after thinking.\n</think>\nSure.\n{CALL}"
+        want_opened = f"I will use <tool_call> after thinking.\n</think>\nSure.\n{QWEN}"
+        self.assertEqual(D.translate(opened, thinking=True), want_opened)
+        for size in (1, 2, 3, 5, 9):
+            d = D.Ling32Dialect(thinking=True)
+            got = "".join(d.feed(opened[i:i + size]) for i in range(0, len(opened), size)) + d.feed("", final=True)
+            self.assertEqual(got, want_opened, size)
+
+    def test_prose_tool_call_mention_does_not_swallow_following_call(self):
+        text = f"Use <tool_call> to call a tool.\n{CALL}"
+        want = f"Use <tool_call> to call a tool.\n{QWEN}"
+        self.assertEqual(D.translate(text), want)
+        for size in (1, 2, 4, 7):
+            self.assertEqual(feed_by(text, size), want, size)
+        long_prose = "<tool_call>" + ("a" * 300) + "<arg_key>k</arg_key>"
+        self.assertEqual(D.translate(long_prose), long_prose)
+        for size in (1, 7, 50):
+            self.assertEqual(feed_by(long_prose, size), long_prose, size)
+
     def test_a_cut_call_is_closed_for_the_parser_like_a_cut_qwen_call(self):
         self.assertEqual(D.translate("<tool_call>get_wea"), "<tool_call>\n<function=get_wea>")
         self.assertEqual(D.translate("<tool_call>f\n<arg_key>a</arg_key>\n<arg_value>par"), "<tool_call>\n<function=f>\n<parameter=a>\npar")
@@ -113,6 +140,28 @@ class ParserTest(unittest.TestCase):
         ev = self.parse("Need weather.</think>" + CALL, thinking=True, size=5)
         self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning").strip(), "Need weather.")
         self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["get_weather"])
+
+    def test_reasoning_mentioning_tool_call_preserves_answer_and_real_call(self):
+        for size in (1, 2, 5, 1000):
+            plain = self.parse("I do not need a <tool_call> right now.\n</think>\nFinal answer: 42.", thinking=True, size=size)
+            self.assertEqual([e for e in plain if e.kind == "tool_call"], [], size)
+            self.assertEqual("".join(e.text for e in plain if e.kind == "reasoning").strip(), "I do not need a <tool_call> right now.", size)
+            self.assertEqual("".join(e.text for e in plain if e.kind == "content").strip(), "Final answer: 42.", size)
+
+            with_call = self.parse(f"I will inspect weather using <tool_call> after thinking.\n</think>\nChecking.\n{CALL}", thinking=True, size=size)
+            calls = [e.call for e in with_call if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1, size)
+            self.assertEqual((calls[0].name, calls[0].arguments), ("get_weather", {"city": "Paris", "days": 3}), size)
+            self.assertEqual("".join(e.text for e in with_call if e.kind == "reasoning").strip(),
+                             "I will inspect weather using <tool_call> after thinking.", size)
+            self.assertEqual("".join(e.text for e in with_call if e.kind == "content").strip(), "Checking.", size)
+
+            quoted_close = self.parse(f"Emit `</think>` before `<tool_call>`.\n</think>\n{CALL}", thinking=True, size=size)
+            calls2 = [e.call for e in quoted_close if e.kind == "tool_call"]
+            self.assertEqual(len(calls2), 1, size)
+            self.assertEqual((calls2[0].name, calls2[0].arguments), ("get_weather", {"city": "Paris", "days": 3}), size)
+            self.assertEqual("".join(e.text for e in quoted_close if e.kind == "reasoning").strip(),
+                             "Emit `</think>` before `<tool_call>`.", size)
 
     def test_parser_for_the_template(self):
         src = TEMPLATE.read_text(encoding="utf-8")
