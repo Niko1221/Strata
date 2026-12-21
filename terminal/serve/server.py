@@ -6983,8 +6983,10 @@ class Service:
                                     if any((ev.kind == "tool_call" and getattr(getattr(ev, "call", None), "name", None) in declared)
                                            or (ev.kind == "tool_start" and not self.muse) for ev in evs):
                                         force = None
-                                    elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean) and (parser.state == "content" or self.muse)
-                                          and not detok.pending()):
+                                    elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean)
+                                          and (parser.state == "content" or self.muse)
+                                          and not detok.pending()
+                                          and (self.muse or not getattr(parser, "reasoning_now", False))):  # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
                                         opens = True
                                         break
                         except EngineNonFinite:
