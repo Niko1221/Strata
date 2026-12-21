@@ -295,8 +295,8 @@ __device__ __forceinline__ float q81_div_full(float a, float b) {
 __global__ void __launch_bounds__(256) k_quantize_q8_1(
     const float* __restrict__ x, Q81BlockRaw* __restrict__ y, int n_total) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (i >= n_total) return;
-    const float xi = x[i];
+    const bool valid = (i < n_total);
+    const float xi = valid ? x[i] : 0.0f;
     float amax = fabsf(xi);
     float sum = xi;
 #pragma unroll
@@ -304,6 +304,7 @@ __global__ void __launch_bounds__(256) k_quantize_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
+    if (!valid) return;
     const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
     int8_t q = 0;
     if (amax != 0.0f) {
@@ -323,9 +324,9 @@ __global__ void __launch_bounds__(256) k_attn_gate_quant_q8_1(
     const float* __restrict__ attn_out, const float* __restrict__ gate,
     Q81BlockRaw* __restrict__ y_q8, int n_total) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (i >= n_total) return;
-    const float g = gate[i];
-    const float v = attn_out[i] * (1.0f / (1.0f + expf(-g)));
+    const bool valid = (i < n_total);
+    const float g = valid ? gate[i] : 0.0f;
+    const float v = valid ? (attn_out[i] * (1.0f / (1.0f + expf(-g)))) : 0.0f;
     float amax = fabsf(v);
     float sum = v;
 #pragma unroll
@@ -333,6 +334,7 @@ __global__ void __launch_bounds__(256) k_attn_gate_quant_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
+    if (!valid) return;
     const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
     int8_t q = 0;
     if (amax != 0.0f) {
@@ -352,10 +354,10 @@ __global__ void __launch_bounds__(256) k_swiglu_quant_q8_1(
     float* __restrict__ gate_io, const float* __restrict__ up,
     Q81BlockRaw* __restrict__ y_q8, int n_total, bool write_f32) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (i >= n_total) return;
-    const float g = gate_io[i];
-    const float v = (g / (1.0f + expf(-g))) * up[i];
-    if (write_f32) gate_io[i] = v;
+    const bool valid = (i < n_total);
+    const float g = valid ? gate_io[i] : 0.0f;
+    const float v = valid ? ((g / (1.0f + expf(-g))) * up[i]) : 0.0f;
+    if (valid && write_f32) gate_io[i] = v;
     float amax = fabsf(v);
     float sum = v;
 #pragma unroll
@@ -363,6 +365,7 @@ __global__ void __launch_bounds__(256) k_swiglu_quant_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         sum += __shfl_xor_sync(0xffffffffu, sum, off);
     }
+    if (!valid) return;
     const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
     int8_t q = 0;
     if (amax != 0.0f) {
@@ -1026,7 +1029,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
 
     const int nv = n_kv * head_dim; // 256
     const int stride = kv8_stride(n_kv, head_dim); // 272 (16-B aligned)
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    if (causal && tree_pos_off != nullptr && tile_r > 0) {
+        int min_d = tree_pos_off[row0];
+        for (int r = 1; r < kRowTile; ++r) {
+            if (r < tile_r) min_d = min(min_d, tree_pos_off[row0 + r]);
+        }
+        min_end_p = pos0 + min_d + 1;
+    }
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1114,14 +1124,16 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q8_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int rr = row0 + r;
                 const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
                 const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
-                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
-                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const int win_end_r = causal ? (pos0 + depth_r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && win_end_r > sw_win) ? (win_end_r - sw_win) : 0;
+                const uint16_t tmask = tree_mask ? tree_mask[rr] : 0xFFFFu;
                 const bool allow = (!tree_mask || abs_k < pos0) ? true
                                  : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
-                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (!allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x,
@@ -1289,7 +1301,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
     const int lane = tid & 31;
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    if (causal && tree_pos_off != nullptr && tile_r > 0) {
+        int min_d = tree_pos_off[row0];
+        for (int r = 1; r < kRowTile; ++r) {
+            if (r < tile_r) min_d = min(min_d, tree_pos_off[row0 + r]);
+        }
+        min_end_p = pos0 + min_d + 1;
+    }
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1364,14 +1383,16 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_split_s1(
             const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int rr = row0 + r;
                 const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
                 const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
-                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
-                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const int win_end_r = causal ? (pos0 + depth_r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && win_end_r > sw_win) ? (win_end_r - sw_win) : 0;
+                const uint16_t tmask = tree_mask ? tree_mask[rr] : 0xFFFFu;
                 const bool allow = (!tree_mask || abs_k < pos0) ? true
                                  : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
-                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (!allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf0.x,
@@ -1561,7 +1582,14 @@ __global__ void __launch_bounds__(256, 3) k_gqa_attention_kvq_split_s1(
 
     const int stride = kvq_stride(n_kv, head_dim, IS_Q5);
     const int blk_base = kvh * (head_dim >> 5);
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    if (causal && tree_pos_off != nullptr && tile_r > 0) {
+        int min_d = tree_pos_off[row0];
+        for (int r = 1; r < kRowTile; ++r) {
+            if (r < tile_r) min_d = min(min_d, tree_pos_off[row0 + r]);
+        }
+        min_end_p = pos0 + min_d + 1;
+    }
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1639,14 +1667,16 @@ __global__ void __launch_bounds__(256, 3) k_gqa_attention_kvq_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int rr = row0 + r;
                 const int depth_r = tree_pos_off ? tree_pos_off[rr] : rr;
                 const int end_p_r = causal ? (pos0 + rr + 1) : pos0;
-                const int p0_r = (sw_win > 0 && (pos0 + depth_r + 1) > sw_win) ? (pos0 + depth_r + 1 - sw_win) : 0;
-                const uint16_t tmask = (tree_mask && r < tile_r) ? tree_mask[rr] : 0xFFFFu;
+                const int win_end_r = causal ? (pos0 + depth_r + 1) : pos0;
+                const int p0_r = (sw_win > 0 && win_end_r > sw_win) ? (win_end_r - sw_win) : 0;
+                const uint16_t tmask = tree_mask ? tree_mask[rr] : 0xFFFFu;
                 const bool allow = (!tree_mask || abs_k < pos0) ? true
                                  : (((tmask >> (abs_k - pos0)) & 1u) != 0u);
-                if (r >= tile_r || !allow || abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (!allow || abs_k < p0_r || abs_k >= end_p_r) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x, fmaf(qv[hq][r][1], kf.y, fmaf(qv[hq][r][2], kf.z, qv[hq][r][3] * kf.w)));
@@ -2659,6 +2689,7 @@ __global__ void k_sample_logits(const float* __restrict__ logits, int32_t* __res
     }
     __syncthreads();
     const float row_max = s_buf[0];
+    __syncthreads();
     const float min_logit = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -1e30f;
 
     // 2) Exact sum of exp((v - max) * inv_temp)
@@ -2694,7 +2725,11 @@ __global__ void k_sample_logits(const float* __restrict__ logits, int32_t* __res
     // 4) Block-level chunked CDF scan (256 elements per step)
     __shared__ float s_chunk[256];
     __shared__ int s_done;
-    if (tid == 0) s_done = 0;
+    __shared__ int s_last_pos;
+    if (tid == 0) {
+        s_done = 0;
+        s_last_pos = -1;
+    }
     __syncthreads();
 
     for (int base = 0; base < vocab; base += 256) {
@@ -2709,11 +2744,17 @@ __global__ void k_sample_logits(const float* __restrict__ logits, int32_t* __res
         if (tid == 0) {
             float acc = s_buf[2];
             for (int k = 0; k < 256; ++k) {
-                acc += s_chunk[k];
-                if (acc >= target && (base + k) < vocab) {
-                    out_ids[row] = base + k;
-                    s_done = 1;
-                    break;
+                const int idx = base + k;
+                if (idx >= vocab) break;
+                const float wk = s_chunk[k];
+                if (wk > 0.0f) {
+                    s_last_pos = idx;
+                    acc += wk;
+                    if (acc > target) {
+                        out_ids[row] = idx;
+                        s_done = 1;
+                        break;
+                    }
                 }
             }
             s_buf[2] = acc;
@@ -2721,7 +2762,7 @@ __global__ void k_sample_logits(const float* __restrict__ logits, int32_t* __res
         __syncthreads();
         if (s_done) return;
     }
-    if (tid == 0) out_ids[row] = 0;
+    if (tid == 0) out_ids[row] = (s_last_pos >= 0) ? s_last_pos : 0;
 }
 
 __global__ void k_add(float* __restrict__ x, const float* __restrict__ y, int total) {
@@ -2744,24 +2785,28 @@ __global__ void __launch_bounds__(256) k_argmax_s1(
     const int tid = static_cast<int>(threadIdx.x);
     const float* lr = logits + static_cast<size_t>(row) * vocab;
 
-    const int v4 = vocab >> 2;
-    const int c4 = (v4 + splits - 1) / splits;
-    const int s4 = sp * c4;
-    const int e4 = min(v4, s4 + c4);
-
     float best_v = -INFINITY;
     int best_i = 0x7fffffff;
-    const float4* lr4 = reinterpret_cast<const float4*>(lr);
-    for (int i4 = s4 + tid; i4 < e4; i4 += 256) {
-        const float4 v = __ldg(lr4 + i4);
-        const int base = i4 << 2;
-        if (!isnan(v.x) && (v.x > best_v || (v.x == best_v && base < best_i))) { best_v = v.x; best_i = base; }
-        if (!isnan(v.y) && (v.y > best_v || (v.y == best_v && base + 1 < best_i))) { best_v = v.y; best_i = base + 1; }
-        if (!isnan(v.z) && (v.z > best_v || (v.z == best_v && base + 2 < best_i))) { best_v = v.z; best_i = base + 2; }
-        if (!isnan(v.w) && (v.w > best_v || (v.w == best_v && base + 3 < best_i))) { best_v = v.w; best_i = base + 3; }
-    }
-    if (sp == splits - 1) {
-        for (int i = (v4 << 2) + tid; i < vocab; i += 256) {
+    const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
+    if (aligned4) {
+        const int v4 = vocab >> 2;
+        const int c4 = (v4 + splits - 1) / splits;
+        const int s4 = sp * c4;
+        const int e4 = min(v4, s4 + c4);
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int i4 = s4 + tid; i4 < e4; i4 += 256) {
+            const float4 v = __ldg(lr4 + i4);
+            const int base = i4 << 2;
+            if (!isnan(v.x) && (v.x > best_v || (v.x == best_v && base < best_i))) { best_v = v.x; best_i = base; }
+            if (!isnan(v.y) && (v.y > best_v || (v.y == best_v && base + 1 < best_i))) { best_v = v.y; best_i = base + 1; }
+            if (!isnan(v.z) && (v.z > best_v || (v.z == best_v && base + 2 < best_i))) { best_v = v.z; best_i = base + 2; }
+            if (!isnan(v.w) && (v.w > best_v || (v.w == best_v && base + 3 < best_i))) { best_v = v.w; best_i = base + 3; }
+        }
+    } else {
+        const int c = (vocab + splits - 1) / splits;
+        const int s = sp * c;
+        const int e = min(vocab, s + c);
+        for (int i = s + tid; i < e; i += 256) {
             const float v = lr[i];
             if (!isnan(v) && (v > best_v || (v == best_v && i < best_i))) { best_v = v; best_i = i; }
         }
@@ -2858,50 +2903,57 @@ __global__ void __launch_bounds__(256) k_topk16_s1(
         }
     };
 
-    const int v4 = vocab >> 2;
-    const int c4 = (v4 + splits - 1) / splits;
-    const int s4 = sp * c4;
-    const int e4 = min(v4, s4 + c4);
-    const float4* lr4 = reinterpret_cast<const float4*>(lr);
-
+    const bool aligned4 = ((vocab & 3) == 0) && ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0);
     uint8_t cnt = 0;
     float thresh = -INFINITY;
     int last_id = 0;
-    for (int base4 = s4; base4 < e4; base4 += 256) {
-        const int i4 = base4 + tid;
-        float4 v = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-        if (i4 < e4) v = __ldg(lr4 + i4);
-        const bool not_full = (cnt < 16);
-        const int id0 = i4 << 2;
-        const bool ok0 = !isnan(v.x) && (not_full || v.x > thresh || (v.x == thresh && id0 < last_id));
-        const bool ok1 = !isnan(v.y) && (not_full || v.y > thresh || (v.y == thresh && (id0 + 1) < last_id));
-        const bool ok2 = !isnan(v.z) && (not_full || v.z > thresh || (v.z == thresh && (id0 + 2) < last_id));
-        const bool ok3 = !isnan(v.w) && (not_full || v.w > thresh || (v.w == thresh && (id0 + 3) < last_id));
-        unsigned int mask = __ballot_sync(0xffffffffu, (i4 < e4) && (ok0 || ok1 || ok2 || ok3));
-        while (mask) {
-            const int src = __ffs(mask) - 1;
-            mask &= mask - 1u;
-            const int ci0 = (base4 + warp * 32 + src) << 2;
+    if (aligned4) {
+        const int v4 = vocab >> 2;
+        const int c4 = (v4 + splits - 1) / splits;
+        const int s4 = sp * c4;
+        const int e4 = min(v4, s4 + c4);
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+
+        for (int base4 = s4; base4 < e4; base4 += 256) {
+            const int i4 = base4 + tid;
+            float4 v = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            if (i4 < e4) v = __ldg(lr4 + i4);
+            const bool not_full = (cnt < 16);
+            const int id0 = i4 << 2;
+            const bool ok0 = !isnan(v.x) && (not_full || v.x > thresh || (v.x == thresh && id0 < last_id));
+            const bool ok1 = !isnan(v.y) && (not_full || v.y > thresh || (v.y == thresh && (id0 + 1) < last_id));
+            const bool ok2 = !isnan(v.z) && (not_full || v.z > thresh || (v.z == thresh && (id0 + 2) < last_id));
+            const bool ok3 = !isnan(v.w) && (not_full || v.w > thresh || (v.w == thresh && (id0 + 3) < last_id));
+            unsigned int mask = __ballot_sync(0xffffffffu, (i4 < e4) && (ok0 || ok1 || ok2 || ok3));
+            while (mask) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const int ci0 = (base4 + warp * 32 + src) << 2;
 #pragma unroll 1
-            for (int j = 0; j < 4; ++j) {
-                const float lane_v = (j == 0) ? v.x : ((j == 1) ? v.y : ((j == 2) ? v.z : v.w));
-                const float cv = __shfl_sync(0xffffffffu, lane_v, src);
-                insert_cand(cv, ci0 + j, thresh, last_id, cnt);
+                for (int j = 0; j < 4; ++j) {
+                    const float lane_v = (j == 0) ? v.x : ((j == 1) ? v.y : ((j == 2) ? v.z : v.w));
+                    const float cv = __shfl_sync(0xffffffffu, lane_v, src);
+                    insert_cand(cv, ci0 + j, thresh, last_id, cnt);
+                }
             }
         }
-    }
-    if (sp == splits - 1 && (vocab & 3) != 0) {
-        const int i = (v4 << 2) + tid;
-        const float v = (i < vocab) ? lr[i] : -INFINITY;
-        const bool not_full = (cnt < 16);
-        unsigned int mask = __ballot_sync(
-            0xffffffffu, (i < vocab) && !isnan(v) && (not_full || v > thresh || (v == thresh && i < last_id)));
-        while (mask) {
-            const int src = __ffs(mask) - 1;
-            mask &= mask - 1u;
-            const float cv = __shfl_sync(0xffffffffu, v, src);
-            const int ci = (v4 << 2) + warp * 32 + src;
-            insert_cand(cv, ci, thresh, last_id, cnt);
+    } else {
+        const int c = (vocab + splits - 1) / splits;
+        const int s = sp * c;
+        const int e = min(vocab, s + c);
+        for (int base = s; base < e; base += 256) {
+            const int i = base + tid;
+            const float v = (i < e) ? lr[i] : -INFINITY;
+            const bool not_full = (cnt < 16);
+            unsigned int mask = __ballot_sync(
+                0xffffffffu, (i < e) && !isnan(v) && (not_full || v > thresh || (v == thresh && i < last_id)));
+            while (mask) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const float cv = __shfl_sync(0xffffffffu, v, src);
+                const int ci = base + warp * 32 + src;
+                insert_cand(cv, ci, thresh, last_id, cnt);
+            }
         }
     }
     __syncthreads();
@@ -4532,7 +4584,8 @@ __global__ void k_peer_copy_and_signal(const float* __restrict__ src,
 
 __global__ void k_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        while (*d_flag_dev < want_val) {
+        // Wrap-safe equality wait (single-buffer reuse is serialized by ev_peer_done).
+        while (*d_flag_dev != want_val) {
             // Hardware PCIe spin-poll until peer finishes copy + threadfence_system
         }
         __threadfence_system();
@@ -5221,8 +5274,10 @@ __global__ void __launch_bounds__(256, 2) k_gqa_flash_tc_prefill_q8_q8t_async(
                 const int8_t* vp = &s_vq_raw[cur][lt][lc * 8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    s_k[lt][lc * 8 + j] = __float2half_rn(static_cast<float>(kp[j]) * ks);
-                    s_v[lt][lc * 8 + j] = __float2half_rn(static_cast<float>(vp[j]) * vs);
+                    const float kvf = fminf(fmaxf(static_cast<float>(kp[j]) * ks, -65504.0f), 65504.0f);
+                    const float vvf = fminf(fmaxf(static_cast<float>(vp[j]) * vs, -65504.0f), 65504.0f);
+                    s_k[lt][lc * 8 + j] = __float2half_rn(kvf);
+                    s_v[lt][lc * 8 + j] = __float2half_rn(vvf);
                 }
             }
         }
@@ -5599,8 +5654,8 @@ __global__ void k_compact_tree_kv_fp16(
     for (int i = 1; i < path_len; ++i) {
         const int src_idx = path_nodes[i];
         if (src_idx == i) continue;
-        const int s_slot = (kv_mask > 0) ? ((base_pos + src_idx) & kv_mask) : (base_pos + src_idx);
-        const int d_slot = (kv_mask > 0) ? ((base_pos + i) & kv_mask) : (base_pos + i);
+        const int s_slot = sw_slot_fast(base_pos + src_idx, kv_cap, kv_mask);
+        const int d_slot = sw_slot_fast(base_pos + i, kv_cap, kv_mask);
         const size_t s_off = (static_cast<size_t>(s_slot) * n_kv + kvh) * head_dim + d;
         const size_t d_off = (static_cast<size_t>(d_slot) * n_kv + kvh) * head_dim + d;
         cache_k[d_off] = cache_k[s_off];
@@ -5622,6 +5677,36 @@ __global__ void k_compact_tree_taps_f32(
         const float4* src = reinterpret_cast<const float4*>(taps + static_cast<size_t>(src_idx) * 5 * H);
         float4* dst = reinterpret_cast<float4*>(taps + static_cast<size_t>(i) * 5 * H);
         dst[v] = src[v];
+    }
+}
+
+// In-place DFlash-2 taps compaction __nv_bfloat16[16, 5*H] before ingest_draft_taps().
+// Grid: ((5 * H) / 8 + 255) / 256, Block: 256
+__global__ void k_compact_tree_taps_bf16(
+    __nv_bfloat16* __restrict__ taps, const int32_t* __restrict__ path_nodes,
+    int H, int path_len) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row_elems = 5 * H;
+    const bool aligned = ((row_elems & 7) == 0) && ((reinterpret_cast<uintptr_t>(taps) & 15u) == 0);
+    if (aligned) {
+        const int row_u4 = row_elems >> 3;
+        if (v >= row_u4) return;
+        for (int i = 1; i < path_len; ++i) {
+            const int src_idx = path_nodes[i];
+            if (src_idx == i) continue;
+            const uint4* src = reinterpret_cast<const uint4*>(taps + static_cast<size_t>(src_idx) * row_elems);
+            uint4* dst = reinterpret_cast<uint4*>(taps + static_cast<size_t>(i) * row_elems);
+            dst[v] = src[v];
+        }
+    } else {
+        for (int idx = v; idx < row_elems; idx += static_cast<int>(gridDim.x * blockDim.x)) {
+            for (int i = 1; i < path_len; ++i) {
+                const int src_idx = path_nodes[i];
+                if (src_idx == i) continue;
+                taps[static_cast<size_t>(i) * row_elems + idx] =
+                    taps[static_cast<size_t>(src_idx) * row_elems + idx];
+            }
+        }
     }
 }
 
@@ -6003,10 +6088,12 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q8_tc_split_s1(
                 alignas(16) __half2 kh[4], vh[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    kh[j] = __halves2half2(__float2half_rn(static_cast<float>(kp[j * 2]) * ks),
-                                           __float2half_rn(static_cast<float>(kp[j * 2 + 1]) * ks));
-                    vh[j] = __halves2half2(__float2half_rn(static_cast<float>(vp[j * 2]) * vs),
-                                           __float2half_rn(static_cast<float>(vp[j * 2 + 1]) * vs));
+                    const float k0 = fminf(fmaxf(static_cast<float>(kp[j * 2]) * ks, -65504.0f), 65504.0f);
+                    const float k1 = fminf(fmaxf(static_cast<float>(kp[j * 2 + 1]) * ks, -65504.0f), 65504.0f);
+                    const float v0 = fminf(fmaxf(static_cast<float>(vp[j * 2]) * vs, -65504.0f), 65504.0f);
+                    const float v1 = fminf(fmaxf(static_cast<float>(vp[j * 2 + 1]) * vs, -65504.0f), 65504.0f);
+                    kh[j] = __halves2half2(__float2half_rn(k0), __float2half_rn(k1));
+                    vh[j] = __halves2half2(__float2half_rn(v0), __float2half_rn(v1));
                 }
                 *reinterpret_cast<uint4*>(&s_k[lt][lc * 8]) = *reinterpret_cast<const uint4*>(kh);
                 *reinterpret_cast<uint4*>(&s_v[lt][lc * 8]) = *reinterpret_cast<const uint4*>(vh);

@@ -289,12 +289,29 @@ public:
         return d;
     }
 
-    GpuVec load_vec(const strata::GgufModel& gm, const std::string& name, int dev) {
+    GpuVec load_vec(const strata::GgufModel& gm, const std::string& name, int dev,
+                    int64_t expected_elems) {
+        if (expected_elems <= 0) {
+            throw std::runtime_error("Invalid expected element count for " + name);
+        }
         std::vector<uint8_t> raw;
         const strata::TensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
         int64_t count = 1;
-        for (uint64_t d : ti->shape) count *= static_cast<int64_t>(d);
+        for (uint64_t d : ti->shape) {
+            if (d == 0 || d > static_cast<uint64_t>(INT64_MAX) / static_cast<uint64_t>(count)) {
+                throw std::runtime_error("Overflowing/zero vector shape for " + name);
+            }
+            count *= static_cast<int64_t>(d);
+        }
+        if (count != expected_elems) {
+            throw std::runtime_error("Unexpected vector length for " + name + ": got " +
+                                     std::to_string(count) + ", expected " +
+                                     std::to_string(expected_elems));
+        }
+        if (count > static_cast<int64_t>(INT32_MAX)) {
+            throw std::runtime_error("Vector too large for " + name);
+        }
         std::vector<float> f32(static_cast<size_t>(count));
         convert_to_f32(ti->type, raw.data(), f32.data(), count);
         GpuVec v;
@@ -310,15 +327,27 @@ public:
         const strata::TensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
         if (ti->shape.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
-        int n_in = static_cast<int>(ti->shape[0]);
-        int n_out = static_cast<int>(ti->shape[1]);
-        if ((expected_in && n_in != expected_in) || (expected_out && n_out != expected_out)) {
-            throw std::runtime_error("Unexpected shape for " + name + ": [" +
-                                     std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+        for (size_t d = 2; d < ti->shape.size(); ++d) {
+            if (ti->shape[d] != 1) {
+                throw std::runtime_error("Expected 2D matrix (trailing dim != 1): " + name);
+            }
         }
+        if (ti->shape[0] == 0 || ti->shape[1] == 0 ||
+            ti->shape[0] > static_cast<uint64_t>(INT32_MAX) ||
+            ti->shape[1] > static_cast<uint64_t>(INT32_MAX)) {
+            throw std::runtime_error("Matrix dimension out of range for " + name);
+        }
+        if ((expected_in > 0 && ti->shape[0] != static_cast<uint64_t>(expected_in)) ||
+            (expected_out > 0 && ti->shape[1] != static_cast<uint64_t>(expected_out))) {
+            throw std::runtime_error("Unexpected shape for " + name + ": [" +
+                                     std::to_string(ti->shape[0]) + ", " +
+                                     std::to_string(ti->shape[1]) + "]");
+        }
+        const int n_in = static_cast<int>(ti->shape[0]);
+        const int n_out = static_cast<int>(ti->shape[1]);
         const int gt = static_cast<int>(ti->type);
         const bool supported_type = (gt == 0 || gt == 1 || gt == 2 || gt == 3 || gt == 6 || gt == 7 ||
-                                     gt == 8 || gt == 9 || gt == 10 || gt == 11 || gt == 12 || gt == 13 ||
+                                     gt == 8 || gt == 10 || gt == 11 || gt == 12 || gt == 13 ||
                                      gt == 14 || gt == 16 || gt == 17 || gt == 18 || gt == 19 || gt == 20 ||
                                      gt == 21 || gt == 22 || gt == 23 || gt == 29 || gt == 30 || gt == 39 ||
                                      gt == 42);
@@ -430,6 +459,38 @@ public:
             throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer'");
         }
 
+        auto read_meta_int = [&](const strata::MetaValue& mv, const std::string& key,
+                                 int64_t lo, int64_t hi) -> int64_t {
+            if (!strata::meta_is_int_type(mv.type)) {
+                throw std::runtime_error("GGUF metadata key '" + key + "' must be an integer");
+            }
+            int64_t val = 0;
+            if (mv.type == strata::MetaType::U64) {
+                if (mv.u > static_cast<uint64_t>(INT64_MAX)) {
+                    throw std::runtime_error("GGUF metadata key '" + key + "' overflows int64");
+                }
+                val = static_cast<int64_t>(mv.u);
+            } else {
+                val = static_cast<int64_t>(mv.u);
+            }
+            if (val < lo || val > hi) {
+                throw std::runtime_error("GGUF metadata key '" + key + "' out of range: " +
+                                         std::to_string(val));
+            }
+            return val;
+        };
+        auto get_int = [&](const std::string& key, int def, int64_t lo, int64_t hi) -> int {
+            if (const auto* v = meta.get(key)) {
+                if (v->type == strata::MetaType::ARRAY) {
+                    if (v->items.empty()) {
+                        throw std::runtime_error("GGUF metadata array key '" + key + "' is empty");
+                    }
+                    return static_cast<int>(read_meta_int(v->items[0], key, lo, hi));
+                }
+                return static_cast<int>(read_meta_int(*v, key, lo, hi));
+            }
+            return def;
+        };
         auto get_num = [&](const std::string& key, double def) -> double {
             if (const auto* v = meta.get(key)) {
                 if (v->type == strata::MetaType::ARRAY && !v->items.empty()) return v->items[0].num();
@@ -438,25 +499,50 @@ public:
             return def;
         };
 
-        cfg.n_layers       = static_cast<int>(get_num("muse-glimmer.block_count", 52));
-        cfg.n_embd         = static_cast<int>(get_num("muse-glimmer.embedding_length", 6656));
-        cfg.n_ff           = static_cast<int>(get_num("muse-glimmer.feed_forward_length", 19968));
-        cfg.n_head         = static_cast<int>(get_num("muse-glimmer.attention.head_count", 32));
-        cfg.n_kv           = static_cast<int>(get_num("muse-glimmer.attention.head_count_kv", 2));
-        cfg.head_dim       = static_cast<int>(get_num("muse-glimmer.attention.key_length", 128));
-        cfg.sliding_window = static_cast<int>(get_num("muse-glimmer.attention.sliding_window", 2048));
+        cfg.n_layers       = get_int("muse-glimmer.block_count", 52, 1, 1024);
+        cfg.n_embd         = get_int("muse-glimmer.embedding_length", 6656, 32, 1 << 20);
+        cfg.n_ff           = get_int("muse-glimmer.feed_forward_length", 19968, 32, 1 << 22);
+        cfg.n_head         = get_int("muse-glimmer.attention.head_count", 32, 1, 1024);
+        cfg.n_kv           = get_int("muse-glimmer.attention.head_count_kv", 2, 1, 1024);
+        cfg.head_dim       = get_int("muse-glimmer.attention.key_length", 128, 1, 1024);
+        cfg.sliding_window = get_int("muse-glimmer.attention.sliding_window", 2048, INT32_MIN, INT32_MAX);
+        if (cfg.sliding_window < 0) {
+            throw std::runtime_error("strata-glimmer requires non-negative target sliding_window (got " +
+                                     std::to_string(cfg.sliding_window) + ")");
+        }
         cfg.rms_eps        = static_cast<float>(get_num("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5));
         cfg.rope_base      = static_cast<float>(get_num("muse-glimmer.rope.freq_base", 500000.0));
         cfg.logit_softcap  = static_cast<float>(get_num("muse-glimmer.final_logit_softcapping", 20.0));
         cfg.logit_scale    = static_cast<float>(get_num("muse-glimmer.logit_scale", 1.0));
-        cfg.bos_id         = static_cast<int>(get_num("tokenizer.ggml.bos_token_id", 200000));
-        cfg.eos_id         = static_cast<int>(get_num("tokenizer.ggml.eos_token_id", 200001));
-        cfg.eot_id         = static_cast<int>(get_num("tokenizer.ggml.eot_token_id", 200008));
+        cfg.bos_id         = get_int("tokenizer.ggml.bos_token_id", 200000, 0, INT32_MAX);
+        cfg.eos_id         = get_int("tokenizer.ggml.eos_token_id", 200001, 0, INT32_MAX);
+        cfg.eot_id         = get_int("tokenizer.ggml.eot_token_id", 200008, 0, INT32_MAX);
 
-        cfg.sw_pattern.resize(cfg.n_layers, 1);
+        const int64_t q_dim64 = static_cast<int64_t>(cfg.n_head) * cfg.head_dim;
+        const int64_t kv_dim64 = static_cast<int64_t>(cfg.n_kv) * cfg.head_dim;
+        if (q_dim64 <= 0 || q_dim64 > INT32_MAX || kv_dim64 <= 0 || kv_dim64 > INT32_MAX) {
+            throw std::runtime_error("GGUF target attention dimensions overflow int32");
+        }
+        if (num_gpus == 2 && cfg.n_layers < 2) {
+            throw std::runtime_error("--gpus 2 requires target n_layers >= 2 (got " +
+                                     std::to_string(cfg.n_layers) + ")");
+        }
+
+        cfg.sw_pattern.assign(static_cast<size_t>(cfg.n_layers), 1);
         if (const auto* pat = meta.get("muse-glimmer.attention.sliding_window_pattern")) {
-            if (pat->type == strata::MetaType::ARRAY && static_cast<int>(pat->items.size()) == cfg.n_layers) {
-                for (int i = 0; i < cfg.n_layers; ++i) cfg.sw_pattern[i] = (pat->items[i].u != 0) ? 1 : 0;
+            const bool elem_ok = (pat->elem == strata::MetaType::BOOL || strata::meta_is_int_type(pat->elem));
+            if (pat->type != strata::MetaType::ARRAY || !elem_ok ||
+                pat->count != static_cast<uint64_t>(cfg.n_layers) ||
+                static_cast<int>(pat->items.size()) != cfg.n_layers) {
+                throw std::runtime_error("Malformed muse-glimmer.attention.sliding_window_pattern");
+            }
+            for (int i = 0; i < cfg.n_layers; ++i) {
+                const uint64_t raw_v = pat->items[i].u;
+                if (raw_v != 0 && raw_v != 1) {
+                    throw std::runtime_error("muse-glimmer.attention.sliding_window_pattern entry " +
+                                             std::to_string(i) + " must be 0 or 1");
+                }
+                cfg.sw_pattern[i] = static_cast<uint8_t>(raw_v);
             }
         } else {
             for (int i = 0; i < cfg.n_layers; ++i) cfg.sw_pattern[i] = (i % 4 != 3) ? 1 : 0;
@@ -538,22 +624,26 @@ public:
                              split_layer, cfg.n_layers, bw0, bw1);
             }
         }
+        if (num_gpus == 2 && (split_layer <= 0 || split_layer >= cfg.n_layers)) {
+            throw std::runtime_error("Invalid dual-GPU split_layer=" + std::to_string(split_layer) +
+                                     " for n_layers=" + std::to_string(cfg.n_layers));
+        }
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
         layers.resize(cfg.n_layers);
-        const int q_dim = cfg.n_head * cfg.head_dim;
-        const int kv_dim = cfg.n_kv * cfg.head_dim;
+        const int q_dim = static_cast<int>(q_dim64);
+        const int kv_dim = static_cast<int>(kv_dim64);
         for (int l = 0; l < cfg.n_layers; ++l) {
             int dev = (l < split_layer) ? 0 : 1;
             auto& lw = layers[l];
             lw.device = dev;
             const std::string p = "blk." + std::to_string(l) + ".";
-            lw.attn_norm      = load_vec(gm, p + "attn_norm.weight", dev);
-            lw.post_attn_norm = load_vec(gm, p + "post_attention_norm.weight", dev);
-            lw.ffn_norm       = load_vec(gm, p + "ffn_norm.weight", dev);
-            lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", dev);
-            lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", dev);
-            lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", dev);
+            lw.attn_norm      = load_vec(gm, p + "attn_norm.weight", dev, cfg.n_embd);
+            lw.post_attn_norm = load_vec(gm, p + "post_attention_norm.weight", dev, cfg.n_embd);
+            lw.ffn_norm       = load_vec(gm, p + "ffn_norm.weight", dev, cfg.n_embd);
+            lw.post_ffw_norm  = load_vec(gm, p + "post_ffw_norm.weight", dev, cfg.n_embd);
+            lw.q_norm         = load_vec(gm, p + "attn_q_norm.weight", dev, cfg.head_dim);
+            lw.k_norm         = load_vec(gm, p + "attn_k_norm.weight", dev, cfg.head_dim);
             lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim);
             lw.wk             = load_mat(gm, p + "attn_k.weight", dev, cfg.n_embd, kv_dim);
             lw.wv             = load_mat(gm, p + "attn_v.weight", dev, cfg.n_embd, kv_dim);
@@ -564,7 +654,7 @@ public:
             lw.wffn_down      = load_mat(gm, p + "ffn_down.weight", dev, cfg.n_ff, cfg.n_embd);
         }
 
-        output_norm = load_vec(gm, "output_norm.weight", tail_dev);
+        output_norm = load_vec(gm, "output_norm.weight", tail_dev, cfg.n_embd);
         output_weight = load_mat(gm, gm.find("output.weight") ? "output.weight" : "token_embd.weight",
                                  tail_dev, cfg.n_embd, cfg.vocab_size);
 
@@ -620,6 +710,38 @@ public:
         if (!arch || arch->s != "dflash") {
             throw std::runtime_error("Expected draft GGUF general.architecture='dflash'");
         }
+        auto read_meta_int = [&](const strata::MetaValue& mv, const std::string& key,
+                                 int64_t lo, int64_t hi) -> int64_t {
+            if (!strata::meta_is_int_type(mv.type)) {
+                throw std::runtime_error("Draft GGUF metadata key '" + key + "' must be an integer");
+            }
+            int64_t val = 0;
+            if (mv.type == strata::MetaType::U64) {
+                if (mv.u > static_cast<uint64_t>(INT64_MAX)) {
+                    throw std::runtime_error("Draft GGUF metadata key '" + key + "' overflows int64");
+                }
+                val = static_cast<int64_t>(mv.u);
+            } else {
+                val = static_cast<int64_t>(mv.u);
+            }
+            if (val < lo || val > hi) {
+                throw std::runtime_error("Draft GGUF metadata key '" + key + "' out of range: " +
+                                         std::to_string(val));
+            }
+            return val;
+        };
+        auto get_int = [&](const std::string& key, int def, int64_t lo, int64_t hi) -> int {
+            if (const auto* v = meta.get(key)) {
+                if (v->type == strata::MetaType::ARRAY) {
+                    if (v->items.empty()) {
+                        throw std::runtime_error("Draft GGUF metadata array key '" + key + "' is empty");
+                    }
+                    return static_cast<int>(read_meta_int(v->items[0], key, lo, hi));
+                }
+                return static_cast<int>(read_meta_int(*v, key, lo, hi));
+            }
+            return def;
+        };
         auto get_num = [&](const std::string& key, double def) -> double {
             if (const auto* v = meta.get(key)) {
                 if (v->type == strata::MetaType::ARRAY && !v->items.empty()) return v->items[0].num();
@@ -629,40 +751,56 @@ public:
         };
 
         df_cfg.enabled        = true;
-        df_cfg.n_layers       = static_cast<int>(get_num("dflash.block_count", 5));
-        df_cfg.n_embd         = static_cast<int>(get_num("dflash.embedding_length", cfg.n_embd));
-        df_cfg.n_ff           = static_cast<int>(get_num("dflash.feed_forward_length", cfg.n_ff));
-        df_cfg.n_head         = static_cast<int>(get_num("dflash.attention.head_count", 32));
-        df_cfg.n_kv           = static_cast<int>(get_num("dflash.attention.head_count_kv", 8));
-        df_cfg.head_dim       = static_cast<int>(get_num("dflash.attention.key_length", 128));
-        df_cfg.sliding_window = static_cast<int>(get_num("dflash.attention.sliding_window", 2048));
-        df_cfg.block_size     = static_cast<int>(get_num("dflash.block_size", 16));
-        df_cfg.conv_kernel    = static_cast<int>(get_num("dflash.conv_kernel_size", 2));
-        df_cfg.conv_groups    = static_cast<int>(get_num("dflash.conv_group_size", 16));
-        df_cfg.selector_rank  = static_cast<int>(get_num("dflash.selector_rank", 256));
-        df_cfg.selector_topk  = static_cast<int>(get_num("dflash.selector_top_k", 16));
-        df_cfg.mask_id        = static_cast<int>(get_num("tokenizer.ggml.mask_token_id", 201818));
+        df_cfg.n_layers       = get_int("dflash.block_count", 5, 1, 256);
+        df_cfg.n_embd         = get_int("dflash.embedding_length", cfg.n_embd, 32, 1 << 20);
+        df_cfg.n_ff           = get_int("dflash.feed_forward_length", cfg.n_ff, 32, 1 << 22);
+        df_cfg.n_head         = get_int("dflash.attention.head_count", 32, 1, 1024);
+        df_cfg.n_kv           = get_int("dflash.attention.head_count_kv", 8, 1, 1024);
+        df_cfg.head_dim       = get_int("dflash.attention.key_length", 128, 1, 1024);
+        df_cfg.sliding_window = get_int("dflash.attention.sliding_window", 2048, 0, INT32_MAX);
+        df_cfg.block_size     = get_int("dflash.block_size", 16, 2, 16);
+        df_cfg.conv_kernel    = get_int("dflash.conv_kernel_size", 2, 1, 32);
+        df_cfg.conv_groups    = get_int("dflash.conv_group_size", 16, 1, 1024);
+        df_cfg.selector_rank  = get_int("dflash.selector_rank", 256, 1, 16384);
+        df_cfg.selector_topk  = get_int("dflash.selector_top_k", 16, 1, 64);
+        df_cfg.mask_id        = get_int("tokenizer.ggml.mask_token_id", 201818, 0, INT32_MAX);
         df_cfg.rms_eps        = static_cast<float>(get_num("dflash.attention.layer_norm_rms_epsilon", 1e-5));
         df_cfg.rope_base      = static_cast<float>(get_num("dflash.rope.freq_base", 500000.0));
         df_cfg.logit_scale    = static_cast<float>(get_num("dflash.logit_scale", 1.0));
         df_cfg.logit_softcap  = static_cast<float>(get_num("dflash.final_logit_softcapping", 0.0));
 
+        const int64_t dq_dim64 = static_cast<int64_t>(df_cfg.n_head) * df_cfg.head_dim;
+        const int64_t dkv_dim64 = static_cast<int64_t>(df_cfg.n_kv) * df_cfg.head_dim;
+        if (dq_dim64 <= 0 || dq_dim64 > INT32_MAX || dkv_dim64 <= 0 || dkv_dim64 > INT32_MAX) {
+            throw std::runtime_error("Draft GGUF attention dimensions overflow int32");
+        }
+
         df_cfg.target_layers.clear();
         if (const auto* tl = meta.get("dflash.target_layers")) {
-            if (tl->type == strata::MetaType::ARRAY) {
-                for (const auto& item : tl->items) df_cfg.target_layers.push_back(static_cast<int>(item.num()));
+            if (tl->type != strata::MetaType::ARRAY || !strata::meta_is_int_type(tl->elem) ||
+                tl->items.empty() || tl->items.size() != tl->count) {
+                throw std::runtime_error("Malformed dflash.target_layers array");
+            }
+            for (const auto& item : tl->items) {
+                df_cfg.target_layers.push_back(
+                    static_cast<int>(read_meta_int(item, "dflash.target_layers", 1, cfg.n_layers)));
             }
         }
         if (df_cfg.target_layers.empty()) df_cfg.target_layers = {2, 14, 26, 38, 50};
+
+        const int64_t n_taps64 = static_cast<int64_t>(df_cfg.target_layers.size());
+        const int64_t fc_in64 = n_taps64 * df_cfg.n_embd;
+        if (fc_in64 <= 0 || fc_in64 > INT32_MAX) {
+            throw std::runtime_error("Draft GGUF fc.weight input dimension overflow");
+        }
 
         draft_device = dev;
         const size_t draft_vram_start = vram_bytes[dev];
         const bool sel_prefer_host = selector_host_pref(dev);
         bool pred_host = false, succ_host = false;
-        const int n_taps = static_cast<int>(df_cfg.target_layers.size());
-        df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
-        df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
-        df_output_norm = load_vec(dm, "output_norm.weight", dev);
+        df_fc          = load_mat(dm, "fc.weight", dev, static_cast<int>(fc_in64), df_cfg.n_embd);
+        df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev, df_cfg.n_embd);
+        df_output_norm = load_vec(dm, "output_norm.weight", dev, df_cfg.n_embd);
         df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
         df_sel_pred    = load_selector_bf16(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size,
                                             sel_prefer_host, &pred_host);
@@ -677,16 +815,17 @@ public:
                          static_cast<double>(saved) / (1024.0 * 1024.0));
         }
 
-        const int dq_dim = df_cfg.n_head * df_cfg.head_dim;
-        const int dkv_dim = df_cfg.n_kv * df_cfg.head_dim;
+        const int dq_dim = static_cast<int>(dq_dim64);
+        const int dkv_dim = static_cast<int>(dkv_dim64);
+        const int64_t conv_base_len = static_cast<int64_t>(4) * df_cfg.n_embd;
         df_layers.resize(df_cfg.n_layers);
         for (int l = 0; l < df_cfg.n_layers; ++l) {
             auto& dl = df_layers[l];
             const std::string p = "blk." + std::to_string(l) + ".";
-            dl.attn_norm      = load_vec(dm, p + "attn_norm.weight", dev);
-            dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev);
-            dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev);
-            dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev);
+            dl.attn_norm      = load_vec(dm, p + "attn_norm.weight", dev, df_cfg.n_embd);
+            dl.ffn_norm       = load_vec(dm, p + "ffn_norm.weight", dev, df_cfg.n_embd);
+            dl.q_norm         = load_vec(dm, p + "attn_q_norm.weight", dev, df_cfg.head_dim);
+            dl.k_norm         = load_vec(dm, p + "attn_k_norm.weight", dev, df_cfg.head_dim);
             dl.wq             = load_mat(dm, p + "attn_q.weight", dev, df_cfg.n_embd, dq_dim);
             dl.wk             = load_mat(dm, p + "attn_k.weight", dev, df_cfg.n_embd, dkv_dim);
             dl.wv             = load_mat(dm, p + "attn_v.weight", dev, df_cfg.n_embd, dkv_dim);
@@ -694,9 +833,9 @@ public:
             dl.wffn_gate      = load_mat(dm, p + "ffn_gate.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
             dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
             dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
-            dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
+            dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev, conv_base_len);
             dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
-            dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
+            dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev, conv_base_len);
             dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
         }
         draft_weight_bytes = vram_bytes[dev] - draft_vram_start;

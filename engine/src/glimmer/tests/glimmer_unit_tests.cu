@@ -116,6 +116,25 @@ static bool unset_env_var_nothrow(const char* name) {
 #endif
 }
 
+struct EnvRestore {
+    const char* name;
+    bool had = false;
+    std::string val;
+    explicit EnvRestore(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) {
+            had = true;
+            val = v;
+        }
+    }
+    ~EnvRestore() {
+        if (had) {
+            try { set_env_var(name, val.c_str()); } catch (...) {}
+        } else {
+            unset_env_var_nothrow(name);
+        }
+    }
+};
+
 static void check_all_finite(const std::vector<float>& v, const char* label) {
     for (size_t i = 0; i < v.size(); ++i) {
         CHECK_TRUE(std::isfinite(v[i]),
@@ -474,6 +493,7 @@ struct SynthTargetSpec {
     bool rank3_embd = false;
     bool rank4_unit_embd = false;
     bool include_pattern = true;
+    bool short_attn_norm = false;
     uint64_t seed = 0x12345678ULL;
 };
 
@@ -528,7 +548,12 @@ static void write_synthetic_target_gguf(const std::filesystem::path& path, const
 
     for (int l = 0; l < s.n_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        gw.add_tensor(p + "attn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        if (l == 0 && s.short_attn_norm) {
+            const auto short_h = make_vec_bytes_f32(std::max(1, s.n_embd / 2), 1.0f);
+            gw.add_tensor(p + "attn_norm.weight", {static_cast<uint64_t>(std::max(1, s.n_embd / 2))}, 0, short_h);
+        } else {
+            gw.add_tensor(p + "attn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
+        }
         gw.add_tensor(p + "post_attention_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
         gw.add_tensor(p + "ffn_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
         gw.add_tensor(p + "post_ffw_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
@@ -2057,6 +2082,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         SampleOptions greedy;
         greedy.temperature = 0.0f;
         RunStats st0{}, st1{};
+        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
         unset_env_var("GLIMMER_NO_TC16");
         std::vector<int32_t> out_tc16_on;
         {
@@ -2069,7 +2095,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             out_tc16_on = eng.generate(prompt, 4, greedy, false, st0);
         }
         set_env_var("GLIMMER_NO_TC16", "1");
-        try {
+        {
             GlimmerEngine::Impl impl(p.string(), "", 1, 128, KvMode::Fp16,
                                      false, 128, "", true, 0, "", 0, 0, 0);
             CHECK_TRUE(impl.disable_tc16, "GLIMMER_NO_TC16=1 must set disable_tc16");
@@ -2147,13 +2173,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             CHECK_EQ(out_tc16_off.size(), out_tc16_on.size(), "GLIMMER_NO_TC16=1 output len mismatch");
             CHECK_TRUE(out_tc16_off == out_tc16_on,
                        "GLIMMER_NO_TC16=1 greedy output must match TC16-enabled path");
-        } catch (...) {
-            if (!unset_env_var_nothrow("GLIMMER_NO_TC16")) {
-                std::fprintf(stderr, "[glimmer_unit_tests] warning: failed to restore GLIMMER_NO_TC16\n");
-            }
-            throw;
         }
-        unset_env_var("GLIMMER_NO_TC16");
     }
 
     std::printf("[PASS] test_kernel_cpu_reference_parity\n");
@@ -2383,16 +2403,13 @@ static void test_shared_act_non_aliasing_and_coherency(const TempDir& tmp) {
     d_x.upload(h_x32);
 
     const size_t saved_deq_elems = impl.ws[0].nc_deq_elems;
-    set_env_var("GLIMMER_NO_TC16", "1");
     std::unique_ptr<GlimmerEngine::Impl> impl_off_holder;
-    try {
+    {
+        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
+        set_env_var("GLIMMER_NO_TC16", "1");
         impl_off_holder = std::make_unique<GlimmerEngine::Impl>(
             p.string(), "", 1, 128, KvMode::Fp16, false, 128, "", true, 0, "", 0, 0, 0);
-    } catch (...) {
-        unset_env_var_nothrow("GLIMMER_NO_TC16");
-        throw;
     }
-    unset_env_var("GLIMMER_NO_TC16");
     auto& impl_off = *impl_off_holder;
     auto& w_off = impl_off.ws[0];
     const size_t saved_off_deq_elems = w_off.nc_deq_elems;
@@ -2494,16 +2511,13 @@ static void test_will_consume_q8_1_and_epilogue_parity(const TempDir& tmp, const
     auto mk_dummy = [&](int gt, int k_val = 256, void* ptr = nullptr) {
         return GpuMatrix{ptr ? ptr : aligned_dummy, gt, k_val, N, 0, 0};
     };
-    set_env_var("GLIMMER_NO_TC16", "1");
     std::unique_ptr<GlimmerEngine::Impl> impl_off_holder;
-    try {
+    {
+        EnvRestore r_no_tc16("GLIMMER_NO_TC16");
+        set_env_var("GLIMMER_NO_TC16", "1");
         impl_off_holder = std::make_unique<GlimmerEngine::Impl>(
             p.string(), "", 1, 128, KvMode::Fp16, false, 128, "", true, 0, "", 0, 0, 0);
-    } catch (...) {
-        unset_env_var_nothrow("GLIMMER_NO_TC16");
-        throw;
     }
-    unset_env_var("GLIMMER_NO_TC16");
     auto& impl_off = *impl_off_holder;
 
     for (bool no_tc16 : {false, true}) {
@@ -2730,9 +2744,11 @@ static void test_shift_kv_slot_isolation_with_graph(const TempDir& tmp) {
         SampleOptions greedy;
         greedy.temperature = 0.0f;
         std::vector<BatchReq> reqs(2);
+        reqs[0].slot = 0;
         reqs[0].prompt_ids = {23, 29, 31, 37, 41};
         reqs[0].max_tokens = 4;
         reqs[0].opts = greedy;
+        reqs[1].slot = 1;
         reqs[1].prompt_ids = {11};
         reqs[1].max_tokens = 4;
         reqs[1].opts = greedy;
@@ -2760,9 +2776,9 @@ static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
 
     struct AttnCase { int T; int pos0; int sw_win; int kv_cap; };
     const AttnCase cases[] = {
-        {17, 0,  0,  0},   // full causal, non-multiple of Q_TILE=8 / K_TILE=32
-        {37, 13, 0,  0},   // full causal with nonzero pos0
-        {37, 80, 48, 64},  // sliding window + ring wraparound
+        {17, 0,   0,  0},    // full causal, non-multiple of Q_TILE=8 / K_TILE=32
+        {37, 13,  0,  0},    // full causal with nonzero pos0
+        {37, 110, 48, 128},  // sliding window + ring wraparound (pos0+T=147 > 128, sw+T=85 <= 128)
     };
 
     std::vector<float> one_d(head_dim, 1.0f);
@@ -2787,21 +2803,24 @@ static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
             std::vector<int8_t> init_k8(static_cast<size_t>(kv_rows) * stride_q8, 0);
             std::vector<int8_t> init_v8(static_cast<size_t>(kv_rows) * stride_q8, 0);
             // Seed history positions [0..pos0) with deterministic non-zero Q8_0 blocks.
-            if (ac.pos0 > 0) {
-                std::vector<float> hist_k(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
-                std::vector<float> hist_v(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
+            // For ring-wrapped cases, seed only the newest live historical window so each physical
+            // cell is written exactly once (zero race) and build the CPU reference from the immutable snapshot.
+            const int hist_start = (ac.kv_cap > 0) ? std::max(0, ac.pos0 - ac.kv_cap) : 0;
+            const int hist_len = ac.pos0 - hist_start;
+            if (hist_len > 0) {
+                std::vector<float> hist_k(static_cast<size_t>(hist_len) * n_kv * head_dim);
+                std::vector<float> hist_v(static_cast<size_t>(hist_len) * n_kv * head_dim);
                 for (float& x : hist_k) x = rng.uniform(-0.5f, 0.5f);
                 for (float& x : hist_v) x = rng.uniform(-0.5f, 0.5f);
                 DeviceBuf<float> d_hk(hist_k.size()), d_hv(hist_v.size());
                 DeviceBuf<int> d_hpos(1);
-                const int zero = 0;
-                d_hpos.upload(&zero, 1);
+                d_hpos.upload(&hist_start, 1);
                 d_hk.upload(hist_k);
                 d_hv.upload(hist_v);
                 DeviceBuf<int8_t> d_k8(init_k8.size()), d_v8(init_v8.size());
                 d_k8.zero();
                 d_v8.zero();
-                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                kern::k_qk_norm_rope_kv8<<<dim3(n_kv, hist_len), head_dim / 2>>>(
                     nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
                     d_k8.ptr, d_v8.ptr, d_hpos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
@@ -2879,21 +2898,22 @@ static void test_prefill_q8t_async_kernels_parity(const cudaDeviceProp& prop) {
         {
             std::vector<uint8_t> init_k4(static_cast<size_t>(kv_rows) * stride_q4, 0);
             std::vector<uint8_t> init_v4(static_cast<size_t>(kv_rows) * stride_q4, 0);
-            if (ac.pos0 > 0) {
-                std::vector<float> hist_k(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
-                std::vector<float> hist_v(static_cast<size_t>(ac.pos0) * n_kv * head_dim);
+            const int hist_start = (ac.kv_cap > 0) ? std::max(0, ac.pos0 - ac.kv_cap) : 0;
+            const int hist_len = ac.pos0 - hist_start;
+            if (hist_len > 0) {
+                std::vector<float> hist_k(static_cast<size_t>(hist_len) * n_kv * head_dim);
+                std::vector<float> hist_v(static_cast<size_t>(hist_len) * n_kv * head_dim);
                 for (float& x : hist_k) x = rng.uniform(-0.5f, 0.5f);
                 for (float& x : hist_v) x = rng.uniform(-0.5f, 0.5f);
                 DeviceBuf<float> d_hk(hist_k.size()), d_hv(hist_v.size());
                 DeviceBuf<int> d_hpos(1);
-                const int zero = 0;
-                d_hpos.upload(&zero, 1);
+                d_hpos.upload(&hist_start, 1);
                 d_hk.upload(hist_k);
                 d_hv.upload(hist_v);
                 DeviceBuf<uint8_t> d_k4(init_k4.size()), d_v4(init_v4.size());
                 d_k4.zero();
                 d_v4.zero();
-                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, ac.pos0), head_dim / 2>>>(
+                kern::k_qk_norm_rope_kvq<false><<<dim3(n_kv, hist_len), head_dim / 2>>>(
                     nullptr, d_hk.ptr, d_hv.ptr, d_norm.ptr, d_norm.ptr,
                     d_k4.ptr, d_v4.ptr, d_hpos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, ac.sw_win > 0, ac.kv_cap);
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
@@ -3307,22 +3327,6 @@ static void test_round3_perf_kernels(const cudaDeviceProp& prop) {
 // ============================================================================
 
 static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDeviceProp& prop) {
-    struct EnvRestore {
-        const char* name;
-        bool had = false;
-        std::string val;
-        explicit EnvRestore(const char* n) : name(n) {
-            if (const char* v = std::getenv(n)) {
-                had = true;
-                val = v;
-            }
-        }
-        ~EnvRestore() {
-            if (had) set_env_var(name, val.c_str());
-            else unset_env_var_nothrow(name);
-        }
-    };
-
     EnvRestore r_i8("GLIMMER_INT8_PREFILL");
     EnvRestore r_sel("GLIMMER_SELECTOR_HOST");
     EnvRestore r_taps("GLIMMER_TAPS_BF16");
@@ -3509,11 +3513,13 @@ static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDevic
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
                 auto h_ref = d_y_ref.download();
                 auto h_tiled = d_y_tile.download();
+                check_all_finite(h_ref, "BF16 full-N ref");
+                check_all_finite(h_tiled, "BF16 tiled-N got");
                 float max_diff = 0.0f;
                 for (size_t i = 0; i < h_ref.size(); ++i) {
                     max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_tiled[i]));
                 }
-                CHECK_TRUE(max_diff < 1e-2f,
+                CHECK_TRUE(std::isfinite(max_diff) && max_diff < 1e-2f,
                            "BF16 tiled-N mismatch vs full-N: max_diff=" + std::to_string(max_diff));
             }
 
@@ -3558,11 +3564,13 @@ static void test_vram_diet_and_tiled_prefill(const TempDir& tmp, const cudaDevic
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
                 auto h_ref = d_y_ref.download();
                 auto h_tiled = d_y_tile.download();
+                check_all_finite(h_ref, "FP8 full-N ref");
+                check_all_finite(h_tiled, "FP8 tiled-N got");
                 float max_diff = 0.0f;
                 for (size_t i = 0; i < h_ref.size(); ++i) {
                     max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_tiled[i]));
                 }
-                CHECK_TRUE(max_diff < 1e-2f,
+                CHECK_TRUE(std::isfinite(max_diff) && max_diff < 1e-2f,
                            "FP8 tiled-N mismatch vs full-N: max_diff=" + std::to_string(max_diff));
             }
         } catch (...) {
@@ -3636,6 +3644,7 @@ void test_batch_split_kv_attention_parity() {
             const auto h_ref = d_ref.download();
 
             for (int sp : split_counts) {
+                d_out.poison_nan();
                 kernels::k_gqa_attention_fp16_batch_split_s1<false><<<dim3(n_kv, B, sp), 256>>>(
                     d_q.ptr, d_k.ptr, d_v.ptr,
                     d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
@@ -3644,11 +3653,13 @@ void test_batch_split_kv_attention_parity() {
                     d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out.ptr, n_head, head_dim, sp);
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
                 const auto h_out = d_out.download();
+                check_all_finite(h_ref, "FP16 batch split ref");
+                check_all_finite(h_out, "FP16 batch split got");
                 double max_abs = 0.0;
                 for (size_t i = 0; i < h_ref.size(); ++i) {
                     max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_ref[i]) - h_out[i]));
                 }
-                if (max_abs > 1e-4) {
+                if (!std::isfinite(max_abs) || max_abs > 1e-4) {
                     throw std::runtime_error(std::string("FP16 batch split parity failed: ") +
                                              tc.name + " splits=" + std::to_string(sp) +
                                              " max_abs=" + std::to_string(max_abs));
@@ -3686,6 +3697,7 @@ void test_batch_split_kv_attention_parity() {
             const auto h_ref = d_ref.download();
 
             for (int sp : split_counts) {
+                d_out.poison_nan();
                 kernels::k_gqa_attention_q8_batch_split_s1<false><<<dim3(n_kv, B, sp), 256>>>(
                     d_q.ptr, d_k8.ptr, d_v8.ptr,
                     d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
@@ -3694,11 +3706,13 @@ void test_batch_split_kv_attention_parity() {
                     d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out.ptr, n_head, head_dim, sp);
                 GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
                 const auto h_out = d_out.download();
+                check_all_finite(h_ref, "Q8_0 batch split ref");
+                check_all_finite(h_out, "Q8_0 batch split got");
                 double max_abs = 0.0;
                 for (size_t i = 0; i < h_ref.size(); ++i) {
                     max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_ref[i]) - h_out[i]));
                 }
-                if (max_abs > 1e-4) {
+                if (!std::isfinite(max_abs) || max_abs > 1e-4) {
                     throw std::runtime_error(std::string("Q8_0 batch split parity failed: ") +
                                              tc.name + " splits=" + std::to_string(sp) +
                                              " max_abs=" + std::to_string(max_abs));
@@ -3810,6 +3824,397 @@ void test_batch_multislot_sampling_and_isolation(const TempDir& tmp) {
     std::printf("[PASS] test_batch_multislot_sampling_and_isolation\n");
 }
 
+static void test_bugsquash_regressions(const TempDir& tmp, const cudaDeviceProp& prop) {
+    // (a1) k_compact_tree_taps_bf16 non-identity path compaction {0, 2, 5, 11}
+    {
+        constexpr int H = 64, P = 16;
+        const int row_elems = 5 * H;
+        std::vector<__nv_bfloat16> h_taps(static_cast<size_t>(P) * row_elems);
+        for (int r = 0; r < P; ++r) {
+            for (int c = 0; c < row_elems; ++c) {
+                h_taps[static_cast<size_t>(r) * row_elems + c] =
+                    __float2bfloat16(static_cast<float>(r * 1000 + c) * 0.01f);
+            }
+        }
+        const int32_t path[4] = {0, 2, 5, 11};
+        DeviceBuf<__nv_bfloat16> d_taps(h_taps.size());
+        DeviceBuf<int32_t> d_path(4);
+        d_taps.upload(h_taps);
+        d_path.upload(path, 4);
+        const unsigned n_vec = static_cast<unsigned>(row_elems >> 3);
+        kern::k_compact_tree_taps_bf16<<<(n_vec + 255u) / 256u, 256>>>(d_taps.ptr, d_path.ptr, H, 4);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_taps.download();
+        for (int i = 0; i < 4; ++i) {
+            for (int c = 0; c < row_elems; ++c) {
+                const uint16_t exp_b = *reinterpret_cast<const uint16_t*>(&h_taps[static_cast<size_t>(path[i]) * row_elems + c]);
+                const uint16_t got_b = *reinterpret_cast<const uint16_t*>(&got[static_cast<size_t>(i) * row_elems + c]);
+                CHECK_EQ(got_b, exp_b, "k_compact_tree_taps_bf16 mismatch");
+            }
+        }
+    }
+
+    // (a2) k_compact_tree_kv_fp16 non-power-of-two ring wrap (kv_cap=1536, base_pos=1535, path={0,2})
+    {
+        constexpr int kv_cap = 1536, n_kv = 2, head_dim = 128;
+        const size_t elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+        std::vector<__half> hk(elems, __float2half(0.0f)), hv(elems, __float2half(0.0f));
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            for (int d = 0; d < head_dim; ++d) {
+                hk[(static_cast<size_t>(1) * n_kv + kvh) * head_dim + d] = __float2half(static_cast<float>(100 + kvh * 10 + d));
+                hv[(static_cast<size_t>(1) * n_kv + kvh) * head_dim + d] = __float2half(static_cast<float>(200 + kvh * 10 + d));
+            }
+        }
+        const int32_t path[2] = {0, 2};
+        DeviceBuf<__half> d_k(elems), d_v(elems);
+        DeviceBuf<int32_t> d_path(2);
+        d_k.upload(hk);
+        d_v.upload(hv);
+        d_path.upload(path, 2);
+        kern::k_compact_tree_kv_fp16<<<n_kv, head_dim>>>(d_k.ptr, d_v.ptr, d_path.ptr, 1535, 2, n_kv, head_dim, kv_cap);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto gk = d_k.download();
+        const auto gv = d_v.download();
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            for (int d = 0; d < head_dim; ++d) {
+                CHECK_EQ(__half2float(gk[(static_cast<size_t>(0) * n_kv + kvh) * head_dim + d]),
+                         __half2float(hk[(static_cast<size_t>(1) * n_kv + kvh) * head_dim + d]),
+                         "k_compact_tree_kv_fp16 non-pow2 K wrap mismatch");
+                CHECK_EQ(__half2float(gv[(static_cast<size_t>(0) * n_kv + kvh) * head_dim + d]),
+                         __half2float(hv[(static_cast<size_t>(1) * n_kv + kvh) * head_dim + d]),
+                         "k_compact_tree_kv_fp16 non-pow2 V wrap mismatch");
+            }
+        }
+    }
+
+    // (b) tree_pos_off sibling top_k=0 and top_k=64 parity (8008bf742)
+    {
+        constexpr int vocab = 128;
+        std::vector<float> row_logits(vocab);
+        for (int i = 0; i < vocab; ++i) row_logits[i] = -0.05f * static_cast<float>((i * 13) % 37);
+        std::vector<float> batch_logits(static_cast<size_t>(3) * vocab);
+        for (int r = 0; r < 3; ++r) {
+            std::memcpy(batch_logits.data() + static_cast<size_t>(r) * vocab, row_logits.data(), vocab * sizeof(float));
+        }
+        const int32_t tree_pos[3] = {0, 1, 1};
+        DeviceBuf<float> d_bl(batch_logits.size()), d_sl(vocab);
+        DeviceBuf<int32_t> d_tpos(3), d_out3(3), d_out1(1);
+        d_bl.upload(batch_logits);
+        d_sl.upload(row_logits);
+        d_tpos.upload(tree_pos, 3);
+        for (int top_k : {0, 64}) {
+            kern::k_verify_exp_race<<<3, 256>>>(
+                d_bl.ptr, nullptr, d_out3.ptr, nullptr, vocab, 1.0f, top_k, 1.0f, 0.0f, 12345ULL, 100ULL, d_tpos.ptr);
+            kern::k_verify_exp_race<<<1, 256>>>(
+                d_sl.ptr, nullptr, d_out1.ptr, nullptr, vocab, 1.0f, top_k, 1.0f, 0.0f, 12345ULL, 101ULL, nullptr);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto o3 = d_out3.download();
+            const int32_t ref_tok = d_out1.download()[0];
+            CHECK_EQ(o3[1], ref_tok, "tree_pos_off sibling 1 mismatch for top_k=" + std::to_string(top_k));
+            CHECK_EQ(o3[2], ref_tok, "tree_pos_off sibling 2 mismatch for top_k=" + std::to_string(top_k));
+        }
+    }
+
+    // (c) k_sample_logits zero RNG draw + barrier + deterministic multi-chunk check
+    {
+        auto splitmix_u = [](uint64_t seed, int row) -> float {
+            uint64_t z = seed + static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+        };
+        const int32_t poison_id = -999;
+
+        std::vector<float> logits = {-100.0f, 0.0f};
+        DeviceBuf<float> d_l(2);
+        DeviceBuf<int32_t> d_out(1);
+        d_l.upload(logits);
+        d_out.upload(&poison_id, 1);
+        kern::k_sample_logits<<<1, 256>>>(d_l.ptr, d_out.ptr, 2, 1.0f, 0.5f, 0ULL);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        CHECK_EQ(d_out.download()[0], 1, "k_sample_logits zero RNG draw must not select min_p-excluded token 0");
+
+        std::vector<float> zeros(256, 0.0f);
+        DeviceBuf<float> d_z(256);
+        d_z.upload(zeros);
+        d_out.upload(&poison_id, 1);
+        kern::k_sample_logits<<<1, 256>>>(d_z.ptr, d_out.ptr, 256, 1.0f, 0.0f, 7ULL);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const int32_t zid = d_out.download()[0];
+        const int32_t exp_zid = static_cast<int32_t>(splitmix_u(7ULL, 0) * 256.0f);
+        CHECK_EQ(zid, exp_zid, "k_sample_logits all-zero logits deterministic id mismatch");
+
+        // Nonuniform multi-chunk (vocab=600 > 256) with min_p filtering
+        constexpr int v600 = 600;
+        std::vector<float> nonunif(v600, -10.0f);
+        nonunif[17] = 1.0f;
+        nonunif[255] = 2.0f;
+        nonunif[311] = 3.0f;
+        nonunif[599] = 2.5f;
+        const float min_p = 0.1f;
+        const float row_max = 3.0f;
+        const float min_logit = row_max + std::log(min_p);
+        float cpu_sum = 0.0f;
+        for (int i = 0; i < v600; ++i) {
+            if (nonunif[i] >= min_logit) cpu_sum += std::exp(nonunif[i] - row_max);
+        }
+        const float target = splitmix_u(1234ULL, 0) * cpu_sum;
+        float acc = 0.0f;
+        int32_t exp_mc = 599;
+        for (int i = 0; i < v600; ++i) {
+            if (nonunif[i] >= min_logit) {
+                acc += std::exp(nonunif[i] - row_max);
+                if (acc > target) { exp_mc = i; break; }
+            }
+        }
+        DeviceBuf<float> d_mc(v600);
+        d_mc.upload(nonunif);
+        d_out.upload(&poison_id, 1);
+        kern::k_sample_logits<<<1, 256>>>(d_mc.ptr, d_out.ptr, v600, 1.0f, min_p, 1234ULL);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        CHECK_EQ(d_out.download()[0], exp_mc, "k_sample_logits multi-chunk nonuniform mismatch");
+    }
+
+    // (d) GLIMMER_LOW_VRAM=1 forces chunk=256 and taps_bf16=true; verify real do_tree dispatch + BF16 compaction
+    const auto tree_tgt = tmp.path / "bs_lowvram_tgt.gguf";
+    const auto tree_dft = tmp.path / "bs_lowvram_dft.gguf";
+    {
+        EnvRestore r_lv("GLIMMER_LOW_VRAM");
+        EnvRestore r_ch("GLIMMER_PREFILL_CHUNK");
+        EnvRestore r_tb("GLIMMER_TAPS_BF16");
+        EnvRestore r_tr("GLIMMER_DFLASH_TREE");
+        set_env_var("GLIMMER_LOW_VRAM", "1");
+        unset_env_var("GLIMMER_PREFILL_CHUNK");
+        unset_env_var("GLIMMER_TAPS_BF16");
+        SynthTargetSpec ts;
+        ts.n_layers = 5; ts.n_embd = 6656; ts.n_ff = 256; ts.n_head = 32; ts.n_kv = 2;
+        ts.head_dim = 128; ts.vocab = 64; ts.sw_win = 16; ts.mat_type = 12;
+        write_synthetic_target_gguf(tree_tgt, ts);
+        SynthDraftSpec ds;
+        ds.n_embd = 6656; ds.n_ff = 256; ds.n_head = 2; ds.n_kv = 2;
+        ds.head_dim = 128; ds.vocab = 64; ds.sw_win = 16; ds.selector_rank = 256;
+        write_synthetic_draft_gguf(tree_dft, ds);
+
+        unset_env_var("GLIMMER_DFLASH_TREE");
+        GlimmerEngine eng_lin(tree_tgt.string(), tree_dft.string(), 1, 128, KvMode::Fp16);
+        CHECK_EQ(eng_lin.impl_->kMaxChunk, 256, "GLIMMER_LOW_VRAM=1 must select chunk=256");
+        CHECK_TRUE(eng_lin.impl_->taps_bf16 && eng_lin.impl_->ws[0].taps_bf16 != nullptr && eng_lin.impl_->ws[0].taps == nullptr,
+                   "GLIMMER_LOW_VRAM=1 must enable BF16 taps");
+        std::vector<int32_t> pr = {1, 2, 3, 4, 5, 6, 7, 8};
+        SampleOptions g; g.temperature = 0.0f;
+        RunStats st_lin{};
+        const auto out_lin = eng_lin.generate(pr, 8, g, false, st_lin);
+        CHECK_EQ(out_lin.size(), size_t(8), "linear BF16 taps output len mismatch");
+
+        set_env_var("GLIMMER_DFLASH_TREE", "1");
+        GlimmerEngine eng_tree(tree_tgt.string(), tree_dft.string(), 1, 128, KvMode::Fp16);
+        CHECK_TRUE(eng_tree.impl_->use_dflash_tree && eng_tree.impl_->use_kv_split &&
+                   eng_tree.impl_->ws[0].kv_part_o != nullptr && eng_tree.impl_->taps_bf16,
+                   "tree BF16 engine must have split-KV and BF16 taps active");
+        RunStats st_tree{};
+        const auto out_tree = eng_tree.generate(pr, 8, g, false, st_tree);
+        CHECK_EQ(out_tree.size(), size_t(8), "GLIMMER_DFLASH_TREE=1 + GLIMMER_TAPS_BF16=1 output len mismatch");
+        CHECK_TRUE(eng_tree.impl_->h_tree_parent[2] == 0 && eng_tree.impl_->h_tree_pos[2] == 1 &&
+                   eng_tree.impl_->h_tree_mask[2] == 0x5u,
+                   "GLIMMER_DFLASH_TREE=1 regression test must actually execute a tree round");
+        for (size_t i = 0; i < out_lin.size(); ++i) {
+            CHECK_EQ(out_tree[i], out_lin[i], "tree BF16 output must match linear BF16 at token " + std::to_string(i));
+        }
+
+        // Force non-identity compaction path {0, 2, 5} on engine's real ws[0].taps_bf16 and verify committed rows.
+        auto& tw = eng_tree.impl_->ws[0];
+        const int H = eng_tree.impl_->model.cfg.n_embd;
+        const int row_elems = 5 * H;
+        std::vector<__nv_bfloat16> h_src(static_cast<size_t>(16) * row_elems);
+        for (int r = 0; r < 16; ++r) {
+            const float val = static_cast<float>(r + 1) * 0.25f;
+            const __nv_bfloat16 bval = __float2bfloat16(val);
+            for (int c = 0; c < row_elems; c += 128) {
+                h_src[static_cast<size_t>(r) * row_elems + c] = bval;
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tw.taps_bf16, h_src.data(), h_src.size() * sizeof(__nv_bfloat16),
+                                      cudaMemcpyHostToDevice));
+        const int32_t nonid_path[3] = {0, 2, 5};
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tw.d_tree_path, nonid_path, sizeof(nonid_path), cudaMemcpyHostToDevice));
+        const unsigned n_vec = static_cast<unsigned>(row_elems >> 3);
+        kern::k_compact_tree_taps_bf16<<<(n_vec + 255u) / 256u, 256, 0, tw.stream>>>(
+            tw.taps_bf16, tw.d_tree_path, H, 3);
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
+        std::vector<__nv_bfloat16> h_got(static_cast<size_t>(3) * row_elems);
+        GLIMMER_CUDA_CHECK(cudaMemcpy(h_got.data(), tw.taps_bf16, h_got.size() * sizeof(__nv_bfloat16),
+                                      cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 3; ++i) {
+            const int src_r = nonid_path[i];
+            for (int c = 0; c < row_elems; c += 128) {
+                const uint16_t exp_b = *reinterpret_cast<const uint16_t*>(&h_src[static_cast<size_t>(src_r) * row_elems + c]);
+                const uint16_t got_b = *reinterpret_cast<const uint16_t*>(&h_got[static_cast<size_t>(i) * row_elems + c]);
+                CHECK_EQ(got_b, exp_b, "engine BF16 non-identity tap compaction mismatch");
+            }
+        }
+
+        // (g) DFlash mid-speculation cancellation: returning false from on_delta emits zero tail-loop tokens.
+        int delta_calls = 0;
+        size_t emitted_total = 0;
+        RunStats st_cancel{};
+        const auto out_cancel = eng_tree.generate(
+            pr, 24, g, false, st_cancel,
+            [&](const std::vector<int32_t>& chunk) -> bool {
+                ++delta_calls;
+                emitted_total += chunk.size();
+                return delta_calls < 2; // cancel on first speculative step
+            });
+        CHECK_EQ(delta_calls, 2, "DFlash cancel test expected exactly 2 on_delta calls");
+        CHECK_EQ(out_cancel.size(), emitted_total, "DFlash cancel must not emit extra tail-loop tokens");
+        CHECK_TRUE(out_cancel.size() < 24, "DFlash cancel must stop before max_tokens");
+
+        // (i1) Solo ignore_eos=1 on DFlash path continues past EOS/EOT
+        const int orig_eos = eng_tree.impl_->model.cfg.eos_id;
+        eng_tree.impl_->model.cfg.eos_id = out_lin[0];
+        SampleOptions g_stop = g; g_stop.ignore_eos = false;
+        RunStats st_e0{};
+        const auto out_e0 = eng_tree.generate(pr, 8, g_stop, false, st_e0);
+        CHECK_EQ(out_e0.size(), size_t(1), "DFlash ignore_eos=0 must stop on first-token EOS");
+        SampleOptions g_ign = g; g_ign.ignore_eos = true;
+        RunStats st_e1{};
+        const auto out_e1 = eng_tree.generate(pr, 8, g_ign, false, st_e1);
+        CHECK_EQ(out_e1.size(), size_t(8), "DFlash ignore_eos=1 must generate full max_tokens past EOS");
+        eng_tree.impl_->model.cfg.eos_id = orig_eos;
+    }
+
+    // (e) Non-divisible capacity/batch KV safety + generate_batch mid-batch error isolation + load_vec rejection
+    const auto ndiv_tgt = tmp.path / "bs_ndiv_tgt.gguf";
+    {
+        SynthTargetSpec ts;
+        ts.n_layers = 4; ts.n_embd = 64; ts.n_ff = 128; ts.n_head = 2; ts.n_kv = 2;
+        ts.head_dim = 128; ts.vocab = 64; ts.sw_win = 16; ts.mat_type = 1;
+        write_synthetic_target_gguf(ndiv_tgt, ts);
+
+        GlimmerEngine eng(ndiv_tgt.string(), "", 1, /*max_context=*/500, KvMode::Fp16,
+                          false, 500, "", true, 0, "", 0, 0, 0, /*max_batch=*/6);
+        // 500 / 6 = 83 -> 83*6 = 498 < 500; must allocate >= 500 full-attention rows.
+        std::vector<int32_t> big_prompt(499, 1);
+        SampleOptions g; g.temperature = 0.0f;
+        RunStats st{};
+        const auto out = eng.generate(big_prompt, 1, g, false, st);
+        CHECK_EQ(out.size(), size_t(1), "non-divisible capacity/batch single-request 499+1 failed");
+
+        // (i2) Solo ignore_eos=1 on non-DFlash path
+        const int orig_eos = eng.impl_->model.cfg.eos_id;
+        std::vector<int32_t> sp = {1, 2, 3, 4};
+        RunStats st_probe{};
+        const auto probe = eng.generate(sp, 6, g, false, st_probe);
+        eng.impl_->model.cfg.eos_id = probe[0];
+        SampleOptions g_stop = g; g_stop.ignore_eos = false;
+        const auto s_e0 = eng.generate(sp, 6, g_stop, false, st_probe);
+        CHECK_EQ(s_e0.size(), size_t(1), "solo ignore_eos=0 must stop on EOS");
+        SampleOptions g_ign = g; g_ign.ignore_eos = true;
+        const auto s_e1 = eng.generate(sp, 6, g_ign, false, st_probe);
+        CHECK_EQ(s_e1.size(), size_t(6), "solo ignore_eos=1 must generate full max_tokens past EOS");
+        eng.impl_->model.cfg.eos_id = orig_eos;
+
+        // generate_batch mid-batch error isolation: oversized req 1 must fail before touching slot 0 cache
+        std::mt19937_64 rng0(7);
+        std::vector<int32_t> ph0;
+        int32_t t0 = 0; int c0 = 0, f0 = 0; double pp0 = 0.0;
+        std::vector<int32_t> p0 = {3, 4, 5, 6, 7};
+        CHECK_TRUE(eng.prefill_slot(0, p0, 2, g, false, rng0, ph0, t0, c0, f0, pp0), "initial slot 0 prefill");
+        const auto saved_p0 = eng.impl_->slot_states[0].cached_prompt;
+        std::vector<BatchReq> bad_reqs(2);
+        bad_reqs[0].slot = 0; bad_reqs[0].prompt_ids = {9, 10, 11}; bad_reqs[0].max_tokens = 2; bad_reqs[0].opts = g;
+        bad_reqs[1].slot = 1; bad_reqs[1].prompt_ids = std::vector<int32_t>(200, 1); bad_reqs[1].max_tokens = 2; bad_reqs[1].opts = g;
+        bool threw = false;
+        try { (void)eng.generate_batch(bad_reqs); } catch (const std::exception&) { threw = true; }
+        CHECK_TRUE(threw, "generate_batch must throw on oversized second request");
+        CHECK_TRUE(eng.impl_->slot_states[0].cached_prompt == saved_p0 && !eng.impl_->slot_states[0].kv_corrupted,
+                   "generate_batch preflight must leave slot 0 cache intact on mid-batch error");
+
+        // (h) Explicit pos0 gap rejection & cross-slot invalidation
+        GlimmerEngine eng_p0(ndiv_tgt.string(), "", 1, /*max_context=*/256, KvMode::Fp16,
+                             false, 256, "", true, 0, "", 0, 0, 0, /*max_batch=*/2);
+        std::vector<int32_t> short_p = {1, 2};
+        eng_p0.prefill_tokens(short_p.data(), static_cast<int>(short_p.size()), 0);
+        bool gap_threw = false;
+        try {
+            RunStats st_g{};
+            (void)eng_p0.generate({3}, 2, g, false, st_g, nullptr, /*pos0_override=*/8);
+        } catch (const std::exception&) { gap_threw = true; }
+        CHECK_TRUE(gap_threw, "explicit pos0 > kv_valid_end must throw");
+
+        std::vector<int32_t> solo_140(140, 1);
+        eng_p0.prefill_tokens(solo_140.data(), static_cast<int>(solo_140.size()), 0);
+        std::mt19937_64 rng1(9);
+        std::vector<int32_t> ph1;
+        int32_t t1 = 0; int c1 = 0, f1 = 0; double pp1 = 0.0;
+        CHECK_TRUE(eng_p0.prefill_slot(1, {5, 6}, 2, g, false, rng1, ph1, t1, c1, f1, pp1),
+                   "slot 1 overlapping solo extent should succeed");
+        bool cross_threw = false;
+        try {
+            RunStats st_c{};
+            (void)eng_p0.generate({3}, 2, g, false, st_c, nullptr, /*pos0_override=*/140);
+        } catch (const std::exception&) { cross_threw = true; }
+        CHECK_TRUE(cross_threw, "solo pos0=140 after overlapping slot 1 write must throw");
+
+        // load_vec short-tensor rejection
+        const auto bad_vec = tmp.path / "bs_short_norm.gguf";
+        SynthTargetSpec bts = ts;
+        bts.short_attn_norm = true;
+        write_synthetic_target_gguf(bad_vec, bts);
+        bool vec_threw = false;
+        try { GlimmerEngine bad_eng(bad_vec.string(), "", 1, 128, KvMode::Fp16); } catch (const std::exception&) { vec_threw = true; }
+        CHECK_TRUE(vec_threw, "load_vec must reject short attn_norm.weight");
+    }
+
+    // (f) Scalar Split-KV tree min_end_p SWA history check
+    if (prop.major >= 7) {
+        constexpr int n_head = 32, n_kv = 2, head_dim = 128, T = 4, pos0 = 2048, sw_win = 2048, kv_cap = 4096;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const size_t kv_elems = static_cast<size_t>(kv_cap) * n_kv * head_dim;
+        std::vector<__half> hk(kv_elems, __float2half(0.0f)), hv(kv_elems, __float2half(0.0f));
+        // Put a huge distinct signal at logical position 2 (required by row 2 at depth 1, dropped if tile used row0=2!)
+        for (int kvh = 0; kvh < n_kv; ++kvh) {
+            hk[(static_cast<size_t>(2) * n_kv + kvh) * head_dim + 0] = __float2half(20.0f);
+            hv[(static_cast<size_t>(2) * n_kv + kvh) * head_dim + 0] = __float2half(7.5f);
+        }
+        std::vector<float> hq(static_cast<size_t>(T) * n_head * head_dim, 0.0f);
+        for (int r = 0; r < T; ++r) {
+            for (int h = 0; h < n_head; ++h) hq[(static_cast<size_t>(r) * n_head + h) * head_dim + 0] = 10.0f;
+        }
+        const int32_t tree_pos[T] = {0, 1, 1, 2};
+        const uint16_t tree_mask[T] = {0x1u, 0x3u, 0x5u, 0xBu};
+        const int splits = 4;
+        const size_t n_ml = static_cast<size_t>(T) * n_head * splits;
+        DeviceBuf<__half> d_k(kv_elems), d_v(kv_elems);
+        DeviceBuf<float> d_q(hq.size()), d_po(n_ml * head_dim), d_pm(n_ml), d_pl(n_ml), d_out(hq.size());
+        DeviceBuf<int> d_pos(1), d_tp(T);
+        DeviceBuf<uint16_t> d_tm(T);
+        d_k.upload(hk); d_v.upload(hv); d_q.upload(hq);
+        d_pos.upload(&pos0, 1); d_tp.upload(tree_pos, T); d_tm.upload(tree_mask, T);
+        d_out.poison_nan();
+        kern::k_gqa_attention_fp16_split_s1<2, false><<<dim3(n_kv, (T + 1) / 2, splits), 256>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+            d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, splits, d_tp.ptr, d_tm.ptr);
+        kern::k_gqa_attention_q8_split_s2<<<dim3(n_head, T), 128>>>(
+            d_po.ptr, d_pm.ptr, d_pl.ptr, d_out.ptr, n_head, head_dim, splits);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_out.download();
+        // Tree-branch idx=2 (row 2, depth 1) MUST see key pos=2 and output ~7.5f at d=0 (0.0f if dropped).
+        const float r2_d0 = got[(static_cast<size_t>(2) * n_head + 0) * head_dim + 0];
+        CHECK_TRUE(std::isfinite(r2_d0) && r2_d0 > 7.49f,
+                   "Scalar Split-KV tree dropped valid SWA history at pos=2 (got " + std::to_string(r2_d0) + ")");
+    }
+
+    std::printf("[PASS] test_bugsquash_regressions\n");
+}
+
 } // namespace
 
 int main() {
@@ -3844,6 +4249,7 @@ int main() {
         test_vram_diet_and_tiled_prefill(tmp, prop);
         test_batch_split_kv_attention_parity();
         test_batch_multislot_sampling_and_isolation(tmp);
+        test_bugsquash_regressions(tmp, prop);
 
         std::printf("[glimmer_unit_tests] ALL TESTS PASSED\n");
         return 0;

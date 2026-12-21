@@ -506,7 +506,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     }
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -623,7 +623,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     for (int i = tid; i < 1024; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2s_grid[i];
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -722,7 +722,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     for (int i = tid; i < 512; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xs_grid[i];
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -819,7 +819,7 @@ __global__ void __launch_bounds__(256) k_tc16_q2k_wide(
     } u;
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN, true>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx, u.act.xs16);
@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(256) k_tc16_q3k_wide(
     } u;
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -1017,7 +1017,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xxs_wide(
     for (int i = tid; i < 256; i += 256) s_grid[i] = strata::nemochonk::iq::c_iq2xxs_grid[i];
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -1116,7 +1116,7 @@ __global__ void __launch_bounds__(256) k_tc16_q2_0_wide(
     } u;
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {};
     prefetch_wide<RM, CHUNK_BYTES>(weights, rbytes, m0, n_out, 0, w_row0, w_col, pf0, pf1);
     commit_wide<RM, CHUNK_BYTES>(sw, 0, w_row0, w_col, pf0, pf1);
     stage_act_2s<BN>(xq, 0, 0, tid, nb32, T, u.act.xq, u.act.dx);
@@ -1200,7 +1200,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq4xs_wide(
     } u;
 
     const int w_row0 = tid >> 4, w_col = tid & 15;
-    uint32_t pf0[RM], pf1[RM], pf2[RM];
+    uint32_t pf0[RM] = {}, pf1[RM] = {}, pf2[RM] = {};
     auto pf_w = [&](int chunk) {
 #pragma unroll
         for (int rm = 0; rm < RM; ++rm) {
@@ -1314,7 +1314,8 @@ __device__ __forceinline__ float ffn_q81_div_full(float a, float b) {
 }
 
 __device__ __forceinline__ float ffn_q81_clamp(float v) {
-    return isfinite(v) ? v : 0.0f;
+    if (!isfinite(v)) return 0.0f;
+    return fabsf(v) > 65504.0f ? copysignf(65504.0f, v) : v;
 }
 
 template <int NTILES>
@@ -1543,7 +1544,8 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_ffn_gu_swiglu_q8_1(
     for (int tk = warp; tk < T; tk += 8) {
         const float gv = s_g[tk * 32 + lane];
         const float uv = s_u[tk * 32 + lane];
-        const float v = (gv / (1.0f + expf(-gv))) * uv;
+        const float v_raw = (gv / (1.0f + expf(-gv))) * uv;
+        const float v = isfinite(v_raw) ? v_raw : 0.0f;
         float amax = fabsf(v);
         float sum = v;
 #pragma unroll
@@ -1553,8 +1555,9 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_ffn_gu_swiglu_q8_1(
         }
         const float d = ffn_q81_clamp(ffn_q81_div_full(amax, 127.0f));
         int8_t q = 0;
-        if (amax != 0.0f) {
-            const float qf = roundf(ffn_q81_div_full(v, d));
+        if (isfinite(d) && d > 0.0f) {
+            const float qf_raw = ffn_q81_div_full(v, d);
+            const float qf = isfinite(qf_raw) ? roundf(qf_raw) : 0.0f;
             q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
         }
         Q81Block& out_blk = y_q8[static_cast<size_t>(tk) * n_blk_out + blk_col];
@@ -1572,6 +1575,7 @@ __global__ void __launch_bounds__(256) k_tc16_q4k_ffn_gu_swiglu_q8_1(
 inline bool launch_tc16_q4k_ffn_gu_swiglu_q8_1(
     const void* wg, const void* wu, const void* x_q8_1, void* y_q8_1,
     int K, int N, int T, cudaStream_t s) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || (N & 31) != 0 || T <= 0 || T > 16) return false;
     if ((reinterpret_cast<uintptr_t>(wg) & 15u) != 0 ||
         (reinterpret_cast<uintptr_t>(wu) & 15u) != 0) return false;
@@ -1590,6 +1594,7 @@ inline bool launch_tc16_q4k_splitk(const void* weights, const void* x_q8_1, floa
                                    float* scratch, size_t scratch_floats,
                                    int K, int N, int T, cudaStream_t s,
                                    int force_bm = 0, int force_sk = 0) {
+    if (!tc16_device_supported()) return false;
     if (!scratch || (K & 255) != 0 || T <= 0 || T > 16 ||
         (reinterpret_cast<uintptr_t>(weights) & 15u) != 0) return false;
     const int chunks = K >> 8;
@@ -1629,7 +1634,10 @@ inline bool launch_tc16_q4k_splitk(const void* weights, const void* x_q8_1, floa
     } else {
         return false;
     }
-    if ((N & 3) == 0) {
+    const bool aligned_f4 = ((N & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(scratch) & 15u) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(y) & 15u) == 0);
+    if (aligned_f4) {
         const unsigned tot4 = static_cast<unsigned>(T * (N >> 2));
         wide::k_tc16_splitk_reduce_f4<0><<<(tot4 + 255u) / 256u, 256, 0, s>>>(scratch, y, N, T, sk);
     } else {
@@ -1644,6 +1652,7 @@ inline bool launch_tc16_q4k_splitk(const void* weights, const void* x_q8_1, floa
 //          16 = disable wide (force Round 1 BM=16), 32 = force BM=32, 64 = force BM=64.
 inline bool launch_tc16_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                              int K, int N, int T, cudaStream_t s, int bm_mode = 0) {
+    if (!tc16_device_supported()) return false;
     if ((K & 255) != 0 || T <= 0 || T > 16 || bm_mode == 16 ||
         (reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
     const bool even_chunks = (((static_cast<size_t>(N) * (K >> 8)) & 1u) == 0);

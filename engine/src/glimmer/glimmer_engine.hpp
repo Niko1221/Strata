@@ -20,6 +20,8 @@ struct SampleOptions {
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
     int penalty_last_n = 0;
+    int pen_from = -1;
+    bool ignore_eos = false;
     bool penalties_active() const {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
@@ -77,6 +79,9 @@ public:
     size_t device_bytes(int dev) const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
+    int vision_image_size() const;
+    int vision_patch_size() const;
+    int vision_merge_size() const;
 
     // Prefill token IDs into the target KV cache starting at pos0 (no generation).
     // If on_chunk is provided, called after each chunk with (done, total); returning false invalidates cache and stops.

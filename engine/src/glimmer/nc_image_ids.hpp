@@ -98,6 +98,9 @@ struct NcImageDiskCache {
         uint64_t checksum;   // nc_bytes_hash of the data
     };
     static constexpr uint32_t kVersion = 1;
+    static constexpr const char* kOwnerSubdir = "strata-glimmer-imgcache-v1";
+    static constexpr const char* kOwnerMarker = ".strata-glimmer-imgcache-v1";
+    static constexpr int32_t kMaxTokens = 1 << 20;
     struct Item {
         size_t bytes = 0;
         std::filesystem::file_time_type mtime;
@@ -142,28 +145,39 @@ struct NcImageDiskCache {
     std::string open(const std::string& root, uint64_t ident, size_t cap_bytes, int days, int dim_) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        const fs::path r(root);
-        fs::create_directories(r, ec);
-        if (ec) return "image disk cache off: cannot create " + root + " (" + ec.message() + ")";
+        const fs::path owned_root = fs::path(root) / kOwnerSubdir;
+        fs::create_directories(owned_root, ec);
+        if (ec) return "image disk cache off: cannot create " + owned_root.string() + " (" + ec.message() + ")";
 #ifndef _WIN32
-        fs::permissions(r, fs::perms::owner_all, fs::perm_options::replace, ec);   // POSIX dir bits; Windows maps ACLs, not these
+        fs::permissions(owned_root, fs::perms::owner_all, fs::perm_options::replace, ec);
 #endif
         const std::string id = hex16(ident);
         int stale = 0;
-        for (const auto& e : fs::directory_iterator(r, ec)) {
+        for (const auto& e : fs::directory_iterator(owned_root, ec)) {
             const std::string n = e.path().filename().string();
             std::error_code ec2;
             if (n != id && is_hex16(n) && e.is_directory(ec2)) {
-                fs::remove_all(e.path(), ec2);
-                ++stale;
+                const fs::path marker = e.path() / kOwnerMarker;
+                if (fs::is_regular_file(marker, ec2)) {
+                    fs::remove_all(e.path(), ec2);
+                    ++stale;
+                }
             }
         }
-        const fs::path d = r / id;
+        const fs::path d = owned_root / id;
         fs::create_directories(d, ec);
         if (ec) return "image disk cache off: cannot create " + d.string() + " (" + ec.message() + ")";
 #ifndef _WIN32
         fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec);
 #endif
+        {
+            const fs::path marker = d / kOwnerMarker;
+            std::ofstream mf(marker, std::ios::binary | std::ios::trunc);
+            if (mf) {
+                mf << "strata-glimmer-imgcache-v1\n";
+                mf.flush();
+            }
+        }
         dir = d;
         cap = cap_bytes;
         dim = dim_;
@@ -212,16 +226,35 @@ struct NcImageDiskCache {
     bool get(uint64_t h, std::vector<uint16_t>& bf16, int& tokens) {
         if (!on() || !index.count(h)) return false;
         const auto p = file_of(h);
+        std::error_code sz_ec;
+        const uintmax_t file_sz = std::filesystem::file_size(p, sz_ec);
         std::ifstream f(p, std::ios::binary);
         Header hd{};
-        bool ok = f && f.read(reinterpret_cast<char*>(&hd), sizeof hd) && std::memcmp(hd.magic, "NCIMG\0\0\0", 8) == 0 &&
-                  hd.version == kVersion && hd.hash == h && hd.dim == dim && hd.tokens > 0 &&
-                  hd.count == (uint64_t)hd.tokens * (uint64_t)hd.dim;
+        bool ok = !sz_ec && file_sz >= sizeof(Header) && file_sz <= static_cast<uintmax_t>(cap) &&
+                  f && f.read(reinterpret_cast<char*>(&hd), sizeof hd) &&
+                  std::memcmp(hd.magic, "NCIMG\0\0\0", 8) == 0 &&
+                  hd.version == kVersion && hd.hash == h && hd.dim == dim &&
+                  hd.tokens > 0 && hd.tokens <= kMaxTokens && dim > 0 &&
+                  hd.count == static_cast<uint64_t>(hd.tokens) * static_cast<uint64_t>(hd.dim);
+        uint64_t payload_bytes = 0;
         if (ok) {
-            bf16.resize((size_t)hd.count);
-            ok = (bool)f.read(reinterpret_cast<char*>(bf16.data()), (std::streamsize)(hd.count * 2)) &&
+            if (hd.count > (std::numeric_limits<uint64_t>::max() - sizeof(Header)) / 2ULL) {
+                ok = false;
+            } else {
+                payload_bytes = hd.count * 2ULL;
+                const uint64_t expected_sz = sizeof(Header) + payload_bytes;
+                ok = (expected_sz == static_cast<uint64_t>(file_sz)) &&
+                     (expected_sz <= static_cast<uint64_t>(cap)) &&
+                     (hd.count <= static_cast<uint64_t>(bf16.max_size()));
+            }
+        }
+        if (ok) {
+            bf16.resize(static_cast<size_t>(hd.count));
+            ok = static_cast<bool>(f.read(reinterpret_cast<char*>(bf16.data()),
+                                          static_cast<std::streamsize>(payload_bytes))) &&
                  f.peek() == std::char_traits<char>::eof() &&
-                 nc_bytes_hash(reinterpret_cast<const char*>(bf16.data()), hd.count * 2) == hd.checksum;
+                 nc_bytes_hash(reinterpret_cast<const char*>(bf16.data()),
+                               static_cast<size_t>(payload_bytes)) == hd.checksum;
         }
         f.close();
         if (!ok) {

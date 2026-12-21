@@ -56,25 +56,35 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         return quit_seen_;
     }
-    bool stop_requested() const { return stop_.load(); }
-    bool stop_requested_since(uint64_t req_seq) const {
-        return stop_.load() && stop_seq_.load() > req_seq;
+    bool stop_requested_since(uint64_t req_seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        return stop_ && stop_seq_ > req_seq;
     }
-    bool take_stop() { return stop_.exchange(false); }
+    bool take_stop_since(uint64_t req_seq) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (stop_ && stop_seq_ > req_seq) {
+            stop_ = false;
+            return true;
+        }
+        return false;
+    }
     void clear_stop_before(uint64_t req_seq) {
-        if (stop_seq_.load() < req_seq) stop_.store(false);
+        std::lock_guard<std::mutex> lk(m_);
+        if (stop_seq_ <= req_seq) stop_ = false;
     }
-    bool poll_control(std::string& out) {
-        if (stop_.exchange(false)) {
+    bool poll_stop_since(uint64_t req_seq, std::string& out) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (stop_ && stop_seq_ > req_seq) {
+            stop_ = false;
             out = "STOP";
             return true;
         }
         return false;
     }
-    void drain_bstop(std::vector<int>& out_slots) {
+    void drain_bstop(std::vector<std::pair<int, uint64_t>>& out_stops) {
         std::lock_guard<std::mutex> lk(m_);
         while (!bstop_q_.empty()) {
-            out_slots.push_back(bstop_q_.front());
+            out_stops.push_back(bstop_q_.front());
             bstop_q_.pop_front();
         }
     }
@@ -90,8 +100,8 @@ private:
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             if (line == "STOP") {
                 std::lock_guard<std::mutex> lk(m_);
-                stop_seq_.store(++seq_);
-                stop_.store(true);
+                stop_seq_ = ++seq_;
+                stop_ = true;
                 cv_.notify_all();
                 continue;
             }
@@ -104,7 +114,7 @@ private:
                 if (!arg.empty() && errno == 0 && end == arg.c_str() + arg.size() &&
                     v >= 0 && v <= INT_MAX) {
                     std::lock_guard<std::mutex> lk(m_);
-                    bstop_q_.push_back(static_cast<int>(v));
+                    bstop_q_.push_back({static_cast<int>(v), ++seq_});
                 }
                 cv_.notify_all();
                 continue;
@@ -130,10 +140,10 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<Item> q_;
-    std::deque<int> bstop_q_;
+    std::deque<std::pair<int, uint64_t>> bstop_q_;
     uint64_t seq_ = 0;
-    std::atomic<uint64_t> stop_seq_{0};
-    std::atomic<bool> stop_{false};
+    uint64_t stop_seq_ = 0;
+    bool stop_ = false;
     bool eof_ = false;
     bool quit_seen_ = false;
 };
@@ -377,6 +387,44 @@ bool parse_strict_int(const std::string& s, int& out) {
     return true;
 }
 
+bool parse_strict_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || !std::isdigit(static_cast<unsigned char>(s[0]))) return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size()) return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool parse_strict_csv_ids(const std::string& csv, std::vector<int32_t>& out, std::string& err) {
+    out.clear();
+    if (csv.empty()) { err = "empty token id list"; return false; }
+    for (std::size_t i = 0;;) {
+        const std::size_t c = csv.find(',', i);
+        const std::string t = csv.substr(i, c == std::string::npos ? std::string::npos : c - i);
+        int iv = 0;
+        if (t.empty() || !parse_strict_int(t, iv) || iv < 0) {
+            err = "invalid token id in CSV list";
+            out.clear();
+            return false;
+        }
+        out.push_back(static_cast<int32_t>(iv));
+        if (c == std::string::npos) break;
+        i = c + 1;
+    }
+    if (out.empty()) { err = "had no ids"; return false; }
+    return true;
+}
+
+void emit_done16(long long produced, size_t prompt_n, double pp_ms, double dec_ms,
+                 const char* finish, int drafts_acc, int drafts_off, int cached_n,
+                 int fresh_n) {
+    std::printf("DONE %lld %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",
+                produced, prompt_n, pp_ms, dec_ms, finish,
+                drafts_acc, drafts_off, cached_n, fresh_n);
+}
+
 bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -386,17 +434,23 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         if (i > s) f.emplace_back(line.substr(s, i - s));
     }
     if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
-    r.max_new = std::atoi(f[1].c_str());
-    if (r.max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
+    if (!parse_strict_int(f[1], r.max_new) || r.max_new < 1) {
+        err = "GEN max_new must be an integer >= 1";
+        return false;
+    }
     for (std::size_t i = 2; i + 1 < f.size(); ++i) {
         const std::size_t eq = f[i].find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) { err = "GEN option missing '='"; return false; }
         const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
-        if (k == "temperature") r.smp.temperature = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "top_p") r.smp.top_p = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "top_k") r.smp.top_k = std::atoi(v.c_str());
-        else if (k == "min_p") r.smp.min_p = static_cast<float>(std::atof(v.c_str()));
-        else if (k == "penalty_repeat") {
+        if (k == "temperature") {
+            if (!parse_strict_float(v, r.smp.temperature)) { err = "invalid temperature"; return false; }
+        } else if (k == "top_p") {
+            if (!parse_strict_float(v, r.smp.top_p)) { err = "invalid top_p"; return false; }
+        } else if (k == "top_k") {
+            if (!parse_strict_int(v, r.smp.top_k)) { err = "invalid top_k"; return false; }
+        } else if (k == "min_p") {
+            if (!parse_strict_float(v, r.smp.min_p)) { err = "invalid min_p"; return false; }
+        } else if (k == "penalty_repeat") {
             float fv = 0.0f;
             if (!parse_strict_float(v, fv) || fv <= 0.0f) {
                 err = "invalid penalty_repeat (must be finite and > 0)";
@@ -424,26 +478,34 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
                 return false;
             }
             r.smp.penalty_last_n = iv;
+        } else if (k == "pen_from") {
+            int iv = 0;
+            if (!parse_strict_int(v, iv) || iv < 0) {
+                err = "invalid pen_from (must be an int32 >= 0)";
+                return false;
+            }
+            r.smp.pen_from = iv;
         } else if (k == "ignore_eos") r.ignore_eos = (v == "1");
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
-        else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
-        else if (k == "image" && !v.empty()) r.images.push_back(v);
-        else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
-    }
-    r.ids.clear();
-    const std::string& last = f.back();
-    for (std::size_t i = 0; i < last.size();) {
-        const std::size_t c = last.find(',', i);
-        const std::string t = last.substr(i, c == std::string::npos ? std::string::npos : c - i);
-        if (!t.empty()) {
-            const long v = std::strtol(t.c_str(), nullptr, 10);
-            if (v < 0 || v > 0x7fffffff) { err = "GEN has a token id outside the int32 range"; return false; }
-            r.ids.push_back(static_cast<int32_t>(v));
+        else if (k == "pos0") {
+            if (!parse_strict_int(v, r.pos0_override) || r.pos0_override < 0) {
+                err = "invalid pos0";
+                return false;
+            }
+        } else if (k == "image" && !v.empty()) r.images.push_back(v);
+        else if (k == "seed") {
+            if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
         }
-        if (c == std::string::npos) break;
-        i = c + 1;
     }
-    if (r.ids.empty()) { err = "GEN had no ids"; return false; }
+    if (!parse_strict_csv_ids(f.back(), r.ids, err)) {
+        err = "GEN: " + err;
+        return false;
+    }
+    if (r.smp.pen_from >= 0 && static_cast<size_t>(r.smp.pen_from) > r.ids.size()) {
+        err = "invalid pen_from (exceeds prompt length)";
+        return false;
+    }
+    r.smp.ignore_eos = r.ignore_eos;
     if (r.smp.top_p <= 0.0f) r.smp.top_p = 1.0f;
     return true;
 }
@@ -471,7 +533,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         std::printf("INFO batch_slots=%d slot_cache=1\n", n_slots);
     }
     if (engine.has_mmproj()) {
-        std::printf("INFO images=1 vision_reader=cpu\n");
+        std::printf("INFO images=1 vision_reader=cpu vision_image_size=%d vision_patch_size=%d vision_merge_size=%d\n",
+                    engine.vision_image_size(), engine.vision_patch_size(), engine.vision_merge_size());
     }
     std::printf("READY %d stop\n", slot_cap);
     std::fflush(stdout);
@@ -481,6 +544,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         bool active = false;
         bool stop = false;
         bool ignore_eos = false;
+        uint64_t adm_seq = 0;
         int32_t x = 0;
         int pos = 0;
         long long produced = 0;
@@ -491,17 +555,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         std::chrono::steady_clock::time_point t0;
     };
     std::vector<BatchSlot> bslots(static_cast<size_t>(std::max(1, n_slots)));
+    std::vector<uint64_t> pending_bstop_seq(static_cast<size_t>(std::max(1, n_slots)), 0);
     int n_active = 0;
     int read_windows = 1;
-    if (const char* v = std::getenv("STRATA_GLIMMER_READ_WINDOWS")) {
+    if (const char* v = std::getenv("GLIMMER_READ_WINDOWS")) {
         read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
     auto apply_bstop = [&]() {
-        std::vector<int> stops;
+        std::vector<std::pair<int, uint64_t>> stops;
         in->drain_bstop(stops);
-        for (int s : stops) {
-            if (s >= 0 && s < static_cast<int>(bslots.size()) && bslots[s].active) {
-                bslots[s].stop = true;
+        for (const auto& [s, sseq] : stops) {
+            if (s >= 0 && s < static_cast<int>(bslots.size())) {
+                if (bslots[s].active && sseq > bslots[s].adm_seq) {
+                    bslots[s].stop = true;
+                } else if (sseq > pending_bstop_seq[s]) {
+                    pending_bstop_seq[s] = sseq;
+                }
             }
         }
     };
@@ -511,6 +580,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
     auto window = [&]() {
         apply_bstop();
         if (n_active == 0) return;
+        // Finalize already-stopped slots before launching the next decode step.
+        bool finalized_any = false;
+        for (int b = 0; b < n_slots; ++b) {
+            auto& sl = bslots[b];
+            if (sl.active && sl.stop) {
+                std::printf("BDONE %d %lld cancel %.1f\n", b, sl.produced, ms_since(sl.t0));
+                sl.active = false;
+                sl.stop = false;
+                --n_active;
+                finalized_any = true;
+            }
+        }
+        if (n_active == 0) {
+            if (finalized_any) std::fflush(stdout);
+            return;
+        }
         std::vector<int> act;
         std::vector<GlimmerEngine::BatchStepSlot> step_slots;
         act.reserve(static_cast<size_t>(n_active));
@@ -566,7 +651,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             if (n_active > 0) window();
             continue;
         }
-        if (line == "QUIT") return 0;
+        if (line == "QUIT") {
+            // Bare QUIT preserves FIFO ordering: drain active batch slots cleanly before exit.
+            while (n_active > 0) window();
+            return 0;
+        }
         if (line == "STOP") continue;
         if (line.rfind("BGEN ", 0) == 0) {
             int slot = -1;
@@ -578,8 +667,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 if (n_active > 0) window();
                 continue;
             }
-            if (n_slots < 2 || slot < 0 || slot >= n_slots || bslots[slot].active) {
-                std::printf("ERR BGEN: no such free slot (--batch %d)\n", n_slots > 1 ? n_slots : 0);
+            if (n_slots < 2 || slot < 0 || slot >= n_slots) {
+                std::printf("ERR invalid batch slot %d (--batch %d)\n", slot, n_slots);
+                std::fflush(stdout);
+                if (n_active > 0) window();
+                continue;
+            }
+            if (bslots[slot].active) {
+                std::printf("ERR BGEN: no such free slot (--batch %d)\n", n_slots);
                 std::fflush(stdout);
                 if (n_active > 0) window();
                 continue;
@@ -612,9 +707,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 continue;
             }
             in->clear_stop_before(line_seq);
-            if (in->stop_requested_since(line_seq)) {
-                (void) in->take_stop();
-                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0\n", r.ids.size());
+            auto bgen_stopped = [&]() -> bool {
+                return in->stop_requested_since(line_seq) ||
+                       pending_bstop_seq[slot] > line_seq;
+            };
+            if (bgen_stopped()) {
+                (void) in->take_stop_since(line_seq);
+                if (pending_bstop_seq[slot] > line_seq) pending_bstop_seq[slot] = 0;
+                emit_done16(0, r.ids.size(), 0.0, 0.0, "cancel", 0, 0, 0, 0);
                 std::printf("BADM %d 0\n", slot);
                 std::fflush(stdout);
                 if (n_active > 0) window();
@@ -625,12 +725,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             int32_t first_tok = 0;
             int reused = 0, fresh = 0, last_done = 0;
             double pp_ms = 0.0;
+            bool emitted_bresume = false;
             try {
                 const bool ok = engine.prefill_slot(
                     slot, r.ids, r.max_new, r.smp, r.cache_prompt,
                     rng, pen_hist, first_tok, reused, fresh, pp_ms,
                     [&](int done, int total, double elapsed_ms) -> bool {
                         last_done = done;
+                        if (!emitted_bresume && reused > 0) {
+                            std::printf("RESUME %d\n", reused);
+                            emitted_bresume = true;
+                        }
                         const int worked = std::max(0, done - reused);
                         const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
                         std::printf("PP %d %d %.1f %.1f\n", done, total, elapsed_ms, tok_s);
@@ -639,32 +744,38 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                         if (n_active > 0 && done < total) {
                             for (int w = 0; w < read_windows && n_active > 0; ++w) window();
                         }
-                        if (in->stop_requested_since(line_seq) && done < total) return false;
+                        if (bgen_stopped() && done < total) return false;
                         return true;
                     });
                 if (!ok) {
-                    (void) in->take_stop();
+                    (void) in->take_stop_since(line_seq);
+                    if (pending_bstop_seq[slot] > line_seq) pending_bstop_seq[slot] = 0;
                     const int got = std::max(0, last_done - reused);
-                    std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %d 0 0 0 0 0.0 %d 0\n",
-                                r.ids.size(), pp_ms, reused, got);
+                    emit_done16(0, r.ids.size(), pp_ms, 0.0, "cancel", 0, 0, reused, got);
                     std::printf("BADM %d 0\n", slot);
                     std::fflush(stdout);
                     if (n_active > 0) window();
                     continue;
                 }
+                if (!emitted_bresume && reused > 0) {
+                    std::printf("RESUME %d\n", reused);
+                    emitted_bresume = true;
+                }
                 std::printf("T %d\n", static_cast<int>(first_tok));
                 const bool hit_eos = !r.ignore_eos && (first_tok == cfg.eos_id || first_tok == cfg.eot_id);
-                const bool cancelled_now = in->stop_requested_since(line_seq) && in->take_stop();
+                const bool bstop_pending = (pending_bstop_seq[slot] > line_seq);
+                const bool cancelled_now = in->take_stop_since(line_seq) || bstop_pending;
+                if (bstop_pending) pending_bstop_seq[slot] = 0;
                 const char* fin = hit_eos ? "stop" : (cancelled_now ? "cancel" : "length");
                 const bool cont = !hit_eos && !cancelled_now && (r.max_new > 1) &&
                                   (static_cast<int>(r.ids.size()) < slot_cap);
-                std::printf("DONE 1 %zu %.1f 0.0 %s 0 0 %d 0 0 0 0 0.0 %d 0\n",
-                            r.ids.size(), pp_ms, cont ? "length" : fin, reused, fresh);
+                emit_done16(1, r.ids.size(), pp_ms, 0.0, cont ? "length" : fin, 0, 0, reused, fresh);
                 if (cont) {
                     BatchSlot& sl = bslots[slot];
                     sl.active = true;
                     sl.stop = false;
                     sl.ignore_eos = r.ignore_eos;
+                    sl.adm_seq = line_seq;
                     sl.x = first_tok;
                     sl.pos = static_cast<int>(r.ids.size());
                     sl.produced = 1;
@@ -694,23 +805,25 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         }
         if (line.rfind("PREFILL ", 0) == 0) {
             std::istringstream iss(line.substr(8));
+            std::string pos0_s, csv, extra;
             int pos0 = 0;
-            std::string csv;
-            if (!(iss >> pos0 >> csv) || pos0 < 0 || csv.empty()) {
+            if (!(iss >> pos0_s >> csv) || (iss >> extra) ||
+                !parse_strict_int(pos0_s, pos0) || pos0 < 0 || csv.empty()) {
                 std::printf("ERR PREFILL requires <pos0> <id,id,...>\n");
                 std::fflush(stdout);
                 continue;
             }
             std::vector<int32_t> pids;
-            for (std::size_t i = 0; i < csv.size();) {
-                const std::size_t c = csv.find(',', i);
-                const std::string t = csv.substr(i, c == std::string::npos ? std::string::npos : c - i);
-                if (!t.empty()) pids.push_back(static_cast<int32_t>(std::strtol(t.c_str(), nullptr, 10)));
-                if (c == std::string::npos) break;
-                i = c + 1;
+            std::string csv_err;
+            if (!parse_strict_csv_ids(csv, pids, csv_err)) {
+                std::printf("ERR PREFILL: %s\n", csv_err.c_str());
+                std::fflush(stdout);
+                continue;
             }
-            if (pids.empty()) {
-                std::printf("ERR PREFILL had no ids\n");
+            bool bad_tok = false;
+            for (int32_t id : pids) bad_tok = bad_tok || id < 0 || id >= cfg.vocab_size;
+            if (bad_tok) {
+                std::printf("ERR token outside vocabulary\n");
                 std::fflush(stdout);
                 continue;
             }
@@ -758,29 +871,46 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             }
             // IMG <pos0> <n_tokens> <raw_f32_path>
             std::istringstream iss(line.substr(4));
+            std::string pos0_s, n_tok_s, fpath;
             int pos0 = 0, n_tok = 0;
-            std::string fpath;
-            if (!(iss >> pos0 >> n_tok >> fpath) || pos0 < 0 || n_tok <= 0) {
+            if (!(iss >> pos0_s >> n_tok_s >> fpath) ||
+                !parse_strict_int(pos0_s, pos0) || !parse_strict_int(n_tok_s, n_tok) ||
+                pos0 < 0 || n_tok <= 0 || fpath.empty()) {
                 std::printf("ERR IMG requires <pos0> <n_tokens> <f32_path>\n");
                 std::fflush(stdout);
                 continue;
             }
-            const size_t n_floats = static_cast<size_t>(n_tok) * cfg.n_embd;
-            FILE* f = std::fopen(fpath.c_str(), "rb");
-            if (!f) {
-                std::printf("ERR cannot open image embedding file\n");
+            if (pos0 > capacity || n_tok > capacity - pos0) {
+                std::printf("ERR IMG range exceeds context capacity\n");
                 std::fflush(stdout);
                 continue;
             }
-            std::vector<float> buf(n_floats);
-            const size_t got = std::fread(buf.data(), sizeof(float), n_floats, f);
-            std::fclose(f);
-            if (got != n_floats) {
-                std::printf("ERR short read on image embedding file\n");
+            if (cfg.n_embd <= 0 ||
+                static_cast<size_t>(n_tok) > std::numeric_limits<size_t>::max() / static_cast<size_t>(cfg.n_embd) ||
+                static_cast<size_t>(n_tok) * static_cast<size_t>(cfg.n_embd) >
+                    std::numeric_limits<size_t>::max() / sizeof(float)) {
+                std::printf("ERR IMG size overflow\n");
                 std::fflush(stdout);
                 continue;
             }
             try {
+                const size_t n_floats = static_cast<size_t>(n_tok) * static_cast<size_t>(cfg.n_embd);
+                FILE* raw_f = std::fopen(fpath.c_str(), "rb");
+                if (!raw_f) {
+                    std::printf("ERR cannot open image embedding file\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                struct FileCloser { void operator()(FILE* p) const noexcept { if (p) std::fclose(p); } };
+                std::unique_ptr<FILE, FileCloser> f_owner(raw_f);
+                std::vector<float> buf(n_floats);
+                const size_t got = std::fread(buf.data(), sizeof(float), n_floats, f_owner.get());
+                f_owner.reset();
+                if (got != n_floats) {
+                    std::printf("ERR short read on image embedding file\n");
+                    std::fflush(stdout);
+                    continue;
+                }
                 engine.ingest_embeddings(buf.data(), n_tok, pos0);
                 std::printf("IMG_OK %d\n", n_tok);
             } catch (const CudaError&) {
@@ -820,17 +950,20 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             continue;
         }
 
+        in->clear_stop_before(line_seq);
         bool cancelled = false;
         long long produced = 0;
         bool hit_eos = false;
+        int last_pp_done = 0;
         auto control = [&]() -> bool {
+            if (cancelled) return true;
             std::string ctl;
             bool stop = false;
-            while (in->poll_control(ctl)) {
+            while (in->poll_stop_since(line_seq, ctl)) {
                 stop = true;
             }
             if (stop) cancelled = true;
-            return stop;
+            return cancelled;
         };
 
         const auto t_req_start = std::chrono::steady_clock::now();
@@ -838,6 +971,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
         };
         auto emit_pp = [&](int done, int total, int cached_n) {
+            last_pp_done = done;
             const double elapsed_ms = req_elapsed_ms();
             const int worked = std::max(0, done - cached_n);
             const double tok_s = (elapsed_ms > 0.0) ? (worked * 1000.0 / elapsed_ms) : 0.0;
@@ -846,8 +980,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
         };
         auto finish_img_cancel = [&]() {
             engine.invalidate_cache();
-            std::printf("DONE 0 %d %.1f 0.0 cancel 0 0 0\n",
-                        static_cast<int>(r.ids.size()), req_elapsed_ms());
+            emit_done16(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0, last_pp_done);
             std::fflush(stdout);
         };
 
@@ -1040,9 +1173,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                                          ? (prep_ms + stats.pp_s * 1000.0)
                                          : (stats.pp_s * 1000.0);
             const double decode_ms = stats.decode_s * 1000.0;
-            std::printf("DONE %lld %d %.1f %.1f %s %d %d %d\n",
-                        produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish,
-                        stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+            const size_t report_prompt = !r.images.empty()
+                                             ? static_cast<size_t>(gen_pos0) + gen_ids.size()
+                                             : r.ids.size();
+            const int fresh_n = std::max(0, (cancelled ? last_pp_done : static_cast<int>(report_prompt)) - stats.cached_tokens);
+            emit_done16(produced, report_prompt, prompt_ms, decode_ms, finish,
+                        stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens, fresh_n);
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {
@@ -1066,11 +1202,12 @@ bool parse_int_array(const std::string& json, const std::string& key, std::vecto
     while (p < end) {
         while (p < end && (std::isspace((unsigned char)*p) || *p == ',')) ++p;
         if (p >= end) break;
-        char* next = nullptr;
-        long v = std::strtol(p, &next, 10);
-        if (next == p) return false;
-        out.push_back(static_cast<int32_t>(v));
-        p = next;
+        const char* tok_start = p;
+        while (p < end && *p != ',' && !std::isspace((unsigned char)*p)) ++p;
+        const std::string tok(tok_start, static_cast<size_t>(p - tok_start));
+        int iv = 0;
+        if (!is_strict_json_number(tok) || !parse_strict_int(tok, iv) || iv < 0) return false;
+        out.push_back(static_cast<int32_t>(iv));
     }
     return !out.empty();
 }
@@ -1151,6 +1288,8 @@ bool json_parse_string(const std::string& s, size_t& i, std::string& out) {
             }
         } else if (c == '"') {
             return true;
+        } else if (static_cast<unsigned char>(c) < 0x20u) {
+            return false;
         } else {
             out.push_back(c);
         }
@@ -1165,32 +1304,34 @@ bool json_skip_value(const std::string& s, size_t& i) {
         return json_parse_string(s, i, tmp);
     }
     if (s[i] == '{' || s[i] == '[') {
-        const char open = s[i];
-        const char close = (open == '{') ? '}' : ']';
-        int depth = 1;
+        std::vector<char> stack;
+        stack.push_back((s[i] == '{') ? '}' : ']');
         ++i;
-        while (i < s.size() && depth > 0) {
+        while (i < s.size() && !stack.empty()) {
             if (s[i] == '"') {
                 std::string tmp;
                 if (!json_parse_string(s, i, tmp)) return false;
             } else if (s[i] == '{' || s[i] == '[') {
-                ++depth;
+                stack.push_back((s[i] == '{') ? '}' : ']');
                 ++i;
             } else if (s[i] == '}' || s[i] == ']') {
-                --depth;
+                if (stack.back() != s[i]) return false;
+                stack.pop_back();
                 ++i;
-                if (depth == 0 && s[i - 1] != close) return false;
             } else {
                 ++i;
             }
         }
-        return depth == 0;
+        return stack.empty();
     }
+    const size_t start = i;
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
            !std::isspace(static_cast<unsigned char>(s[i]))) {
         ++i;
     }
-    return true;
+    if (i == start) return false;
+    const std::string tok = s.substr(start, i - start);
+    return tok == "true" || tok == "false" || tok == "null" || is_strict_json_number(tok);
 }
 
 // Parse a top-level JSON object key whose value must satisfy strict JSON number grammar
@@ -1244,18 +1385,7 @@ bool get_json_num_token(const std::string& json, const std::string& key, std::st
     return false;
 }
 
-bool get_json_num(const std::string& json, const std::string& key, double& out) {
-    const size_t kpos = json.find("\"" + key + "\"");
-    if (kpos == std::string::npos) return false;
-    const size_t col = json.find(':', kpos + key.size() + 2);
-    if (col == std::string::npos) return false;
-    const char* p = json.c_str() + col + 1;
-    while (*p && std::isspace((unsigned char)*p)) ++p;
-    if (!*p || (*p != '-' && !std::isdigit((unsigned char)*p))) return false;
-    char* end = nullptr;
-    out = std::strtod(p, &end);
-    return end != p;
-}
+// (strict JSON number parsing uses get_json_num_token + is_strict_json_number)
 
 bool get_json_bool(const std::string& json, const std::string& key, bool def) {
     const size_t kpos = json.find("\"" + key + "\"");
@@ -1368,6 +1498,10 @@ int main(int argc, char** argv) {
             std::cerr << "Unknown --kv value: " << kv_arg << " (expected fp16, f16, q8_0, q8, q5_0, q5, q4_0, or q4)\n";
             return 2;
         }
+        if (max_batch > 1 && kv_mode != KvMode::Fp16 && kv_mode != KvMode::Q8_0) {
+            std::cerr << "--batch > 1 requires --kv fp16 or --kv q8_0 (got --kv " << kv_arg << ")\n";
+            return 2;
+        }
 
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
                              mmproj_path, mmproj_keep_ram,
@@ -1476,7 +1610,8 @@ int main(int argc, char** argv) {
                                     const size_t vs = i;
                                     if (!json_skip_value(line, i)) { ok_b = false; break; }
                                     int idv = 0;
-                                    if (!parse_strict_int(line.substr(vs, i - vs), idv) || idv < 0) { ok_b = false; break; }
+                                    const std::string id_tok = line.substr(vs, i - vs);
+                                    if (!is_strict_json_number(id_tok) || !parse_strict_int(id_tok, idv) || idv < 0) { ok_b = false; break; }
                                     br.prompt_ids.push_back(idv);
                                 }
                                 if (!ok_b || i >= line.size() || line[i] != ']') { ok_b = false; break; }
@@ -1495,6 +1630,7 @@ int main(int argc, char** argv) {
                                 const size_t vs = i;
                                 if (!json_skip_value(line, i)) { ok_b = false; break; }
                                 const std::string tv = line.substr(vs, i - vs);
+                                if (!is_strict_json_number(tv)) { ok_b = false; break; }
                                 if (k == "seed") {
                                     if (!parse_u64(tv, br.opts.seed)) { ok_b = false; break; }
                                 } else if (k == "max_tokens") {
@@ -1589,8 +1725,10 @@ int main(int argc, char** argv) {
                                   << ",\"decode_s\":" << dec_s
                                   << ",\"wall_s\":" << wall_s
                                   << ",\"agg_tok_s\":" << agg_tok_s << "}" << std::endl;
+                    } catch (const CudaError&) {
+                        throw;
                     } catch (const std::exception& e) {
-                        std::cout << "{\"error\":\"" << e.what() << "\"}" << std::endl;
+                        std::cout << "{\"error\":" << json_str(e.what()) << "}" << std::endl;
                     }
                     continue;
                 }
@@ -1599,104 +1737,117 @@ int main(int argc, char** argv) {
                     std::cout << "{\"error\":\"invalid ids\"}" << std::endl;
                     continue;
                 }
-                double v = 0.0;
                 int lim = max_tokens;
-                if (get_json_num(line, "max_tokens", v)) lim = static_cast<int>(v);
                 SampleOptions opts;
-                if (get_json_num(line, "temperature", v)) opts.temperature = static_cast<float>(v);
-                if (get_json_num(line, "top_k", v)) opts.top_k = static_cast<int>(v);
-                if (get_json_num(line, "top_p", v)) opts.top_p = static_cast<float>(v);
-                if (get_json_num(line, "min_p", v)) opts.min_p = static_cast<float>(v);
                 std::string raw_tok;
                 bool bad_json = false;
-                const bool has_pr = get_json_num_token(line, "penalty_repeat", raw_tok, bad_json);
-                if (bad_json) {
+                auto read_opt_int = [&](const char* k, int& dst, bool require_pos) -> bool {
+                    const bool has = get_json_num_token(line, k, raw_tok, bad_json);
+                    if (bad_json) return false;
+                    if (!has) return true;
+                    int iv = 0;
+                    if (!parse_strict_int(raw_tok, iv) || (require_pos && iv < 1)) return false;
+                    dst = iv;
+                    return true;
+                };
+                auto read_opt_float = [&](const char* k, float& dst, bool require_pos) -> bool {
+                    const bool has = get_json_num_token(line, k, raw_tok, bad_json);
+                    if (bad_json) return false;
+                    if (!has) return true;
+                    float fv = 0.0f;
+                    if (!parse_strict_float(raw_tok, fv) || (require_pos && fv <= 0.0f)) return false;
+                    dst = fv;
+                    return true;
+                };
+                if (!read_opt_int("max_tokens", lim, true)) {
+                    std::cout << "{\"error\":\"invalid max_tokens\"}" << std::endl;
+                    continue;
+                }
+                if (!read_opt_float("temperature", opts.temperature, false)) {
+                    std::cout << "{\"error\":\"invalid temperature\"}" << std::endl;
+                    continue;
+                }
+                if (!read_opt_int("top_k", opts.top_k, false)) {
+                    std::cout << "{\"error\":\"invalid top_k\"}" << std::endl;
+                    continue;
+                }
+                if (!read_opt_float("top_p", opts.top_p, false)) {
+                    std::cout << "{\"error\":\"invalid top_p\"}" << std::endl;
+                    continue;
+                }
+                if (!read_opt_float("min_p", opts.min_p, false)) {
+                    std::cout << "{\"error\":\"invalid min_p\"}" << std::endl;
+                    continue;
+                }
+                if (!read_opt_float("penalty_repeat", opts.penalty_repeat, true)) {
                     std::cout << "{\"error\":\"invalid penalty_repeat\"}" << std::endl;
                     continue;
                 }
-                if (has_pr) {
-                    float fv = 0.0f;
-                    if (!parse_strict_float(raw_tok, fv) || fv <= 0.0f) {
-                        std::cout << "{\"error\":\"invalid penalty_repeat\"}" << std::endl;
-                        continue;
-                    }
-                    opts.penalty_repeat = fv;
-                }
-                const bool has_pf = get_json_num_token(line, "penalty_freq", raw_tok, bad_json);
-                if (bad_json) {
+                if (!read_opt_float("penalty_freq", opts.penalty_freq, false)) {
                     std::cout << "{\"error\":\"invalid penalty_freq\"}" << std::endl;
                     continue;
                 }
-                if (has_pf) {
-                    float fv = 0.0f;
-                    if (!parse_strict_float(raw_tok, fv)) {
-                        std::cout << "{\"error\":\"invalid penalty_freq\"}" << std::endl;
-                        continue;
-                    }
-                    opts.penalty_freq = fv;
-                }
-                const bool has_pp = get_json_num_token(line, "penalty_present", raw_tok, bad_json);
-                if (bad_json) {
+                if (!read_opt_float("penalty_present", opts.penalty_present, false)) {
                     std::cout << "{\"error\":\"invalid penalty_present\"}" << std::endl;
                     continue;
                 }
-                if (has_pp) {
-                    float fv = 0.0f;
-                    if (!parse_strict_float(raw_tok, fv)) {
-                        std::cout << "{\"error\":\"invalid penalty_present\"}" << std::endl;
-                        continue;
-                    }
-                    opts.penalty_present = fv;
-                }
-                const bool has_pln = get_json_num_token(line, "penalty_last_n", raw_tok, bad_json);
-                if (bad_json) {
+                if (!read_opt_int("penalty_last_n", opts.penalty_last_n, false)) {
                     std::cout << "{\"error\":\"invalid penalty_last_n\"}" << std::endl;
                     continue;
                 }
-                if (has_pln) {
-                    int iv = 0;
-                    if (!parse_strict_int(raw_tok, iv)) {
-                        std::cout << "{\"error\":\"invalid penalty_last_n\"}" << std::endl;
+                {
+                    const bool has_seed = get_json_num_token(line, "seed", raw_tok, bad_json);
+                    if (bad_json || (has_seed && !parse_strict_u64(raw_tok, opts.seed))) {
+                        std::cout << "{\"error\":\"invalid seed\"}" << std::endl;
                         continue;
                     }
-                    opts.penalty_last_n = iv;
                 }
-                if (get_json_num(line, "seed", v)) opts.seed = static_cast<uint64_t>(v);
                 const bool stream = get_json_bool(line, "stream", false);
                 const bool feedback = get_json_bool(line, "feedback", false);
                 const bool reuse = get_json_bool(line, "reuse", true);
 
-                RunStats stats;
-                auto gen = engine.generate(ids, lim, opts, reuse, stats,
-                    [&](const std::vector<int32_t>& delta) -> bool {
-                        if (!stream) return true;
-                        std::cout << "{\"delta\":[";
-                        for (size_t i = 0; i < delta.size(); ++i) {
-                            if (i) std::cout << ",";
-                            std::cout << delta[i];
-                        }
-                        std::cout << "]}" << std::endl;
-                        if (feedback) {
-                            std::string fb;
-                            if (!std::getline(std::cin, fb) || fb == "stop") return false;
-                        }
-                        return true;
-                    });
+                try {
+                    RunStats stats;
+                    bool json_cancelled = false;
+                    auto gen = engine.generate(ids, lim, opts, reuse, stats,
+                        [&](const std::vector<int32_t>& delta) -> bool {
+                            if (json_cancelled) return false;
+                            if (!stream) return true;
+                            std::cout << "{\"delta\":[";
+                            for (size_t i = 0; i < delta.size(); ++i) {
+                                if (i) std::cout << ",";
+                                std::cout << delta[i];
+                            }
+                            std::cout << "]}" << std::endl;
+                            if (feedback) {
+                                std::string fb;
+                                if (!std::getline(std::cin, fb) || fb == "stop") {
+                                    json_cancelled = true;
+                                    return false;
+                                }
+                            }
+                            return true;
+                        });
 
-                std::cout << "{\"ids\":[";
-                for (size_t i = 0; i < gen.size(); ++i) {
-                    if (i) std::cout << ",";
-                    std::cout << gen[i];
+                    std::cout << "{\"ids\":[";
+                    for (size_t i = 0; i < gen.size(); ++i) {
+                        if (i) std::cout << ",";
+                        std::cout << gen[i];
+                    }
+                    std::cout << "],\"n\":" << stats.prompt_tokens
+                              << ",\"cached_tokens\":" << stats.cached_tokens
+                              << ",\"setup_s\":" << stats.setup_s
+                              << ",\"pp_s\":" << stats.pp_s
+                              << ",\"seconds\":" << stats.decode_s
+                              << ",\"rounds\":" << stats.rounds
+                              << ",\"ms\":" << (stats.rounds > 0 ? stats.decode_s * 1000.0 / stats.rounds : 0.0)
+                              << ",\"tok_s\":" << stats.tok_s
+                              << ",\"wall_s\":" << stats.wall_s << "}" << std::endl;
+                } catch (const CudaError&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    std::cout << "{\"error\":" << json_str(e.what()) << "}" << std::endl;
                 }
-                std::cout << "],\"n\":" << stats.prompt_tokens
-                          << ",\"cached_tokens\":" << stats.cached_tokens
-                          << ",\"setup_s\":" << stats.setup_s
-                          << ",\"pp_s\":" << stats.pp_s
-                          << ",\"seconds\":" << stats.decode_s
-                          << ",\"rounds\":" << stats.rounds
-                          << ",\"ms\":" << (stats.rounds > 0 ? stats.decode_s * 1000.0 / stats.rounds : 0.0)
-                          << ",\"tok_s\":" << stats.tok_s
-                          << ",\"wall_s\":" << stats.wall_s << "}" << std::endl;
             }
             return 0;
         }
