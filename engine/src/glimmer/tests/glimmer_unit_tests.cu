@@ -1225,22 +1225,22 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         CHECK_EQ(static_cast<int>(out.size()), 4, "rank-4 unit-dim token_embd generate length mismatch");
         for (int32_t t : out) CHECK_TRUE(t >= 0 && t < good4.vocab, "rank-4 unit-dim token out of vocab");
     }
-    // C3: non-BF16 selector table.
+    // C3: F16 selector table is converted to BF16 by load_selector_bf16() and should load cleanly.
     {
-        SynthDraftSpec bad_d = ds;
-        bad_d.sel_pred_type = 1; // F16 instead of BF16
-        const auto p = tmp.path / "bad_draft_pred_f16.gguf";
-        write_synthetic_draft_gguf(p, bad_d);
-        expect_throw([&]() { GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16); },
-                     "BF16", "non-BF16 selector_predecessor");
+        SynthDraftSpec f16_d = ds;
+        f16_d.sel_pred_type = 1; // F16 -> BF16
+        const auto p = tmp.path / "good_draft_pred_f16.gguf";
+        write_synthetic_draft_gguf(p, f16_d);
+        GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16);
+        (void)e;
     }
     {
-        SynthDraftSpec bad_d = ds;
-        bad_d.sel_succ_type = 1; // F16 instead of BF16
-        const auto p = tmp.path / "bad_draft_succ_f16.gguf";
-        write_synthetic_draft_gguf(p, bad_d);
-        expect_throw([&]() { GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16); },
-                     "BF16", "non-BF16 selector_successor");
+        SynthDraftSpec f16_d = ds;
+        f16_d.sel_succ_type = 1; // F16 -> BF16
+        const auto p = tmp.path / "good_draft_succ_f16.gguf";
+        write_synthetic_draft_gguf(p, f16_d);
+        GlimmerEngine e(tgt_path.string(), p.string(), 1, 256, KvMode::Fp16);
+        (void)e;
     }
 
     // Part D: Wide-q execution (H=256, FF=512, q_dim=2048).

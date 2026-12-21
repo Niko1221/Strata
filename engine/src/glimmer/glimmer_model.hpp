@@ -287,7 +287,10 @@ public:
         size_t shard_idx = 0;
         const strata::TensorInfo* ti = gm.find(name, &shard_idx);
         if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
-        if (ti->shape.size() != 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        if (ti->shape.size() < 2) throw std::runtime_error("Expected 2D matrix: " + name);
+        for (size_t d = 2; d < ti->shape.size(); ++d) {
+            if (ti->shape[d] != 1) throw std::runtime_error("Expected 2D matrix (trailing dim != 1): " + name);
+        }
         if (expected_in <= 0 || expected_out <= 0) {
             throw std::runtime_error("Invalid expected selector dimensions for " + name);
         }

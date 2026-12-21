@@ -1635,7 +1635,8 @@ struct GlimmerEngine::Impl {
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-            const bool can_fuse_wo = fuse_q8_epi && T <= 16 && ((q_dim & 31) == 0);
+            const bool wo_quant = (lw.wo.ggml_type != 0 && lw.wo.ggml_type != 1 && lw.wo.ggml_type != 30);
+            const bool can_fuse_wo = fuse_q8_epi && wo_quant && T <= 16 && ((q_dim & 31) == 0);
             if (can_fuse_wo) {
                 kernels::k_attn_gate_quant_q8_1<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(
                     w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * q_dim);
@@ -2848,7 +2849,8 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
                  std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
-            if (fuse_q8_epi && B <= 16 && ((q_dim & 31) == 0)) {
+            const bool wo_quant = (lw.wo.ggml_type != 0 && lw.wo.ggml_type != 1 && lw.wo.ggml_type != 30);
+            if (fuse_q8_epi && wo_quant && B <= 16 && ((q_dim & 31) == 0)) {
                 kernels::k_attn_gate_quant_q8_1<<<(B * q_dim + 255) / 256, 256, 0, w.stream>>>(
                     w.attn_out, w.attn_gate, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B * q_dim);
                 w.q8_1_valid = true; w.nc_img_valid = false; w.pf_q8_valid = false; w.x_f16_fmt = ActBufFormat::Invalid;
@@ -2900,6 +2902,11 @@ std::vector<BatchResult> GlimmerEngine::generate_batch(const std::vector<BatchRe
         bool done = false;
     };
     const size_t n_req = reqs.size();
+    if (n_req > static_cast<size_t>(im.max_batch)) {
+        throw std::runtime_error("Batch size (" + std::to_string(n_req) +
+                                 ") exceeds configured --batch slot count (" +
+                                 std::to_string(im.max_batch) + ")");
+    }
     std::vector<ActiveSlot> active;
     active.reserve(n_req);
     const auto t_pp0 = std::chrono::steady_clock::now();
