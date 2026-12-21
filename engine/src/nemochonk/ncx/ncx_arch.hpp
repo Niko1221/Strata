@@ -270,10 +270,12 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_61 has native __dp4a; TITAN Xp decode +16%)
+            k.expert_i8 = 2;       // 16-bit-activation dp4a decode experts (combined with trunk_dp: +34% decode on TITAN Xp)
             k.pp_dp4a = true;
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
-            k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            k.source = "Tesla P40 24 GB / GTX 1080 Ti / TITAN Xp (sm_61): Pascal DP4A prefill+decode stack (trunk_dp + expert_i8=2 + pp_dp4a + grouped_dp4a X16 + bf16_f32)";
             break;
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
