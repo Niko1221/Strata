@@ -42,6 +42,7 @@ enum class GlimmerArchClass : int {
     Ampere,        // SM80 / SM86 (A100 / RTX 3090 / 3080 / 3060)
     Turing,        // SM75 (RTX 20 series)
     Volta,         // SM70 (V100)
+    Pascal,        // SM61 (GTX 1080 Ti / 1070 / Tesla P40)
     Rdna4,         // AMD RDNA4 placeholder
     Rdna3,         // AMD RDNA3 placeholder
     Rdna35,        // AMD RDNA3.5 placeholder
@@ -103,6 +104,7 @@ inline const char* glimmer_arch_name(GlimmerArchClass a) noexcept {
         case GlimmerArchClass::Ampere:  return "ampere";
         case GlimmerArchClass::Turing:  return "turing";
         case GlimmerArchClass::Volta:   return "volta";
+        case GlimmerArchClass::Pascal:  return "pascal";
         case GlimmerArchClass::Rdna4:   return "rdna4";
         case GlimmerArchClass::Rdna3:   return "rdna3";
         case GlimmerArchClass::Rdna35:  return "rdna35";
@@ -190,7 +192,9 @@ inline bool glimmer_qtype_benefits_from_bitplane_head(int qtype) noexcept {
 
 // Compute workspace / activation scratch budget scaled consistently with prefill chunk size.
 inline uint64_t estimate_prefill_scratch_bytes(int prefill_chunk) noexcept {
-    if (prefill_chunk <= 256)  return 512ull * kMiB;
+    if (prefill_chunk <= 64)   return 224ull * kMiB;
+    if (prefill_chunk <= 128)  return 320ull * kMiB;
+    if (prefill_chunk <= 256)  return 448ull * kMiB;
     if (prefill_chunk <= 512)  return 576ull * kMiB;
     if (prefill_chunk <= 1024) return 704ull * kMiB;
     if (prefill_chunk <= 2048) return 1024ull * kMiB;
@@ -216,6 +220,8 @@ inline GlimmerArchTuning glimmer_arch_tuning(GlimmerArchClass arch) noexcept {
             return {arch, "turing",   false, false, true,  true,  256,  8, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Volta:
             return {arch, "volta",    false, false, true,  true,  256,  8, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
+        case GlimmerArchClass::Pascal:
+            return {arch, "pascal",   false, false, true,  true,  256,  8, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Rdna4:
             return {arch, "rdna4",    false, true,  false, true,  256, 16, 16, 6ull * kGiB, 640ull * kMiB, 160ull * kMiB};
         case GlimmerArchClass::Rdna3:
@@ -240,6 +246,7 @@ inline GlimmerArchClass classify_cuda_arch(int sm_major, int sm_minor, int sm_co
     if (sm >= 80)  return GlimmerArchClass::Ampere;
     if (sm >= 75)  return GlimmerArchClass::Turing;
     if (sm >= 70)  return GlimmerArchClass::Volta;
+    if (sm >= 61)  return GlimmerArchClass::Pascal;
     return GlimmerArchClass::Unknown;
 }
 
@@ -290,7 +297,9 @@ struct GlimmerPlacementRequest {
     bool is_windows = false;
 
     uint64_t host_ram_available_bytes = 0;
+    uint64_t host_pin_ceiling_bytes = 0;
     uint64_t nvme_kv_budget_bytes = 0;
+    int kv_resident_override = -1;     // -1 = auto, 0..13 = global NoPE layers pinned in VRAM
 
     // Model pack byte sizes.
     std::array<uint64_t, kGlimmerLayers> layer_ffn_bytes{};
@@ -338,6 +347,8 @@ struct GlimmerPlacementPlan {
     uint64_t global_kv_vram_bytes = 0;
     uint64_t global_kv_ram_tier1_bytes = 0;
     uint64_t global_kv_ssd_tier2_bytes = 0;
+    int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; remainder in host-mapped RAM
+    uint64_t pinned_kv_budget_bytes = 0;           // Max pinned host RAM for mapped global KV before pageable fallback
 
     // Optional subsystems.
     bool draft_enabled = true;
@@ -477,6 +488,12 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     // Only drop SWA to Q8_0 when parallel > 32 or VRAM is tight.
     plan.prefill_chunk = (plan.parallel > 1) ? plan.tuning.preferred_batch_chunk
                                              : plan.tuning.default_prefill_chunk;
+    // On tight discrete cards (<= 13 GiB usable), compact solo prefill chunk to 128 when 256 would spill FFN.
+    if (plan.parallel == 1 && !req.is_uma && total_usable_vram <= 13ull * kGiB &&
+        plan.prefill_chunk > 128 &&
+        fixed_no_swa_scratch + sum_ffn + estimate_prefill_scratch_bytes(plan.prefill_chunk) > total_usable_vram) {
+        plan.prefill_chunk = 128;
+    }
     plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk; // base: 2304 (single) or 2064 (batch)
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
     const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
@@ -551,8 +568,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                      estimate_prefill_scratch_bytes(plan.prefill_chunk);
     }
 
-    // 9. Determine how much global KV stays in VRAM vs Tier-1 RAM vs Tier-2 SSD,
-    //    and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.
+    // 9. Determine how much global KV stays in VRAM vs zero-copy host-mapped RAM (kv_resident_layers 0..13)
+    //    vs Tier-2 SSD, and compute minimum CPU FFN groups needed so everything fits without shrinking ctx/parallel.
     const uint64_t vram_after_fixed = (total_usable_vram > fixed_vram) ? (total_usable_vram - fixed_vram) : 0;
     const bool is_ampere_plus = glimmer_arch_is_ampere_plus(plan.arch);
     const bool supports_bp_head = is_ampere_plus || glimmer_arch_is_hip_wmma(plan.arch);
@@ -563,20 +580,68 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                              glimmer_qtype_benefits_from_bitplane_head(req.output_weight_qtype);
     bool tile_deq_sized_in_batch = false;
 
-    if (vram_after_fixed >= sum_ffn + plan.global_kv_total_bytes) {
+    const uint64_t host_kv_usable =
+        (req.host_ram_available_bytes > plan.pinned_soft_reserve_bytes)
+            ? (req.host_ram_available_bytes - plan.pinned_soft_reserve_bytes)
+            : 0ull;
+    plan.pinned_kv_budget_bytes =
+        (req.host_pin_ceiling_bytes > 0)
+            ? std::min(req.host_pin_ceiling_bytes, host_kv_usable)
+            : (req.is_windows ? ((host_kv_usable * 40ull) / 100ull) : ((host_kv_usable * 60ull) / 100ull));
+
+    const bool has_kv_res_override = (req.kv_resident_override >= 0);
+    const int forced_kv_res = has_kv_res_override
+                                  ? std::clamp(req.kv_resident_override, 0, kGlimmerGlobalLayers)
+                                  : kGlimmerGlobalLayers;
+
+    auto assign_cpu_ffn_deficit = [&](uint64_t ffn_deficit) {
+        if (ffn_deficit == 0) return;
+        const bool use_selective = req.selective_cpu_split || plan.tuning.prefers_selective_cpu_split;
+        if (use_selective) {
+            uint64_t remaining = ffn_deficit;
+            for (int l = kGlimmerLayers - 1; l >= 0 && remaining > 0; --l) {
+                const uint64_t g_bytes = std::max<uint64_t>(1, ffn_b[l] / kGlimmerFfnGroups);
+                const int g_need = static_cast<int>(
+                    std::min<uint64_t>(kGlimmerFfnGroups, (remaining + g_bytes - 1) / g_bytes));
+                plan.cpu_ffn_groups[l] = g_need;
+                const uint64_t freed = static_cast<uint64_t>(g_need) * g_bytes;
+                remaining = (remaining > freed) ? (remaining - freed) : 0;
+            }
+        } else {
+            const double avg_layer_ffn =
+                static_cast<double>(sum_ffn) / static_cast<double>(kGlimmerLayers);
+            const double avg_group = avg_layer_ffn / static_cast<double>(kGlimmerFfnGroups);
+            uint64_t total_groups_need =
+                (avg_group > 0.0)
+                    ? static_cast<uint64_t>((static_cast<double>(ffn_deficit) + avg_group - 1.0) / avg_group)
+                    : 0;
+            total_groups_need = std::min<uint64_t>(total_groups_need,
+                                                   kGlimmerLayers * kGlimmerFfnGroups);
+            const int base_g = static_cast<int>(total_groups_need / kGlimmerLayers);
+            int rem_g = static_cast<int>(total_groups_need % kGlimmerLayers);
+            for (int l = 0; l < kGlimmerLayers; ++l) {
+                plan.cpu_ffn_groups[l] = base_g + (rem_g > 0 ? 1 : 0);
+                if (rem_g > 0) --rem_g;
+            }
+        }
+    };
+
+    if (!has_kv_res_override && vram_after_fixed >= sum_ffn + plan.global_kv_total_bytes) {
         // Everything fits cleanly in VRAM!
+        plan.kv_resident_layers = kGlimmerGlobalLayers;
         plan.global_kv_vram_bytes = plan.global_kv_total_bytes;
         plan.cpu_ffn_groups.fill(0);
         const uint64_t free_after_all = vram_after_fixed - (sum_ffn + plan.global_kv_total_bytes);
         plan.enable_bitplane_head = supports_bp_head && bp_qtype_ok && (free_after_all >= 1536ull * kMiB);
     } else if (plan.parallel > 1) {
-        // Multi-request paged KV batching (C2..C64): keep ALL FFN weights 100% GPU-resident as long as
-        // weights + draft + scratch + reserve + SWA rings + min_shared_global_kv fit in VRAM.
-        // Give ALL remaining VRAM cleanly to SharedKvPageCore global pages instead of panicking to CPU FFN!
+        // Multi-request paged KV batching (C2..C64): keep ALL FFN weights 100% GPU-resident whenever possible.
+        // If full 13-layer global KV doesn't fit alongside weights, automatically spill excess global NoPE
+        // layers to zero-copy host-mapped RAM (kv_resident_layers 0..13) BEFORE spilling FFN weights to CPU!
         const int min_shared_tokens = std::max(plan.ctx, plan.parallel * 4096);
         const uint64_t min_shared_global_kv =
             estimate_global_kv_bytes(min_shared_tokens, 1, plan.global_kv_format);
-        if (vram_after_fixed >= sum_ffn + min_shared_global_kv) {
+        if (!has_kv_res_override && vram_after_fixed >= sum_ffn + min_shared_global_kv) {
+            plan.kv_resident_layers = kGlimmerGlobalLayers;
             plan.cpu_ffn_groups.fill(0);
             uint64_t rem_for_kv = vram_after_fixed - sum_ffn;
             if (supports_bp_head && bp_qtype_ok && rem_for_kv >= min_shared_global_kv + 1536ull * kMiB) {
@@ -599,111 +664,81 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             }
             plan.global_kv_vram_bytes = std::min(plan.global_kv_total_bytes, rem_for_kv);
             const uint64_t kv_overflow = plan.global_kv_total_bytes - plan.global_kv_vram_bytes;
-            const uint64_t ram_for_kv =
-                (req.host_ram_available_bytes > plan.pinned_soft_reserve_bytes)
-                    ? (req.host_ram_available_bytes - plan.pinned_soft_reserve_bytes)
-                    : 0;
-            plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, ram_for_kv);
+            plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, host_kv_usable);
             plan.global_kv_ssd_tier2_bytes = kv_overflow - plan.global_kv_ram_tier1_bytes;
         } else {
-            // Only trigger hybrid CPU+GPU FFN when weights + SWA + scratch + min shared global KV truly exceed VRAM.
-            plan.global_kv_vram_bytes = std::min(min_shared_global_kv, vram_after_fixed / 2);
+            const uint64_t per_layer_min = std::max<uint64_t>(1ull, min_shared_global_kv / kGlimmerGlobalLayers);
+            const bool can_host_map_kv = (!req.is_uma && host_kv_usable >= per_layer_min);
+            if (has_kv_res_override) {
+                plan.kv_resident_layers = forced_kv_res;
+            } else if (can_host_map_kv) {
+                const uint64_t vram_left_after_ffn =
+                    (vram_after_fixed > sum_ffn) ? (vram_after_fixed - sum_ffn) : 0ull;
+                plan.kv_resident_layers = static_cast<int>(
+                    std::min<uint64_t>(kGlimmerGlobalLayers, vram_left_after_ffn / per_layer_min));
+            } else {
+                plan.kv_resident_layers = kGlimmerGlobalLayers;
+            }
+            const uint64_t min_res_kv =
+                (min_shared_global_kv * static_cast<uint64_t>(plan.kv_resident_layers)) /
+                static_cast<uint64_t>(kGlimmerGlobalLayers);
+            const uint64_t total_res_kv =
+                (plan.global_kv_total_bytes * static_cast<uint64_t>(plan.kv_resident_layers)) /
+                static_cast<uint64_t>(kGlimmerGlobalLayers);
+            if (plan.kv_resident_layers == 0) {
+                plan.global_kv_vram_bytes = 0ull;
+            } else if (vram_after_fixed >= sum_ffn + min_res_kv) {
+                plan.global_kv_vram_bytes = std::min(total_res_kv, vram_after_fixed - sum_ffn);
+            } else {
+                plan.global_kv_vram_bytes = std::min(min_res_kv, vram_after_fixed / 2);
+            }
             const uint64_t kv_overflow = plan.global_kv_total_bytes - plan.global_kv_vram_bytes;
-            const uint64_t ram_for_kv =
-                (req.host_ram_available_bytes > plan.pinned_soft_reserve_bytes)
-                    ? (req.host_ram_available_bytes - plan.pinned_soft_reserve_bytes)
-                    : 0;
-            plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, ram_for_kv);
+            plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, host_kv_usable);
             plan.global_kv_ssd_tier2_bytes = kv_overflow - plan.global_kv_ram_tier1_bytes;
 
             const uint64_t vram_for_ffn =
                 (vram_after_fixed > plan.global_kv_vram_bytes) ? (vram_after_fixed - plan.global_kv_vram_bytes) : 0;
             const uint64_t ffn_deficit = (sum_ffn > vram_for_ffn) ? (sum_ffn - vram_for_ffn) : 0;
-            if (ffn_deficit > 0) {
-                const bool use_selective = req.selective_cpu_split || plan.tuning.prefers_selective_cpu_split;
-                if (use_selective) {
-                    uint64_t remaining = ffn_deficit;
-                    for (int l = kGlimmerLayers - 1; l >= 0 && remaining > 0; --l) {
-                        const uint64_t g_bytes = std::max<uint64_t>(1, ffn_b[l] / kGlimmerFfnGroups);
-                        const int g_need = static_cast<int>(
-                            std::min<uint64_t>(kGlimmerFfnGroups, (remaining + g_bytes - 1) / g_bytes));
-                        plan.cpu_ffn_groups[l] = g_need;
-                        const uint64_t freed = static_cast<uint64_t>(g_need) * g_bytes;
-                        remaining = (remaining > freed) ? (remaining - freed) : 0;
-                    }
-                } else {
-                    const double avg_layer_ffn =
-                        static_cast<double>(sum_ffn) / static_cast<double>(kGlimmerLayers);
-                    const double avg_group = avg_layer_ffn / static_cast<double>(kGlimmerFfnGroups);
-                    uint64_t total_groups_need =
-                        (avg_group > 0.0)
-                            ? static_cast<uint64_t>((static_cast<double>(ffn_deficit) + avg_group - 1.0) / avg_group)
-                            : 0;
-                    total_groups_need = std::min<uint64_t>(total_groups_need,
-                                                           kGlimmerLayers * kGlimmerFfnGroups);
-                    const int base_g = static_cast<int>(total_groups_need / kGlimmerLayers);
-                    int rem_g = static_cast<int>(total_groups_need % kGlimmerLayers);
-                    for (int l = 0; l < kGlimmerLayers; ++l) {
-                        plan.cpu_ffn_groups[l] = base_g + (rem_g > 0 ? 1 : 0);
-                        if (rem_g > 0) --rem_g;
-                    }
-                }
-            }
+            assign_cpu_ffn_deficit(ffn_deficit);
         }
     } else {
-        // First reserve VRAM for global KV if feasible (keeping >= 25% FFN headroom if RAM can take overflow).
-        const uint64_t min_kv_vram = std::min(plan.global_kv_total_bytes, vram_after_fixed / 2);
-        uint64_t target_kv_vram = std::min(plan.global_kv_total_bytes, vram_after_fixed);
-        if (sum_ffn > 0 && target_kv_vram > vram_after_fixed / 2 &&
-            req.host_ram_available_bytes > plan.global_kv_total_bytes + plan.pinned_soft_reserve_bytes) {
-            target_kv_vram = min_kv_vram;
+        // Solo C1 placement: spill excess global NoPE KV layers to zero-copy host-mapped RAM
+        // (kv_resident_layers 0..13) BEFORE spilling FFN weights to CPU!
+        // Only 13 of 52 layers are global (~40 MiB/layer at 128K Q4_1); keeping FFN 100% GPU-resident
+        // avoids the severe CPU FFN cliff on 12-16 GB cards while keeping local SWA tiny in VRAM.
+        const uint64_t per_layer_kv = std::max<uint64_t>(1ull, plan.global_kv_total_bytes / kGlimmerGlobalLayers);
+        const bool can_host_map_kv = (!req.is_uma && host_kv_usable >= plan.global_kv_total_bytes);
+        if (has_kv_res_override) {
+            plan.kv_resident_layers = forced_kv_res;
+            plan.global_kv_vram_bytes =
+                (plan.global_kv_total_bytes * static_cast<uint64_t>(plan.kv_resident_layers)) /
+                static_cast<uint64_t>(kGlimmerGlobalLayers);
+        } else if (can_host_map_kv && sum_ffn > 0) {
+            const uint64_t vram_left_after_ffn =
+                (vram_after_fixed > sum_ffn) ? (vram_after_fixed - sum_ffn) : 0ull;
+            plan.kv_resident_layers = static_cast<int>(
+                std::min<uint64_t>(kGlimmerGlobalLayers, vram_left_after_ffn / per_layer_kv));
+            plan.global_kv_vram_bytes =
+                (plan.global_kv_total_bytes * static_cast<uint64_t>(plan.kv_resident_layers)) /
+                static_cast<uint64_t>(kGlimmerGlobalLayers);
+        } else {
+            plan.kv_resident_layers = kGlimmerGlobalLayers;
+            const uint64_t min_kv_vram = std::min(plan.global_kv_total_bytes, vram_after_fixed / 2);
+            uint64_t target_kv_vram = std::min(plan.global_kv_total_bytes, vram_after_fixed);
+            if (sum_ffn > 0 && target_kv_vram > vram_after_fixed / 2 &&
+                host_kv_usable > plan.global_kv_total_bytes) {
+                target_kv_vram = min_kv_vram;
+            }
+            plan.global_kv_vram_bytes = target_kv_vram;
         }
-        plan.global_kv_vram_bytes = target_kv_vram;
         const uint64_t kv_overflow = plan.global_kv_total_bytes - plan.global_kv_vram_bytes;
-        const uint64_t ram_for_kv =
-            (req.host_ram_available_bytes > plan.pinned_soft_reserve_bytes)
-                ? (req.host_ram_available_bytes - plan.pinned_soft_reserve_bytes)
-                : 0;
-        plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, ram_for_kv);
+        plan.global_kv_ram_tier1_bytes = std::min(kv_overflow, host_kv_usable);
         plan.global_kv_ssd_tier2_bytes = kv_overflow - plan.global_kv_ram_tier1_bytes;
 
         const uint64_t vram_for_ffn =
             (vram_after_fixed > plan.global_kv_vram_bytes) ? (vram_after_fixed - plan.global_kv_vram_bytes) : 0;
         const uint64_t ffn_deficit = (sum_ffn > vram_for_ffn) ? (sum_ffn - vram_for_ffn) : 0;
-
-        if (ffn_deficit > 0) {
-            const bool use_selective = req.selective_cpu_split || plan.tuning.prefers_selective_cpu_split;
-            if (use_selective) {
-                // Selective split: offload whole/large chunks on later layers to maximize multi-token
-                // AVX2/512 efficiency while keeping early layers fully GPU-resident.
-                uint64_t remaining = ffn_deficit;
-                for (int l = kGlimmerLayers - 1; l >= 0 && remaining > 0; --l) {
-                    const uint64_t g_bytes = std::max<uint64_t>(1, ffn_b[l] / kGlimmerFfnGroups);
-                    const int g_need = static_cast<int>(
-                        std::min<uint64_t>(kGlimmerFfnGroups, (remaining + g_bytes - 1) / g_bytes));
-                    plan.cpu_ffn_groups[l] = g_need;
-                    const uint64_t freed = static_cast<uint64_t>(g_need) * g_bytes;
-                    remaining = (remaining > freed) ? (remaining - freed) : 0;
-                }
-            } else {
-                // Uniform split across all 52 layers.
-                const double avg_layer_ffn =
-                    static_cast<double>(sum_ffn) / static_cast<double>(kGlimmerLayers);
-                const double avg_group = avg_layer_ffn / static_cast<double>(kGlimmerFfnGroups);
-                uint64_t total_groups_need =
-                    (avg_group > 0.0)
-                        ? static_cast<uint64_t>((static_cast<double>(ffn_deficit) + avg_group - 1.0) / avg_group)
-                        : 0;
-                total_groups_need = std::min<uint64_t>(total_groups_need,
-                                                       kGlimmerLayers * kGlimmerFfnGroups);
-                const int base_g = static_cast<int>(total_groups_need / kGlimmerLayers);
-                int rem_g = static_cast<int>(total_groups_need % kGlimmerLayers);
-                for (int l = 0; l < kGlimmerLayers; ++l) {
-                    plan.cpu_ffn_groups[l] = base_g + (rem_g > 0 ? 1 : 0);
-                    if (rem_g > 0) --rem_g;
-                }
-            }
-        }
+        assign_cpu_ffn_deficit(ffn_deficit);
     }
 
     // 10. Tally GPU vs CPU FFN bytes & Layer-Outer prefill trigger.
@@ -777,6 +812,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
     plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
                 " swa_kv=" + glimmer_kv_format_name(plan.swa_kv_format) +
                 " global_kv=" + glimmer_kv_format_name(plan.global_kv_format) +
+                " kv_res=" + std::to_string(plan.kv_resident_layers) + "/" + std::to_string(kGlimmerGlobalLayers) +
                 " prefill_chunk=" + std::to_string(plan.prefill_chunk) +
                 " swa_ring=" + std::to_string(plan.swa_ring_tokens) +
                 " ctx=" + std::to_string(plan.ctx) +
