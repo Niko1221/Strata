@@ -9,11 +9,15 @@
 #include <cstdint>
 #include <cstring>
 
+#ifndef MUSE_CPU_Q8_AVX2
 #if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
 #include <immintrin.h>
 #define MUSE_CPU_Q8_AVX2 1
 #else
 #define MUSE_CPU_Q8_AVX2 0
+#endif
+#elif MUSE_CPU_Q8_AVX2
+#include <immintrin.h>
 #endif
 
 namespace muse_cpu_q8 {
@@ -104,7 +108,8 @@ inline void quantize(const float* x, Block& b) {
         const int base = g * 32;
         for (int i = 0; i < 32; ++i) {
             const float raw = finite_scale ? (x[base + i] * scale) : ((x[base + i] / abs_max) * 127.0f);
-            const int8_t qv = static_cast<int8_t>(std::nearbyint(raw));
+            const float rounded = std::max(-127.0f, std::min(127.0f, std::nearbyint(raw)));
+            const int8_t qv = static_cast<int8_t>(rounded);
             b.q[base + i] = qv;
             group_sum += qv;
         }
@@ -113,8 +118,8 @@ inline void quantize(const float* x, Block& b) {
 }
 
 inline float dot(const uint8_t* row, const Block* x, int blocks) {
-    float total = 0.0f;
-    float min_corr = 0.0f;
+    double total = 0.0;
+    double min_corr = 0.0;
     for (int k = 0; k < blocks; ++k, row += 144) {
         const float d_w = detail::f16_to_f32(detail::load_u16(row));
         const float dm_w = detail::f16_to_f32(detail::load_u16(row + 2));
@@ -171,10 +176,10 @@ inline float dot(const uint8_t* row, const Block* x, int blocks) {
             block_scaled_dot += sc_lo * dlo + sc_hi * dhi;
         }
 #endif
-        total += (d_w * d_x) * float(block_scaled_dot);
-        min_corr += (dm_w * d_x) * float(block_min_sum);
+        total += (double(d_w) * double(d_x)) * double(block_scaled_dot);
+        min_corr += (double(dm_w) * double(d_x)) * double(block_min_sum);
     }
-    return total - min_corr;
+    return static_cast<float>(total - min_corr);
 }
 
 }  // namespace muse_cpu_q8
