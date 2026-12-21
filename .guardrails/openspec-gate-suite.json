@@ -49,9 +49,11 @@
    "script": "regression_check.py",
    "runner": "python3",
    "args": [
-    "--all"
+    "--all",
+    "--no-file-sizes"
    ],
-   "openspec": false
+   "openspec": false,
+   "note": "File-size splitting is an owner decision for this repo: the tree's existing sizes are grandfathered and the size check evaluates nothing here (--no-file-sizes); every other regression check still runs and can fail the gate."
   },
   {
    "id": "artifact-hygiene",
@@ -240,6 +242,11 @@
    "script": "check_version_truth.py",
    "gate": "version-truth",
    "reason": "this repository's identity is engine/CMakeLists.txt plus v* release tags; it has no root VERSION/CHANGELOG by project convention, so doc-version-01 cannot describe it"
+  },
+  {
+   "id": "size-split",
+   "script": "regression_check.py --no-file-sizes",
+   "reason": "owner decision: this project does not gate on splitting its large engine, serve and docs files; the size check is disabled at the gate invocation and the finding counts remain visible in a manual run"
   }
  ],
  "not_run": [

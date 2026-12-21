@@ -21,7 +21,7 @@ bash "$root/.devgate/scripts/secret-scan.sh" --repo "$root" --tree || fail secre
 bash "$root/.devgate/scripts/silent-success-scan.sh" || fail silent-success
 
 # regression
-python3 "$root/.devgate/scripts/regression_check.py" --all || fail regression
+python3 "$root/.devgate/scripts/regression_check.py" --all --no-file-sizes || fail regression
 
 # artifact-hygiene
 python3 "$root/.devgate/scripts/artifact_hygiene.py" --repo "$root" --audit || fail artifact-hygiene

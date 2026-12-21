@@ -39,7 +39,7 @@ The reusable workflows under `.github/workflows/` (drift-scan, text-integrity, g
 | pattern-scan | OK | the 51 original hits were reviewed: runtime session tokens, regex `.exec()`, `STRATA_DEBUG` gating, fallback-guarded `JSON.parse`; line-scoped allowances carry the reason |
 | semantic-scan | OK | 108 upstream lint findings annotated per site with the reason |
 | exec-bits | OK | every tracked shebang file is 100755 in the index |
-| regression | OK | `engine/`, `terminal/`, `docs/` declared in the size-gate scope; size warnings are informational (owner decision: no split enforcement) |
+| regression | OK | the gate runs with `--no-file-sizes`: owner decision, this project does not gate on splitting its large engine, serve and docs files. Every other regression check still runs; a manual run without the flag still reports the size counts |
 | boundary, manifest-join, checksums, not-run-monitor | OK | contracts in `.guardrails/` |
 | artifact-hygiene, baseline-ownership, allowlist-health, negative-controls, rules-check, evidence-claim, spec-id-inventory | OK | |
 | charset, encoding, corruption | OK | baselines grandfathered the pre-existing upstream debt; they may only decrease |
