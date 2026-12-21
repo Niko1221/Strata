@@ -156,6 +156,7 @@ private:
     bool run_staged(int slot, int T, const int32_t* d_ids0, ExpertScratch& xs0, cudaStream_t st0, float clamp, const uint8_t* d_e8p0);
     // fast hybrid prefill (see stage_request / stage_finish)
     bool fp_on_ = false;               // NCX_HYBRID_FAST_PREFILL (default 1)
+    const uint8_t* ram_src(size_t g) const;  // host-RAM expert g: pinned copy if any, else the file view
     uint8_t* h_ram_ = nullptr;         // pinned copy of the host-RAM experts (NCX_HYBRID_PIN_RAM, default 1)
     size_t h_ram_bytes_ = 0;
     std::vector<int64_t> h_ram_off_;   // expert -> offset in h_ram_, -1 none
