@@ -3160,7 +3160,11 @@ static bool test_gpu_mxfp4_sparse_w2_col_parity() {
         cudaDeviceSynchronize();
         float ma = 0; double cv = cos_diff(cnt, ma);
         worst_cos = std::min(worst_cos, cv); worst_abs = std::max(worst_abs, ma);
-        if (cv < 0.99999) pass = false;
+        if (cv < 0.99999) {
+            std::printf("  [FAIL] GPU MXFP4 sparse w2_col grouped cnt=%d (use_tc=%d): cos=%.7f max_abs=%.6f\n",
+                        cnt, (int)use_tc, cv, ma);
+            pass = false;
+        }
         cudaFree(dg0); cudaFree(dg1); cudaFree(dtk); cudaFree(dwt);
     }
 

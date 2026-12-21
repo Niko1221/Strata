@@ -4183,7 +4183,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     {   // Column-major block-32 MXFP4 w2 host mirror for ReLU2-sparse fused CPU decode (zero quality loss)
         const char* sp_env = std::getenv("STRATA_NC_SPARSE_W2");
-        const int sp_mode = sp_env ? std::atoi(sp_env) : -1; // -1=auto (if MemAvailable >= need + 12 GiB), 0=off, 1=force
+        const int sp_mode = sp_env ? std::atoi(sp_env) : -1; // -1=auto (>= need + 12 GiB), 0=off, 1=on (>= need + 2 GiB), 2=force
         if (sp_mode != 0 && nc_cpu_has_avx2() && (cfg_.expert_latent_dim & 31) == 0 &&
             (cfg_.expert_hidden_dim & 31) == 0 && cfg_.expert_latent_dim <= 2048) {
             const size_t exp_col_b = nc_mxfp4_w2_col_bytes(cfg_.expert_latent_dim, cfg_.expert_hidden_dim);
@@ -4195,19 +4195,32 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 targets.push_back(&m);
             }
             const size_t need_b = targets.size() * (size_t)cfg_.num_experts * exp_col_b;
-            bool ram_ok = (sp_mode > 0);
+            bool ram_ok = (sp_mode >= 2);
+            size_t avail_b = 0;
+            bool have_avail = false;
 #if defined(__linux__)
             if (!ram_ok && need_b > 0) {
                 std::ifstream mf("/proc/meminfo");
                 std::string k; size_t kb = 0; std::string unit;
                 while (mf >> k >> kb >> unit) {
                     if (k == "MemAvailable:") {
-                        ram_ok = (kb * 1024ULL) >= (need_b + (12ULL << 30));
+                        avail_b = kb * 1024ULL;
+                        have_avail = true;
+                        const size_t margin_b = (sp_mode == 1) ? (2ULL << 30) : (12ULL << 30);
+                        ram_ok = avail_b >= (need_b + margin_b);
                         break;
                     }
                 }
             }
+#else
+            if (!ram_ok && sp_mode == 1) ram_ok = true;
 #endif
+            if (!ram_ok && sp_mode == 1 && !targets.empty() && !opts.quiet) {
+                std::fprintf(stderr,
+                             "[nc]   skipping STRATA_NC_SPARSE_W2=1 mirror: need %.2f GiB (+2 GiB margin), only %.2f GiB MemAvailable (set STRATA_NC_SPARSE_W2=2 to override)\n",
+                             (double)need_b / (1024.0 * 1024.0 * 1024.0),
+                             have_avail ? (double)avail_b / (1024.0 * 1024.0 * 1024.0) : 0.0);
+            }
             if (ram_ok && !targets.empty()) {
                 const auto ts0 = std::chrono::steady_clock::now();
                 for (auto* mp : targets) {
