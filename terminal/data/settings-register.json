@@ -68721,7 +68721,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -68736,7 +68736,7 @@
    "last_date": "2026-12-20",
    "status": "rollback",
    "owner": "",
-   "note": "Set =0 to return to per-head fp8 KV decode attention k_attn_part8 instead of grouped k_attn_part8g (PR #7397).",
+   "note": "Default on on HIP (=0 rolls back to per-head k_attn_part8); opt-in (=1) on CUDA until measured on NVIDIA (PR #7397).",
    "retire_after": "",
    "retired_in": ""
   },

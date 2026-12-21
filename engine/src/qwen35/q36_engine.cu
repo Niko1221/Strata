@@ -656,11 +656,15 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
     }
 }
 
-/// STRATA_Q36_ATTN8_GQA (default on): the --kv fp8 decode attention takes k_attn_part8g (one block per KV head group).
+/// STRATA_Q36_ATTN8_GQA (default on on HIP, opt-in on CUDA): the --kv fp8 decode attention takes k_attn_part8g (one block per KV head group).
 static bool attn8_gqa() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_Q36_ATTN8_GQA");
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
         const bool r = !(e && e[0] == '0');
+#else
+        const bool r = (e && e[0] != '\0' && e[0] != '0');
+#endif
         std::fprintf(stderr, "strata-q36: fp8 KV decode attention: %s\n", r ? "grouped (k_attn_part8g)" : "per head (k_attn_part8)");
         return r;
     }();
@@ -669,7 +673,7 @@ static bool attn8_gqa() {
 
 /// k_attn_part8 with the G query heads of one KV head in one block (fork, 2026-11-28): each K / V cell is read once for the
 /// group instead of once per query head, K 16 bytes at a time, and the V scale folded into the softmax weights.  Writes
-/// the same pacc / pm / pl as k_attn_part8, so k_attn_merge is unchanged.  STRATA_Q36_ATTN8_GQA=0: the per-head kernel.
+/// the same pacc / pm / pl as k_attn_part8, so k_attn_merge is unchanged.  STRATA_Q36_ATTN8_GQA=0: per-head on HIP; STRATA_Q36_ATTN8_GQA=1: grouped on CUDA.
 /// grid (n_chunk, nt * HKV), block kChunkCells (= HD = 256); H / HKV == G.
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_part8g(const float* q, const int8_t* kc, const int8_t* vc, const float* ksc,
