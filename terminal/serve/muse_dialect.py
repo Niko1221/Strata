@@ -127,28 +127,43 @@ _OPENS = re.compile(r'<atem:invoke\s+name="?([^"\s>]+)"?\s*>|<function=([^>\s]+)
                     r'<function\s+name="?([^"\s>]+)"?\s*>', re.S)
 
 
-def _params(inner: str) -> dict:
-    m = _ARGS.search(inner)
-    if m:
-        try:
-            params = json.loads(m.group(1))
-        except ValueError:
-            params = {"input": m.group(1).strip()}
-        return params if isinstance(params, dict) else {"input": params}
-    return {k: _typed(v) for k, v in (_XPARAM.findall(inner) or _PARAM.findall(inner))}
+# Consume a whole field before looking for the next call. A tag in the
+# value is data, even if the value illustrates the tool-call syntax.
+_NEXT = re.compile(_OPENS.pattern + r'|<atem:parameter\b|<parameter=|<arguments>')
 
 
-def calls_in(block: str) -> list[str]:
-    """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke name="F">`,
-    `<function=F>`, `<function name=F>`) takes the text up to the next opener, so whichever spelling of parameters follows is
-    read by `_params` (JSON in `<arguments>`, or `<parameter=K>`, or `<atem:parameter name=K>`)."""
+def calls_in(block: str, is_string=None) -> list[str]:
+    """Translate top-level invocations, keeping declared string parameters verbatim."""
     out: list[str] = []
-    ms = list(_OPENS.finditer(block))
-    for i, m in enumerate(ms):
-        name = next(g for g in m.groups() if g)
-        inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
-        out.append(call_text(name, json.dumps(_params(inner), ensure_ascii=False)))
-    return out
+    name = None
+    args = {}
+    pos = 0
+    while True:
+        m = _NEXT.search(block, pos)
+        if m is None or m.lastindex is not None:  # only a function opener captures a name
+            if name:
+                out.append(call_text(name, json.dumps(args, ensure_ascii=False)))
+            if m is None:
+                return out
+            name = m.group(m.lastindex)
+            args = {}
+            pos = m.end()
+            continue
+
+        field = _PARAM.match(block, m.start()) or _XPARAM.match(block, m.start())
+        if field:
+            key, value = field.groups()
+            args[key] = value if is_string and is_string(name, key) else _typed(value)
+        else:
+            field = _ARGS.match(block, m.start())
+            if not field:
+                return out  # truncated parameter, including any example tags inside it
+            try:
+                params = json.loads(field.group(1))
+            except ValueError:
+                params = field.group(1).strip()
+            args = params if isinstance(params, dict) else {"input": params}
+        pos = field.end()
 
 
 calls_of = calls_xml = calls_in
@@ -184,7 +199,8 @@ def _header_ok(b: str) -> bool:
 class MuseDialect:
     """Stateful: one per reply."""
 
-    def __init__(self):
+    def __init__(self, is_string=None):
+        self.is_string = is_string
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
@@ -288,7 +304,7 @@ class MuseDialect:
                 return False
             body = self.buf[:j + len(CALLS_CLOSE)]
             self.buf = self.buf[j + len(CALLS_CLOSE):]
-            calls = calls_of(body)
+            calls = calls_in(body, self.is_string)
             for c in calls:
                 out.append(("content", c))
             if not calls:
@@ -315,7 +331,7 @@ class MuseDialect:
             end = j + len(close)
             block = self.buf[:end]
             self.buf = self.buf[end:]
-        calls = calls_in(block)
+        calls = calls_in(block, self.is_string)
         for c in calls:
             out.append(("content", c))
         if not calls:
@@ -359,7 +375,7 @@ class MuseDialect:
             return False                                     # half-written: it waits for the rest
         block = self.buf[:j + len(close)]
         self.buf = self.buf[j + len(close):]
-        calls = calls_in(block)
+        calls = calls_in(block, self.is_string)
         for c in calls:
             out.append(("content", c))
         if not calls:
