@@ -72,9 +72,7 @@ struct NcxCkpt {
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
-    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
-    size_t off = 0;
+static void ncx_ckpt_save_stage(Engine& e, NcxCkpt& c, size_t& off) {
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
@@ -85,6 +83,14 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
         off += ncx_ckpt_layer_bytes();
     }
+    CK(cudaStreamSynchronize(e.st));
+}
+
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+    c.blob.resize(ncx_ckpt_layer_bytes() * 32);
+    size_t off = 0;
+    ncx_ckpt_save_stage(e, c, off);
+    if (e.nxt) e.nxt_w->run([&] { ncx_ckpt_save_stage(*e.nxt, c, off); });
     c.blob.resize(off);
     c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
     if (c.mtp_ok) {
@@ -94,8 +100,7 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
     CK(cudaStreamSynchronize(e.st));
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
-    size_t off = 0;
+static void ncx_ckpt_restore_stage(Engine& e, const NcxCkpt& c, size_t& off) {
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         const uint8_t* b = c.blob.data() + off;
@@ -105,6 +110,14 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
     }
+    CK(cudaStreamSynchronize(e.st));
+    e.pos = (int)c.toks.size();
+}
+
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
+    size_t off = 0;
+    ncx_ckpt_restore_stage(e, c, off);
+    if (e.nxt) e.nxt_w->run([&] { ncx_ckpt_restore_stage(*e.nxt, c, off); });
     if (e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {
         CK(cudaMemcpyAsync(e.mtp.h_prev, c.hprev.data(), (size_t)H * 2, cudaMemcpyHostToDevice, e.st));
         e.mtp.mpos = (int)c.toks.size() - 1;

@@ -428,13 +428,13 @@ __global__ void __launch_bounds__(PP_THREADS, 2)
 
 }  // namespace pptrunk
 
-static int8_t* g_pp_ah = nullptr;
-static int8_t* g_pp_al = nullptr;
-static float* g_pp_xs = nullptr;
-static size_t g_pp_rows = 0, g_pp_k = 0;
-static int g_pp_x16 = 1;
-static int g_pp_major = 0;
-static int g_pp_minor = 0;
+static thread_local int8_t* g_pp_ah = nullptr;
+static thread_local int8_t* g_pp_al = nullptr;
+static thread_local float* g_pp_xs = nullptr;
+static thread_local size_t g_pp_rows = 0, g_pp_k = 0;
+static thread_local int g_pp_x16 = 1;
+static thread_local int g_pp_major = 0;
+static thread_local int g_pp_minor = 0;
 
 bool pp_trunk_init(int max_rows, int max_k, int x16) {
     int dev = 0, major = 0, minor = 0;
@@ -473,7 +473,7 @@ template <bool X16, int NS>
 static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     constexpr int NA = X16 ? 2 : 1;
     constexpr int SMEM = NS * ((NA + 1) * pptrunk::PP_TILE + 2 * 128 * 4);
-    static bool attr = false;
+    static thread_local bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(pptrunk::k_pp_gemm<X16, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         attr = true;
@@ -486,7 +486,7 @@ template <bool X16>
 static void pp_gemm_launch_sm86(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
     constexpr int NA = X16 ? 2 : 1;
     constexpr int SMEM = 2 * (NA * pptrunk::PP86_ATILE + pptrunk::PP86_BTILE + (64 + 128) * 4);
-    static bool attr = false;
+    static thread_local bool attr = false;
     if (!attr) {
         cudaFuncSetAttribute(pptrunk::k_pp_gemm_sm86<X16>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
         attr = true;

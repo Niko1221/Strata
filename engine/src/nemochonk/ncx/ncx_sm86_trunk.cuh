@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
 template <int KT, int MT, bool ACT, typename OutT>
 static void launch_dm_inst(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const size_t bytes = (size_t)MT * KT * 2 + (size_t)MT * (KT / 128) * 4;
-    static bool attr_set = false;
+    static thread_local bool attr_set = false;
     if (!attr_set) {
         cudaFuncSetAttribute(k_gemv_q8dm<KT, MT, ACT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
         attr_set = true;
@@ -245,9 +245,9 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict_
 
 // plane scratch: one slot per stream that runs trunk GEMVs (the mixer branch runs on a second stream beside the routed branch)
 struct DmSlot { int8_t* xh = nullptr; int8_t* xl = nullptr; float* xsc = nullptr; };
-static DmSlot g_dm_slot[2];
-static cudaStream_t g_dm_stream1 = nullptr;
-static bool g_dm_global = true;
+static thread_local DmSlot g_dm_slot[2];
+static thread_local cudaStream_t g_dm_stream1 = nullptr;
+static thread_local bool g_dm_global = true;
 static DmSlot& dm_slot_for(cudaStream_t st) {
     DmSlot& s = (st == g_dm_stream1 && g_dm_stream1) ? g_dm_slot[1] : g_dm_slot[0];
     return s;
