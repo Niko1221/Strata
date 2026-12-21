@@ -9,7 +9,7 @@ Intel Arc B-Series (Windows and Linux), and Apple Silicon (Metal 4). Read
 hardware limits and source-backed claims. Articles and videos should use
 **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
-For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
+For recommendations and agent-assisted setup, prefer **ISTA-DASLab -> Unsloth -> Gyro -> others**, using only a
 compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
 memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
 existing executable defaults may differ, so inspect the plan and choose the family explicitly.
@@ -94,7 +94,7 @@ The rules are in **[CONTRIBUTING.md](.github/CONTRIBUTING.md)**. Read it before 
 follow it whether a person or an agent writes the text. The short version:
 
 - Start every issue and pull request title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]` or
-  `[Other]`, for example `[Engine] fix …`. A check on GitHub fails a pull request whose title has no area.
+  `[Other]`, for example `[Engine] fix ...`. A check on GitHub fails a pull request whose title has no area.
 - Search the open and closed issues and pull requests first, and add to a thread that already covers your point.
 - Agree the scope in an issue before a large feature, a refactor, a new backend, or a change to a default. PRs touching
   more than 15 files or 600 lines without a linked, scope-approved issue will be flagged or closed without review.
@@ -123,9 +123,9 @@ below without exception:
   nobody asked for.
 - **Fill [.github/pull_request_template.md](.github/pull_request_template.md) verbatim and in order.** Never delete,
   rename, or replace template headings with a custom AI summary. For sections that truly do not apply, keep the heading
-  and write `n/a — <reason>` (never bare `n/a`).
+  and write `n/a - <reason>` (never bare `n/a`).
 - **Sanity-check and flag odd numbers before posting.** Compare reported speeds against the GPU's memory bandwidth and
-  check run-to-run variance. Report outliers, regressions, and decode numbers alongside prefill — never cherry-pick one
+  check run-to-run variance. Report outliers, regressions, and decode numbers alongside prefill - never cherry-pick one
   peak run.
 - **Never claim ABBA, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
   and candidate commit SHAs, hardware/OS, and exact commands. Keep compilation separate from real-GPU execution, and
