@@ -727,6 +727,11 @@ class ConvCacheLog:
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+    # ncx_serve.inc reports the limits on stderr at startup and on every park.
+    NCX_ON = re.compile(r"\[ncx\] serve: host-RAM conversation cache ON \(([1-9]\d{0,9}) MiB, ([1-9]\d{0,9}) slots, min \d+ tokens\)")
+    NCX_PARK = re.compile(r"\[ncx\] conv-cache: parked (\d{1,10}) tokens \(\d+ ckpts, \d+\.\d MiB\) in \d+\.\d ms; "
+                          r"slots=(\d{1,10})/([1-9]\d{0,9}) used=(\d{1,10}\.\d)/([1-9]\d{0,9}) MiB evictions=(\d{1,20})")
+    NCX_BACK = re.compile(r"\[ncx\] conv-cache: restored (\d{1,10}) tokens \(\d+\.\d MiB H2D\) in \d+\.\d ms")
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
     INK_PARK = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens parked in host RAM \(([\d.]+) MiB; (\d+) parked, ([\d.]+) of ([\d.]+) MiB\)")
@@ -803,6 +808,27 @@ class ConvCacheLog:
             st["restores"] += 1
             st["last_event"], st["last_tokens"], st["last_at"] = "restored from disk", int(m.group(1)), now
 
+    def _ncx_line(self, line: str, now: float) -> None:
+        st = self.state
+        m = self.NCX_ON.fullmatch(line)
+        if m:
+            st["ncx_limits"] = tuple(map(int, m.groups()))
+            return
+        m = self.NCX_PARK.fullmatch(line)
+        if m:
+            # Use total occupancy. NCX reports the cumulative eviction count.
+            tokens, count, slots, used, budget, evictions = m.groups()
+            st["ncx_limits"] = (int(budget), int(slots))
+            st["parked"], st["bytes"], st["evictions"] = int(count), round(float(used) * 1048576), int(evictions)
+            st["parks"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "parked", int(tokens), now
+            return
+        m = self.NCX_BACK.fullmatch(line)
+        if m:
+            # NCX restores a copy. The cached bytes stay in RAM.
+            st["restores"] += 1
+            st["last_event"], st["last_tokens"], st["last_at"] = "restored", int(m[1]), now
+
     def _poll(self, path, start) -> dict:
         if not path or start is None:
             return dict(self.state)
@@ -826,6 +852,9 @@ class ConvCacheLog:
         for line in data[:end].decode("utf-8", "replace").splitlines():
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
+                continue
+            if line.startswith("[ncx] "):
+                self._ncx_line(line, now)
                 continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):

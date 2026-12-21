@@ -235,6 +235,69 @@ class ConversationCacheCard(unittest.TestCase):
             "snapshot_bytes=104857600 reused_kv_bytes=0\n")
     RESTORE = "strata serve: conversation cache: restored 4000 tokens (exact) in 30.0 ms; parked=2 bytes=209715200\n"
 
+    # engine/src/nemochonk/ncx/ncx_serve.inc writes these to stderr, not INFO.
+    NCX_ON = "[ncx] serve: host-RAM conversation cache ON (8192 MiB, 12 slots, min 1024 tokens)\n"
+    NCX_PARK = ("[ncx] conv-cache: parked 20000 tokens (3 ckpts, 125.5 MiB) in 12.5 ms; "
+                "slots=2/12 used=384.5/8192 MiB evictions=4\n")
+    NCX_RESTORE = "[ncx] conv-cache: restored 16384 tokens (93.2 MiB H2D) in 9.4 ms\n"
+
+    def test_ncx_card_and_prometheus_share_events(self):
+        import tempfile
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "Hello.", max_context=32768)
+        engine.info = {"engine": "ncx-serve-0", "arch": "nemochonk", "prefix_cache": 1}
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            engine.log_path, engine.log_start = str(log), 0
+            log.write_bytes(self.NCX_ON.encode())
+            c = svc.metrics()["conversation_cache"]
+            self.assertEqual((c["enabled"], c["budget_mib"], c["slots"], c["parks"]), (True, 8192, 12, 0))
+            with log.open("ab") as f:
+                f.write((self.NCX_PARK + self.NCX_RESTORE[:-1]).encode())
+            self.assertIn("strata:conversation_cache_parks_total 1\n", svc.prometheus())
+            c = svc.metrics()["conversation_cache"]
+            self.assertEqual((c["parked"], c["bytes"], c["evictions"]), (2, int(384.5 * 1048576), 4))
+            self.assertEqual((c["last_event"], c["last_tokens"], c["restores"]), ("parked", 20000, 0))
+            with log.open("ab") as f:
+                f.write(b"\n")
+            c = svc.metrics()["conversation_cache"]
+            self.assertEqual((c["last_event"], c["last_tokens"]), ("restored", 16384))
+            self.assertEqual((c["parked"], c["bytes"], c["parks"], c["restores"]), (2, int(384.5 * 1048576), 1, 1))
+            prom = svc.prometheus()
+            self.assertIn("strata:conversation_cache_restores_total 1\n", prom)
+            self.assertIn("strata:conversation_cache_evictions_total 4\n", prom)
+            self.assertIn("strata:conversation_cache_parked 2\n", prom)
+            self.assertNotIn("ncx_limits", c)
+            engine.log_start = log.stat().st_size
+            c = svc.metrics()["conversation_cache"]
+            self.assertEqual((c["enabled"], c["slots"], c["budget_mib"], c["parks"]), (False, None, None, 0))
+
+    def test_ncx_park_without_start_line(self):
+        from serve.server import ConvCacheLog, conversation_cache_view
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_bytes((self.NCX_PARK + self.NCX_PARK).encode())
+            parked = ConvCacheLog().poll(str(log), 0)
+            c = conversation_cache_view({}, [], {}, parked)
+            self.assertEqual((c["enabled"], c["budget_mib"], c["slots"]), (True, 8192, 12))
+            self.assertEqual((c["parks"], c["evictions"]), (2, 4))
+            info = {"conversation_cache_mib": 4096, "conversation_cache_slots": 8}
+            c = conversation_cache_view(info, [], {}, parked)
+            self.assertEqual((c["budget_mib"], c["slots"]), (4096, 8))
+            self.assertEqual(conversation_cache_view({}, [], {}, parked)["budget_mib"], 8192)
+
+    def test_ncx_prefix_cache_alone_is_not_a_conversation_cache(self):
+        from serve.server import ConvCacheLog, conversation_cache_view
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("[ncx] serve: speculative decode on (experts in VRAM 80%)\n"
+                           + self.NCX_PARK.replace("384.5/", "384..5/"), encoding="utf-8")
+            c = conversation_cache_view({"prefix_cache": 1}, [], {}, ConvCacheLog().poll(str(log), 0))
+            self.assertEqual((c["enabled"], c["parks"], c["evictions"]), (False, 0, 0))
+
     def test_the_log(self):
         from serve.server import ConvCacheLog
         import tempfile

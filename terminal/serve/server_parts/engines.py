@@ -404,6 +404,10 @@ def conversation_slots(engine) -> int | None:
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
+    if "ncx_limits" in parked:  # Fall back to the logged limits when ncx omits them from INFO.
+        parked = parked.copy()
+        budget, slots = parked.pop("ncx_limits")
+        info = {"conversation_cache_mib": budget, "conversation_cache_slots": slots, **info}
     mib = info.get("conversation_cache_mib")
     if not (isinstance(mib, int) and mib > 0):
         # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
