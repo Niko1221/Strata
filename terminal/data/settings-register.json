@@ -5488,6 +5488,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BMG_GGUF_FUSED_GU",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 5184,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:509"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to disable fused gate/up, SwiGLU and hidden quantization for resident Qwen4 GGUF INT8 prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BMG_GGUF_KQ_PANELS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6546,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:510"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to use the original oneMKL path for resident Qwen4 GGUF Q2_K and Q3_K expert panels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BMG_MMVF_SG16",
    "backends": [
     "sycl"
