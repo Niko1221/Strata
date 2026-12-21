@@ -232,3 +232,33 @@ few rows (a 2,050-token reproduction diverged at token 45). Plain decode now fee
 one-row `forward_batch`, so both paths decide every token identically: the reproduction matches, a 639-token
 tool prompt matches at draft lengths 2-7, and the natural prompt runs 53.5 s -> 30.1 s isolated at 64 tokens.
 The cost is none beyond the kernels decode already ran.
+
+## Vision: the next port
+
+The Muse Glimmer 1.5 pack is text-only; images arrive through a separate `mmproj` GGUF, same as the
+Qwen3.8 vision setup. Two implementations of the encoder already exist in the reviewed community work,
+and the combined tree now carries one of them.
+
+What is in the combined tree: `engine/src/glimmer/glimmer_vision.cpp` is a self-contained CPU/RAM
+encoder (F32, BF16, Q8_0 and Q4_1 mmproj tensors, stb image decode, no GPU memory) from @cobra91. It
+produces `[n_tokens, proj_dim]` embeddings and feeds them through `ingest_embeddings`, which enters the
+forward pass with a given residual instead of a token id.
+
+What the `strata-muse` path still needs, in order:
+
+1. An embedding-ingest entry in the muse forward: the same layer walk as `forward_batch`, but the first
+   residual comes from a float row rather than the quantized `token_embd` row. The DFlash tap ingestion
+   has to run for those rows too, exactly as it does for prompt tokens, or the drafter sees a hole.
+2. The encoder itself: compile `glimmer_vision.cpp` into the muse target (it depends only on stb and the
+   CPU dequantizers it carries), and keep it on the host so the 16 GiB card is not asked for projector
+   weights.
+3. Serve plumbing: `image_url` parts in a chat message, the image-token span in the prompt, and the
+   image cache. The fixes from @aiordanescu's reader-fallback and tool-image tests (#57, #58, #63) are
+   the reference behaviour for a missing or malformed image part: a typed error, never a silent text token.
+4. Tests: a generated image with known text through the mmproj, compared against the independent
+   reference; a malformed image part; a text-only request on the same server; and the greedy token stream
+   with and without an image in the same prompt prefix.
+
+The single-engine direction settles where this lands: `strata` with flags (`--prefill simt|tc`, KV split,
+`--mmproj`) over one dispatch, rather than two engine binaries. The vision code in the glimmer subtree is
+written against its own engine structs, so step 1 is the real work; steps 2-4 are plumbing either way.
