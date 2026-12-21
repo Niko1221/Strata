@@ -152,7 +152,7 @@ def amd_device_dir(index, sysfs=None):
 class _Amd:
     """#301: an AMD card's readings from the amdgpu driver's sysfs files (Linux; no ROCm library needed), with _Nvml's
     interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total), and from its hwmon folder the temperature
-    (temp1_input, the edge sensor, m°C), power (power1_average or power1_input, µW) and its cap (power1_cap)."""
+    (temp1_input, the edge sensor, mdeg C), power (power1_average or power1_input, uW) and its cap (power1_cap)."""
 
     def __init__(self, index=0, sysfs=None):
         self.dev = amd_device_dir(index, sysfs)
@@ -938,7 +938,7 @@ class _AppleNative:
         return o if r == 0 and o.result == 0 else None
 
     def gpu_smc(self):
-        """[°C] of this chip's GPU SMC keys that exist (all four-byte floats, as on an M5); [] without them."""
+        """[deg C] of this chip's GPU SMC keys that exist (all four-byte floats, as on an M5); [] without them."""
         if not self.smc:
             return []
         out = []
@@ -952,7 +952,7 @@ class _AppleNative:
         return out
 
     def temps(self):
-        """[(sensor name, °C)] of every HID temperature sensor; [] without the calls."""
+        """[(sensor name, deg C)] of every HID temperature sensor; [] without the calls."""
         if not self.hid:
             return []
         cf, io = self.cf, self.io
@@ -1009,12 +1009,12 @@ class AppleSensors:
     """The Apple Silicon GPU's temperature and power from _AppleNative's raw readings (a fake one in the tests).
 
     Temperature: the mean of the chip's SMC GPU keys (Stats' per-chip TgXX table, which is where an M5 has them: its
-    HID service names no GPU sensor), else of the HID sensors named "GPU MTR Temp..."; readings outside 0-110 °C are
+    HID service names no GPU sensor), else of the HID sensors named "GPU MTR Temp..."; readings outside 0-110 deg C are
     dropped as Stats does.  A chip with neither shows no temperature.
     Power: the "GPU Energy" channel's energy since the last reading over the time since it.  Opt-in:
     STRATA_MACOS_SENSORS=1."""
     GPU_PREFIX = "GPU MTR Temp"
-    JOULES = {"mJ": 1e-3, "uJ": 1e-6, "µJ": 1e-6, "nJ": 1e-9}
+    JOULES = {"mJ": 1e-3, "uJ": 1e-6, "uJ": 1e-6, "nJ": 1e-9}
 
     def __init__(self, native=None, clock=time.monotonic):
         self.native = native if native is not None else _AppleNative()
@@ -1764,7 +1764,7 @@ def windows_intel_cards() -> list:
         return []
 
     def name_key(name: str) -> str:
-        return _norm_card(re.sub(r"\((?:r|tm)\)|[®™]", "", name, flags=re.I))
+        return _norm_card(re.sub(r"\((?:r|tm)\)|[(R)(TM)]", "", name, flags=re.I))
 
     registry = windows_display_adapters("intel")
     cards = []

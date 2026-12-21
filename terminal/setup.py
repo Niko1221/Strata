@@ -8396,7 +8396,7 @@ def _drop_flags(cfg: dict, flags) -> list[str]:
 
 def qwen4_off_cleaner(a, loop_on: bool, *, sidecar_used: bool = False):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
-    keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
+    keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter ... --loop-passes 2` / `--mtp ... --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
     `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start; a run with no --mtp word is Drafting Auto (the default) and clears that switch, so Off -> Auto works from a host that
     sends no word for Auto.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
@@ -12238,7 +12238,7 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None, 
         mismatch = qwen4_ms_mismatch(role, build, sha)
         if mismatch:
             name = qwen4_family.gguf_files(build)[role][0]
-            warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}…) differs from the pinned file. "
+            warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}...) differs from the pinned file. "
                  "Skipping that source. Update Strata if you need to download from ModelScope.")
             return [url for url in urls if url != ms], (), None
     if not automatic:

@@ -19,7 +19,7 @@ container the limit of its memory counts as the RAM (strata_control/cgroup_memor
 The model's size is the files the start names on `--native` and `--ple-gguf`, each distinct path once.  A start that names a table pays for it
 the same way the trunk is paid for, and not always visibly: the engine's residency policy may lock the whole n-gram table in RAM
 (`--ple-io ram`: mlock, never returned), and RAM under the lock is not free however the start reads it.  A budget that counted a locked table
-as free RAM over-commits the PC — momo's 2026-12-16 run sized 11520 MiB over a 20.3 GiB locked Q8_0 table and the kernel OOM-killed the engine.
+as free RAM over-commits the PC - momo's 2026-12-16 run sized 11520 MiB over a 20.3 GiB locked Q8_0 table and the kernel OOM-killed the engine.
 """
 from __future__ import annotations
 

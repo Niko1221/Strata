@@ -25,7 +25,7 @@ from serve.server_parts.base import REASONING_WRAP_UP  # noqa: E402
 DATA = TERMINAL / "tests" / "data" / "qwen4"
 FIRST = [{"role": "user", "content": "Which is larger, 17*23 or 19*21?"}]
 THOUGHT = "17*23 = 391 and 19*21 = 399, so the second one is larger. Let me check 19*21 once more: 20*21 = 420"
-ANSWER = "19×21 = 399 is larger than 17×23 = 391."
+ANSWER = "19x21 = 399 is larger than 17x23 = 391."
 LOW = {"reasoning_effort": "low"}
 
 
