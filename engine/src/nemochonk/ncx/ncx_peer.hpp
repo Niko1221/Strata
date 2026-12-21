@@ -195,6 +195,8 @@ private:
     static constexpr int kPcStage = 8;
     static constexpr int kPcDesc = 8192;
     std::atomic<int> pc_stage_state_[kPcStage];  // 0 free, 1 filling, 2 ready, 3 uploading (freed at the next apply)
+    cudaEvent_t pc_stage_ev_[kPcStage] = {};
+    bool pc_direct_pending_ = false;
     int32_t pc_stage_g_[kPcStage] = {};
     struct PcRegion { uint8_t* base; size_t bytes, row_bytes; };
     std::vector<PcRegion> pc_regions_;

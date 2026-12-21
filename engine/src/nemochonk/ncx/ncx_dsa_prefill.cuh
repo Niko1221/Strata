@@ -813,9 +813,11 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const void
     if (T <= 8 || n_heads != 16) return false;
 #if !defined(STRATA_USE_HIP)
     if (sm_ver >= 75) {
-        static bool s_carve = false;
-        if (!s_carve && sm_ver == 75) {
-            s_carve = true;
+        static bool s_carve[16] = {};
+        int cdev = 0;
+        if (cudaGetDevice(&cdev) != cudaSuccess || cdev < 0 || cdev >= 16) cdev = 0;
+        if (!s_carve[cdev] && sm_ver == 75) {
+            s_carve[cdev] = true;
             cudaFuncSetAttribute(k_mqa_prefill_tc_w4<false, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(k_mqa_prefill_tc_w4<true,  0>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             cudaFuncSetAttribute(k_mqa_prefill_tc_w4<false, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);

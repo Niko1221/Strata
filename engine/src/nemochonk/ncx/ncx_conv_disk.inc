@@ -35,25 +35,29 @@ public:
 
     bool open(const std::string& dir, uint64_t cap, const std::string& identity, std::string& err) {
         namespace fs = std::filesystem;
-        dir_ = dir; cap_ = cap; identity_ = identity;
+        cap_ = cap; identity_ = identity;
         id_hash_ = ncxd_hash64(identity.data(), identity.size(), 0x9E3779B97F4A7C15ull);
+        char sub[32];
+        std::snprintf(sub, sizeof sub, "id-%016llx", (unsigned long long)id_hash_);
+        dir_ = (fs::path(dir) / sub).string();
         std::error_code ec;
-        fs::create_directories(dir, ec);
-        if (!fs::is_directory(dir, ec)) { err = "cannot use the folder " + dir; return false; }
+        fs::create_directories(dir_, ec);
+        if (!fs::is_directory(dir_, ec)) { err = "cannot use the folder " + dir_; return false; }
         std::vector<std::pair<int64_t, Entry>> found;
-        for (const auto& de : fs::directory_iterator(dir, ec)) {
+        for (const auto& de : fs::directory_iterator(dir_, ec)) {
             if (!de.is_regular_file(ec)) continue;
             const std::string name = de.path().filename().string();
-            if (name.rfind("ncxconv-", 0) != 0) continue;                                   // never touch a file that is not ours
-            if (name.size() > 4 && name.substr(name.size() - 4) == ".tmp") { fs::remove(de.path(), ec); continue; }
+            if (!is_cache_file(name)) continue;                                              // never touch unrelated or in-flight temp files
             Entry e;
             uint64_t plen = 0, phash = 0;
             FILE* f = std::fopen(de.path().string().c_str(), "rb");
-            const bool ok = f && read_header(f, e, plen, phash) && fs::file_size(de.path(), ec) == header_bytes(e) + plen;
-            if (f) std::fclose(f);
+            if (!f) continue;                                                                // transient open failure: never delete
+            const uint64_t fsz = (uint64_t)fs::file_size(de.path(), ec);
+            const bool ok = !ec && read_header(f, e, plen, phash) && fsz == header_bytes(e) + plen;
+            std::fclose(f);
             if (!ok) { fs::remove(de.path(), ec); ++dropped_; continue; }
             e.path = de.path();
-            e.bytes = (uint64_t)fs::file_size(de.path(), ec);
+            e.bytes = fsz;
             found.emplace_back((int64_t)fs::last_write_time(de.path(), ec).time_since_epoch().count(), std::move(e));
         }
         std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -115,13 +119,18 @@ public:
         add_small({{&dl, 8}, {&rl, 8}});
         pieces.emplace_back(p.dsa_kv.data(), p.dsa_kv.size());
         pieces.emplace_back(p.mtp_ring.data(), p.mtp_ring.size());
-        uint64_t plen = 0, phash = id_hash_;
+        uint64_t plen = 0, phash = header_meta_hash(e);
         for (const auto& pc : pieces) { plen += pc.second; phash = ncxd_hash64(pc.first, pc.second, phash); }
         const uint64_t need = header_bytes(e) + plen;
         if (need > cap_) { err = "larger than the disk cap"; return false; }
+        static std::atomic<uint64_t> tmp_seq{0};
+        const uint64_t uniq = (uint64_t)std::hash<std::thread::id>{}(std::this_thread::get_id()) ^
+                              (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() ^
+                              (tmp_seq.fetch_add(1) << 16);
         char name[64];
         std::snprintf(name, sizeof name, "ncxconv-%016llx.bin", (unsigned long long)ncxd_hash64(e.toks.data(), e.toks.size() * sizeof(int), id_hash_));
-        const fs::path final_path = fs::path(dir_) / name, tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
+        const fs::path final_path = fs::path(dir_) / name;
+        const fs::path tmp_path = fs::path(dir_) / (std::string(name) + ".tmp." + std::to_string((unsigned long long)uniq));
         make_room(need, final_path);
         FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
         if (!f) { err = "cannot write " + tmp_path.string(); return false; }
@@ -130,9 +139,9 @@ public:
         ok = (std::fclose(f) == 0) && ok;
         std::error_code ec;
         if (!ok) { fs::remove(tmp_path, ec); err = "write failed (disk full?)"; return false; }
-        for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == final_path) { entries_.erase(entries_.begin() + (long)i); break; }
         fs::rename(tmp_path, final_path, ec);
         if (ec) { fs::remove(tmp_path, ec); err = "cannot rename the file"; return false; }
+        for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == final_path) { entries_.erase(entries_.begin() + (long)i); break; }
         // earlier turns of this chat (their tokens are a strict prefix of this one) are superseded
         for (size_t i = 0; i < entries_.size();) {
             const auto& o = entries_[i];
@@ -155,13 +164,14 @@ public:
         Entry hdr;
         uint64_t plen = 0, phash = 0;
         bool ok = f && read_header(f, hdr, plen, phash) && hdr.toks == en.toks && hdr.ck_lens == en.ck_lens;
-        uint64_t h = id_hash_;
+        uint64_t h = ok ? header_meta_hash(hdr) : id_hash_;
         auto rd = [&](void* dst, size_t n) { ok = ok && get_big(f, dst, n); if (ok) h = ncxd_hash64(dst, n, h); };
         int32_t sc[5] = {0, 0, 0, 0, 0};
         rd(sc, sizeof sc);
         p.toks = en.toks;
         p.imgs.clear();
         p.saved_len = sc[0]; p.mtp_mpos = sc[1]; p.mtp_mpos_lo = sc[2]; p.mtp_ring_max = sc[3]; p.mtp_w = sc[4];
+        if (ok && (p.saved_len < 0 || (!en.ck_lens.empty() && p.saved_len < (int)en.ck_lens.back()))) ok = false;
         p.ckpts.assign(en.ck_lens.size(), NcxCkpt());
         for (size_t k = 0; ok && k < en.ck_lens.size(); ++k) {
             NcxCkpt& c = p.ckpts[k];
@@ -201,7 +211,21 @@ public:
     }
 
 private:
-    static constexpr char kMagic[8] = {'N', 'C', 'X', 'C', 'O', 'N', 'V', '1'};
+    static constexpr char kMagic[8] = {'N', 'C', 'X', 'C', 'O', 'N', 'V', '2'};
+    static bool is_cache_file(const std::string& name) {
+        if (name.size() != 28 || name.compare(0, 8, "ncxconv-") != 0 || name.compare(24, 4, ".bin") != 0) return false;
+        for (size_t i = 8; i < 24; ++i) {
+            const char c = name[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+    uint64_t header_meta_hash(const Entry& e) const {
+        uint64_t h = id_hash_;
+        h = ncxd_hash64(e.toks.data(), e.toks.size() * 4, h);
+        h = ncxd_hash64(e.ck_lens.data(), e.ck_lens.size() * 4, h);
+        return h;
+    }
     uint64_t header_bytes(const Entry& e) const { return 8 + 8 + 4 + identity_.size() + 4 + e.toks.size() * 4 + 4 + e.ck_lens.size() * 4 + 8 + 8; }
     static bool put(FILE* f, const void* p, size_t n) { return n == 0 || std::fwrite(p, 1, n, f) == n; }
     static bool get(FILE* f, void* p, size_t n) { return n == 0 || std::fread(p, 1, n, f) == n; }
@@ -231,7 +255,12 @@ private:
         e.toks.assign(nt, 0);
         if (!get(f, e.toks.data(), (size_t)nt * 4) || !get(f, &nc, 4) || nc > 4096) return false;
         e.ck_lens.assign(nc, 0);
-        return get(f, e.ck_lens.data(), (size_t)nc * 4) && get(f, &plen, 8) && get(f, &phash, 8);
+        if (!get(f, e.ck_lens.data(), (size_t)nc * 4) || !get(f, &plen, 8) || !get(f, &phash, 8)) return false;
+        for (size_t k = 0; k < e.ck_lens.size(); ++k) {
+            if (e.ck_lens[k] == 0 || e.ck_lens[k] > e.toks.size()) return false;
+            if (k > 0 && e.ck_lens[k] <= e.ck_lens[k - 1]) return false;
+        }
+        return true;
     }
     // Frees room for `need` bytes (the file at `keep` is replaced, not counted): least recently used entries first.
     void make_room(uint64_t need, const std::filesystem::path& keep) {

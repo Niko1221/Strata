@@ -262,7 +262,8 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
     static bool attrs[16] = {};
     const int dev = grouped_device();
     const int dev_sm = grouped_device_sm(dev);
-    const bool peer_oldtc = g_grouped_on && !g_grouped_h_on && dev_sm >= 70 && dev_sm < 80;
+    const bool peer_oldtc = g_grouped_on && !g_grouped_h_on && dev_sm >= 70 && dev_sm < 80 &&
+                            !(g_grouped_i8 > 0 && dev_sm >= 75 && sc.aq != nullptr && sc.as != nullptr);
     if (!(g_grouped_h_on || peer_oldtc)) return false;
     if (dev_sm < 70) return false;
     auto& g_gsh = scratch[dev];

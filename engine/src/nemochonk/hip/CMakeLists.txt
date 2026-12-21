@@ -138,6 +138,24 @@ target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_compile_options(ncx_cpuexp PRIVATE -O3)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
+  include(CheckCXXSourceCompiles)
+  set(_ncx_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+  check_cxx_source_compiles([=[
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avxvnni")))
+#endif
+static __m256i ncx_dot(__m256i a, __m256i b) { return _mm256_dpbusd_avx_epi32(a, a, b); }
+int main() {
+    volatile int x = 1;
+    return _mm256_extract_epi32(ncx_dot(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+}
+]=] NCX_CPUX_AVXVNNI_INTRINSICS)
+  set(CMAKE_REQUIRED_FLAGS "${_ncx_saved_req_flags}")
+  if(NCX_CPUX_AVXVNNI_INTRINSICS)
+    target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_AVXVNNI=1)
+  endif()
 endif()
 if(WIN32)
   target_compile_definitions(ncx_cpuexp PRIVATE _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)

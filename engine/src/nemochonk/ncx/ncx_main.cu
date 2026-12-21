@@ -1680,12 +1680,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
 
     // ---------------- trunk ----------------
-    size_t used0 = 0;
-    {
-        size_t fb = 0, tb = 0;
-        ncx_mem_info(&fb, &tb);
-        used0 = tb - fb;  // CUDA context + cuBLAS handle
-    }
     if (split_on()) {
         const int nb = (int)pack.layer_ids.size();
         if (stage_lb >= nb || stage_le >= nb) { std::fprintf(stderr, "--layer-split must be 1..%d for this model\n", nb - 1); return false; }
@@ -1878,7 +1872,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx_mem_info(&fb, &tb);
         used_scratch = tb - fb;
     }
-    (void)used0;
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
     setup_experts();
     reset();
@@ -1917,7 +1910,12 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
     const bool skip_gdp_split = pp_aliasing && gdp_fast_enabled() && !std::getenv("NCX_NO_WY") && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
-    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16 || arch.sm >= 75) && (ATT_HEADS == 16);
+#if defined(STRATA_USE_HIP)
+    const bool kv_wr_ok = (kv_type == NcKvType::BF16);
+#else
+    const bool kv_wr_ok = (kv_type == NcKvType::BF16 || arch.sm >= 75);
+#endif
+    const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && kv_wr_ok && (ATT_HEADS == 16);
     const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
@@ -1927,8 +1925,9 @@ void Engine::alloc_row_scratch(size_t T) {
 #else
     const bool skip_xs_ha = false;
 #endif
+    const bool grouped_takes_pp = !no_grp_env && !f16tc && (acfg.grouped_dp4a || (acfg.grouped_prefill && (i8_active || bw_active)));
     const bool aq_two_plane = pp_aliasing
-        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active)
+        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active || (!grouped_takes_pp && acfg.expert_i8 >= 2))
         : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
@@ -2074,8 +2073,8 @@ void Engine::setup_experts() {
                 hi = std::max<uint64_t>(hi, o + pack.experts[g].bytes);
             }
         }
-        own_off = std::min(lo, hi);
-        n4 = hi - own_off;
+        own_off = (hi > lo) ? lo : 0;
+        n4 = (hi > lo) ? (hi - lo) : 0;
     }
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
@@ -2142,7 +2141,14 @@ void Engine::setup_experts() {
         tab[i].flags = fix_flags(x);
     }
     h_tab_meta = tab;
-    if (tier.full) {
+    if (tier.full && n4 == 0) {
+        planned_bytes = used_now;
+        d_sec4 = nullptr;
+        bytes_experts = 0;
+        d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
+        CK(cudaMemcpy(d_tab_all, tab.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        std::fprintf(stderr, "[ncx] experts: none on this layer-split stage\n");
+    } else if (tier.full) {
         planned_bytes = used_now + n4;
         d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);
         // sequential large pread() into pinned buffers by 4 threads, each with its own stream (disk read overlaps the copy)
@@ -2392,8 +2398,8 @@ void Engine::setup_experts() {
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_p * LAT, 0.f);
             // Pin h_lat and h_ycpu on BOTH CUDA and HIP so phase-1 D2H does not serialize mixer/shared_expert enqueue
-            (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
-            (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+            if (cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable) != cudaSuccess) (void)cudaGetLastError();
+            if (cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable) != cudaSuccess) (void)cudaGetLastError();
             d_ycpu = dalloc<float>(cpu_p * LAT);
             d_cpidx = dalloc<int>(cpu_p);
             if (cpu_mapped) {
@@ -2927,27 +2933,17 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
     if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
-    // Grow dynamic staging slots up to 256 using spare borrowed pool headroom (cuts pf_pipe staging groups in half)
-    if (!stage_env_set && !small_vram && tier.slot_bytes > 0) {
-        const size_t budget_b = (size_t)(frac * (double)hot_span);
-        const size_t headroom = (size_t)64 << 20;
-        if (budget_b > row_need + headroom) {
-            const int max_s = (int)((budget_b - row_need - headroom) / tier.slot_bytes);
-            const int target_s = std::min(256, std::max(stage_n, max_s & ~15));
-            if (target_s > stage_n) {
-                stage_n = target_s;
-                extra = (size_t)stage_n * tier.slot_bytes;
-            }
-        }
-    }
-
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
+    // Size super_T BEFORE expanding stage_n from 64 -> 256 so dynamic staging growth never starves lm_frac.
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
     const size_t n_moe = pack.moe_ids.size();
-    const int nscr_total = tier.nscratch + std::max(0, stage_n);
-    const int pf_half_est = std::max(1, nscr_total / 2);
-    const size_t max_stg_groups = n_moe * (size_t)((NEXP + pf_half_est - 1) / pf_half_est);
-    const size_t tab_need = (n_moe + max_stg_groups) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
+    auto calc_tab_need = [&](int sn) {
+        const int nscr_t = tier.nscratch + std::max(0, sn);
+        const int pf_h = std::max(1, nscr_t / 2);
+        const size_t max_sg = n_moe * (size_t)((NEXP + pf_h - 1) / pf_h);
+        return (n_moe + max_sg) * (size_t)NEXP * sizeof(ncx::ExpDesc) + 4096;
+    };
+    size_t tab_need = calc_tab_need(stage_n);
     const size_t per_tok_lm = (size_t)R * H * 4 + (size_t)LAT * 2 + (size_t)LAT * 4 + (size_t)TOPK * 4 + (size_t)TOPK * 4;
     const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
 
@@ -2967,9 +2963,30 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
         }
     }
     const bool use_multi = (super_T > T);
-    if (peer_pp_on && (!use_multi || nscr_total < 2)) return tmax;
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
+    const size_t budget_b = (size_t)(frac * (double)hot_span);
+    // Grow dynamic staging slots up to 256 using only spare headroom left after row_need + tab_need + lm_need
+    if (!stage_env_set && !small_vram && tier.slot_bytes > 0) {
+        const size_t headroom = (size_t)64 << 20;
+        const size_t fixed_need = row_need + tab_need + lm_need + headroom;
+        if (budget_b > fixed_need) {
+            const int max_s = (int)((budget_b - fixed_need) / tier.slot_bytes);
+            const int target_s = std::min(256, std::max(stage_n, max_s & ~15));
+            if (target_s > stage_n) {
+                const size_t cand_extra = (size_t)target_s * tier.slot_bytes;
+                const size_t cand_tab = calc_tab_need(target_s);
+                if (row_need + cand_extra + cand_tab + lm_need <= budget_b) {
+                    stage_n = target_s;
+                    extra = cand_extra;
+                    tab_need = cand_tab;
+                }
+            }
+        }
+    }
+    const int nscr_total = tier.nscratch + std::max(0, stage_n);
+    if (peer_pp_on && (!use_multi || nscr_total < 2)) return tmax;
     const size_t need = row_need + extra + tab_need + lm_need;
+    if (need > budget_b) return tmax;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -5121,10 +5138,11 @@ int main(int argc, char** argv) {
     }
     if (split_k > 0) e.stage_le = split_k;
     if (!e.load(model, ctx, tmax)) return 1;
+    tmax = e.Tmax;
     if (split_k > 0) {
         int nd = 0;
         cudaGetDeviceCount(&nd);
-        if (split_dev < 0 || split_dev >= nd) { std::fprintf(stderr, "--split-device %d: only %d CUDA device(s)\n", split_dev, nd); return 2; }
+        if (split_dev <= 0 || split_dev >= nd) { std::fprintf(stderr, "--split-device %d: must be a distinct secondary device (1..%d)\n", split_dev, nd - 1); return 2; }
         Engine* n = new Engine();
         n->dev = split_dev;
         n->stage_lb = split_k;
@@ -5136,6 +5154,7 @@ int main(int argc, char** argv) {
         bool ok = false;
         e.nxt_w->run([&] { ok = n->load(model, ctx, tmax); });
         if (!ok) return 1;
+        tmax = std::min(tmax, n->Tmax);
         if (n->arch.cls != e.arch.cls) { std::fprintf(stderr, "--layer-split needs two GPUs of the same architecture (the kernel choice is per process)\n"); return 2; }
         for (float*& h : e.h_hand) CK(cudaHostAlloc((void**)&h, (size_t)tmax * R * H * 4, cudaHostAllocPortable));
         if (!dmtp_path.empty()) {
@@ -5154,10 +5173,21 @@ int main(int argc, char** argv) {
         if (g_serve_spec && e.nxt) e.nxt_w->run([&] { gdp_hist_setup(*e.nxt); });
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
         std::string conv_identity;
-        if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model and drafter files
+        if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model/pack fingerprint, and drafter files
             std::error_code fec;
-            conv_identity = std::string("strata-nemochonk ") + NCX_VERSION + " built " + __DATE__ + " " + __TIME__ + " model " + model + " " +
-                            std::to_string((unsigned long long)std::filesystem::file_size(model, fec)) + " dmtp " + dmtp_path;
+            auto mtime_ns = [&](const std::string& p) -> long long {
+                if (p.empty()) return 0;
+                const auto ft = std::filesystem::last_write_time(p, fec);
+                return fec ? 0 : (long long)ft.time_since_epoch().count();
+            };
+            const unsigned long long model_sz = (unsigned long long)std::filesystem::file_size(model, fec);
+            const unsigned long long dmtp_sz = dmtp_path.empty() ? 0ull : (unsigned long long)std::filesystem::file_size(dmtp_path, fec);
+            conv_identity = std::string("strata-nemochonk ") + NCX_VERSION + " built " + __DATE__ + " " + __TIME__ +
+                            " model " + model + " sz=" + std::to_string(model_sz) + " mt=" + std::to_string(mtime_ns(model)) +
+                            " s4=" + std::to_string((unsigned long long)e.pack.sec_off[4]) + ":" + std::to_string((unsigned long long)e.pack.sec_len[4]) +
+                            " ne=" + std::to_string(e.pack.experts.size()) +
+                            " kv=" + std::to_string((int)e.kv_type) + " ctx=" + std::to_string(e.max_ctx) +
+                            " dmtp " + dmtp_path + " dsz=" + std::to_string(dmtp_sz) + " dmt=" + std::to_string(mtime_ns(dmtp_path));
         }
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_dir_arg, conv_cache_gb_arg, conv_identity);

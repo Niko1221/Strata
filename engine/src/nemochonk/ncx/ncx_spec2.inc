@@ -27,8 +27,12 @@ static void gdp_hist_setup(Engine& e) {
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
-    m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
-    CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    if (cdesc.empty()) {
+        m.d_gdp_commit = nullptr;
+    } else {
+        m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
+        CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    }
     if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
 }
 

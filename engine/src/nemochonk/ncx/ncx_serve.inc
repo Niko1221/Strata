@@ -314,7 +314,10 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     };
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) {
+        const float va = safe_lg(a), vb = safe_lg(b);
+        return va > vb || (va == vb && a < b);
+    });
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
     std::vector<double> p((size_t)n);
@@ -440,6 +443,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (disk_on) std::fprintf(stderr, "[ncx] conv-cache: disk tier ON (%s, %zu file(s), %.1f of %.1f GiB, %zu stale/damaged removed)\n",
                                   conv_dir.c_str(), disk.count(), disk.total_bytes() / 1073741824.0, disk.cap() / 1073741824.0, disk.dropped());
         else std::fprintf(stderr, "[ncx] conv-cache: disk tier not used: %s\n", derr.c_str());
+    } else if (!conv_on && !conv_dir.empty() && conv_gb > 0.0) {
+        std::fprintf(stderr, "[ncx] conv-cache: disk tier requested (%s) but --conversation-cache-mib <= 0; disk tier disabled\n", conv_dir.c_str());
     }
     auto disk_write = [&](const NcxParkedConv& p, const char* why) {
         if (!disk_on || p.toks.empty() || disk.has(p.toks)) return;
@@ -804,16 +809,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         // Use prefill_super() (#10480) for leading large spans so each off-card MoE expert crosses PCIe once per super-chunk
         // instead of once per 4K e.forward() call. Keep the final mtp_tail tokens on e.forward() so mtp_prefill_chunk() has exact d_final_h.
-        const bool use_super = !has_new_img_tokens && e.pp_on && e.pp_lm_on && !e.prof && (!e.peer || serve_super_ok);
+        const bool super_allowed = !has_new_img_tokens && !e.prof && (!e.peer || serve_super_ok);
         const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
-        const int super_cap = std::max(e.pp_T, e.pp_super_T);
         bool used_super = false;
         while (o < n) {
             const int to4k = 4096 - (o % 4096);
             const int super_lim = (pre_tail > o) ? pre_tail : n;
-            if (use_super && (super_lim - o) > mtp_tail && (super_lim - o) > e.pp_T) {
-                int step = std::min(super_cap, (super_lim - o) - mtp_tail);
-                if (prefix_cache && to4k < step && step > e.pp_T) step = to4k;
+            if (super_allowed && e.pp_on && e.pp_lm_on && (super_lim - o) > mtp_tail && (super_lim - o) > e.pp_T) {
+                const int cur_super_cap = std::max(e.pp_T, e.pp_super_T);
+                int step = std::min(cur_super_cap, (super_lim - o) - mtp_tail);
+                if (serve_super_cap > 0 && to4k < step && step > e.pp_T) step = to4k;
                 const int rem = (o + step) % 4096;
                 if (rem != 0 && (o + step) < super_lim && step > e.pp_T + rem) step -= rem;
                 const int tail = step % e.pp_T;
@@ -842,7 +847,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             int T = std::min(ppc, n - o);
             if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
             if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+            if (e.pp_on && T <= 8 && o + T < n && o + T != pre_tail) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
             e.pipe_next = e.nxt && o + T < n;
             e.forward(ids.data() + o, T);
             if (mtp_live && e.fin_rows) {  // pipelined layer split: the drafter reads the previous chunk now, its final rows came back with this hand-off
@@ -895,7 +900,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         };
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            if (gpu_cands) {  // the GPU keeps the entries within 20 x temperature of the best
+            if (gpu_cands && min_p > 0.f) {  // the GPU keeps the entries within 20 x temperature of the best (min_p == 0 keeps full logits)
                 e.row_cands(1, cand_cut, false);
                 return sample_row(0);
             }
@@ -912,7 +917,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
         // Greedy only, unless NCX_SPEC_SAMPLED=1 (with NCX_SAMPLE_GPU=1): then each window row is sampled in order and a draft is kept when the draw is that token.
         static const bool spec_sampled = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
-        if (g_serve_spec && (temp <= 0.f || (spec_sampled && gpu_cands))) {
+        if (g_serve_spec && (temp <= 0.f || (spec_sampled && gpu_cands && min_p > 0.f))) {
             static Spec2* sp_mode[2] = {nullptr, nullptr};  // costs and acceptance estimates carry over from request to request, kept apart for greedy and sampled requests
             Spec2*& sp = sp_mode[temp > 0.f ? 1 : 0];
             if (!sp) sp = new Spec2(e);
@@ -938,6 +943,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             S.begin(ids, next);
             if (mtp_live) e.mtp_note_tokens(&next, 1);
             const bool cpu_prev = e.cpu_experts_on;
+            const bool nxt_cpu_prev = e.nxt ? e.nxt->cpu_experts_on : false;
             e.cpu_experts_on = e.spec_allow_cpu_experts();
             if (e.nxt) e.nxt->cpu_experts_on = e.nxt->spec_allow_cpu_experts();  // the next stage is idle here
             std::vector<int> emitted;
@@ -961,7 +967,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             e.cpu_experts_on = cpu_prev;
             e.split_drain();
-            if (e.nxt) e.nxt->cpu_experts_on = cpu_prev;
+            if (e.nxt) e.nxt->cpu_experts_on = nxt_cpu_prev;
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
             if (std::getenv("NCX_SPEC_DEBUG")) std::fprintf(stderr, "[ncx] spec end: live %zu pos %d gen %d finish %s mpos %d\n", live.size(), e.pos, gen_cnt, finish, e.mtp.mpos);
             pred_drafted = S.st.drafted[0]; pred_accepted = S.st.accepted[0];

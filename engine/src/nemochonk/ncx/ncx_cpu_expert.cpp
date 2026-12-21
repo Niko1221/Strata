@@ -324,7 +324,7 @@ struct NcxCpuExpertPool::Impl {
                 float* hm = h[m];
                 post(hm, pmode);
                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
-                if (use_q && (j0.c2 == DC_E8P || j0.c2 == DC_S3 || j0.c2 == DC_MX)) {
+                if (use_q && (j0.c2 == DC_E8P || j0.c2 == DC_S3 || (j0.c2 == DC_MX && is_avx2q_qdot()))) {
                     q2.quant_code(hm, P1_BLK, off, j0.c2, s3perm, is_avx2q_qdot());
                 } else {
                     std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
@@ -456,21 +456,21 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
-    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
+    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; I.qdot = nullptr; I.qdotm = nullptr; return true; }
 #if defined(NCX_CPUX_HAVE_X86)
     if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; I.allow_avxvnni = false; return true;
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; I.qdot = nullptr; I.qdotm = nullptr; I.allow_avxvnni = false; return true;
     }
 #if defined(NCX_CPUX_HAVE_AVXVNNI)
     if (!std::strcmp(name, "avxvnni") && cpu_has("avxvnni")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avxvnni"; I.use_q = false; I.allow_avxvnni = true; return true;
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avxvnni"; I.use_q = false; I.qdot = nullptr; I.qdotm = nullptr; I.allow_avxvnni = true; return true;
     }
 #endif
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; I.use_q = false; return true;
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; I.use_q = false; I.qdot = nullptr; I.qdotm = nullptr; return true;
     }
     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
-        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
+        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; I.qdot = nullptr; I.qdotm = nullptr; return true;
     }
 #endif
     return false;
@@ -479,6 +479,8 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
 bool NcxCpuExpertPool::set_int8(bool on) {
     Impl& I = *p_;
     I.use_q = false;
+    I.qdot = nullptr;
+    I.qdotm = nullptr;
 #if defined(NCX_CPUX_HAVE_X86)
     if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
         I.qdot = rows_dot_q_avx512vnni;

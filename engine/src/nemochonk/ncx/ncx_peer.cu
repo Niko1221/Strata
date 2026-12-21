@@ -12,11 +12,25 @@
 #include <vector>
 #include <thread>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 
 namespace ncx {
 
 namespace {
+
+inline void ncx_cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(_M_ARM64)
+    __yield();
+#else
+    std::this_thread::yield();
+#endif
+}
 
 #define PCK(x)                                                                                         \
     do {                                                                                               \
@@ -353,11 +367,44 @@ PeerExperts::~PeerExperts() {
     cpu_stop_ = true;
     if (pc_thread_.joinable()) pc_thread_.join();
     save_use();
-    if (d_stage_) cudaFree(d_stage_);
-    if (h_stage_) cudaFreeHost(h_stage_);
-    if (d_tabh_) cudaFree(d_tabh_);
-    if (h_ram_) cudaFreeHost(h_ram_);
-    if (h_tabr_) cudaFreeHost(h_tabr_);
+    delete static_cast<NcxCpuExpertPool*>(cpool_);
+    cpool_ = nullptr;
+    if (inited_) {
+        cudaSetDevice(dev0_);
+        for (int i = 0; i < kPcStage; ++i) {
+            if (pc_stage_ev_[i]) { cudaEventDestroy(pc_stage_ev_[i]); pc_stage_ev_[i] = nullptr; }
+        }
+        if (ev_sids_) { cudaEventDestroy(ev_sids_); ev_sids_ = nullptr; }
+        if (ev_scp_) { cudaEventDestroy(ev_scp_); ev_scp_ = nullptr; }
+        if (ev_sfree_) { cudaEventDestroy(ev_sfree_); ev_sfree_ = nullptr; }
+        if (s0s_) { cudaStreamDestroy(s0s_); s0s_ = nullptr; }
+        if (d_pc_) { cudaFree(d_pc_); d_pc_ = nullptr; }
+        if (h_pcs_) { cudaFreeHost(h_pcs_); h_pcs_ = nullptr; }
+        if (h_pcsmall_) { cudaFreeHost(h_pcsmall_); h_pcsmall_ = nullptr; }
+        if (d_own2_) { cudaFree(d_own2_); d_own2_ = nullptr; }
+        if (d_ycpu_) { cudaFree(d_ycpu_); d_ycpu_ = nullptr; }
+        if (d_cpidx_) { cudaFree(d_cpidx_); d_cpidx_ = nullptr; }
+        if (h_ids_) { cudaFreeHost(h_ids_); h_ids_ = nullptr; }
+        if (h_lat_) { cudaFreeHost(h_lat_); h_lat_ = nullptr; }
+        if (h_ycpu_) { cudaFreeHost(h_ycpu_); h_ycpu_ = nullptr; }
+        if (h_cpidx_) { cudaFreeHost(h_cpidx_); h_cpidx_ = nullptr; }
+        if (d_stage_) { cudaFree(d_stage_); d_stage_ = nullptr; }
+        if (h_stage_) { cudaFreeHost(h_stage_); h_stage_ = nullptr; }
+        if (d_tabh_) { cudaFree(d_tabh_); d_tabh_ = nullptr; }
+        if (h_ram_) { cudaFreeHost(h_ram_); h_ram_ = nullptr; }
+        if (h_tabr_) { cudaFreeHost(h_tabr_); h_tabr_ = nullptr; }
+        cudaSetDevice(dev1_);
+        if (d_own1p_) { cudaFree(d_own1p_); d_own1p_ = nullptr; }
+        if (d_wts1_) { cudaFree(d_wts1_); d_wts1_ = nullptr; }
+        if (d_z1_) { cudaFree(d_z1_); d_z1_ = nullptr; }
+        cudaSetDevice(dev0_);
+    } else {
+        if (d_stage_) cudaFree(d_stage_);
+        if (h_stage_) cudaFreeHost(h_stage_);
+        if (d_tabh_) cudaFree(d_tabh_);
+        if (h_ram_) cudaFreeHost(h_ram_);
+        if (h_tabr_) cudaFreeHost(h_tabr_);
+    }
     if (!inited_) return;
     if (timing_) {  // NCX_PEER_TIME=1 (needs NCX_NO_GRAPH=1): send -> combine time of each layer of the last step
         cudaSetDevice(dev0_);
@@ -520,7 +567,10 @@ void PeerExperts::pc_init(const Pack& pack, const PeerPlan& plan) {
     pc_base_.resize(sl.size());
     pc_minrow_.resize(sl.size());
     for (size_t i = 0; i < sl.size(); ++i) { pc_base_[i] = sl[i].b; pc_minrow_[i] = sl[i].mr; }
-    for (int i = 0; i < kPcStage; ++i) pc_stage_state_[i] = 0;
+    for (int i = 0; i < kPcStage; ++i) {
+        pc_stage_state_[i] = 0;
+        if (cudaEventCreateWithFlags(&pc_stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); pc_stage_ev_[i] = nullptr; }
+    }
     pc_slot_g_.assign(sl.size(), -1);
     pc_g_slot_.assign(total, -1);
     pc_last_.assign(sl.size(), 0);
@@ -630,7 +680,11 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
     if (pc_lfu_ && tick % (uint32_t)pc_half_ == 0) for (uint16_t& f : pc_freq_) f = (uint16_t)(f >> 1);
     // fast prefill queues table updates without waiting for them: the ring of pinned descriptors is reused only after a sync
     // (a decode step syncs once here, a prefill chunk keeps writing after the pending entries; pc_install / pc_demote sync at the wrap)
-    if (pc_async_dirty_ && T <= kDirectMaxT) { PCK_FATAL(cudaStreamSynchronize(st0)); pc_async_dirty_ = false; }
+    if (pc_direct_pending_ || (pc_async_dirty_ && T <= kDirectMaxT)) {
+        PCK_FATAL(cudaStreamSynchronize(st0));
+        pc_async_dirty_ = false;
+        pc_direct_pending_ = false;
+    }
     if (!pc_async_dirty_) pc_nd_ = 0;
     uint8_t* ho = h_pcsmall_ + (size_t)kPcDesc * sizeof(ExpDesc);
     ho[0] = 0; ho[1] = 2;
@@ -640,7 +694,10 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
         if ((int64_t)pc_minrow_[(size_t)s] >= lim) break;
         if (pc_slot_g_[(size_t)s] >= 0) { pc_demote(s, st0); ++pc_evicted_; }
     }
-    for (int i = 0; i < kPcStage; ++i) if (pc_stage_state_[i].load() == 3) pc_stage_state_[i] = 0;  // the previous forward's uploads have run
+    for (int i = 0; i < kPcStage; ++i) {
+        if (pc_stage_state_[i].load() == 3 && (!pc_stage_ev_[i] || cudaEventQuery(pc_stage_ev_[i]) == cudaSuccess))
+            pc_stage_state_[i] = 0;
+    }
     int done = 0;
     for (int i = 0; i < kPcStage && done < pc_per_token_; ++i) {
         if (pc_stage_state_[i].load() != 2) continue;
@@ -654,6 +711,7 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
             continue;
         }
         pc_install(slot, g, h_pcs_ + (size_t)i * pc_slot_bytes_, st0);
+        if (pc_stage_ev_[i]) PCK_FATAL(cudaEventRecord(pc_stage_ev_[i], st0));
         pc_stage_state_[i] = 3;
         ++pc_promoted_;
         ++done;
@@ -663,6 +721,7 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
 void PeerExperts::begin_token(int T, float clamp, cudaStream_t st0, int upto) {
     if (has_cpu_) pc_apply(st0, upto, T);
     if (!use_direct(T)) return;
+    pc_direct_pending_ = true;
     PCK_FATAL(cudaSetDevice(dev1_));
     Mailbox* mb1 = nullptr;
     PCK_FATAL(cudaHostGetDevicePointer((void**)&mb1, mb_, 0));
@@ -847,9 +906,21 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
             const size_t mib = sv ? (size_t)std::max(0, std::atoi(sv)) : 192;
             if (const char* mt = std::getenv("NCX_PEER_STAGE_MIN_T")) stage_min_t_ = std::max(2, std::atoi(mt));
             if (mib > 0) {
-                stage_cap_ = mib << 20;
                 PCK(cudaSetDevice(dev0_));
-                if (cudaMalloc(&d_stage_, stage_cap_) != cudaSuccess || cudaHostAlloc((void**)&h_stage_, stage_cap_, cudaHostAllocPortable) != cudaSuccess ||
+                size_t fb0 = 0, tb0 = 0;
+                cudaMemGetInfo(&fb0, &tb0);
+                size_t want_cap = mib << 20;
+                if (fb0 <= pc_reserve_ + (16ull << 20)) {
+                    want_cap = 0;
+                    std::fprintf(stderr, "[ncx] peer hybrid: free VRAM %.0f MiB within reserve %.0f MiB, skipping prefill staging buffer\n",
+                                 fb0 / 1048576.0, pc_reserve_ / 1048576.0);
+                } else {
+                    want_cap = std::min(want_cap, fb0 - pc_reserve_);
+                }
+                stage_cap_ = want_cap;
+                if (stage_cap_ == 0) {
+                    // leave stage_cap_ = 0 so CPU computes prefill pairs
+                } else if (cudaMalloc(&d_stage_, stage_cap_) != cudaSuccess || cudaHostAlloc((void**)&h_stage_, stage_cap_, cudaHostAllocPortable) != cudaSuccess ||
                     cudaMalloc(&d_tabh_, (size_t)n_exp_ * sizeof(ExpDesc)) != cudaSuccess) {
                     (void)cudaGetLastError();
                     if (d_stage_) cudaFree(d_stage_);
@@ -900,6 +971,10 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
 
 void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
                            const float* d_wts0) {
+    if (T > tmax_) {
+        std::fprintf(stderr, "[ncx-peer] FATAL: dispatch T=%d > tmax=%d\n", T, tmax_);
+        std::exit(7);
+    }
     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2;
     // fast hybrid prefill: the peer sends back the sum of its pairs per row instead of the rows of all pairs (finish() reads psum_now_)
     psum_now_ = psum_on_ && fp_on_ && d_wts0 && !use_direct(T) && T >= stage_min_t_ && T <= tmax_;
@@ -1004,7 +1079,7 @@ void PeerExperts::cpu_loop() {
     auto last = std::chrono::steady_clock::now();
     while (!cpu_stop_) {
         if (*in_flag == done) {
-            _mm_pause();
+            ncx_cpu_pause();
             if ((++idle & 4095u) == 0 && std::chrono::steady_clock::now() - last > std::chrono::milliseconds(200))
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));  // no token is running
             continue;
@@ -1060,9 +1135,9 @@ void PeerExperts::cpu_loop() {
             }
         }
         ++cpu_steps_;
-        _mm_sfence();
+        std::atomic_thread_fence(std::memory_order_release);
         *cpu_flag = want;
-        _mm_mfence();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         done = want;
         if (cpu_steps_ % (uint64_t)(n_moe_ * 400) == 0) {
             static uint64_t lc = 0, ls = 0;
