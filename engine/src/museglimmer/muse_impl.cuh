@@ -1591,7 +1591,7 @@ void embed(const Model& m, int tok, float* dst) {
 }
 
 /// The same walk as k_gemv_iq4 over one tensor, with the dequant stripped: separates bytes/t from unpack ALU.
-__global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, float* y, int n_out, int rp) {
+[[maybe_unused]] __global__ void k_gemv_iq4_raw(const uint8_t* W, size_t row_bytes, int n_in, float* y, int n_out, int rp) {
     const int rowi = blockIdx.x * kGemvRows + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (rowi >= n_out) return;
     const uint8_t* row = W + (size_t) rowi * row_bytes;
@@ -1786,7 +1786,7 @@ struct BTime {
 
 /// n tokens at positions s.pos .. s.pos+n-1 in one pass (the batched-prefill form of forward): every projection is
 /// a GEMM over the rows, attention one row at a time against the cache; the last row's logits in s.logits.
-void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true) {
+[[maybe_unused]] void forward_batch(const Model& m, State& s, const int* toks, int n, bool want_logits = true) {
     if (n <= 0) return;
     if (n > s.batch) {
         std::fprintf(stderr, "muse-ref: forward_batch of %d rows into a %d-row workspace\n", n, s.batch);

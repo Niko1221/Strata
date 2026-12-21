@@ -588,7 +588,7 @@ int serve(const Model& m, const State& state0, int chunk) {
                          proposed, accepted, reuse);
         }
         std::printf("DONE %lld %d %.1f %.1f %s %d %d %zu\n", produced, (int) r.ids.size(), prompt_ms,
-                    total_ms - prompt_ms, finish, accepted, proposed, g_dflash ? reuse : size_t{0});
+                    total_ms - prompt_ms, finish, accepted, proposed, reuse);   // the reuse is measured independently of DFlash
         std::fflush(stdout);
         // the cache holds what was fed; a non-finite row leaves nothing a later turn may trust
         if (ring) oldest_swa = std::max(oldest_swa, s.pos - ring);
