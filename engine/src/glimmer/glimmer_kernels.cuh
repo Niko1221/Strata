@@ -5254,6 +5254,8 @@ __global__ void __launch_bounds__(256, 2) k_gqa_flash_tc_prefill_kvq_q8t_async(
     (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
     (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)kv_cap; (void)scale;
 #endif
+}
+
 // In-place KV compaction for accepted DFlash-2 tree path (safe because path_nodes[i] >= i).
 // Grid: (n_kv), Block: 128 (head_dim=128)
 __global__ void k_compact_tree_kv_fp16(
