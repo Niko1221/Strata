@@ -93,6 +93,11 @@ class Policy(unittest.TestCase):
             self.assertIsNone(G.judge(name, obj, "", False, False, True), (name, obj))
         self.assertIsNotNone(G.judge("ncx::cpux::quant_act_code_avx2(float const*, int, int, signed char*, signed char*, signed char*, float*, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
         self.assertIsNotNone(G.judge("ncx::cpux::rows_dot_q_avx2(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
+        self.assertIsNone(G.judge("ncx::cpux::ncx_avxvnni::rows_dot_q_impl(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
+        self.assertIsNone(G.judge("ncx::cpux::ncx_avxvnni::rows_dot_q_impl(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", None, "", False, False, True))
+        self.assertIsNotNone(G.judge("ncx::cpux::ncx_avx2_plain::rows_dot_q_impl(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge("ncx::cpux::ncx_avx2_plain::rows_dot_q_impl(ncx::cpux::Tables const&, int, unsigned char const*, int, int, int, int, float const*, ncx::cpux::QAct const&, float*)", None, "", False, False, True))
+        self.assertIsNotNone(G.judge("ncx::cpux::(anonymous namespace)::helper()", "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
 
 
 if __name__ == "__main__":

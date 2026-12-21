@@ -51,15 +51,17 @@ WIDE_PUBLIC = {
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
                 "q4_moe_cpu_rdna23_avx512.cpp", "nc_cpu_mxfp4_avx512.cpp", "sk_codecs_avx512.cpp",
-                "ncx_cpu_expert_avx512.cpp", "ncx_cpu_expert_avx512vnni.cpp", "ncx_cpu_expert_avx2q.cpp")
+                "ncx_cpu_expert_avx512.cpp", "ncx_cpu_expert_avx512vnni.cpp")
+# Baseline-compiled TUs carrying per-function target("avxvnni") entry points: only named wide entry points/namespaces are allowed.
+MIXED_WIDE_OBJECTS = ("ncx_cpu_expert_avx2q.cpp",)
 # Tier-scoped namespace prefixes whose non-weak entry points are compiled in a dedicated wide-ISA TU and reached
 # strictly behind a runtime CPU feature check (e.g. sk_dispatch.cpp / nc_sk_dispatch.cpp).
 def _matches_wide_ns(name: str) -> bool:
-    if name.startswith("strata::quant::sk::avx512::"):
+    if name.startswith("strata::quant::sk::avx512::") or "ncx::cpux::ncx_avxvnni::" in name:
         return True
     if name.startswith("?"):
         q = name.find("@")
-        if q > 1 and name[q:].startswith("@avx512@sk@quant@strata@@"):
+        if q > 1 and (name[q:].startswith("@avx512@sk@quant@strata@@") or "@ncx_avxvnni@cpux@ncx@@" in name[q:]):
             return True
     return False
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
@@ -67,7 +69,7 @@ def _matches_wide_ns(name: str) -> bool:
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
 # illegal instruction before main, with nothing in the log).  The initialisers must not exist: constexpr tables, or
 # function-local statics read behind the CPU check.
-INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp", "q4s_avx2.cpp")
+INIT_FREE_OBJECTS = WIDE_OBJECTS + MIXED_WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp", "q4s_avx2.cpp")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
@@ -108,8 +110,14 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
     anon = ("(anonymous namespace)" in name) or ("?A0x" in name)
     if weak:
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
-    if obj is not None and not any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS):
+    in_wide = obj is not None and any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS)
+    in_mixed = obj is not None and any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in MIXED_WIDE_OBJECTS)
+    if obj is not None and not in_wide and not in_mixed:
         return "wide-ISA code outside the wide-ISA translation units (object %s)" % obj
+    if in_mixed and not in_wide:
+        if base in WIDE_PUBLIC or _matches_wide_ns(name):
+            return None
+        return "wide-ISA code outside the allowed AVX-VNNI entry points in mixed object %s" % obj
     if anon or base in WIDE_PUBLIC or _matches_wide_ns(name):
         return None
     return "wide-ISA code in an unlisted public function"

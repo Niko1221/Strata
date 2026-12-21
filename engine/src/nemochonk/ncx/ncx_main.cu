@@ -1921,13 +1921,13 @@ void Engine::alloc_row_scratch(size_t T) {
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
 #if !defined(STRATA_USE_HIP)
-    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
+    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_f16 && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
 #else
     const bool skip_xs_ha = false;
 #endif
     const bool grouped_takes_pp = !no_grp_env && !f16tc && (acfg.grouped_dp4a || (acfg.grouped_prefill && (i8_active || bw_active)));
     const bool aq_two_plane = pp_aliasing
-        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active || (!grouped_takes_pp && acfg.expert_i8 >= 2))
+        ? (acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || bw_active || acfg.expert_i8 >= 2)
         : (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = aq_two_plane ? 8192u : 4096u;
     const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
@@ -2014,14 +2014,15 @@ void Engine::alloc_row_scratch(size_t T) {
         // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
         // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
         // pp.early can hold resident outputs across the mixer; inside pp_begin (pp.early == false) xs.y aliases too.
-        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        const bool alias_xs_y = pp_aliasing && !peer && peer_dev < 0;
+        if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
         xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
-        if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        if (alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t exp_end = arena_used;
         if (exp_end > mix_ffn_end) {
             // Re-place the small permanent buffers above max(mix_ffn_end, exp_end) so they never overlap xs.*.
@@ -2034,7 +2035,7 @@ void Engine::alloc_row_scratch(size_t T) {
             d_znorm = dalloc<bf16>(T * LAT);
             xs.zp = dalloc<float>(T * LAT);
             xs.zh = dalloc<float>(T * LAT);
-            if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+            if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         } else {
             arena_used = after_perm;
         }
@@ -2145,9 +2146,10 @@ void Engine::setup_experts() {
         planned_bytes = used_now;
         d_sec4 = nullptr;
         bytes_experts = 0;
-        d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
-        CK(cudaMemcpy(d_tab_all, tab.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        d_exp = dalloc<ncx::ExpDesc>(tab.size());
+        CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
         std::fprintf(stderr, "[ncx] experts: none on this layer-split stage\n");
+        return;
     } else if (tier.full) {
         planned_bytes = used_now + n4;
         d_sec4 = dalloc<uint8_t>((size_t)n4, &bytes_experts);

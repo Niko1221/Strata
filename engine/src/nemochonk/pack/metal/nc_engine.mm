@@ -361,7 +361,17 @@ struct Engine {
         }
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
-        if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
+        if (!Sa || !Sb || !X || !XH || !XS || !PROJ || !CO ||
+            !QN || !KN || !BETA || !DECAY || !OG || !U || !UH || !UPD ||
+            !QB || !KB || !VB || !IKR || !QIN || !QI || !WI ||
+            !SEL || !SCORES || !ATT || !ATTH || !RL || !IDX || !WGT ||
+            !ZIN || !ZINH || !HQ || !AQ || !AHQ || !YQ || !AQH || !AHQH ||
+            !ZN || !XSH || !ZNH || !UPD2 || !HD || !HDH || !SH || !SHH ||
+            !MCNT || !MCUR || !MOFF || !MMETA || !MTILES || !MORD ||
+            !IDS || !LOGITS || !PV || !PI || !OUTTOK || !CONVALL || !RECALL) {
+            err = "scratch allocation failed";
+            return false;
+        }
         return true;
     }
 
@@ -502,10 +512,15 @@ struct Engine {
     id<MTLBuffer> XHH = nil, WHH = nil;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
 
-    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M, bool acc) {
-        if (!XHH) {
-            XHH = nb(size_t(TMAX) * 12288 * 2);
-            WHH = nb(size_t(58) * 1000 * 1000 * 2);
+    bool mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M, bool acc) {
+        if (!XHH || !WHH) {
+            if (!XHH) XHH = nb(size_t(TMAX) * 12288 * 2);
+            if (!WHH) WHH = nb(size_t(58) * 1000 * 1000 * 2);
+            if (!XHH || !WHH) {
+                XHH = nil;
+                WHH = nil;
+                return false;
+            }
         }
         GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
         PSO_SET("nc_f2h");
@@ -538,11 +553,13 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     id<MTLBuffer> WHF = nil;
-    void mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+    bool mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
         if (!WHF) WHF = nb(size_t(2) * 1000 * 1000 * 4);
+        if (!WHF) return false;
         GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
         PSO_SET("nc_dequant_f");
         [E setBuffer:sec1 offset:w.off atIndex:0];
@@ -566,14 +583,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     void gemv(const Tensor& w, id<MTLBuffer> x, size_t xoff, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy,
               uint32_t M, bool acc, bool exact = false) {
         if (use_mps && exact && !acc && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 2000000ull) {
-            mps_gemm_f32(w, x, ldx, y, M);
-            return;
+            if (mps_gemm_f32(w, x, ldx, y, M)) return;
         }
         if (use_dense_mpp && use_mpp && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
             const uint32_t bm = (M >= 64) ? 64u : 32u;
@@ -590,8 +607,7 @@ struct Engine {
         }
         if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
-            mps_gemm(w, x, ldx, y, M, acc);
-            return;
+            if (mps_gemm(w, x, ldx, y, M, acc)) return;
         }
         if (!exact && M >= gemm_min_m && w.code != 0) {
             const bool big = force_bm ? (force_bm == 64) : (M >= 64);

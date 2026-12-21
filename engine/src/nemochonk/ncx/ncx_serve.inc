@@ -112,14 +112,19 @@ static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
 }
 
 static void ncx_ckpt_restore_stage(Engine& e, const NcxCkpt& c, size_t& off) {
+    const size_t lb = ncx_ckpt_layer_bytes();
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
+        if (off + lb > c.blob.size()) {
+            std::fprintf(stderr, "[ncx] conv cache checkpoint size mismatch; skipping layer restore\n");
+            break;
+        }
         const uint8_t* b = c.blob.data() + off;
         CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.gdp.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
-        off += ncx_ckpt_layer_bytes();
+        off += lb;
     }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
@@ -260,19 +265,35 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     CK(cudaStreamSynchronize(e.st));
 }
 
-static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck) {
+static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_out) {
+    h2d_out = 0;
     const int pc = (int)ck.toks.size();
+    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    if (pc < 0 || p.saved_len < pc) {
+        std::fprintf(stderr, "[ncx] conv cache size mismatch; skipping restore\n");
+        e.reset();
+        e.mtp.reset_ring(0);
+        return false;
+    }
+    const size_t saved_kc_b = (size_t)p.saved_len * kv_rb;
+    const size_t saved_vc_b = saved_kc_b;
+    const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
+    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b;
+    size_t n_dsa = 0, n_gdp = 0;
+    for (const auto& l : e.L) { if (l.mixer == 2) ++n_dsa; else if (l.mixer == 1) ++n_gdp; }
+    if (e.nxt) for (const auto& l : e.nxt->L) { if (l.mixer == 1) ++n_gdp; }
+    if (p.dsa_kv.size() != n_dsa * saved_lb || ck.blob.size() != n_gdp * ncx_ckpt_layer_bytes()) {
+        std::fprintf(stderr, "[ncx] conv cache size mismatch; skipping restore\n");
+        e.reset();
+        e.mtp.reset_ring(0);
+        return false;
+    }
     e.reset();
     e.mtp.reset_ring(0);
     if (e.kv_elastic) {
         if (!e.ensure_kv_for(pc)) { std::fprintf(stderr, "elastic KV: out of memory restoring %d tokens\n", pc); std::exit(5); }
     }
     e.kv_ensure(pc);
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
-    const size_t saved_kc_b = (size_t)p.saved_len * kv_rb;
-    const size_t saved_vc_b = saved_kc_b;
-    const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
-    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b;
     const size_t copy_kc_b = (size_t)pc * kv_rb;
     const size_t copy_vc_b = copy_kc_b;
     const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
@@ -290,17 +311,22 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
         const size_t kb = (size_t)p.mtp_w * ATT_HD;
         const size_t sb = (size_t)p.mtp_w * sizeof(float);
-        CK(cudaMemcpyAsync(e.mtp.kc_i8, p.mtp_ring.data(), kb, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(e.mtp.vc_i8, p.mtp_ring.data() + kb, kb, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(e.mtp.ks_f32, p.mtp_ring.data() + 2 * kb, sb, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(e.mtp.vs_f32, p.mtp_ring.data() + 2 * kb + sb, sb, cudaMemcpyHostToDevice, e.st));
-        e.mtp.mpos_lo = p.mtp_mpos_lo;
-        e.mtp.ring_max_written = p.mtp_ring_max;
-        h2d_bytes += p.mtp_ring.size();
+        if (p.mtp_ring.size() == 2 * kb + 2 * sb) {
+            CK(cudaMemcpyAsync(e.mtp.kc_i8, p.mtp_ring.data(), kb, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(e.mtp.vc_i8, p.mtp_ring.data() + kb, kb, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(e.mtp.ks_f32, p.mtp_ring.data() + 2 * kb, sb, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(e.mtp.vs_f32, p.mtp_ring.data() + 2 * kb + sb, sb, cudaMemcpyHostToDevice, e.st));
+            e.mtp.mpos_lo = p.mtp_mpos_lo;
+            e.mtp.ring_max_written = p.mtp_ring_max;
+            h2d_bytes += p.mtp_ring.size();
+        } else {
+            std::fprintf(stderr, "[ncx] conv cache MTP ring size mismatch; skipping MTP ring restore\n");
+        }
     }
     ncx_ckpt_restore(e, ck);
     h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
-    return h2d_bytes;
+    h2d_out = h2d_bytes;
+    return true;
 }
 
 #include "ncx_conv_disk.inc"
@@ -746,28 +772,38 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
-            const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt);
-            reused = (int)best_parked_ckpt->toks.size();
-            live = best_parked_ckpt->toks;
-            live_imgs = new_live_imgs;
-            cks.clear();
-            for (const auto& c : best_parked->ckpts) {
-                if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
-                    ncx_imgs_match_live(c.imgs, live_imgs)) {
-                    NcxCkpt copy = c;
-                    copy.used = ++clock;
-                    cks.push_back(std::move(copy));
+            size_t h2d_bytes = 0;
+            if (ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes)) {
+                reused = (int)best_parked_ckpt->toks.size();
+                live = best_parked_ckpt->toks;
+                live_imgs = new_live_imgs;
+                cks.clear();
+                for (const auto& c : best_parked->ckpts) {
+                    if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size() &&
+                        ncx_imgs_match_live(c.imgs, live_imgs)) {
+                        NcxCkpt copy = c;
+                        copy.used = ++clock;
+                        cks.push_back(std::move(copy));
+                    }
                 }
+                while ((int)cks.size() > max_ckpts) {
+                    size_t v = 0;
+                    for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
+                    cks.erase(cks.begin() + (long)v);
+                }
+                std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+                             reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
+                disk_conv.reset();  // the file stays on disk; free the host copy now
+                std::printf("RESUME %d\n", reused);
+            } else {
+                have_prev = false;
+                mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;
+                reused = 0;
+                live.clear();
+                live_imgs = new_live_imgs;
+                cks.clear();
+                disk_conv.reset();
             }
-            while ((int)cks.size() > max_ckpts) {
-                size_t v = 0;
-                for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
-                cks.erase(cks.begin() + (long)v);
-            }
-            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
-                         reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
-            disk_conv.reset();  // the file stays on disk; free the host copy now
-            std::printf("RESUME %d\n", reused);
         } else if (best) {
             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
             if (!best->mtp_ok) mtp_live = false;

@@ -436,12 +436,18 @@ PeerExperts::~PeerExperts() {
     }
     cudaSetDevice(dev1_);
     cudaStreamSynchronize(s1_);
+    for (int t = 0; t <= kDirectMaxT; ++t) {
+        if (gexec1_[t]) { cudaGraphExecDestroy((cudaGraphExec_t)gexec1_[t]); gexec1_[t] = nullptr; }
+    }
+    if (d_c1_) { cudaFree(d_c1_); d_c1_ = nullptr; }
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
     cudaFree(xs1_.aq); cudaFree(xs1_.as);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
+    if (d_c0_) { cudaFree(d_c0_); d_c0_ = nullptr; }
+    if (mb_) { cudaFreeHost(mb_); mb_ = nullptr; }
     cudaFree(d_sec0_); cudaFree(d_tab0_); cudaFree(d_own1_); cudaFree(d_yp0_);
     if (h_disp_) cudaFreeHost(h_disp_);
     if (h_ret_) cudaFreeHost(h_ret_);
@@ -695,8 +701,14 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
         if (pc_slot_g_[(size_t)s] >= 0) { pc_demote(s, st0); ++pc_evicted_; }
     }
     for (int i = 0; i < kPcStage; ++i) {
-        if (pc_stage_state_[i].load() == 3 && (!pc_stage_ev_[i] || cudaEventQuery(pc_stage_ev_[i]) == cudaSuccess))
-            pc_stage_state_[i] = 0;
+        if (pc_stage_state_[i].load() == 3) {
+            if (pc_stage_ev_[i]) {
+                if (cudaEventQuery(pc_stage_ev_[i]) == cudaSuccess) pc_stage_state_[i] = 0;
+            } else {
+                PCK_FATAL(cudaStreamSynchronize(st0));
+                pc_stage_state_[i] = 0;
+            }
+        }
     }
     int done = 0;
     for (int i = 0; i < kPcStage && done < pc_per_token_; ++i) {
@@ -711,8 +723,13 @@ void PeerExperts::pc_apply(cudaStream_t st0, int upto, int T) {
             continue;
         }
         pc_install(slot, g, h_pcs_ + (size_t)i * pc_slot_bytes_, st0);
-        if (pc_stage_ev_[i]) PCK_FATAL(cudaEventRecord(pc_stage_ev_[i], st0));
-        pc_stage_state_[i] = 3;
+        if (pc_stage_ev_[i]) {
+            PCK_FATAL(cudaEventRecord(pc_stage_ev_[i], st0));
+            pc_stage_state_[i] = 3;
+        } else {
+            PCK_FATAL(cudaStreamSynchronize(st0));
+            pc_stage_state_[i] = 0;
+        }
         ++pc_promoted_;
         ++done;
     }
@@ -1084,6 +1101,7 @@ void PeerExperts::cpu_loop() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));  // no token is running
             continue;
         }
+        std::atomic_thread_fence(std::memory_order_acquire);
         idle = 0;
         last = std::chrono::steady_clock::now();
         const uint32_t want = done + 1;

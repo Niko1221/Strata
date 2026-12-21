@@ -288,8 +288,12 @@ bool Engine::load_dmtp(const std::string& path) {
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
-    m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
-    CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    if (!cdesc.empty()) {
+        m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
+        CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+    } else {
+        m.d_gdp_commit = nullptr;
+    }
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;

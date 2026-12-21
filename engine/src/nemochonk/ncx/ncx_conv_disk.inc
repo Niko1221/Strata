@@ -161,9 +161,14 @@ public:
         namespace fs = std::filesystem;
         Entry& en = entries_[idx];
         FILE* f = std::fopen(en.path.string().c_str(), "rb");
+        if (!f) {
+            p = NcxParkedConv();
+            err = "open failed";
+            return false;
+        }
         Entry hdr;
         uint64_t plen = 0, phash = 0;
-        bool ok = f && read_header(f, hdr, plen, phash) && hdr.toks == en.toks && hdr.ck_lens == en.ck_lens;
+        bool ok = read_header(f, hdr, plen, phash) && hdr.toks == en.toks && hdr.ck_lens == en.ck_lens;
         uint64_t h = ok ? header_meta_hash(hdr) : id_hash_;
         auto rd = [&](void* dst, size_t n) { ok = ok && get_big(f, dst, n); if (ok) h = ncxd_hash64(dst, n, h); };
         int32_t sc[5] = {0, 0, 0, 0, 0};
