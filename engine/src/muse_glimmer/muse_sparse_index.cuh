@@ -16,7 +16,7 @@ struct MusePageWindow {
 // One CTA per 128-element vector. Keep the serial square-sum order and
 // the key's four quarter-contributions identical to muse_index_update.
 static __global__ void muse_active_update(float* qk, float* keys, const float* norms,
-                                           MusePageWindow window, float eps) {
+                                           MusePageWindow window, float eps, float* partial = nullptr) {
     int pos=window.pos();
     const int h=blockIdx.x, d=threadIdx.x;
     float* out;
@@ -24,6 +24,7 @@ static __global__ void muse_active_update(float* qk, float* keys, const float* n
     if (h==4) {
         out=keys+(pos/4)*128;
         v=__fadd_rn(pos%4 ? out[d] : 0.f,__fmul_rn(qk[512+d],.25f));
+        if (partial) partial[d]=v;
         if (pos%4!=3) { out[d]=v; return; }
         pos-=3;
         norms+=128;
@@ -229,11 +230,12 @@ inline void active_select(const float* q, const float* keys, uint64_t* ranks, ui
 // The caller admits batches entirely beyond the first 513 complete pages.
 inline void active_select_rows(float* projected, float* keys, const float* norms, int pos, int rows,
                                float eps, const int* cursor, uint64_t* ranks, uint8_t* masks,
-                               size_t stride, MuseCone* cone, float* scores, cudaStream_t stream, int* ids=nullptr) {
+                               size_t stride, MuseCone* cone, float* scores, cudaStream_t stream, int* ids=nullptr,
+                               float* partial=nullptr) {
     for (int j=0;j<rows;++j) {
         float* row=projected+640*j;
         const MusePageWindow w{cursor ? j : pos+j,cursor};
-        muse_active_update<<<5,128,0,stream>>>(row,keys,norms,w,eps);
+        muse_active_update<<<5,128,0,stream>>>(row,keys,norms,w,eps,partial ? partial+128*j : nullptr);
         active_select(row,keys,ranks,masks+size_t(j)*stride,w,stride,cone,scores,stream,ids ? ids+512*j : nullptr);
     }
 }

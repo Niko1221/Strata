@@ -17,6 +17,7 @@
 #include "muse_glimmer_cuda.hpp"
 #include "placement.hpp"
 #include "muse_split.hpp"
+#include "muse_history.hpp"
 #include "muse_index.hpp"
 
 #include "strata/quant/dequant.hpp"
@@ -747,6 +748,23 @@ int dot_check(const std::string& path, const std::string& name, int64_t nrows) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    {
+        using namespace strata::muse_glimmer;
+        int64_t draft[8]{};
+        const int32_t cycle[] = {8,3,1,3,1,3};
+        const int32_t none[] = {0,1,2,3,4,5,6};
+        const int32_t copied[] = {1,2,3,4,5,6,7,8,9,0,1,2,3};
+        check(muse_history_proposal(cycle,draft) && draft[0]==3 && draft[1]==1 && draft[7]==1,
+              "overlapping suffix match repeats the observed period");
+        check(!muse_history_proposal(none,draft) && !muse_history_proposal({},draft),
+              "unseen suffixes stay on scalar decoding");
+        check(muse_history_proposal(copied,draft) && draft[0]==3 && draft[1]==4 && draft[7]==0,
+              "a nonoverlapping suffix copies its continuation");
+        int64_t predicted[]={4,5,6,7,8,9,0,3};
+        check(muse_verified_prefix(draft,predicted)==8, "a complete match returns the final target prediction");
+        predicted[2]=3;
+        check(muse_verified_prefix(draft,predicted)==3, "first target mismatch terminates the verified prefix");
+    }
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
     if (argc == 4 && std::string(argv[1]) == "--dequant-check") return dequant_check(argv[2], argv[3]);
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--dot-check")
@@ -1272,6 +1290,65 @@ int main(int argc, char** argv) {
     }
 #ifdef STRATA_HAVE_MUSE_GLIMMER_CUDA
     {
+        TempDir tmp;
+        const auto cfg = config_with(tmp.path,"verify.gguf",Dims{4,256,8,2,32,256,16},16);
+        MapWeights w;
+        fill_from_layout(w,cfg.g);
+        const char* key = "STRATA_MUSE_LOOKUP";
+        const char* saved = std::getenv(key);
+        const std::string prior = saved ? saved : "";
+        const bool present = saved!=nullptr;
+        auto toggle = [&](const char* value) {
+#ifdef _WIN32
+            _putenv_s(key,value ? value : "");
+#else
+            if (value) setenv(key,value,1); else unsetenv(key);
+#endif
+        };
+        toggle("1");
+        auto exercise = [&](int device, int second) {
+            std::string err;
+            auto m=strata::muse_glimmer::make_cuda_model(cfg,w,device,err,nullptr,second);
+            if (!m) { std::fprintf(stderr,"verification fixture: %s\n",err.c_str()); return false; }
+            if (m->prefill_width()<8) return m->verify_width()==0;
+            if (m->verify_width()!=8) return false;
+            // A deliberately wrong input at 'keep' must leave the exact
+            // same next-step logits as the corresponding scalar history.
+            std::vector<float> reference[9],scratch;
+            int64_t truth[10]{3};
+            for (int i=0;i<9;++i) {
+                if (!m->step(truth[i],reference[i],err)) return false;
+                truth[i+1]=std::max_element(reference[i].begin(),reference[i].end())-reference[i].begin();
+            }
+            for (size_t keep=1;keep<=8;++keep) {
+                m->reset();
+                int64_t ids[8],pred[8]{};
+                std::copy_n(truth,8,ids);
+                if (keep<8) ids[keep]=(ids[keep]+1)%cfg.g.n_vocab;
+                size_t accepted=0;
+                if (!m->verify_history(ids,pred,accepted,scratch,err) || accepted!=keep ||
+                    m->position()!=(int64_t)keep || !std::equal(pred,pred+keep,truth+1) ||
+                    !m->step(truth[keep],scratch,err) || scratch!=reference[keep]) return false;
+            }
+            m->reset();
+            int64_t preds[8]{};
+            size_t n=0;
+            return !m->verify_history({truth,7},preds,n,scratch,err) && m->position()==0;
+        };
+        const auto devices=strata::muse_glimmer::cuda_devices();
+        const auto* only=std::getenv("STRATA_MUSE_GLIMMER_DEVICE");
+        auto eligible=[](const auto& d) {
+            const int sm=d.compute_major*10+d.compute_minor;
+            return sm==86 || sm==120;
+        };
+        for (const auto& dev : devices)
+            if ((!only || dev.index==std::atoi(only)) && eligible(dev))
+                check(exercise(dev.index,-1),"greedy verification and rollback lengths 1..8 on "+dev.name);
+        if (!only && devices.size()>=2 && eligible(devices[0]) && eligible(devices[1]))
+            check(exercise(devices[0].index,devices[1].index),"greedy verification and rollback on two GPUs");
+        toggle(present ? prior.c_str() : nullptr);
+    }
+    {
         // The actual attention shape in a small synthetic residual model.
         // Cross graph capture boundaries, then return to a short prompt.
         TempDir tmp;
@@ -1310,13 +1387,15 @@ int main(int argc, char** argv) {
             return true;
         };
         const auto devs=strata::muse_glimmer::cuda_devices();
+        const auto* only=std::getenv("STRATA_MUSE_GLIMMER_DEVICE");
         for (const auto& dev:devs) {
+            if (only && dev.index!=std::atoi(only)) continue;
             std::vector<float> ref,got;
             const bool ok=exercise(dev.index,-1,"0",ref) && exercise(dev.index,-1,"1",got);
             check(ok && !ref.empty() && got==ref,
                   "D128 32Q/2K parallel attention, graph threshold and reset on "+dev.name);
         }
-        if (devs.size()>=2) {
+        if (!only && devs.size()>=2) {
             std::vector<float> ref,got;
             check(exercise(devs[0].index,devs[1].index,"0",ref) &&
                   exercise(devs[0].index,devs[1].index,"1",got) && !ref.empty() && got==ref,

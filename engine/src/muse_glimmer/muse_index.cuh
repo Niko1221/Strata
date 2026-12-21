@@ -12,6 +12,20 @@ struct MuseCone {
     unsigned skipped;
 };
 
+// Each row of partial holds the open page sum immediately after that
+// row. Completed pages before the retained prefix cannot have changed.
+inline cudaError_t muse_index_restore(float* keys, const float* partial, MuseCone* cone,
+                                       int64_t end, size_t keep, cudaStream_t stream) {
+    if (end%4) {
+        const auto status = cudaMemcpyAsync(keys+(end/4)*128, partial+(keep-1)*128,
+                                             128*sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        if (status!=cudaSuccess) return status;
+    }
+    // Drop any bound calculated from a rejected query. Zero live scores
+    // force a full scan on the next query and a fresh maximum key norm.
+    return cone ? cudaMemsetAsync(cone,0,sizeof(MuseCone),stream) : cudaSuccess;
+}
+
 static __global__ void muse_cone_prepare(MuseCone* c, const float* q, const float* keys, int pages) {
     if (threadIdx.x) return;
     for (int i=c->pages; i<pages; ++i) {
@@ -72,7 +86,8 @@ static __global__ void muse_index_update(float* qk, float* keys, const float* no
 // Each CTA owns one page. Keep both the quarter-sum order and the serial
 // FP32 square sum of muse_index_update, including across batch boundaries.
 static __global__ void muse_index_append_keys(const float* projected, float* keys, const float* norms,
-                                               int start, int rows, float eps, const int* cursor) {
+                                               int start, int rows, float eps, const int* cursor,
+                                               float* partial = nullptr) {
     if (cursor) start = *cursor;
     const int page = start / 4 + (int) blockIdx.x;
     const int first = 4 * page, stop = min(start + rows, first + 4);
@@ -80,8 +95,10 @@ static __global__ void muse_index_append_keys(const float* projected, float* key
     const int d = threadIdx.x;
     float* out = keys + 128 * page;
     float v = start > first ? out[d] : 0.f;
-    for (int p = max(start, first); p < stop; ++p)
+    for (int p = max(start, first); p < stop; ++p) {
         v = __fadd_rn(v, __fmul_rn(projected[(p - start) * 128 + d], .25f));
+        if (partial) partial[(p - start) * 128 + d] = v;
+    }
     if (stop != first + 4) {
         out[d] = v;
         return;

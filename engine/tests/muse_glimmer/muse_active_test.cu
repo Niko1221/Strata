@@ -213,6 +213,53 @@ void verify_batched(State& old,State& fast,bool bound,bool tie,cudaStream_t s) {
     ck(cudaFree(ids)); ck(cudaFree(packed)); ck(cudaGraphExecDestroy(exec));
 }
 
+// Every possible truncation of an eight-token verification at all four
+// page offsets. Compare against a scalar reference that never saw rejected
+// rows. Then append four different keys to close any open page.
+void verify_rollback(State& old, State& fast, cudaStream_t s) {
+    float* partial=alloc<float>(8*128);
+    float* keys=alloc<float>(8*128);
+    for (const bool active : {false,true})
+        for (int offset=0;offset<4;++offset) for (int keep=1;keep<8;++keep) {
+            const int start=(active ? 2052 : 4)+offset;
+            auto ref=make_index(start/4+1,false);
+            old.start(ref,s); fast.start(ref,s);
+            std::vector<float> data(12*640),packed(8*128);
+            for (auto& v:data) v=random_value();
+            for (int j=0;j<8;++j) std::copy_n(data.data()+640*j+512,128,packed.data()+128*j);
+            put(old.q,data.data(),data.size(),s); put(fast.q,data.data(),data.size(),s);
+            put(fast.cursor,&start,1,s);
+            if (active) {
+                active_select_rows(fast.q,fast.keys,fast.norm,0,8,eps,fast.cursor,fast.ranks,fast.mask,
+                                   capacity,fast.cone,fast.scores,s,nullptr,partial);
+            } else {
+                put(keys,packed.data(),packed.size(),s);
+                muse_index_append_keys<<<3,128,0,s>>>(keys,fast.keys,fast.norm,0,8,eps,fast.cursor,partial);
+            }
+            for (int j=0;j<keep;++j)
+                muse_index_update<<<1,5,0,s>>>(old.q+640*j,old.keys,old.norm,start+j,eps);
+            const int end=start+keep;
+            ck(muse_index_restore(fast.keys,partial,active ? fast.cone : nullptr,end,keep,s));
+            size_t words=size_t((end+3)/4)*128;
+            require(read(old.keys,words,s)==read(fast.keys,words,s),"restore partial page",end);
+            for (int j=0;j<4;++j) {
+                const int p=end+j;
+                if (active) {
+                    old.run(p,8+j,false,false,false,true,s);
+                    fast.run(p,8+j,true,true,false,true,s);
+                    const size_t pages=size_t((p+1)/4)+1;
+                    require(read(old.mask,pages,s)==read(fast.mask,pages,s),"restore active mask",p);
+                } else {
+                    muse_index_update<<<1,5,0,s>>>(old.q+640*(8+j),old.keys,old.norm,p,eps);
+                    muse_index_update<<<1,5,0,s>>>(fast.q+640*(8+j),fast.keys,fast.norm,p,eps);
+                }
+                words=size_t(p/4+1)*128;
+                require(read(old.keys,words,s)==read(fast.keys,words,s),"append after rollback",p);
+            }
+        }
+    ck(cudaFree(keys)); ck(cudaFree(partial));
+}
+
 void compare_attention(int rows, int complete, cudaStream_t s, int position=-1) {
     const bool sparse=position<0;
     const int window=sparse?0:2048;
@@ -436,6 +483,8 @@ int main() {
         for (int n:{1,8}) for (int pos:{0,7,15,31,63,127,255,511,1023,2047,3074})
             compare_attention(n,0,s,pos);
         for (int n:{1,8}) for (int pages:{513,1024,4096}) bench_qsa(old,fast,n,pages,s);
+        verify_rollback(old,fast,s);
+        std::puts("PASS 56 QSA early and active rollback cases, four continuations each");
         ck(cudaStreamDestroy(s));
     }
 }

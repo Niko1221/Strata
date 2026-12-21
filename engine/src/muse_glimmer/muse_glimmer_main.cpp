@@ -15,9 +15,10 @@
 //       DONE <produced> <prompt> <prompt_ms> <decode_ms> <finish> ... line; STOP cancels.
 //
 // The sandwich attention block, the 3 sliding : 1 full pattern and the head are documented in
-// forward.hpp.  Batching and session reuse are not implemented yet.
+// forward.hpp. CUDA can batch prompt rows. Each GEN starts a fresh KV history.
 
 #include "forward.hpp"
+#include "muse_history.hpp"
 #include "direct_read.hpp"
 #include "muse_io_guard.hpp"
 #include "muse_file_guard.hpp"
@@ -413,6 +414,8 @@ struct Serve {
         std::mt19937_64 rng(smp.seed);
         std::vector<int32_t> hist(ids.begin(), ids.end());
         long long produced = 0;
+        int64_t proposal[Runner::kMaxPrefillRows], predicted[Runner::kMaxPrefillRows];
+        size_t pending = 0, verified = 0, calls = 0, returned = 0;
         const char* finish = "length";
         const auto d0 = Clock::now();
         for (;;) {
@@ -429,12 +432,37 @@ struct Serve {
                 break;
             }
             if (produced >= max_new) break;
+            if (pending < verified) {
+                picked = predicted[pending++];
+                continue;
+            }
+            const size_t width = greedy ? m.verify_width() : 0;
+            if (width >= 2 && width <= Runner::kMaxPrefillRows &&
+                max_new - produced >= 2 && ctx - m.position() >= (int64_t)width &&
+                muse_history_proposal(hist, {proposal, width})) {
+                if (!m.verify_history({proposal,width}, {predicted,width}, verified, logits, err) ||
+                    !verified || verified > width) {
+                    std::printf("ERR history verification: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                ++calls;
+                // Delivery still observes EOS, EOT, STOP and max_new one ID
+                // at a time. A new GEN always resets both KV caches.
+                verified = std::min(verified,size_t(max_new-produced));
+                returned += verified;
+                picked = predicted[0];
+                pending = 1;
+                continue;
+            }
             if (!next(nx)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 return;
             }
         }
+        if (calls) std::fprintf(stderr, "Muse history verification: %zu batches, %zu predictions delivered\n",
+                                calls,returned-(verified-pending));
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms,
                     ms_since(d0), finish, ids.size());
         std::fflush(stdout);

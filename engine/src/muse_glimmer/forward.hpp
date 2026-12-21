@@ -183,6 +183,14 @@ public:
     // step/step_top1 so the LM head and the chosen sampler run exactly once.
     static constexpr size_t kMaxPrefillRows = 8;
     virtual size_t prefill_width() const { return 1; }
+    // Exact greedy verification consumes only the accepted input prefix.
+    // A zero width disables proposals, including around a QSA phase change.
+    virtual size_t verify_width() const { return 0; }
+    virtual bool verify_history(std::span<const int64_t>, std::span<int64_t>,
+                                size_t&, std::vector<float>&, std::string& err) {
+        err = "Muse history verification unavailable";
+        return false;
+    }
     virtual bool prefill_many(std::span<const int64_t> ids, std::vector<float>& scratch, std::string& err) {
         for (const auto id : ids)
             if (!prefill_step(id, scratch, err)) return false;

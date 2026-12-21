@@ -11,9 +11,9 @@ namespace strata::muse_glimmer {
 // No weights or activation buffers are owned by the graph.
 class MuseGraphs {
     cudaStream_t capture_ = nullptr;
-    // Separate four shapes each for short prompts, parallel attention
-    // and active QSA. Never replay a prefix graph with sparse pages.
-    std::array<cudaGraphExec_t, 12> exec_{};
+    // Each attention phase has prompt, scalar KV, greedy, full-logit
+    // and multi-row verification shapes. Only verification writes every head.
+    std::array<cudaGraphExec_t, 15> exec_{};
     bool disabled_ = false;
     unsigned replays_ = 0;
     unsigned recordings_ = 0;

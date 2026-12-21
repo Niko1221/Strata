@@ -30,6 +30,7 @@
 
 #include "placement.hpp"
 #include "muse_split.hpp"
+#include "muse_history.hpp"
 #include "muse_qk.cuh"
 #include "muse_attention.cuh"
 #include "muse_index.hpp"
@@ -422,6 +423,15 @@ public:
             if (free_bytes < per_row * batch_ + V * sizeof(float) + (64u << 20)) batch_ = 1;
         }
         const int B = batch_;
+        // Allocate the additional head and QSA snapshots only when a
+        // resident runner requests greedy suffix proposals.
+        const auto* lookup = std::getenv("STRATA_MUSE_LOOKUP");
+        if (B == 8 && (sm_ == 86 || sm_ == 120) && lookup && !std::strcmp(lookup,"1") &&
+            V <= INT32_MAX / B && N >= 256) {
+            size_t bytes=0, total=0;
+            cuda_check(cudaMemGetInfo(&bytes,&total),"verification head capacity");
+            history_enabled_ = bytes > size_t(B) * (V + index_.size()*128) * sizeof(float) + (64u << 20);
+        }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
         const auto* active = std::getenv("STRATA_MUSE_QSA_PARALLEL");
         parallel_index_ = !index_.empty() && B > 1 && (sm_ == 86 || sm_ == 120) &&
@@ -454,6 +464,7 @@ public:
             for (auto& [layer, ix] : index_) {
                 // Positions 0..2050 touch pages 0..512. Reserve the partial
                 // page too so its first three keys survive the graph boundary.
+                if (history_enabled_) ix.partial = alloc(B * 128);
                 ix.capacity = 513;
                 ix.keys.reset(alloc_raw(ix.capacity * 128));
                 if (ix.cone) ix.scores.reset(alloc_raw(ix.capacity));
@@ -467,7 +478,8 @@ public:
         x_ = alloc(B * N); h_ = alloc(B * N); q_ = alloc(B * QW); z_ = alloc(B * QW);
         o_ = alloc(B * QW); aout_ = alloc(B * N);
         fg_ = alloc(B * (B > 1 && fused ? std::max<int64_t>(FF, 19968) : FF));
-        fu_ = alloc(B * FF); fd_ = alloc(B * N); logits_ = alloc(V);
+        fu_ = alloc(B * FF); fd_ = alloc(B * N);
+        logits_ = alloc((history_enabled_ && last_ == g.n_layers ? B : 1) * V);
         if (std::getenv("STRATA_MUSE_GLIMMER_TEST_OCCUPY") != nullptr) {
             // the test hook: both slots look occupied by not-yet-used tensors, so every streamed use
             // must take the cancel path (the state the real MoE-4 run once hit)
@@ -566,6 +578,58 @@ public:
         }
     }
     size_t prefill_width() const override { return (size_t) batch_; }
+
+    size_t verify_width() const override {
+        // Let the scalar step initialize each temporal bound at 2051.
+        if (!history_enabled_ || (!index_.empty() && pos_ + batch_ > 2051 &&
+                                  !(parallel_index_ && pos_ > 2051))) return 0;
+        return (size_t) batch_;
+    }
+
+    bool history_forward(std::span<const int64_t> ids, std::span<int64_t> predictions,
+                         std::vector<float>& scratch, std::string& err) {
+        if (ids.empty() || ids.size()!=verify_width() || ids.size()!=predictions.size()) {
+            err = "invalid Muse verification shape";
+            return false;
+        }
+        return forward_step(ids.front(), scratch, err, false, predictions.data(), ids);
+    }
+
+    bool finish_history(size_t submitted, size_t keep, std::string& err) {
+        if (!keep || keep>submitted || submitted>size_t(pos_)) {
+            err = "invalid Muse verified prefix";
+            return false;
+        }
+        const auto discarded = int64_t(submitted - keep);
+        if (!discarded) return true;
+        try {
+            cuda_check(cudaSetDevice(dev_), "history device");
+            const int64_t end = pos_ - discarded;
+            // The KV cache is position-addressed, never circular. Future
+            // writes replace rejected rows. The open QSA page is a running
+            // sum, so it must be restored even if the rejected suffix closed
+            // it. No completed page preceding the split can have changed.
+            for (auto& item : index_) {
+                auto& ix = item.second;
+                cuda_check(muse_index_restore(static_cast<float*>(ix.keys.get()), ix.partial,
+                                              pos_>2051 ? ix.cone : nullptr, end, keep, nullptr),
+                           "restore verified QSA prefix");
+            }
+            pos_ = end;
+            step_no_ -= discarded;
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    bool verify_history(std::span<const int64_t> ids, std::span<int64_t> predictions,
+                        size_t& keep, std::vector<float>& scratch, std::string& err) override {
+        if (!history_forward(ids,predictions,scratch,err)) return false;
+        keep = muse_verified_prefix(ids,predictions);
+        return finish_history(ids.size(),keep,err);
+    }
     bool prefill_many(std::span<const int64_t> ids, std::vector<float>& scratch, std::string& err) override {
         if (ids.empty()) return true;
         if (ids.size() > prefill_width() || ids.size() == 1)
@@ -625,8 +689,8 @@ public:
             bool submitted = false;
             if (cursor_ && (rows == 1 || rows == 8) && (index_.empty() || pos_ + rows <= 2051 || sparse)) {
                 muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
-                const int shape = sparse ? 8 : use_parallel_attention(rows) ? 4 : 0;
-                const int slot = shape + (rows == 8 ? 0 : kv_only ? 1 : best ? 2 : 3);
+                const int shape = sparse ? 10 : use_parallel_attention(rows) ? 5 : 0;
+                const int slot = shape + (rows == 8 ? (best ? 4 : 0) : kv_only ? 1 : best ? 2 : 3);
                 submitted = graphs_.submit(dev_, slot, [&](cudaStream_t stream) {
                     enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_);
                 });
@@ -659,18 +723,19 @@ public:
                 return true;
             }
             if (best) {
-                int id = -1;
                 cuda_check(cudaGetLastError(), "greedy selection");
-                cuda_check(cudaMemcpy(&id, x_, sizeof(id), cudaMemcpyDeviceToHost), "greedy token");
-                if (id < 0 || id >= V) throw std::runtime_error("invalid GPU token");
-                *best = id;
+                cuda_check(cudaMemcpy(ids, x_, rows*sizeof(*ids), cudaMemcpyDeviceToHost), "greedy token");
+                for (int j=0; j<rows; ++j) {
+                    if (ids[j] < 0 || ids[j] >= V) throw std::runtime_error("invalid GPU token");
+                    best[j] = ids[j];
+                }
             } else {
                 cuda_check(cudaGetLastError(), "a kernel launch");
                 logits.resize((size_t) V);
                 cuda_check(cudaMemcpy(logits.data(), logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost), "the logits");
             }
-            ++pos_;
-            ++step_no_;
+            pos_ += rows;
+            step_no_ += rows;
             return true;
         } catch (const std::exception& e) {
             err = e.what();
@@ -710,7 +775,8 @@ private:
                 active_select_rows(projected_,static_cast<float*>(ix.keys.get()),ix.norms,int(pos_),rows,
                                    cfg_.rms_eps,cursor,static_cast<uint64_t*>(ranks_.get()),
                                    static_cast<uint8_t*>(page_mask_.get()),mask_capacity_,ix.cone,
-                                   static_cast<float*>(ix.scores.get()),stream,page_ids_);
+                                   static_cast<float*>(ix.scores.get()),stream,page_ids_,
+                                   greedy && rows>1 ? ix.partial : nullptr);
                 masks = static_cast<const uint8_t*>(page_mask_.get());
             } else
 #endif
@@ -721,7 +787,8 @@ private:
                 k_gemv<<<dim3(128, rows), kThreads, kThreads * sizeof(float), stream>>>(
                     ix.projection + 512 * 6656, h_, projected_, 6656);
                 muse_index_append_keys<<<(rows + 6) / 4, 128, 0, stream>>>(
-                    projected_, static_cast<float*>(ix.keys.get()), ix.norms, (int) pos_, rows, cfg_.rms_eps, cursor);
+                    projected_, static_cast<float*>(ix.keys.get()), ix.norms, (int) pos_, rows, cfg_.rms_eps, cursor,
+                    greedy && rows>1 ? ix.partial : nullptr);
             } else if (indexed && (!per_row || (kv_only && l + 1 == g.n_layers))) {
                 for (int j = 0; j < rows; ++j) select_pages(it->second, h_ + j * N, pos_ + j);
             }
@@ -883,12 +950,16 @@ private:
             dump_hidden(l, N);
         }
         if (last_ != g.n_layers) return;
-        launch_rms_norm(x_, out_norm_, N, 1, 0.0f, stream);
+        launch_rms_norm(x_, out_norm_, N, rows, 0.0f, stream);
         gemv_t(out_, x_, logits_);
-        k_head_finalize<<<blocks_of(V), kThreads, 0, stream>>>(logits_, (int) V, cfg_.logit_softcap, cfg_.logit_scale);
+        k_head_finalize<<<blocks_of(rows*V), kThreads, 0, stream>>>(
+            logits_, (int)(rows*V), cfg_.logit_softcap, cfg_.logit_scale);
         if (greedy) {
-            ::strata::greedy::launch_top1(logits_, (int) V, reinterpret_cast<int*>(x_),
-                                          strata_greedy_blocks(sm_, (int) V, (int) N), stream);
+            // Each pass leaves its ID in scratch[0]. Advancing the base by
+            // one int preserves all prior results on the same CUDA stream.
+            for (int j=0; j<rows; ++j)
+                ::strata::greedy::launch_top1(logits_+j*V, (int) V, reinterpret_cast<int*>(x_)+j,
+                                              strata_greedy_blocks(sm_, (int) V, (int) N), stream);
         }
     }
 
@@ -896,6 +967,7 @@ private:
         const float* projection = nullptr;
         const float* norms = nullptr;
         DevPtr keys, scores;
+        float* partial = nullptr;
         MuseCone* cone = nullptr;
         size_t capacity = 0;
     };
@@ -1567,6 +1639,7 @@ private:
     float* key_batch_ = nullptr;
     float* value_batch_ = nullptr;
     int batch_ = 1;
+    bool history_enabled_ = false;
     MuseGraphs graphs_;
     int* cursor_ = nullptr;
     bool allow_imma_ = false, logged_imma_ = false, logged_pair_ = false;
@@ -1782,6 +1855,22 @@ public:
             return false;
         }
         return a_->prefill_many(ids, x, err) && b_->prefill_many(ids, x, err);
+    }
+    size_t verify_width() const override {
+        if (pending_.valid() || a_->position()!=b_->position()) return 0;
+        return std::min(a_->verify_width(),b_->verify_width());
+    }
+    bool verify_history(std::span<const int64_t> ids, std::span<int64_t> predictions,
+                        size_t& keep, std::vector<float>& scratch, std::string& err) override {
+        if (!drain(err)) return false;
+        if (ids.empty() || ids.size()!=verify_width()) {
+            err = "reset required before split verification";
+            return false;
+        }
+        if (!a_->history_forward(ids,predictions,scratch,err) ||
+            !b_->history_forward(ids,predictions,scratch,err)) return false;
+        keep = muse_verified_prefix(ids,predictions);
+        return a_->finish_history(ids.size(),keep,err) && b_->finish_history(ids.size(),keep,err);
     }
     int64_t position() const override { return a_->position(); }
     void reset() override {
