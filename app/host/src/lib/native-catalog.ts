@@ -44,7 +44,7 @@ export const INKLING_FAMILY='inkling-2-mini';
 export const LING_FAMILY='ling-3.2-air';
 /** Mistral 5 NemoChonk-Nano-95B-A7B (setup.py NEMOCHONK_FAMILIES, its own shape engine strata-nemochonk): two builds, Ultra and Compact, with the DMTP5 and Vision shards. */
 export const NEMOCHONK_FAMILY='nemochonk';
-/** Meta Muse-Glimmer 1.5 30B (setup.py GLIMMER_FAMILIES, its own shape engine strata-glimmer): GSQ-RCO 2.5..3.25 + Unsloth + Meta GGUFs. */
+/** Meta Muse-Glimmer 1.5 30B (setup.py GLIMMER_FAMILIES, its own shape engine strata-glimmer): GSQ-RCO IQ2_XS..IQ3_S + Unsloth + Meta GGUFs. */
 export const GLIMMER_FAMILY=GLIMMER_FAMILY_ID;
 /** The conversation sizes NemoChonk-Nano-95B-A7B offers (nemochonk_family.CONTEXTS, server/nemochonk.mjs): 4K up to 1M; the DSA K/V cache costs 5 KB a token and grows with the conversation. */
 export const NEMOCHONK_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);

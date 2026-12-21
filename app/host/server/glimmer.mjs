@@ -1,12 +1,12 @@
 /**
  * Meta Muse-Glimmer 1.5 30B (`strata-glimmer`, shape `glimmer`, arch `muse-glimmer`):
- * - All 4 ISTA-DASLab GSQ-RCO builds (GSQ-RCO-2.5, GSQ-RCO-2.75, GSQ-RCO-3.0, GSQ-RCO-3.25)
+ * - All 4 ISTA-DASLab GSQ-RCO builds (GSQ-RCO-IQ2_XS, GSQ-RCO-IQ2_S, GSQ-RCO-IQ3_XXS, GSQ-RCO-IQ3_S)
  *   plus Unsloth base quants (NVFP4, UD-Q4_K_XL, UD-IQ4_XS, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, BF16)
  *   and Meta official INT4-Q4_K.
  * - 4 reasoning effort levels: low / medium / high / xhigh (default xhigh -> Reasoning strength 512).
  * - Vision encoder (`--mmproj` + `--vision-mode cpu|gpu`): CPU (0 VRAM) default on discrete GPUs < 23.5 GiB
  *   (< 22 GB discrete cards) and GPU on >= 23.5 GiB (24 GB+) or unified memory (UMA), with explicit override.
- * - DFlash-2 speculative drafter (`--draft`): auto-enabled when total usable VRAM >= 12 GiB (gated to GSQ-RCO-2.5 on 12 GB).
+ * - DFlash-2 speculative drafter (`--draft`): auto-enabled when total usable VRAM >= 12 GiB (gated to GSQ-RCO-IQ2_XS on 12 GB).
  * - Native C1-C64 continuous batching (`--parallel 1..64`) and selectable KV format (`--kv auto|fp16|q8_0|q5_0|q4_1|nvfp4|q4_0`).
  */
 export const GLIMMER_ARCH = 'muse-glimmer';
@@ -14,7 +14,14 @@ export const GLIMMER_FAMILY = 'glimmer';
 export const GLIMMER_COMPONENT = 'strata-glimmer';
 export const GLIMMER_TITLE = 'Meta Muse-Glimmer 1.5 30B';
 
-export const GLIMMER_GSQ_BUILDS = Object.freeze(['GSQ-RCO-2.5', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.25']);
+export const GLIMMER_GSQ_REPO = 'ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF';
+export const GLIMMER_GSQ_REVISION = '50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1';
+export const GLIMMER_UNSLOTH_REPO = 'unsloth/Muse-Glimmer-1.5-30B-GGUF';
+export const GLIMMER_UNSLOTH_REVISION = '3fd47b689ebdc2e160b537717cae869a85e1811a';
+export const GLIMMER_META_REPO = 'meta-models/Muse-Glimmer-1.5-30B-GGUF';
+export const GLIMMER_META_REVISION = '916bf4e6737f6e99751310a7d4c569f21da516aa';
+
+export const GLIMMER_GSQ_BUILDS = Object.freeze(['GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
 export const GLIMMER_UNSLOTH_BUILDS = Object.freeze(['NVFP4', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'Q8_0', 'BF16']);
 export const GLIMMER_META_BUILDS = Object.freeze(['INT4-Q4_K']);
 export const GLIMMER_MODELS = Object.freeze([...GLIMMER_GSQ_BUILDS, ...GLIMMER_UNSLOTH_BUILDS, ...GLIMMER_META_BUILDS]);
@@ -22,11 +29,48 @@ export const GLIMMER_MODELS = Object.freeze([...GLIMMER_GSQ_BUILDS, ...GLIMMER_U
 export const GLIMMER_DRAFT_KEY = 'glimmer_draft';
 export const GLIMMER_VISION_KEY = 'glimmer_mmproj';
 export const GLIMMER_VISION_DEVICE_KEY = 'glimmer_vision_device';
-export const GLIMMER_DFLASH_FILE = 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf';
-export const GLIMMER_VISION_FILE = 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf';
+export const GLIMMER_DFLASH_FILE = 'dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf';
+export const GLIMMER_VISION_FILE = 'mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf';
+export const GLIMMER_VISION_BF16_FILE = 'mmproj-Muse-Glimmer-1.5-30B-BF16.gguf';
 
-export const GLIMMER_VISION_GIB = 1.55;
-export const GLIMMER_DFLASH_GIB = 1.75;
+export const GLIMMER_GSQ_FILES = Object.freeze({
+  'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf': Object.freeze({ bytes: 10_989_277_440, sha256: '06ad2611f6118d314d478f52d9b99bc74e58e6185b6f7fe923e3d97ce81f9484' }),
+  'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf': Object.freeze({ bytes: 11_805_729_024, sha256: 'fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0' }),
+  'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf': Object.freeze({ bytes: 12_627_774_976, sha256: '744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762' }),
+  'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf': Object.freeze({ bytes: 13_442_362_880, sha256: '646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5' }),
+  [GLIMMER_DFLASH_FILE]: Object.freeze({ bytes: 1_645_665_280, sha256: 'c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076' }),
+  [GLIMMER_VISION_FILE]: Object.freeze({ bytes: 2_055_298_080, sha256: '8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107' }),
+  [GLIMMER_VISION_BF16_FILE]: Object.freeze({ bytes: 3_852_786_720, sha256: 'e2d4f01783e217eae84af452d05ffbaf069dedd753752cdf75d47b3f607867a1' }),
+});
+
+export const GLIMMER_BUILD_FILES = Object.freeze({
+  'GSQ-RCO-IQ2_XS': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf',
+  'GSQ-RCO-IQ2_S': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf',
+  'GSQ-RCO-IQ3_XXS': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf',
+  'GSQ-RCO-IQ3_S': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf',
+  'NVFP4': 'Muse-Glimmer-1.5-30B-NVFP4.gguf',
+  'UD-Q4_K_XL': 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf',
+  'UD-IQ4_XS': 'Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf',
+  'UD-Q5_K_XL': 'Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf',
+  'UD-Q6_K_XL': 'Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf',
+  'Q8_0': 'Muse-Glimmer-1.5-30B-Q8_0.gguf',
+  'BF16': 'Muse-Glimmer-1.5-30B-BF16.gguf',
+  'INT4-Q4_K': 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
+});
+
+export function glimmerDownloadUrl(buildOrFile) {
+  const filename = GLIMMER_BUILD_FILES[buildOrFile] ?? String(buildOrFile ?? '');
+  if (filename in GLIMMER_GSQ_FILES) {
+    return `https://huggingface.co/${GLIMMER_GSQ_REPO}/resolve/${GLIMMER_GSQ_REVISION}/${filename}`;
+  }
+  if (GLIMMER_UNSLOTH_BUILDS.some(b => GLIMMER_BUILD_FILES[b] === filename)) {
+    return `https://huggingface.co/${GLIMMER_UNSLOTH_REPO}/resolve/${GLIMMER_UNSLOTH_REVISION}/${filename}`;
+  }
+  return `https://huggingface.co/${GLIMMER_META_REPO}/resolve/${GLIMMER_META_REVISION}/${filename}`;
+}
+
+export const GLIMMER_VISION_GIB = 1.91;
+export const GLIMMER_DFLASH_GIB = 1.53;
 export const GLIMMER_VISION_GPU_MIN_GB = 23.5;
 export const GLIMMER_VISION_DEVICES = Object.freeze(['cpu', 'gpu']);
 export const GLIMMER_KV_FORMATS = Object.freeze(['auto', 'fp16', 'q8_0', 'q5_0', 'q4_1', 'nvfp4', 'q4_0']);

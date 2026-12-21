@@ -883,6 +883,9 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
+HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
+HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1028,6 +1031,9 @@ REPO_PINS = {
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
     hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
+    glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
+    glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -16044,10 +16050,12 @@ GLIMMER_FAMILIES = {
         "glimmer": True,
         "vision": True,
         "about": "Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (DFlash-2 speculative drafter, ViT-G/14 vision, 1M-token context, C1-C64 continuous batching): "
-                 "GSQ-RCO 2.5-3.25 + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
+                 "GSQ-RCO (IQ2_XS..IQ3_S) + Unsloth + Meta GGUF packs from 8 GB hybrid up to 119 GB UMA",
         "license": glimmer_family.LICENSE_NOTE,
-        "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf"} for b in glimmer_family.BUILDS},
-        "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf"} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
+        "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
+                       "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.BUILDS},
+        "legacy_models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
+                              "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.UNSLOTH_EXTENDED_BUILDS},
     }
 }
 
@@ -16091,8 +16099,8 @@ def glimmer_fetch(a, filename: str, folder: Path, own: bool) -> Path:
     if not urls:
         fail(f"no download source for {filename} is configured", f"put the file in {dst.parent} or set {glimmer_family.SOURCE_ENV}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    download(urls[0], dst, filename)
-    pin = glimmer_family.GSQ_FILES.get(filename)
+    pin = glimmer_family.pin_of(filename)
+    download(urls[0], dst, filename, expect=pin)
     if pin is not None:
         verify_sha256(dst, pin[0], pin[1], own=own)
     return dst
@@ -16827,7 +16835,7 @@ def main() -> int:
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
-                         "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-2.5..3.25 / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K)")
+                         "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),

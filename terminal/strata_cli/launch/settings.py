@@ -582,7 +582,7 @@ def check_glimmer(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | N
             backend=backend,
         )
         if not row["feasible"]:
-            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 {build}: may exceed available VRAM + RAM.", "Try GSQ-RCO-2.5 or a smaller context."))
+            out.append(Notice("warn", f"Meta Muse-Glimmer 1.5 {build}: may exceed available VRAM + RAM.", "Try GSQ-RCO-IQ2_XS or a smaller context."))
     except Exception:                                         # noqa: BLE001
         return out
     return out

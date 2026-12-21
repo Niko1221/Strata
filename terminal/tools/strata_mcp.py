@@ -957,7 +957,8 @@ class Strata:
         foot = glimmer_fit.memory_gb(model)
         return {"about": known[model]["about"], "download_gb": round(dl_bytes / 1e9, 1), "ram_gb": known[model]["ram_gb"],
                 "arena_gb": foot, "vision": True, "engine": None, "families": (family,), "context_fit": None,
-                "glimmer": True, "footprint_gb": foot, "format": "gguf", "offered": model in d["models"]}
+                "glimmer": True, "footprint_gb": foot, "format": "gguf", "offered": model in d["models"],
+                "credit": glimmer_family.BUILD_CREDIT.get(model)}
 
     def ling32_size(self, family, model) -> dict | None:
         """The one build of Ling-3.2-Air as a model-table row: the download is the file and the Vision shard (pictures are on by default); the footprint is the experts + trunk."""
