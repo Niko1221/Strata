@@ -1,19 +1,19 @@
 // engine/src/museglimmer/tests/q4_0_block_reader_bitexact_test.cpp - CPU-only audit: is the museglimmer
 // deq32<T_Q4_0> block reader (muse_impl.cuh) bit-exact against the shared reference
-// strata::quant::dequant_row (src/quant/dequant.cpp, ggml's dequantize_row_q4_0) and against the
-// GGUF/ggml block_q4_0 spec, on REAL tensors from a GGUF (default: /mnt/data2/AI/Models/dflash-official-Q4_0.gguf)?
+// strata::quant::dequant_row (src/quant/dequant.cpp) and against the serialized
+// block_q4_0 layout on REAL tensors from a GGUF (default: /mnt/data2/AI/Models/dflash-official-Q4_0.gguf)?
 //
 // WHY: the DFlash-2 drafter's Q4_0 weights never get a single accepted proposal (0/284, 0/852) while
 // Q8_0 weights of the same code get 36%.  If the block reader permutes a row's 32 values within each
 // 18-byte block, every drafter projection computes the wrong dot product and every proposal is junk.
 //
-// The ggml block_q4_0 layout (the one llama.cpp's quantizer WRITES, so the one a GGUF holds):
+// The serialized block_q4_0 layout (the on-disk form a GGUF holds):
 //   18 bytes = fp16 scale d + 16 bytes of nibbles; element j of the block is
 //   y[j]      = d * (low  nibble of qs[j] - 8)   for j = 0..15
 //   y[j + 16] = d * (high nibble of qs[j] - 8)
 // ("half-block": the block's first half lives in the low nibbles of qs[0..15], the second half in the
 // high nibbles).  Evidence in-tree: strata::quant::dequant.cpp dequant_q4_0 ("y[i*qk + j + 0] = x0*d;
-// y[i*qk + j + qk/2] = x1*d", derived from ggml at 3cf03257f), include/strata/kernels/kv_q4.hpp
+// y[i*qk + j + qk/2] = x1*d"), include/strata/kernels/kv_q4.hpp
 // block_q4_0 ("element j in the low nibble of qs[j], j + 16 in the high one"), and
 // include/strata/quant/strata-quant-common.h block_q4_0.
 //
@@ -21,7 +21,7 @@
 // the host.  Two readers are compared:
 //   * OLD - the deq32<T_Q4_0> expression added in commit d86957ba2 (the accepted=0 build): even/odd
 //     nibble interleave + unfused bias `d*q - 8.0f*d`.  Expected to FAIL; that failure is the root cause.
-//   * CURRENT - the expression now in muse_impl.cuh (ggml half-block order + `d * (q - 8)`).  The PIN
+//   * CURRENT - the expression now in muse_impl.cuh (serialized half-block order + `d * (q - 8)`).  The PIN
 //     below requires the exact arithmetic lines to be present in muse_impl.cuh, so the CURRENT mirror
 //     cannot silently diverge from the source; if the pin fails, REVALIDATE the mirror before trusting
 //     any result.  Expected to be bit-exact; this file is the regression gate.
@@ -29,7 +29,7 @@
 // Comparisons, per 32-element block of every Q4_0 element of every tensor (full sweep):
 //   A  old        : OLD reader     vs dequant_row  (informational; expected FAIL = root cause)
 //   B  current    : CURRENT reader vs dequant_row  (the gate; must be 100% bit-exact)
-//   C  unfused    : ggml order + old bias `d*q - 8.0f*d` vs dequant_row (isolates the bias ULPs)
+//   C  unfused    : serialized order + old bias `d*q - 8.0f*d` vs dequant_row (isolates the bias ULPs)
 //   D  spec       : independent decoder written from the spec text vs dequant_row (ref conformance)
 //   plus: nibble-order map as integers (permutation proof: ours[l] == ref[(l/2)+16*(l&1)]),
 //   fp16 scale decode (h2f mirror vs strata::quant::fp16_to_fp32, bit-equal), row stride / padding /
@@ -107,7 +107,7 @@ void current_q4_0(const uint8_t* row, int c, float* out) {
     }
 }
 
-// ggml element order with the OLD bias form (isolate the subtract-8 arithmetic from the order bug).
+// Serialized element order with the OLD bias form (isolate the subtract-8 arithmetic from the order bug).
 // Note: with FMA contraction allowed the GPU/compiler may round this differently again; this build
 // uses -ffp-contract=off so the comparison is pure IEEE double-rounding.
 void unfused_fix_q4_0(const uint8_t* row, int c, float* out) {
@@ -119,7 +119,7 @@ void unfused_fix_q4_0(const uint8_t* row, int c, float* out) {
     }
 }
 
-// Independent decoder written from the GGUF/ggml spec text (not from dequant.cpp).
+// Independent decoder written from the serialized layout above (not from dequant.cpp).
 void spec_q4_0(const uint8_t* b, float* out) {
     const float d = h2f_host(ld16_host(b));
     for (int j = 0; j < 16; ++j) {
@@ -280,10 +280,10 @@ int main(int argc, char** argv) {
         float oldv[32], cur[32];
         old_q4_0(block, 0, oldv);
         current_q4_0(block, 0, cur);
-        std::printf("     permutation the OLD reader applies (element l of old -> ggml element p):\n       ");
+        std::printf("     permutation the OLD reader applies (element l of old -> reference element p):\n       ");
         int fixed_points = 0, perm_ok = 0;
         for (int l = 0; l < 32; ++l) {
-            const int p = (l / 2) + 16 * (l & 1);   // old[l] holds ggml element p's value
+            const int p = (l / 2) + 16 * (l & 1);   // old[l] holds reference element p's value
             const bool ok = old_nibble_at(block, l) == ref_nibble_at(block, p);
             if (ok) ++perm_ok;
             if (p == l) ++fixed_points;
@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
     }
     if (m_unfused.el_exact != m_unfused.elements)
         std::printf("        Secondary: even with order fixed, unfused `d*q - 8.0f*d` differs in ULPs (max %llu)\n"
-                    "        from ggml's `d*(q-8)`; the CURRENT fused form is bit-exact.\n",
+                    "        serialized `d*(q-8)` in the shared reference; the CURRENT fused form is bit-exact.\n",
                     (unsigned long long) m_unfused.ulp_max);
 
     std::printf("%s\n", failures ? "OVERALL: FAIL (see lines above)" : "OVERALL: PASS");
