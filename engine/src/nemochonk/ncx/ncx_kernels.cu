@@ -1695,4 +1695,76 @@ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k
     return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
 }
 
+
+__global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
+                                  uint32_t* __restrict__ d_hist) {
+    __shared__ uint32_t sh[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+    const float max_l = d_max_val[0];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (!isfinite(v)) continue;
+        const float d = max_l - v;
+        if (d < 32.0f) {
+            int b = 255 - (int)(d * 8.0f);
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
+            atomicAdd(&sh[b], 1u);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const uint32_t c = sh[i];
+        if (c) atomicAdd(&d_hist[i], c);
+    }
+}
+
+__global__ void k_hist_resolve_cut(const uint32_t* __restrict__ d_hist, int top_k, const float* __restrict__ d_max_val,
+                                   float min_off, float* __restrict__ d_cut_out) {
+    const float max_l = d_max_val[0];
+    uint32_t cum = 0u;
+    int chosen_b = 0;
+    for (int b = 255; b >= 0; --b) {
+        cum += d_hist[b];
+        if ((int)cum >= top_k) { chosen_b = b; break; }
+    }
+    const float topk_cut = (chosen_b > 0) ? (max_l - (float)(256 - chosen_b) * 0.125f - 1e-4f) : -1e30f;
+    const float minp_cut = (min_off > -1e29f) ? (max_l + min_off) : -1e30f;
+    *d_cut_out = fmaxf(topk_cut, minp_cut);
+}
+
+__global__ void k_filter_logits(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
+                                float offset, int32_t* __restrict__ d_cnt, LogitCand* __restrict__ d_out, int max_out) {
+    const float thr = d_max_val[0] + offset;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = logits[i];
+        if (isfinite(v) && v >= thr) {
+            const int pos = atomicAdd(d_cnt, 1);
+            if (pos < max_out) {
+                d_out[pos].id = i;
+                d_out[pos].val = v;
+            }
+        }
+    }
+}
+
+void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+                          LogitCand* d_out, int max_out, cudaStream_t st,
+                          int top_k, uint32_t* d_hist, float* d_cut) {
+    if (top_k > 0 && top_k <= max_out && d_hist && d_cut) {
+        cudaMemsetAsync(d_hist, 0, 256u * sizeof(uint32_t), st);
+        k_logit_hist_topk<<<64, 256, 0, st>>>(logits, vocab, d_max_val, d_hist);
+        k_hist_resolve_cut<<<1, 1, 0, st>>>(d_hist, top_k, d_max_val, offset, d_cut);
+        k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_cut, 0.0f, d_cnt, d_out, max_out);
+        return;
+    }
+    // 256 blocks x 256 threads = 65536 threads (4 elements/thread for 262k vocab) -> ~15 us on sm_75
+    k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
+}
+
 }  // namespace ncx

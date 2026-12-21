@@ -308,6 +308,73 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
     return idx[0];
 }
 
+static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const int NC = 512;
+    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+    if (cnt > n_sort) {
+        std::partial_sort(cands, cands + n_sort, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+            return a.val > b.val || (a.val == b.val && a.id < b.id);
+        });
+    } else {
+        std::sort(cands, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+            return a.val > b.val || (a.val == b.val && a.id < b.id);
+        });
+    }
+    const int n = n_sort;
+    double p[512];
+    const double mx = cands[0].val;
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) { p[i] = std::exp((cands[i].val - mx) / temp); sum += p[i]; }
+    for (int i = 0; i < n; ++i) p[i] /= sum;
+    int keep = n;
+    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < (double)min_p * p[0]) { keep = i; break; } }
+    if (keep < 1) keep = 1;
+    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return cands[i].id; }
+    return cands[0].id;
+}
+
+static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    static constexpr int MAX_CAND = 2048;
+    static int32_t* h_cnt = nullptr;
+    static int32_t* d_cnt = nullptr;
+    static ncx::LogitCand* h_cands = nullptr;
+    static ncx::LogitCand* d_cands = nullptr;
+    static uint32_t* d_hist = nullptr;
+    static float* d_cut = nullptr;
+    static bool init_ok = false, init_done = false;
+    if (!init_done) {
+        init_done = true;
+        if (cudaHostAlloc((void**)&h_cnt, 64, cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**)&d_cnt, h_cnt, 0) == cudaSuccess &&
+            cudaHostAlloc((void**)&h_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand), cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**)&d_cands, h_cands, 0) == cudaSuccess &&
+            cudaMalloc((void**)&d_hist, 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cut, sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        }
+    }
+    if (init_ok) {
+        nc_argmax_f32(e.d_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
+        const float offset = (top_p >= 1.0f && min_p > 0.f)
+            ? (temp * std::log(min_p) - 1e-4f)
+            : (min_p > 0.f ? std::min(temp * std::log(min_p) - 1e-4f, -16.0f * temp) : -16.0f * temp);
+        *h_cnt = 0;
+        ncx::launch_filter_logits(e.d_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
+                                  top_k, d_hist, d_cut);
+        CK(cudaStreamSynchronize(e.st));
+        const int cnt = (int)*h_cnt;
+        if (cnt > 0 && cnt <= MAX_CAND) {
+            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+        }
+    }
+    CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+}
+
 static std::string ncx_pct_decode(const std::string& s) {
     std::string o;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -701,8 +768,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         auto pick = [&]() -> int {
             if (temp <= 0.f) return e.argmax_row0();
-            CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+            return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
         int gen_cnt = 0;
