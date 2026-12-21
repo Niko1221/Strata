@@ -91,6 +91,10 @@ Every merged piece keeps its commit message and this table names the author; rev
 | prefill+decode, 32,768 prompt | 253.5 -> 194.3 s | `STRATA_PREFILL_DENSE_I8_TC=0|1` with `MUSE_IQ4_SPLIT=0` |
 | DFlash correctness | plain == draft token stream | 2,050-token reproduction, 639-token tool prompt |
 | drafter fit at 131k | Q8/Q4 do not fit; Q2 accepts 3/106 | `docs/MUSE_GLIMMER.md` drafter section |
+| Q4_0 reader gate | 2,771,812,352/2,771,812,352 elements bit-exact vs dequant_row | `tests/q4_0_block_reader_bitexact_test.cpp` over dflash-official-Q4_0.gguf |
+| drafter A/B (32-tok probe) | AtomicChat Q4_0 6% · Unsloth Q4_K_M 8.8% · Q8_0 14% (both files, same checkpoint) | same target/prompt/flags, `MUSE_DFLASH_TRACE=1` |
+| combined image + drafter | answer token-correct, wall 215.6 -> 143.1 s, accepted 0% -> 30% (118/396) | HTTP `img=` request, 10k budget, Q4_K_M drafter |
+| drafter VRAM triangle | Q8_0 (2.78 GiB) OOMs the GPU projector mid-request; Q4_K_M keeps 5.2 GiB free | IQ2_XS target + mmproj + `--dflash`, `muse_impl.cuh:2029` |
 | long-context matrix | decode 10.2 t/s at 65k, prefill 112 t/s at 65k | PR #10562 matrix tables |
 
 ## Still open
