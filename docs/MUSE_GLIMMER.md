@@ -244,20 +244,18 @@ encoder (F32, BF16, Q8_0 and Q4_1 mmproj tensors, stb image decode, no GPU memor
 produces `[n_tokens, proj_dim]` embeddings and feeds them through `ingest_embeddings`, which enters the
 forward pass with a given residual instead of a token id.
 
-What the `strata-muse` path still needs, in order:
+What the `strata-muse` path has now:
 
-1. An embedding-ingest entry in the muse forward: the same layer walk as `forward_batch`, but the first
-   residual comes from a float row rather than the quantized `token_embd` row. The DFlash tap ingestion
-   has to run for those rows too, exactly as it does for prompt tokens, or the drafter sees a hole.
-2. The encoder itself: compile `glimmer_vision.cpp` into the muse target (it depends only on stb and the
-   CPU dequantizers it carries), and keep it on the host so the 16 GiB card is not asked for projector
-   weights.
-3. Serve plumbing: `image_url` parts in a chat message, the image-token span in the prompt, and the
-   image cache. The fixes from @aiordanescu's reader-fallback and tool-image tests (#57, #58, #63) are
-   the reference behaviour for a missing or malformed image part: a typed error, never a silent text token.
-4. Tests: a generated image with known text through the mmproj, compared against the independent
-   reference; a malformed image part; a text-only request on the same server; and the greedy token stream
-   with and without an image in the same prompt prefix.
+1. Embedding ingest in the muse forward: `forward_batch` takes float rows in place of token ids, so the
+   projected image tokens run the same layer walk, taps included.
+2. The encoder itself: `glimmer_vision.cpp` compiles into the muse target and stays on the host (no VRAM
+   for projector weights). Its output is cached by image content hash, so a repeated picture does not
+   pay the CPU encode twice.
+3. Serve plumbing: a request with an `image_url` part saves the picture and the server sends the engine
+   `img=<path>` on its GEN line; the engine projects it ahead of the prompt. One picture per request.
+4. Open: placement at an in-prompt image marker instead of the sequence head, multi-image requests, the
+   EXIF fast-orientation and CPU-reader ports from #10054/#9818, and the CUDA encoder (needs ~1.6 GiB
+   VRAM reserved, which at 131k means tiering target layers or a shorter-context profile).
 
 The single-engine direction settles where this lands: `strata` with flags (`--prefill simt|tc`, KV split,
 `--mmproj`) over one dispatch, rather than two engine binaries. The vision code in the glimmer subtree is
@@ -284,7 +282,8 @@ free. The official Q8 drafter is 2.9 GB and the Q4 drafter 1.56 GB, so neither f
 reports the free figure it saw. Tiering target FFN layers to make room costs more than DFlash returns:
 six layers tiered drops decode from 28.5 to 5.6 t/s, and the Q4 drafter still did not fit after that.
 
-A Q2_K/Q3_K drafter (1.01 GB, quantized from the official BF16 pack with llama-quantize) does fit at
+A Q2_K/Q3_K drafter (1.01 GB, quantized from the official BF16 pack with the reference converter fork -
+not the runtime) does fit at
 a 3k context. The engine loads it - Q2_K/Q3_K block readers verified bit-exact against
 `strata::quant::dequant_row` on 512-value rows, and quantized selector codebooks are dequantized to
 BF16 at load - but acceptance is 3/106 proposals and decode falls to 4.2 t/s against 28.9 plain at the
@@ -294,3 +293,23 @@ The drafter work these measurements stand on is the community work merged in thi
 DFlash-2 engine and kernels (`engine/src/glimmer`, the reference this engine was checked against) and
 the selector lattice and verify structure carried there. The Q2/Q3 block formats follow the GGUF
 layouts the shared quant library reads.
+
+## GGUF is the only input format
+
+The engine reads the pack as GGUF and nothing else: metadata and tensors through `strata::GgufModel`,
+weights used in their stored layout. No model code is generated per pack, and no format is converted
+at load beyond the optional IQ4_XS row repack (a layout copy of the same bytes for the decode dots).
+
+Weight types the runtime can execute today: F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+IQ4_XS. Q2_K/Q3_K were added for small drafters and their block readers are checked bit-for-bit
+against `strata::quant::dequant_row`.
+
+What that means for smaller packs: the engine can run any of those types, but there is no weight
+quantizer in the tree yet. Producing a smaller target pack is a strata-native tool still to build:
+`tools/gguf_writer.py` writes GGUF and `quantize_q4_0_ref` in `libstrata` encodes Q4_0, so a
+dequant-to-f32 + Q4_0 requantizer is the first step (add Q4_0 to the runtime's type table and it runs).
+Only the reference converter fork has Muse-aware K-quant encoding, and it is not part of the runtime.
+
+Why this matters on the reference card: the IQ4_XS target at 131k leaves 0.2 GiB free; a Q4_0 pack
+(~4.5 bpw) frees several GiB, which is the only lever that both fits a CUDA vision encoder and keeps
+decode speed (tiering target layers costs 28.5 -> 5.6 t/s, measured).
