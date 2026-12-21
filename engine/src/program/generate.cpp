@@ -178,6 +178,7 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/batch_graph_opt.hpp"
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
@@ -16322,7 +16323,8 @@ int main(int argc, char** argv) {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    if (batch_mtp) gs.ver.set_batch_graph_limit(
+                        strata::program::batch_graph_opt::resolve_batch_graph_limit(std::getenv("STRATA_BATCH_GRAPH_LIMIT")));
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
@@ -16411,7 +16413,19 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        if (batch_mtp) {
+            const size_t bg_limit = strata::program::batch_graph_opt::resolve_batch_graph_limit(
+                std::getenv("STRATA_BATCH_GRAPH_LIMIT"));
+            const uint32_t bg_min_hits = strata::program::batch_graph_opt::resolve_batch_graph_min_hits(
+                std::getenv("STRATA_BATCH_GRAPH_MIN_HITS"));
+            ver.set_batch_graph_limit(bg_limit);
+            ver.set_batch_graph_min_hits(bg_min_hits);
+            if (bg_limit != strata::program::batch_graph_opt::kDefaultBatchGraphLimit ||
+                bg_min_hits != strata::program::batch_graph_opt::kDefaultBatchGraphMinHits) {
+                std::fprintf(stderr, "strata batch: graph policy: limit=%zu min_hits=%u (STRATA_BATCH_GRAPH_LIMIT / STRATA_BATCH_GRAPH_MIN_HITS)\n",
+                             bg_limit, bg_min_hits);
+            }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
@@ -20256,6 +20270,10 @@ int main(int argc, char** argv) {
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::core::r9700_q4_active()); }());
         int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
+        const bool batch_graph_canon = strata::program::batch_graph_opt::env_flag_default(
+            std::getenv("STRATA_BATCH_GRAPH_CANON"), false);
+        if (batch_graph_canon)
+            std::fprintf(stderr, "strata batch: canonical pack order enabled (STRATA_BATCH_GRAPH_CANON=1)\n");
         const bool kqp_batch_sfx_on = !batch_df2 && kqp_ring_batch_mtp && strata::core::kqp_parallel_spec_batch() &&
                                       ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const bool batch_sfx_on = ((batch_df2
@@ -21342,6 +21360,40 @@ int main(int argc, char** argv) {
                 }
             } else {
 #endif  // STRATA_RTX30_CUDA
+            bool packed_canonical = false;
+            if (batch_graph_canon && !metal_spec_batch && !kqp_ring_batch_mtp && !kqp_batch_sfx_on && bs.size() <= 64) {
+                strata::program::batch_graph_opt::CanonSlot cands[64];
+                int n_cands = 0, total_rows = 0;
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& q = bs[b];
+                    if (!q.active) continue;
+                    const int extra = skv_no_drafts ? 0
+                        : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                        : batch_mtp ? 1 : 0;
+                    cands[n_cands++] = {(int) b, extra};
+                    total_rows += 1 + extra;
+                }
+                if (n_cands > 0 && total_rows <= win_cap) {
+                    strata::program::batch_graph_opt::sort_canonical_pack(cands, n_cands);
+                    for (int ci = 0; ci < n_cands; ++ci) {
+                        const int b = cands[ci].slot, extra = cands[ci].extra;
+                        const BSlot& q = bs[(size_t) b];
+                        if (extra && batch_mtp && !q.draft_ready && !batch_df2) {
+                            err = "batch MTP: a live slot has no draft";
+                            return false;
+                        }
+                        first[A] = S;
+                        nrow[A] = 1 + extra;
+                        active[A++] = b;
+                        rows[S] = b; tok[S] = q.x; pos[S] = q.p; ++S;
+                        for (int j = 0; j < extra; ++j) {
+                            rows[S] = b; tok[S] = q.draft[(size_t) j]; pos[S] = q.p + 1 + j; ++S;
+                        }
+                    }
+                    packed_canonical = true;
+                }
+            }
+            if (!packed_canonical) {
             const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= win_cap;
             const size_t start_slot = (kqp_canon_order || strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) ? 0 : next_slot;
@@ -21437,6 +21489,7 @@ int main(int argc, char** argv) {
                 for (int a = 0; a < A; ++a) kqp_wait[(size_t) active[a]] = 0;
             }
             if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            }
 #ifdef STRATA_RTX30_CUDA
             }
 #endif  // STRATA_RTX30_CUDA

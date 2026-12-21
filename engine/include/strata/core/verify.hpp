@@ -350,6 +350,9 @@ public:
     bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
+    /// Require N sightings of a batch layout before capturing its CUDA graph pair (1 = capture on 1st hit, default).
+    void set_batch_graph_min_hits(uint32_t n) { batch_graph_min_hits_ = n > 0 ? n : 1u; }
+    uint64_t batch_eager_runs() const { return bm_eager_runs_; }
     /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
     /// its first use, and again after an eviction).  A round timed across a change of this number held a capture, tens
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
@@ -579,7 +582,9 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
-    bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool batch_rec_ = false;               ///< record_window is capturing (or eagerly executing) a batch window
+    bool batch_eager_ = false;             ///< record_window is running eagerly (no cudaStreamBeginCapture active)
+    bool batch_last_eager_ = false;        ///< last stage_batch skipped graph capture; run_slot_rows & commit run eagerly
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
@@ -588,8 +593,11 @@ private:
     std::chrono::steady_clock::time_point batch_commit_t0_{};
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::map<std::vector<int>, uint32_t> bm_seen_;   ///< sighting counts for STRATA_BATCH_GRAPH_MIN_HITS
     uint64_t bm_tick_ = 0;
+    uint64_t bm_eager_runs_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
+    uint32_t batch_graph_min_hits_ = 1;    ///< 1: capture on 1st sighting (default); >1: eager cold execution until Nth hit
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
@@ -689,9 +697,10 @@ private:
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
     std::vector<uint32_t> batch_ple_rows_;  ///< deferred single-stage batch gather, owned until its graph reaches layer 1
     bool batch_ple_pending_ = false;
+    bool record_commit_batch_body(const int* rows, int S, std::string& err);
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err,
-                     bool allow_ple_overlap = false);
+                     bool allow_ple_overlap = false, bool allow_eager = false);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;

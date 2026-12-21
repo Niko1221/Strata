@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/program/batch_graph_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -2026,7 +2027,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         false;
 #endif
-    const bool pdl_on = G == 1 && pdl_supported() &&
+    const bool pdl_on = G == 1 && !batch_eager_ && pdl_supported() &&
         (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_) || batch_pdl);
     struct PdlScope {
         bool prev;
@@ -7043,10 +7044,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     return true;
 }
 
-bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
-    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
-    if (cex != nullptr) return true;
+bool Verifier::record_commit_batch_body(const int* rows, int S, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -7056,10 +7054,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin batch commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
         for (int t = 0; t < S; ++t)
@@ -7183,6 +7177,18 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify batch commit: ") + e.what();
         ok = false;
     }
+    return ok;
+}
+
+bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
+    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
+    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
+    if (cex != nullptr) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin batch commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit_batch_body(rows, S, err);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -7449,6 +7455,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     if (old->second) cudaGraphExecDestroy(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
+    bm_seen_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
         if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
@@ -7690,7 +7697,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 }
 
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
-                           std::string& err, bool allow_ple_overlap) {
+                           std::string& err, bool allow_ple_overlap, bool allow_eager) {
     using namespace strata::kernels;
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
@@ -7701,6 +7708,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     }
     batch_ple_pending_ = false;
+    batch_last_eager_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     for (int t = 0; t < S; ++t) {
@@ -7715,14 +7723,23 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const auto key = bkey(rows, S, hbase);
-    bool evicted = false;
-    if (batch_graph_limit_ > 0 && exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_ &&
-        !evict_batch_graph(key, evicted, err))
-        return false;
-    bm_used_[key] = ++bm_tick_;
-    // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
-    if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
-        return false;
+    const bool have_cached = exec_bm_.find(key) != exec_bm_.end();
+    const bool can_eager = allow_eager && !have_cached && batch_graph_min_hits_ > 1u &&
+                           ar_on() && next_ == nullptr && lb_ == 0 && le_ >= g.n_layers && !staging_deferred_;
+    if (can_eager && !strata::program::batch_graph_opt::note_batch_graph_hit_should_capture(
+                         bm_seen_, key, batch_graph_min_hits_)) {
+        batch_last_eager_ = true;
+        ++bm_eager_runs_;
+    } else {
+        bool evicted = false;
+        if (batch_graph_limit_ > 0 && !have_cached && exec_bm_.size() >= batch_graph_limit_ &&
+            !evict_batch_graph(key, evicted, err))
+            return false;
+        bm_used_[key] = ++bm_tick_;
+        // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
+        if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+            return false;
+    }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -7746,7 +7763,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
         static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
-        if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
+        if (overlap && allow_ple_overlap && !batch_last_eager_ && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
@@ -7827,7 +7844,55 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     bitplane_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err, true)) return false;
+    if (!stage_batch(rows, S, 0, tokens, pos, err, true, true)) return false;
+    if (batch_last_eager_) {
+        // Cold transient batch layout (< batch_graph_min_hits_): run the same record_window() kernels eagerly
+        // on cs_ without cudaStreamBeginCapture/cudaGraphInstantiate or LRU eviction.
+        if (ss_->ple.ready() && ple_stage()) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            *(volatile uint32_t*) h_flag_ = 1;
+        }
+        struct BatchEagerGuard {
+            bool& rec;
+            bool& eager;
+            BatchEagerGuard(bool& r, bool& e) : rec(r), eager(e) { rec = true; eager = true; }
+            ~BatchEagerGuard() { rec = false; eager = false; }
+        };
+        row_base_ = 0;
+        for (int t = 0; t < S; ++t) brow_[t] = rows[t];
+        std::string rerr;
+        sel_long_ = 0;
+        bool ok = false;
+        {
+            BatchEagerGuard guard(batch_rec_, batch_eager_);
+            ok = record_window(S, cs_, rerr);
+        }
+        if (!ok) {
+            (void) cudaStreamSynchronize(cs_);
+            err = rerr;
+            return false;
+        }
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            (void) cudaStreamSynchronize(cs_);
+            err = std::string("verify batch eager launch: ") + cudaGetErrorString(le);
+            return false;
+        }
+        if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
+            head_bitplane_used_[S] = (last_rec_bitplane_ != 0);
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify batch eager: ") + cudaGetErrorString(se); return false; }
+        cudaStreamSynchronize(copy_);
+        if (prof_on_) collect_profile();
+        ++windows;
+        if (!sample_rows(S, err)) return false;
+        for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        note_nonfinite(S, last_pos_b_);
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -8036,8 +8101,14 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const bool need_sync = !batch_self_commits(last_rows_, S);
     if (need_sync) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
-        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+        if (batch_last_eager_) {
+            if (!record_commit_batch_body(last_rows_, S, err)) return false;
+            const cudaError_t le = cudaGetLastError();
+            if (le != cudaSuccess) { err = std::string("verify: batch commit eager: ") + cudaGetErrorString(le); return false; }
+        } else {
+            const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+            if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+        }
         (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
     }
     if (ple_stage())
