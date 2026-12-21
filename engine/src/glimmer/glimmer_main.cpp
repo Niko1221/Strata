@@ -507,9 +507,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 continue;
             }
         }
+        bool emitted_resume = false;
         engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
             [&](const std::vector<int32_t>& delta) -> bool {
                 if (control()) return false;
+                if (!emitted_resume && stats.cached_tokens > 0) {
+                    std::printf("RESUME %d\n", stats.cached_tokens);
+                    emitted_resume = true;
+                }
                 for (int32_t id : delta) {
                     std::printf("T %d\n", static_cast<int>(id));
                     ++produced;
@@ -521,11 +526,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
                 return !control();
             }, gen_pos0);
 
+        if (!emitted_resume && stats.cached_tokens > 0) {
+            std::printf("RESUME %d\n", stats.cached_tokens);
+            emitted_resume = true;
+        }
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
         const double prompt_ms = stats.pp_s * 1000.0;
         const double decode_ms = stats.decode_s * 1000.0;
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n",
-                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish);
+        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %d\n",
+                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish, stats.cached_tokens);
         std::fflush(stdout);
         if (quit) return 0;
     }
