@@ -1,6 +1,8 @@
 mod figures;
 mod gpu;
 mod label;
+mod own_path;
+mod vram;
 
 use serde_json::Value;
 use strata_helper::python::{float_of, int, text, truthy};
@@ -118,6 +120,14 @@ fn main() {
             "label.files_gb" => label::files_gb(&args),
             "label.card_room_gb" => label::card_room_gb(&args),
             "label.label" => label::label(&args),
+            "vram.plan" => vram::plan_of(&args),
+            "vram.fit_start" => vram::fit_start(&args),
+            "vram.room_mib" => vram::room_mib(&args),
+            "vram.engine_stop_reason" => vram::engine_stop_reason(&args),
+            "own_path.inputs" => own_path::inputs_of(&args),
+            "own_path.from_model_name" => own_path::from_model_name(&args),
+            "own_path.recommended" => own_path::recommended(&args),
+            "own_path.warning" => own_path::warning(&args),
             _ => return None,
         };
         Some(answer.map_err(|why| Refusal::new(3, why)))

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 import setup
-from strata_control import own_path_fit, pictures
+from strata_control import fit_rules, own_path_fit, pictures
 from tests.terminal.launch_support import HW_12, Home, catalog
 
 SIZES = ["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]
@@ -46,7 +46,7 @@ class ModelList(unittest.TestCase):
             self.assertAlmostEqual(s["download_gb"], size / 1e9, delta=0.1, msg=s["model"])
             fit = s.get("context_fit")
             self.assertEqual(fit, own_path_fit.inputs("ornith-1.5-35b-a3b", s["model"]), s["model"])
-            self.assertEqual(fit["bytes_per_token"], own_path_fit.BYTES_PER_TOKEN)
+            self.assertEqual(fit["bytes_per_token"], fit_rules.FIGURES["own_path"]["bytes_per_token"])
 
     def test_the_rows_of_strata_launch_list_ornith_under_its_own_title(self):
         with Home():
@@ -82,16 +82,18 @@ class RunConfig(unittest.TestCase):
         # measured on an RTX 3090 with engine 0.1.69, `strata launch --family ornith`, 32K ("N GiB on the GPU" of the start): the dense
         # part grows with the size, so a Q8_0 start holds about 2.5 GiB more than the Q5_K_M start the base figure was first taken from
         measured = {"Q4_K_M": 1.65, "Q5_K_M": 1.85, "Q6_K": 2.06, "Q8_0": 4.40}
-        self.assertEqual(own_path_fit.DENSE_GPU_GIB_ORNITH, measured)
-        state = own_path_fit.STATE_GIB
+        figures = fit_rules.FIGURES["own_path"]
+        sizes = {size["model"]: size for size in figures["families"][1]["sizes"]}
+        self.assertEqual({q: size["dense_gib"] for q, size in sizes.items()}, measured)
+        state = figures["state_bytes"] / 2 ** 30
         for q, dense in measured.items():
-            want = own_path_fit.BASE_GIB - 4.40 + dense + own_path_fit.HYBRID_MIN_ORNITH[q] + state
+            want = figures["base_gib"] - 4.40 + dense + sizes[q]["hybrid_mib"] / 1024 + state
             self.assertAlmostEqual(own_path_fit.inputs("ornith-1.5-35b-a3b", q)["fixed_gb"], want, places=3, msg=q)
         fixed = {q: own_path_fit.inputs("ornith-1.5-35b-a3b", q)["fixed_gb"] for q in measured}
         self.assertEqual(sorted(fixed, key=fixed.get), ["Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"])
         self.assertGreater(fixed["Q8_0"] - fixed["Q5_K_M"], 2.5)
         # Qwen3.6 keeps its one base figure
-        self.assertAlmostEqual(own_path_fit.inputs("qwen3.6-35b-a3b", "Q8_0")["fixed_gb"], own_path_fit.BASE_GIB + 1760 / 1024 + state, places=3)
+        self.assertAlmostEqual(own_path_fit.inputs("qwen3.6-35b-a3b", "Q8_0")["fixed_gb"], figures["base_gib"] + 1760 / 1024 + state, places=3)
 
     def test_the_fit_figures_follow_the_config_name(self):
         for q in SIZES:

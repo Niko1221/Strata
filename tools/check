@@ -16,8 +16,9 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   app-gate        tools/release/app_mode_install_gate.py: the desktop app's install mode (setup.CONTROL) for every family, source and machine profile with the app's own settings; no download
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
 
-The Python steps run with the Rust programs the Python code calls (strata_control/native_helpers.py): they are built once per run into the
-scratch folder (cargo build --workspace) and named by STRATA_NATIVE_HELPER_DIR.
+The Python steps and host-test (some of the app's tests run the Python rules) run with the Rust programs the Python code calls
+(strata_control/native_helpers.py): they are built once per run into the scratch folder (cargo build --workspace) and named by
+STRATA_NATIVE_HELPER_DIR.
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, cargo, pytest, torch) is "not run" and says which tool;
@@ -440,6 +441,9 @@ def step_npm(name, script, args=()):
         r = Result(name)
         if not host_ready(ctx, r):
             return r
+        programs = rust_programs(ctx, r) if name == "host-test" else {}
+        if programs is None:
+            return r
         log = ctx.scratch.path(name + ".log")
         junit = ctx.scratch.path(name + ".xml")
         cmd = [npm_cmd(), "run", script]
@@ -447,7 +451,7 @@ def step_npm(name, script, args=()):
             # the junit file gives the counts and the skip reasons; spec goes to the log
             cmd += ["--", "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit",
                     "--test-reporter-destination=" + junit]
-        rc, secs = run_cmd(cmd, HOST, ctx.scratch.env({"STRATA_TEST_TIMEOUT_MS": "180000"}), ctx.timeout(name), log)
+        rc, secs = run_cmd(cmd, HOST, ctx.scratch.env({**programs, "STRATA_TEST_TIMEOUT_MS": "180000"}), ctx.timeout(name), log)
         r.seconds = secs
         if name == "host-test" and os.path.exists(junit):
             parse_junit(junit, r)

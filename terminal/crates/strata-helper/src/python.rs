@@ -17,14 +17,36 @@ pub fn truthy(value: Option<&Value>) -> bool {
 /// A value as Python's `int()` takes it; the error names it as `what`.
 pub fn int(value: Option<&Value>, what: &str) -> Result<i64, String> {
     let number = match value {
-        Some(Value::Number(number)) => number
-            .as_i64()
-            .or_else(|| number.as_f64().map(|float| float.trunc() as i64)),
+        Some(Value::Number(number)) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .map(f64::trunc)
+                .filter(|whole| {
+                    (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(whole)
+                })
+                .map(|whole| whole as i64)
+        }),
         Some(Value::Bool(flag)) => Some(i64::from(*flag)),
-        Some(Value::String(text)) => text.trim().parse().ok(),
+        Some(Value::String(text)) => parse_int(text),
         _ => None,
     };
     number.ok_or_else(|| format!("{what} is not a number"))
+}
+
+/// A text as Python's `int()` reads it: blanks around it, a sign, digits that single underscores may separate.
+pub fn parse_int(text: &str) -> Option<i64> {
+    let text = strip(text);
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits
+        .split('_')
+        .all(|run| !run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.replace('_', "").parse().ok())
+        .flatten()
+}
+
+/// `text` without the blanks around it, as Python's `str.strip()` takes them off.
+pub fn strip(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
 /// A value as Python's `float()` takes it (a number, a boolean, or a text that spells one); the error names it as `what`.

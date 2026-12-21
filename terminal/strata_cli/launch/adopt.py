@@ -460,9 +460,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             reserve = "1024" if context <= 32768 else "2048"
             if vram_gb:                                  # 0.2.2: a card a few hundred MiB short gets a smaller context / reserve (vram_fit)
                 from strata_control import vram_fit
-                fr = vram_fit.plan(model, vram_gb, context, kv or "int8", int(reserve), "auto", "intel", title=model, ctx_fixed=True)   # the context was settled by max_context or the person
+                fr = vram_fit.plan(model, vram_gb, context, kv or "int8", int(reserve), "auto", "intel", title=model)   # a fit never changes the context
                 if fr.changed:
-                    args[args.index("--max-context") + 1] = str(fr.ctx)
                     reserve = str(fr.reserve_mib)
                     if fr.prefill:
                         args[args.index("--prefill") + 1] = fr.prefill

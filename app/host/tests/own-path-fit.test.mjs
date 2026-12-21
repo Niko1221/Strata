@@ -42,21 +42,28 @@ test('the design catalog has Qwen3.6\'s conversation memory per token', () => {
 });
 
 test('the app\'s Qwen3.6 context rule is own_path_fit.py\'s on 8 to 32 GB cards', { skip: !python() && 'no python here' }, () => {
+  // the Python rule's answers: the inputs, the context it recommends on each card (the largest that fits, the smallest when none does) and whether it
+  // warns about each context (it does when that one does not fit and another does); the contexts fit up to the largest that fits
   const script = 'import json,sys; sys.path.insert(0, sys.argv[1]); from strata_control import own_path_fit as F; '
-    + 'sizes=json.loads(sys.argv[2]); cards=json.loads(sys.argv[3]); ctxs=json.loads(sys.argv[4]); '
-    + 'out={m: {"in": F.inputs("qwen3.6-35b-a3b", m), "fits": [[F.fits(F.inputs("qwen3.6-35b-a3b", m), v, c) for c in ctxs] for v in cards], '
-    + '"cache": [round(F.cache_gib(c), 6) for c in ctxs]} for m in sizes}; print(json.dumps(out))';
+    + 'sizes=json.loads(sys.argv[2]); cards=json.loads(sys.argv[3]); ctxs=json.loads(sys.argv[4]); fam="qwen3.6-35b-a3b"; '
+    + 'out={m: {"in": F.inputs(fam, m), "best": [F.recommended(F.inputs(fam, m), v, ctxs, max(ctxs)) for v in cards], '
+    + '"warns": [[F.warning(F.inputs(fam, m), v, c, ctxs) is not None for c in ctxs] for v in cards]} for m in sizes}; print(json.dumps(out))';
   const r = spawnSync(python(), ['-I', '-B', '-c', script, repo, JSON.stringify(SIZES), JSON.stringify(CARDS), JSON.stringify(CONTEXTS)], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   const py = JSON.parse(r.stdout);
   for (const m of SIZES) {
     const f = py[m].in;
     assert.ok(f && f.bytes_per_token === 47104, m);
-    CARDS.forEach((v, i) => CONTEXTS.forEach((c, j) => {
-      assert.equal(fit.ownPathFits(f, v, c), py[m].fits[i][j], `${m} ${v} GB ${c}`);
-      assert.equal(ctx.contextIsTight(v, c, 'int8', f), !py[m].fits[i][j], `${m} ${v} GB ${c}: the warning`);
-    }));
-    CONTEXTS.forEach((c, j) => assert.ok(Math.abs(fit.contextCacheGb(c, 'int8', f) - py[m].cache[j]) < 1e-5, `${c}`));
+    CARDS.forEach((v, i) => {
+      const best = py[m].best[i];
+      const anyFits = py[m].warns[i].some(Boolean) || best !== Math.min(...CONTEXTS);
+      CONTEXTS.forEach((c, j) => {
+        const fits = anyFits && c <= best;
+        assert.equal(fit.ownPathFits(f, v, c), fits, `${m} ${v} GB ${c}`);
+        assert.equal(ctx.contextIsTight(v, c, 'int8', f), !fits, `${m} ${v} GB ${c}: the warning`);
+      });
+    });
+    CONTEXTS.forEach(c => assert.ok(Math.abs(fit.contextCacheGb(c, 'int8', f) - c * f.bytes_per_token / 2 ** 30) < 1e-5, `${c}`));
   }
 });
 

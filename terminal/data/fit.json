@@ -1,5 +1,5 @@
 {
-  "note": "The figures of the fit rules (terminal/crates/strata-fit, which has them built in; strata_control/gpu_fit.py and fit_label.py read them too).",
+  "note": "The figures of the fit rules (terminal/crates/strata-fit, which has them built in; strata_control/gpu_fit.py, fit_label.py, vram_fit.py and own_path_fit.py read them too).",
   "gpu": {
     "note": "Which graphics cards a model uses. The memory arithmetic is the desktop app's native-fit.ts fitOn with the same dense_gb, system_room_gb and dense_extra_gb (a test keeps them equal). split_card_overhead_gb: each extra card of a layer split holds its own dense layers and prompt buffers (docs/MULTI_GPU.md). min_card_gb admits 4 GB cards that report 3.8 to 3.9 GiB and still ignores 2 GB display cards. ssd_bounce_ring_gb: the bounded pinned DMA ring in RAM of GPU + SSD Only; ssd_min_ram_lru_gb: the smallest RAM cache of CPU + SSD Only. strix_q4: UD-Q4_K_XL on a Strix Halo sometimes stalled (0.2.9 release notes); remove it with its callers once the engine fix (STRIX-2Q) is in. unsloth: Qwen3.8-Flash-Next has 48 x 512 (layer, expert) pairs; a quant's max_expert_mib is the worst expert blob (the Q8_0 outlier); kv_bytes_per_token covers 13 attention layers (12 QSA and the draft layer); adapt coverage bounds are issue 4870's.",
     "dense_gb": 5.0,
@@ -163,6 +163,186 @@
         "model": "NVFP4-QAD",
         "gb": 76.8
       }
+    ]
+  },
+  "vram": {
+    "note": "Will the default start fit the card (owner rule, 2026-11-02: a fit never changes the context or the number of requests; it moves work off the GPU, mildest first, and says so). Measured on the Arc A750 (8 GB, i915) with the SYCL engine of 0.2.2, Gyro-M and Gyro-S, 12 starts, and on the CUDA engine (RTX PRO 5000 held to 7942 / 8966 / 9990 / 12000 MiB by a memory hog, RESULTS-DF2MEM.md): slack = card - gap - base - session(ctx) - head - reserve - prompt buffers(chunk), fits = slack >= what the cache needs + margin_mib. gap: what the driver does not give (Arc 471 MiB, CUDA / HIP the runtime's context). base: dense weights, draft layer, n-gram head buffers and the engine's own allocations (Gyro-M 5945, Gyro-S 4720, any other model 2448, a figure only a card under about 5 GB gets past). session: session_fixed_mib + the KV cache (int8 measured 234 / 347 / 573 MiB at 8K / 16K / 32K); kv_bytes per token per attention layer (attention_layers), scaled by kv_measured_factor; with KV streaming a session keeps max(window, kv_resident_min) cells plus stream_extra_bytes per cell of context. Prompt buffers: prompt_base_mib + prompt_per_token_mib x chunk (chunks 256 to 2048); auto_chunk is what --prefill auto came to on the 8 GB card. slot_mib: 0.50 GiB / 412 slots; min_slots: what the engine wants to lend the prompt path. Request slots (--batch N, at most slots_max) each hold a session of the main one's size.",
+    "chunk_steps": [
+      1024,
+      512,
+      256
+    ],
+    "reserve_floor_mib": 100,
+    "auto_chunk": 2048,
+    "min_slots": 128,
+    "slot_mib": 1.243,
+    "margin_mib": 64,
+    "head_mib": 110,
+    "session_fixed_mib": 121,
+    "attention_layers": 13,
+    "kv_bytes": {
+      "fp16": 2112,
+      "int8": 1056,
+      "q4_0": 576,
+      "k8v4": 816
+    },
+    "kv_measured_factor": 1.054,
+    "prompt_base_mib": 170,
+    "prompt_per_token_mib": 0.66,
+    "gap_mib": {
+      "intel": 471
+    },
+    "gap_other_mib": 250,
+    "min_card_gb": 5.0,
+    "base_mib": [
+      {
+        "model": "gyro-m",
+        "mib": 5945
+      },
+      {
+        "model": "gyro-s",
+        "mib": 4720
+      }
+    ],
+    "base_generic_mib": 2448,
+    "slotted_note": "Qwen3.8-Flash-Next's measured bases, by vendor (the model is matched by name). Arc A750, IQ3_XXS with the MTP layer, 2 slots, 8192 tokens: 7721 MiB usable, 2519 MiB free before the expert cache: 7721 - 2519 - 234 - 468 = 4500. CUDA, RTX PRO 5000 held to 12 GB and 8 GB, IQ3_S pack, MTP layer, --kv int8 --kv-resident 32768 at 131072 tokens (RESULTS-DF2MEM.md section 17): 4990, the base that makes the slack equal the engine's auto sizing of the cache. HIP: measured on an R9700 (gfx1201, p620) squeezed by a memory hog, DFlash2 alone, 128K, --kv-resident 32768: the engine's free VRAM before the expert cache is FREE - 5045 MiB at every squeeze from 7000 to 5200 (the CUDA engine: FREE - 6324), so a HIP start holds about 1280 MiB less before the cache; base = 4990 - 879 - the runtime's context, taken as 200 -> 3900 (+-150). A discrete card only. slot_slotted_mib: the cache's largest expert blob (2.33 MB). working_cache: the cache the CUDA engine itself asks for with request slots (263 slots of the IQ3_S pack's largest blob), the same engine code on HIP. drafter_delta_mib: what the drafter changes against the base measured with the MTP layer (DFlash2 alone 716 MiB where the MTP layer holds 835; beside the MTP layer it shares the draft head).",
+    "base_slotted_mib": [
+      {
+        "vendor": "intel",
+        "model": "flash-next",
+        "mib": 4500
+      },
+      {
+        "vendor": "cuda",
+        "model": "flash-next",
+        "mib": 4990
+      },
+      {
+        "vendor": "hip",
+        "model": "flash-next",
+        "mib": 3900
+      }
+    ],
+    "slot_slotted_mib": 2.22,
+    "working_cache": {
+      "vendors": [
+        "cuda",
+        "hip"
+      ],
+      "slots": 263,
+      "blob_mib": 2.54
+    },
+    "single_measured_vendors": [
+      "cuda",
+      "hip"
+    ],
+    "drafter_delta_mib": {
+      "mtp": 0,
+      "dflash2": -119,
+      "dflash2+mtp": 502,
+      "none": -835
+    },
+    "knobs_note": "The knobs a start short of VRAM turns, mildest first, per backend. CUDA and HIP: only the KV window (the engine sizes the expert cache and the prompt chunk itself; an explicit --prefill and a lower reserve were both worse on the 8 GB mimic). Arc: the prompt chunk first (1522 MiB of buffers at 2048, 508 at 512), then the reserve.",
+    "knobs": {
+      "cuda": [
+        "kv_resident"
+      ],
+      "hip": [
+        "kv_resident"
+      ],
+      "intel": [
+        "chunk",
+        "reserve",
+        "kv_resident"
+      ],
+      "other": [
+        "chunk",
+        "reserve"
+      ]
+    },
+    "note_slow": "short of GPU memory: more is read from RAM and the SSD, expect it to be slower",
+    "slot_run_min": 1,
+    "kv_resident_min": 4096,
+    "kv_resident_steps": [
+      20480,
+      8192,
+      4096
+    ],
+    "stream_extra_bytes": 1400,
+    "slots_max": 8,
+    "default_context": 131072,
+    "default_reserve_mib": 700,
+    "stop_note": "A start that ended because a card ran out of memory: the engine's own lines (src/program/generate.cpp, serve), which start with \"strata generate:\" / \"strata serve:\"; lines that only report what the walk did never count.",
+    "stop_patterns": [
+      "expert cache: no room",
+      "no VRAM is left for the expert cache",
+      "too little free VRAM",
+      "cannot start the prompt path",
+      "device buffers .* do not fit",
+      "weight arena (does not fit|failed)|cudaMalloc\\(\\d+\\) for the weight arena failed",
+      "\b(session state|head|native dense projections|weights)\b.*(out of memory|does not fit|failed)"
+    ],
+    "engine_line": "^(?:\\[strata\\]\\s*)?strata (?:generate|serve|mtp|dflash2|prefill): ",
+    "not_a_stop": "short of GPU memory: |trying a smaller|trying \\d+ of \\d+ slots|a card this small|LOW: "
+  },
+  "own_path": {
+    "note": "Which conversation context fits a graphics card for Qwen3.6-35B-A3B and Ornith-1.5-35B-A3B (the strata-q36 engine path, GitHub #5715): need(ctx) GiB = base + the size's hybrid minimum + state + ctx x bytes_per_token / 2^30, against the card's memory.total in GiB. bytes_per_token, derived from the engine's allocations: fp32 K and V of the 10 attention layers and the MTP block (11 x 2 KV heads x 256 x 2 x 4 = 45,056, q36_engine.cu alloc_session) and one fp16 copy of K and V at the full context (2 x 256 x 2 x 2 = 2,048). state_bytes: the 30 GDN layers' recurrent state (setup.py state_gb 0.07 GB). base_gib: everything on the card before the context, from the #5715 log (RTX 5070 12 GB, Windows 11, engine 0.1.59, UD-Q4_K_XL at 65536: 11.94 - 0.45 - 65536 x 47,104 / 2^30 - 0.065), the strict end of the field logs (7.2 to 7.65 elsewhere); dense_gib: the dense weights in it. hybrid_mib: what the hybrid mode allocates after the session with no expert slot (UD-Q4_K_XL 1256 MiB #5715, UD-Q6_K_XL 1760 MiB #3687, Q8_0 taken as UD-Q6_K_XL #2747). Ornith: base_gib with the dense weights swapped per size (measured on an RTX 3090 on 2026-11-27, engine 0.1.69), q36's staging figures for the same bit widths. A family or size without figures gets nothing; recommend, never force.",
+    "bytes_per_token": 47104,
+    "state_bytes": 70000000,
+    "base_gib": 8.55,
+    "dense_gib": 4.4,
+    "families": [
+      {
+        "name": "qwen3.6-35b-a3b",
+        "sizes": [
+          {
+            "model": "UD-Q4_K_XL",
+            "hybrid_mib": 1256
+          },
+          {
+            "model": "UD-Q6_K_XL",
+            "hybrid_mib": 1760
+          },
+          {
+            "model": "Q8_0",
+            "hybrid_mib": 1760
+          }
+        ]
+      },
+      {
+        "name": "ornith-1.5-35b-a3b",
+        "sizes": [
+          {
+            "model": "Q4_K_M",
+            "hybrid_mib": 1256,
+            "dense_gib": 1.65
+          },
+          {
+            "model": "Q5_K_M",
+            "hybrid_mib": 1256,
+            "dense_gib": 1.85
+          },
+          {
+            "model": "Q6_K",
+            "hybrid_mib": 1760,
+            "dense_gib": 2.06
+          },
+          {
+            "model": "Q8_0",
+            "hybrid_mib": 1760,
+            "dense_gib": 4.4
+          }
+        ]
+      }
+    ],
+    "default_context": 131072,
+    "menu": [
+      8192,
+      32768,
+      65536,
+      131072,
+      204800,
+      262144
     ]
   }
 }

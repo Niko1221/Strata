@@ -4,9 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "How a model fits this computer: which graphics cards it uses, where its weights go and the plan of its start, asked many times in one session by the Python code."
+description = "How a model fits this computer: which graphics cards it uses, where its weights go, what a start moves off a card that is short and which context fits, asked many times in one session by the Python code."
 
 [dependencies]
+regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 strata-helper = { path = "../strata-helper" }

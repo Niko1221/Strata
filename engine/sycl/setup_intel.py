@@ -338,8 +338,7 @@ def _model_title(model: str, args: list) -> str:
 
 
 def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, driver: str = "xe",
-            devid: str = "", fit_notes: list | None = None, model: str = "", ctx_asked: bool = False,
-            auto_reserve: bool = False, fit: bool = True) -> dict:
+            devid: str = "", fit_notes: list | None = None, model: str = "", auto_reserve: bool = False, fit: bool = True) -> dict:
     """setup's config (written for its HIP path) -> the SYCL port's: the container's paths, experts streamed from the
     GGUF into VRAM (--stream-experts: the engine reads them from the GGUF and keeps what does not fit in a pinned RAM
     mirror; the VRAM reserve is the smallest that leaves the KV and the prompt buffers room - docs/INTEL.md), KV
@@ -349,7 +348,7 @@ def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, 
     0.2.2: a model that does not fit the card at the default context (Gyro-M on the 8 GB A750 is ~750 MiB short of one cache
     slot) gets a smaller prompt chunk and then a lower reserve until it does, never a smaller context (owner, 2026-11-02;
     strata_control/vram_fit.py); one plain line per change goes to `fit_notes`.  A config that fits comes back as it was.
-    `ctx_asked` / a reserve without `auto_reserve`: the user chose it, it is kept.  `fit=False`: a layer split.
+    A reserve without `auto_reserve`: the user chose it, it is kept.  `fit=False`: a layer split.
 
     An Alchemist card (the A-series, i915 or xe) has no FP64 hardware, so its config carries the driver's FP64
     emulation (a kernel on the sampled path declares double). On i915 (the A750) the experts load into a RAM arena
@@ -387,16 +386,9 @@ def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, 
     if fit and vram_gb:
         pf = flag(args, "--prefill")
         fr = vram_fit.plan(model or (flag(args, "--native") or ""), vram_gb, ctx, kv, int(reserve), pf or "auto", "intel",
-                           title=_model_title(model, args), ctx_fixed=ctx_asked,
-                           reserve_fixed=bool(asked_reserve) and not auto_reserve,
+                           title=_model_title(model, args), reserve_fixed=bool(asked_reserve) and not auto_reserve,
                            prefill_fixed=pf not in (None, "auto"))
         if fr.changed:
-            if fr.ctx != ctx:
-                if "--max-context" in args:
-                    args[args.index("--max-context") + 1] = str(fr.ctx)
-                else:
-                    args += ["--max-context", str(fr.ctx)]
-                ctx = fr.ctx
             reserve = str(fr.reserve_mib)
             new_prefill = fr.prefill
             if fit_notes is not None:
@@ -502,7 +494,6 @@ def install(argv) -> None:
 
     real_ram = S.ram_gb()
     # what the person chose on the command line is kept by the fit rule (vram_fit); the small-card reserve added below is not theirs
-    asked_ctx = any(a == "--context" or a.startswith("--context=") or a == "--max-context" for a in argv)
     asked_reserve = any(a == "--vram-reserve-mib" or a.startswith("--vram-reserve-mib=") for a in argv)
     keep = {}                                          # hand-set keys setup does not write: kept across a rerun
     for p in ROOT.glob("strata-*.json"):
@@ -589,8 +580,7 @@ def install(argv) -> None:
         sel = intel[idx]
         fit_notes = []
         cfg = to_sycl(cfg, exe, real_ram, keep.get(Path(cfg_path).name, {}), sel["vram_gb"], sel["driver"],
-                      sel.get("devid", ""), fit_notes=fit_notes, model=model, ctx_asked=asked_ctx,
-                      auto_reserve=not asked_reserve, fit=not split)
+                      sel.get("devid", ""), fit_notes=fit_notes, model=model, auto_reserve=not asked_reserve, fit=not split)
         for line in fit_notes:                              # one plain line: what was chosen and why (never a refusal)
             S.say("  " + line)
         if len(intel) > 1:                                  # pin the SYCL device(s)

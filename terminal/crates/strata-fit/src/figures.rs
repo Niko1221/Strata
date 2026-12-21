@@ -13,6 +13,8 @@ pub static FIGURES: LazyLock<Figures> = LazyLock::new(|| {
 pub struct Figures {
     pub gpu: Gpu,
     pub label: Label,
+    pub vram: Vram,
+    pub own_path: OwnPath,
 }
 
 /// Which graphics cards a model uses.
@@ -72,6 +74,94 @@ pub struct Pack {
     pub family: String,
     pub model: String,
     pub gb: f64,
+}
+
+/// Whether a start fits one card, and what is moved off it when it does not.
+#[derive(Deserialize)]
+pub struct Vram {
+    pub chunk_steps: Vec<i64>,
+    pub reserve_floor_mib: i64,
+    pub auto_chunk: i64,
+    pub min_slots: f64,
+    pub slot_mib: f64,
+    pub margin_mib: f64,
+    pub head_mib: f64,
+    pub session_fixed_mib: f64,
+    pub attention_layers: i64,
+    pub kv_bytes: HashMap<String, i64>,
+    pub kv_measured_factor: f64,
+    pub prompt_base_mib: f64,
+    pub prompt_per_token_mib: f64,
+    pub gap_mib: HashMap<String, f64>,
+    pub gap_other_mib: f64,
+    pub min_card_gb: f64,
+    pub base_mib: Vec<Base>,
+    pub base_generic_mib: f64,
+    pub base_slotted_mib: Vec<SlottedBase>,
+    pub slot_slotted_mib: f64,
+    pub working_cache: WorkingCache,
+    pub single_measured_vendors: Vec<String>,
+    pub drafter_delta_mib: HashMap<String, f64>,
+    pub knobs: HashMap<String, Vec<String>>,
+    pub note_slow: String,
+    pub slot_run_min: f64,
+    pub kv_resident_min: i64,
+    pub kv_resident_steps: Vec<i64>,
+    pub stream_extra_bytes: i64,
+    pub slots_max: i64,
+    pub default_context: i64,
+    pub default_reserve_mib: i64,
+    pub stop_patterns: Vec<String>,
+    pub engine_line: String,
+    pub not_a_stop: String,
+}
+
+/// A model's base, found by a part of its name.
+#[derive(Deserialize)]
+pub struct Base {
+    pub model: String,
+    pub mib: f64,
+}
+
+/// A base measured on one vendor's cards.
+#[derive(Deserialize)]
+pub struct SlottedBase {
+    pub vendor: String,
+    pub model: String,
+    pub mib: f64,
+}
+
+/// The expert cache an engine calls working with request slots.
+#[derive(Deserialize)]
+pub struct WorkingCache {
+    pub vendors: Vec<String>,
+    pub slots: f64,
+    pub blob_mib: f64,
+}
+
+/// Which conversation context fits a card on the Qwen3.6 engine path.
+#[derive(Deserialize)]
+pub struct OwnPath {
+    pub bytes_per_token: i64,
+    pub state_bytes: f64,
+    pub base_gib: f64,
+    pub dense_gib: f64,
+    pub families: Vec<Family>,
+}
+
+/// A family of that engine path and its sizes.
+#[derive(Deserialize)]
+pub struct Family {
+    pub name: String,
+    pub sizes: Vec<Size>,
+}
+
+/// One size: its hybrid minimum, and its dense weights when they differ from those in the base.
+#[derive(Deserialize)]
+pub struct Size {
+    pub model: String,
+    pub hybrid_mib: f64,
+    pub dense_gib: Option<f64>,
 }
 
 #[cfg(test)]
