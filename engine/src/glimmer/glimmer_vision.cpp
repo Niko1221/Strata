@@ -1,6 +1,11 @@
 // engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
 
 #include "glimmer_vision.hpp"
+#if defined(STRATA_VISION_CUDA)
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -225,7 +230,71 @@ struct LayerWeights {
     RawTensor ffn_up_w, ffn_up_b, ffn_down_w, ffn_down_b;
 };
 
+#if defined(STRATA_VISION_CUDA)
+// The projector's matrix products run on the card when the build carries CUDA: the weights upload as
+// BF16 once (half the f32 footprint), activations convert per call, cuBLAS does the product and a small
+// kernel adds the bias.  Everything else in the encoder stays on the host; a GPU failure falls back to
+// the CPU path rather than failing the request.
+namespace gpu {
+cublasHandle_t blas = nullptr;
+bool ready = false;
+__nv_bfloat16* xbuf = nullptr;
+size_t xcap = 0;
+__global__ void to_bf16(const float* src, __nv_bfloat16* dst, long n) {
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2bfloat16(src[i]);
+}
+void ensure() {
+    if (!ready) {
+        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { blas = nullptr; return; }
+        cudaSetDevice(0);
+        ready = true;
+    }
+}
+}  // namespace gpu
+#endif
+
 void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
+#if defined(STRATA_VISION_CUDA)
+    static const bool use_gpu = [] { const char* e = std::getenv("MUSE_VISION_CPU"); return !(e && *e && *e != '0'); }();
+    if (use_gpu && w.type == 1) {   // f16 source: upload once as bf16
+        gpu::ensure();
+        if (gpu::blas) {
+            static std::unordered_map<const void*, void*> cache;
+            auto it = cache.find(w.data);
+            if (it == cache.end()) {
+                const size_t n = (size_t) w.n_in * w.n_out;
+                std::vector<__nv_bfloat16> host(n);
+                for (int o = 0; o < w.n_out; ++o) {
+                    const uint16_t* row = (const uint16_t*) (w.data + (size_t) o * w.row_bytes);
+                    for (int k = 0; k < w.n_in; ++k) host[(size_t) o * w.n_in + k] = __float2bfloat16(f16_to_f32(row[k]));
+                }
+                void* d = nullptr;
+                if (cudaMalloc(&d, n * sizeof(__nv_bfloat16)) != cudaSuccess) return;   // fall through to CPU below
+                cudaMemcpy(d, host.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+                it = cache.emplace(w.data, d).first;
+            }
+            const size_t xn = (size_t) T * w.n_in, need = xn * sizeof(__nv_bfloat16);
+            if (need > gpu::xcap) {
+                if (gpu::xbuf) cudaFree(gpu::xbuf);
+                if (cudaMalloc(&gpu::xbuf, need) != cudaSuccess) { gpu::xcap = 0; return; }
+                gpu::xcap = need;
+            }
+            gpu::to_bf16<<<(int) ((xn + 255) / 256), 256>>>(x, gpu::xbuf, (long) xn);
+            float alpha = 1.0f, beta = 0.0f;
+            const int m = T, n = w.n_out, k = w.n_in;
+            const auto st = cublasGemmEx(gpu::blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, (const void*) it->second,
+                                         CUDA_R_16BF, k, (const void*) gpu::xbuf, CUDA_R_16BF, k, &beta, y, CUDA_R_32F, n,
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                if (bias)
+                    for (int t = 0; t < T; ++t)
+                        for (int o = 0; o < n; ++o) y[(size_t) t * n + o] += bias[o];
+                return;
+            }
+        }
+    }
+#endif
     const int N = w.n_out;
     const int K = w.n_in;
     if (T <= 0 || N <= 0) return;
