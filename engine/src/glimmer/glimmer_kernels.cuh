@@ -90,6 +90,226 @@ __global__ void k_residual_rmsnorm(float* __restrict__ res, const float* __restr
     }
 }
 
+template <int kBlock, int kMaxV4>
+__global__ void __launch_bounds__(kBlock) k_rmsnorm_vec(
+    const float* x, const float* __restrict__ w,
+    float* y, int n_embd, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int kWarps = kBlock >> 5;
+    const int n4 = n_embd >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * n_embd);
+    const float4* wr4 = reinterpret_cast<const float4*>(w);
+    float4* yr4 = reinterpret_cast<float4*>(y + static_cast<size_t>(row) * n_embd);
+
+    float4 xreg[kMaxV4];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 v = xr4[idx];
+            xreg[k] = v;
+            sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+        }
+    }
+    __shared__ float warp_sum[32];
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) warp_sum[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float inv = warp_sum[0];
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 wv = __ldg(wr4 + idx);
+            const float4 v = xreg[k];
+            float4 outv;
+            outv.x = v.x * inv * wv.x;
+            outv.y = v.y * inv * wv.y;
+            outv.z = v.z * inv * wv.z;
+            outv.w = v.w * inv * wv.w;
+            yr4[idx] = outv;
+        }
+    }
+}
+
+template <int kBlock, int kMaxV4>
+__global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_vec(
+    float* __restrict__ res, const float* __restrict__ branch,
+    const float* __restrict__ post_w, const float* __restrict__ next_w,
+    float* __restrict__ out_norm, int n_embd, float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int kWarps = kBlock >> 5;
+    const int n4 = n_embd >> 2;
+    float4* rr4 = reinterpret_cast<float4*>(res + static_cast<size_t>(row) * n_embd);
+    const float4* br4 = reinterpret_cast<const float4*>(branch + static_cast<size_t>(row) * n_embd);
+    const float4* pw4 = reinterpret_cast<const float4*>(post_w);
+    const float4* nw4 = reinterpret_cast<const float4*>(next_w);
+    float4* yr4 = reinterpret_cast<float4*>(out_norm + static_cast<size_t>(row) * n_embd);
+
+    __shared__ float warp_sum[32];
+    float4 reg[kMaxV4];
+
+    // 1. Load branch once (LDG.128) + RMSNorm sum
+    float bsum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 v = br4[idx];
+            reg[k] = v;
+            bsum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, bsum))));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, d);
+    if (lane == 0) warp_sum[warp] = bsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float binv = warp_sum[0];
+
+    // 2. Load res + post_w once (LDG.128), store updated res (STG.128), keep updated res in reg[k]
+    float rsum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 r = rr4[idx];
+            const float4 pw = __ldg(pw4 + idx);
+            const float4 b = reg[k];
+            float4 u;
+            u.x = r.x + b.x * binv * pw.x;
+            u.y = r.y + b.y * binv * pw.y;
+            u.z = r.z + b.z * binv * pw.z;
+            u.w = r.w + b.w * binv * pw.w;
+            rr4[idx] = u;
+            reg[k] = u;
+            rsum = fmaf(u.x, u.x, fmaf(u.y, u.y, fmaf(u.z, u.z, fmaf(u.w, u.w, rsum))));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, d);
+    if (lane == 0) warp_sum[warp] = rsum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sum[lane] : 0.0f;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float rinv = warp_sum[0];
+
+    // 3. Emit out_norm directly from cached reg[k] (zero re-read of res)
+#pragma unroll
+    for (int k = 0; k < kMaxV4; ++k) {
+        const int idx = tid + k * kBlock;
+        if (idx < n4) {
+            const float4 nw = __ldg(nw4 + idx);
+            const float4 u = reg[k];
+            float4 y;
+            y.x = u.x * rinv * nw.x;
+            y.y = u.y * rinv * nw.y;
+            y.z = u.z * rinv * nw.z;
+            y.w = u.w * rinv * nw.w;
+            yr4[idx] = y;
+        }
+    }
+}
+
+inline void launch_rmsnorm(const float* x, const float* w, float* y, int T, int n_embd, float eps, cudaStream_t s) {
+    const uintptr_t align = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(y);
+    if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
+        if (T <= 32) {
+            k_rmsnorm_vec<1024, 2><<<T, 1024, 0, s>>>(x, w, y, n_embd, eps);
+        } else {
+            k_rmsnorm_vec<512, 4><<<T, 512, 0, s>>>(x, w, y, n_embd, eps);
+        }
+        return;
+    }
+    k_rmsnorm<<<T, 256, 0, s>>>(x, w, y, n_embd, eps);
+}
+
+inline void launch_residual_rmsnorm(float* res, const float* branch, const float* post_w, const float* next_w,
+                                    float* out_norm, int T, int n_embd, float eps, cudaStream_t s) {
+    const uintptr_t align = reinterpret_cast<uintptr_t>(res) | reinterpret_cast<uintptr_t>(branch) |
+                            reinterpret_cast<uintptr_t>(post_w) | reinterpret_cast<uintptr_t>(next_w) |
+                            reinterpret_cast<uintptr_t>(out_norm);
+    if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
+        if (T <= 32) {
+            k_residual_rmsnorm_vec<1024, 2><<<T, 1024, 0, s>>>(res, branch, post_w, next_w, out_norm, n_embd, eps);
+        } else {
+            k_residual_rmsnorm_vec<512, 4><<<T, 512, 0, s>>>(res, branch, post_w, next_w, out_norm, n_embd, eps);
+        }
+        return;
+    }
+    k_residual_rmsnorm<<<T, 256, 0, s>>>(res, branch, post_w, next_w, out_norm, n_embd, eps);
+}
+
+// Single-launch Q8_1 quantizer for arbitrary T (eliminates 2x8 split at T=16, cutting ~209 graph nodes/round).
+// Matches native_quantize_q8_1_kernel (with div.full.f32 matching fast-math division) bit-for-bit.
+struct __align__(4) Q81BlockRaw {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81BlockRaw) == 36, "Q81BlockRaw must be 36 bytes");
+
+__device__ __forceinline__ float q81_finite_clamp(float v) {
+    return fabsf(v) > 65504.0f ? copysignf(65504.0f, v) : v;
+}
+
+__device__ __forceinline__ float q81_div_full(float a, float b) {
+    float r;
+    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+__global__ void __launch_bounds__(256) k_quantize_q8_1(
+    const float* __restrict__ x, Q81BlockRaw* __restrict__ y, int n_total) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= n_total) return;
+    const float xi = x[i];
+    float amax = fabsf(xi);
+    float sum = xi;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float d = q81_finite_clamp(q81_div_full(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float qf = roundf(q81_div_full(xi, d));
+        q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+    }
+    const int blk = i >> 5;
+    const int lane = i & 31;
+    y[blk].qs[lane] = q;
+    if (lane == 0) {
+        y[blk].ds = __halves2half2(__float2half(d), __float2half(q81_finite_clamp(sum)));
+    }
+}
+
 __global__ void k_set_int(int* dst, int val) { *dst = val; }
 
 // Per-head RMSNorm on Q and K + interleaved (NORM) RoPE on sliding layers, plus append K/V to FP16 cache.
@@ -2125,6 +2345,205 @@ struct DraftCand {
     float score;
     int32_t id;
 };
+
+// 2-stage vectorized exact argmax over vocab for T rows.
+// Stage 1: Grid (splits, T), Block 256 (float4 LDG.128 across 256..320 CTAs).
+// Stage 2: Grid (T), Block 32 (single-warp exact reduction, bitwise identical tie-breaking).
+__global__ void __launch_bounds__(256) k_argmax_s1(
+    const float* __restrict__ logits, DraftCand* __restrict__ part, int vocab, int splits) {
+    const int sp = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+
+    const int v4 = vocab >> 2;
+    const int c4 = (v4 + splits - 1) / splits;
+    const int s4 = sp * c4;
+    const int e4 = min(v4, s4 + c4);
+
+    float best_v = -1e30f;
+    int best_i = 0x7fffffff;
+    const float4* lr4 = reinterpret_cast<const float4*>(lr);
+    for (int i4 = s4 + tid; i4 < e4; i4 += 256) {
+        const float4 v = __ldg(lr4 + i4);
+        const int base = i4 << 2;
+        if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
+        if (v.y > best_v || (v.y == best_v && base + 1 < best_i)) { best_v = v.y; best_i = base + 1; }
+        if (v.z > best_v || (v.z == best_v && base + 2 < best_i)) { best_v = v.z; best_i = base + 2; }
+        if (v.w > best_v || (v.w == best_v && base + 3 < best_i)) { best_v = v.w; best_i = base + 3; }
+    }
+    if (sp == splits - 1) {
+        for (int i = (v4 << 2) + tid; i < vocab; i += 256) {
+            const float v = lr[i];
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, d);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_i, d);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[warp] = best_v; s_idx[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float fv = (lane < 8) ? s_val[lane] : -1e30f;
+        int fi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+#pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, fv, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, fi, d);
+            if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+        }
+        if (lane == 0) {
+            part[row * splits + sp] = {fv, fi};
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32) k_argmax_s2(
+    const DraftCand* __restrict__ part, int32_t* __restrict__ out_ids, int splits) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    float fv = (lane < splits) ? part[row * splits + lane].score : -1e30f;
+    int fi = (lane < splits) ? part[row * splits + lane].id : 0x7fffffff;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, fv, d);
+        const int oi = __shfl_xor_sync(0xffffffffu, fi, d);
+        if (ov > fv || (ov == fv && oi < fi)) { fv = ov; fi = oi; }
+    }
+    if (lane == 0) out_ids[row] = (fi == 0x7fffffff) ? 0 : fi;
+}
+
+// 2-stage vectorized exact Top-16 over vocab for 15 draft rows.
+// Stage 1: Grid (16, 15) = 240 CTAs, Block 256. float4 LDG.128 + ballot-gated warp Top-16.
+// Stage 2: Grid (15), Block 32. 16-way parallel warp merge of 16 sorted lists -> exact global Top-16.
+__global__ void __launch_bounds__(256) k_topk16_s1(
+    const float* __restrict__ logits, DraftCand* __restrict__ part, int vocab, int splits) {
+    const int sp = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ DraftCand w_cand[8][16];
+    if (lane < 16) w_cand[warp][lane] = {-1e30f, 0x7fffffff};
+    __syncwarp();
+
+    auto insert_cand = [&](float cv, int ci, float& thresh) {
+        if (cv > thresh || (cv == thresh && ci < w_cand[warp][15].id)) {
+            if (lane == 0) {
+                DraftCand* wc = w_cand[warp];
+                int pos = 16;
+                while (pos > 0 && (cv > wc[pos - 1].score || (cv == wc[pos - 1].score && ci < wc[pos - 1].id))) {
+                    if (pos < 16) wc[pos] = wc[pos - 1];
+                    --pos;
+                }
+                if (pos < 16) wc[pos] = {cv, ci};
+            }
+            __syncwarp();
+            thresh = __shfl_sync(0xffffffffu, w_cand[warp][15].score, 0);
+        }
+    };
+
+    const int v4 = vocab >> 2;
+    const int c4 = (v4 + splits - 1) / splits;
+    const int s4 = sp * c4;
+    const int e4 = min(v4, s4 + c4);
+    const float4* lr4 = reinterpret_cast<const float4*>(lr);
+
+    float thresh = -1e30f;
+    for (int base4 = s4; base4 < e4; base4 += 256) {
+        const int i4 = base4 + tid;
+        float4 v = {-1e30f, -1e30f, -1e30f, -1e30f};
+        if (i4 < e4) v = __ldg(lr4 + i4);
+        const float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        unsigned int mask = __ballot_sync(0xffffffffu, (i4 < e4) && (vmax >= thresh));
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const int ci0 = (base4 + warp * 32 + src) << 2;
+#pragma unroll 1
+            for (int j = 0; j < 4; ++j) {
+                const float lane_v = (j == 0) ? v.x : ((j == 1) ? v.y : ((j == 2) ? v.z : v.w));
+                const float cv = __shfl_sync(0xffffffffu, lane_v, src);
+                insert_cand(cv, ci0 + j, thresh);
+            }
+        }
+    }
+    if (sp == splits - 1 && (vocab & 3) != 0) {
+        const int i = (v4 << 2) + tid;
+        const float v = (i < vocab) ? lr[i] : -1e30f;
+        unsigned int mask = __ballot_sync(0xffffffffu, (i < vocab) && (v >= thresh));
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const float cv = __shfl_sync(0xffffffffu, v, src);
+            const int ci = (v4 << 2) + warp * 32 + src;
+            insert_cand(cv, ci, thresh);
+        }
+    }
+    __syncthreads();
+
+    // 8-lane parallel warp merge of 8 sorted top-16 lists into part[(row * splits + sp) * 16 + 0..15]
+    if (warp == 0) {
+        int ptr = 0;
+        DraftCand cur = (lane < 8) ? w_cand[lane][0] : DraftCand{-1e30f, 0x7fffffff};
+        DraftCand* dst = part + (row * splits + sp) * 16;
+#pragma unroll 1
+        for (int k = 0; k < 16; ++k) {
+            float bv = cur.score;
+            int bi = cur.id;
+            int bw = lane;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int ow = __shfl_xor_sync(0xffffffffu, bw, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bw = ow; }
+            }
+            if (lane == 0) dst[k] = {bv, bi};
+            if (lane < 8 && lane == bw) {
+                ++ptr;
+                cur = (ptr < 16) ? w_cand[lane][ptr] : DraftCand{-1e30f, 0x7fffffff};
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32) k_topk16_s2(
+    const DraftCand* __restrict__ part, DraftCand* __restrict__ out, int splits) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const DraftCand* my_list = part + (row * splits + lane) * 16;
+    int ptr = 0;
+    DraftCand cur = (lane < splits) ? my_list[0] : DraftCand{-1e30f, 0x7fffffff};
+#pragma unroll 1
+    for (int k = 0; k < 16; ++k) {
+        float bv = cur.score;
+        int bi = cur.id;
+        int bs = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int os = __shfl_xor_sync(0xffffffffu, bs, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        if (lane == 0) out[row * 16 + k] = {bv, bi};
+        if (lane < splits && lane == bs) {
+            ++ptr;
+            cur = (ptr < 16) ? my_list[ptr] : DraftCand{-1e30f, 0x7fffffff};
+        }
+    }
+}
 
 // Single-pass exact Top-16 per row over vocab for 15 draft rows (rows 0..14 of logits[15, vocab]).
 // Uses warp-ballot threshold gating: 99.98%+ of logits skip insertion, collapsing 16 scans into 1.

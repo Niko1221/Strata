@@ -127,6 +127,7 @@ struct DeviceWorkspace {
     float* ffn_act = nullptr;   // [max_t, I]
     float* logits = nullptr;    // [max_draft_t, V]
     int32_t* argmax_ids = nullptr; // [max_draft_t]
+    kernels::DraftCand* topk_part = nullptr; // [15 * 16 * 16] scratch for 2-stage argmax & topk16 (30 KiB)
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
@@ -504,6 +505,7 @@ struct GlimmerEngine::Impl {
             if (d == model.num_gpus - 1) {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
                 w.argmax_ids = w.alloc<int32_t>(kMaxDraft);
+                w.topk_part  = w.alloc<kernels::DraftCand>(15 * 16 * 16);
                 if (model.df_cfg.enabled) {
                     const auto& dc = model.df_cfg;
                     w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
@@ -623,14 +625,10 @@ struct GlimmerEngine::Impl {
         }
 
         auto quantize_q8_chunks = [&](int n_cols) {
-            const size_t col_bytes = strata::kernels::native_q8_1_bytes(K, 1);
-            for (int t0 = 0; t0 < n_cols; t0 += 8) {
-                const int nt = std::min(8, n_cols - t0);
-                strata::kernels::native_quantize_q8_1(
-                    x_f32 + static_cast<size_t>(t0) * K,
-                    static_cast<uint8_t*>(w.q8_1) + static_cast<size_t>(t0) * col_bytes,
-                    K, nt, w.stream);
-            }
+            const int n_total = K * n_cols;
+            const unsigned blocks = static_cast<unsigned>((static_cast<size_t>(n_total) + 255u) / 256u);
+            kernels::k_quantize_q8_1<<<blocks, 256, 0, w.stream>>>(
+                x_f32, static_cast<kernels::Q81BlockRaw*>(w.q8_1), n_total);
         };
 
         static const bool disable_tc16 = (std::getenv("GLIMMER_NO_TC16") != nullptr &&
@@ -856,8 +854,8 @@ struct GlimmerEngine::Impl {
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        kernels::k_rmsnorm<<<T, 256, 0, ws[0].stream>>>(
-            ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, H, cfg.rms_eps);
+        kernels::launch_rmsnorm(
+            ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, T, H, cfg.rms_eps, ws[0].stream);
 
         // Tap layer indices (0-based): dflash.target_layers are 1-based [2, 14, 26, 38, 50] -> post-layer 1, 13, 25, 37, 49
         int tap_idx = 0;
@@ -876,8 +874,8 @@ struct GlimmerEngine::Impl {
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
                 GLIMMER_CUDA_CHECK(cudaSetDevice(1));
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res, bytes, cudaMemcpyHostToDevice, ws[1].stream));
-                kernels::k_rmsnorm<<<T, 256, 0, ws[1].stream>>>(
-                    ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, H, cfg.rms_eps);
+                kernels::launch_rmsnorm(
+                    ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
             } else {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             }
@@ -1027,8 +1025,8 @@ struct GlimmerEngine::Impl {
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, false);
 
-            kernels::k_residual_rmsnorm<<<T, 256, 0, w.stream>>>(
-                w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps);
+            kernels::launch_residual_rmsnorm(
+                w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
             // FFN: gate, up, SwiGLU, down
             prof_op_cat = 3;
@@ -1043,8 +1041,8 @@ struct GlimmerEngine::Impl {
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last ? model.output_norm.d_ptr
                                        : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
-            kernels::k_residual_rmsnorm<<<T, 256, 0, w.stream>>>(
-                w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, H, cfg.rms_eps);
+            kernels::launch_residual_rmsnorm(
+                w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, T, H, cfg.rms_eps, w.stream);
 
             if (capture_taps && model.df_cfg.enabled &&
                 tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
@@ -1203,8 +1201,16 @@ struct GlimmerEngine::Impl {
         auto& w = ws[td];
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
         if (opts.temperature <= 0.0f) {
-            kernels::k_argmax<<<1, 256, 0, w.stream>>>(
-                w.logits + static_cast<size_t>(row_idx) * model.cfg.vocab_size, w.argmax_ids, model.cfg.vocab_size);
+            if ((model.cfg.vocab_size & 3) == 0 && w.topk_part != nullptr) {
+                constexpr int kSplits = 32;
+                kernels::k_argmax_s1<<<dim3(kSplits, 1), 256, 0, w.stream>>>(
+                    w.logits + static_cast<size_t>(row_idx) * model.cfg.vocab_size,
+                    w.topk_part, model.cfg.vocab_size, kSplits);
+                kernels::k_argmax_s2<<<1, 32, 0, w.stream>>>(w.topk_part, w.argmax_ids, kSplits);
+            } else {
+                kernels::k_argmax<<<1, 256, 0, w.stream>>>(
+                    w.logits + static_cast<size_t>(row_idx) * model.cfg.vocab_size, w.argmax_ids, model.cfg.vocab_size);
+            }
             int32_t tok = 0;
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(&tok, w.argmax_ids, sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
@@ -1222,7 +1228,14 @@ struct GlimmerEngine::Impl {
         const int td = model.num_gpus - 1;
         auto& w = ws[td];
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        kernels::k_argmax<<<count, 256, 0, w.stream>>>(w.logits, w.argmax_ids, model.cfg.vocab_size);
+        if ((model.cfg.vocab_size & 3) == 0 && w.topk_part != nullptr) {
+            const int splits = (count <= 4) ? 32 : 20;
+            kernels::k_argmax_s1<<<dim3(splits, count), 256, 0, w.stream>>>(
+                w.logits, w.topk_part, model.cfg.vocab_size, splits);
+            kernels::k_argmax_s2<<<count, 32, 0, w.stream>>>(w.topk_part, w.argmax_ids, splits);
+        } else {
+            kernels::k_argmax<<<count, 256, 0, w.stream>>>(w.logits, w.argmax_ids, model.cfg.vocab_size);
+        }
         std::vector<int32_t> out(count);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -1295,8 +1308,8 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
         project(w, model.df_fc, w.taps, w.df_ctx, T, false);
-        kernels::k_rmsnorm<<<T, 256, 0, w.stream>>>(
-            w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, dc.n_embd, dc.rms_eps);
+        kernels::launch_rmsnorm(
+            w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
 
         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos0);
         const int dsw = std::min(max_ctx, dc.sliding_window);
@@ -1336,7 +1349,7 @@ struct GlimmerEngine::Impl {
         auto draft_propose_body = [&]() {
             for (int l = 0; l < dc.n_layers; ++l) {
                 const auto& dl = model.df_layers[l];
-                kernels::k_rmsnorm<<<M, 256, 0, w.stream>>>(w.df_x, dl.attn_norm.d_ptr, w.df_norm, H, dc.rms_eps);
+                kernels::launch_rmsnorm(w.df_x, dl.attn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps, w.stream);
                 project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
                 kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
                     w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr, w.df_prep, M, H, 0);
@@ -1360,7 +1373,7 @@ struct GlimmerEngine::Impl {
                 kernels::k_add<<<(M * H + 255) / 256, 256, 0, w.stream>>>(w.df_x, w.df_prep, M * H);
 
                 // FFN
-                kernels::k_rmsnorm<<<M, 256, 0, w.stream>>>(w.df_x, dl.ffn_norm.d_ptr, w.df_norm, H, dc.rms_eps);
+                kernels::launch_rmsnorm(w.df_x, dl.ffn_norm.d_ptr, w.df_norm, M, H, dc.rms_eps, w.stream);
                 project(w, dl.ffn_conv_proj, w.df_norm, w.df_delta, M, false);
                 kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
                     w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr, w.df_prep, M, H, 0);
@@ -1377,15 +1390,22 @@ struct GlimmerEngine::Impl {
 
             // Norm rows 1..15 with DFlash-2's output_norm (dc.rms_eps) and score against target output_weight.
             // Only apply logit_scale / softcap if the draft GGUF specifies them (avoids Hyperflare trap + saves 12 MB pass).
-            kernels::k_rmsnorm<<<15, 256, 0, w.stream>>>(
-                w.df_x + H, model.df_output_norm.d_ptr, w.df_norm, H, dc.rms_eps);
+            kernels::launch_rmsnorm(
+                w.df_x + H, model.df_output_norm.d_ptr, w.df_norm, 15, H, dc.rms_eps, w.stream);
             project(w, model.output_weight, w.df_norm, w.logits, 15, false);
             if (dc.logit_softcap > 0.0f || dc.logit_scale != 1.0f) {
                 kernels::k_softcap_scale<<<(15 * cfg.vocab_size + 255) / 256, 256, 0, w.stream>>>(
                     w.logits, 15 * cfg.vocab_size, dc.logit_scale, dc.logit_softcap);
             }
 
-            kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
+            if ((cfg.vocab_size & 3) == 0 && w.topk_part != nullptr) {
+                constexpr int kTopkSplits = 16;
+                kernels::k_topk16_s1<<<dim3(kTopkSplits, 15), 256, 0, w.stream>>>(
+                    w.logits, w.topk_part, cfg.vocab_size, kTopkSplits);
+                kernels::k_topk16_s2<<<15, 32, 0, w.stream>>>(w.topk_part, w.df_cands, kTopkSplits);
+            } else {
+                kernels::k_topk16<<<15, 256, 0, w.stream>>>(w.logits, w.df_cands, cfg.vocab_size);
+            }
             project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
         };
 
