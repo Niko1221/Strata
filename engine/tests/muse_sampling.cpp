@@ -1,6 +1,13 @@
 // From the repository root:
 // c++ -std=c++17 -O2 -Iengine/include engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
+// Keep this assertion-based test active in optimized builds, including standalone runs.
+#undef NDEBUG
+
+#ifdef STRATA_TEST_MUSE_CUDA_SAMPLER
+#include "../src/museglimmer/muse_sampling.hpp"
+#else
 #include "../src/glimmer/hip/muse_sampling.hpp"
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -76,9 +83,12 @@ static void stop_conditions() {
     const auto match = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, 1);
     assert(match.keep == 2 && match.pending == -1 && expected == rng);
     rng.seed(11);
+#ifndef STRATA_TEST_MUSE_CUDA_SAMPLER
+    // Only the HIP helper currently takes a separate EOT token.
     const auto match_eot = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, 99, 1);
     assert(match_eot.keep == 2 && match_eot.pending == -1 && expected == rng);
     rng.seed(11);
+#endif
     const auto miss = verify_prefix({0, 0, 0}, scores, 2, s, {0}, rng, 1);
     assert(miss.keep == 1 && miss.pending == 1 && expected == rng);
     const auto ignored = verify_prefix({0, 1, 0}, scores, 2, s, {0}, rng, -1);
@@ -156,5 +166,5 @@ int main() {
     stop_conditions();
     top_k_disabled_full_vocab();
     rewind();
-    std::puts("Muse target sampling, penalties, EOS/EOT, top_k=0, rollback and draft ring checks passed");
+    std::puts("Muse target sampling, penalties, stop tokens, top_k=0, rollback and draft ring checks passed");
 }

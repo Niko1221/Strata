@@ -1,7 +1,7 @@
 // src/museglimmer/muse_sampling.hpp - host-only Muse sampling and speculative verification (extracted from
 // muse_engine.cu in the merge of cobra91/Strata-DualGPU #55, @aiordanescu).  The serve loop and DFlash use the
 // same sampler, including penalties, truncation and seeding; the standalone gate is
-//   c++ -std=c++17 -O2 -Iengine/include engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
+//   c++ -std=c++17 -O2 -DSTRATA_TEST_MUSE_CUDA_SAMPLER -Iengine/include engine/tests/muse_sampling.cpp -o /tmp/muse_sampling && /tmp/muse_sampling
 #pragma once
 
 #include "strata/qwen35/sampling.hpp"
@@ -16,11 +16,11 @@ namespace strata::museglimmer {
 using strata::qwen35::Sampling;
 
 /// The qwen35 engine's sampler (src/qwen35/q36_engine.cu, sample()): penalties, greedy at temperature 0, else
-/// top-k / min-p / top-p over the first 64 candidates, drawn with the request's seed.
+/// top-k / min-p / top-p (retaining the full vocabulary when top_k <= 0), drawn with the request's seed.
 inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
     strata::qwen35::apply_penalties(lg, s, hist);
     if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : (int) lg.size(), (int) lg.size()));
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });

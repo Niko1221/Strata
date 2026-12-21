@@ -1455,6 +1455,20 @@ if(STRATA_BUILD_TESTS)
     target_compile_options(runtime_policy_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME runtime_policy_test COMMAND runtime_policy_test)
+
+  # Muse checkpoint and sampler helpers are host-only, including the CUDA sampler.
+  add_executable(muse_prefix_test tests/muse_prefix.cpp)
+  target_compile_features(muse_prefix_test PRIVATE cxx_std_17)
+  target_include_directories(muse_prefix_test PRIVATE include)
+  add_test(NAME muse_prefix_test COMMAND muse_prefix_test)
+  foreach(_muse_backend IN ITEMS cuda hip)
+    set(_muse_sampler_test muse_sampling_${_muse_backend}_test)
+    add_executable(${_muse_sampler_test} tests/muse_sampling.cpp)
+    target_compile_features(${_muse_sampler_test} PRIVATE cxx_std_17)
+    target_include_directories(${_muse_sampler_test} PRIVATE include)
+    add_test(NAME ${_muse_sampler_test} COMMAND ${_muse_sampler_test})
+  endforeach()
+  target_compile_definitions(muse_sampling_cuda_test PRIVATE STRATA_TEST_MUSE_CUDA_SAMPLER)
 endif()
 
 # ---- strata-nemochonk: Mistral 5 NemoChonk-Nano-95B / Flash-422B native engine (src/nemochonk, CUDA + AVX2) ----
@@ -1487,7 +1501,7 @@ endif()
 # the full engine: deq32 block readers vs strata::quant::dequant_row, the q8/q4 KV cell layout, the split-KV
 # stage-2 merge) and engine/src/glimmer/tests/glimmer_unit_tests.cu (which compiles ../glimmer_engine.cu into
 # the test TU).  Both are GPU-only; a run with no device exits 77 and is a ctest skip, never a pass.
-# strata_quant is the dequant reference.  muse_prefix (engine/tests/muse_prefix.cpp + its header) is CPU-only.
+# strata_quant is the dequant reference.
 if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_HIP_GFX906)
   set(_strata_unit_tests_default ON)
 else()
@@ -1527,11 +1541,4 @@ if(STRATA_BUILD_UNIT_TESTS)
     CUDA::cudart CUDA::cuda_driver CUDA::cublas CUDA::cublasLt Threads::Threads)
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
-
-  # engine/tests/muse_prefix.cpp against engine/src/museglimmer/muse_prefix.hpp (prefix/common/skipped and
-  # the checkpoint ring): CPU-only.
-  add_executable(muse_prefix_test tests/muse_prefix.cpp)
-  target_compile_features(muse_prefix_test PRIVATE cxx_std_17)
-  target_include_directories(muse_prefix_test PRIVATE include)
-  add_test(NAME muse_prefix_test COMMAND muse_prefix_test)
 endif()
