@@ -108,6 +108,9 @@ struct PinnedArena {
     /// shared-file arena only: the load state word in the file's header (0: nobody has loaded it, a pid: that engine is
     /// loading it, ~0: it is complete).  Shared by every engine that maps the file; null for a private arena.
     std::atomic<uint64_t>* shared_state = nullptr;
+    /// Unregisters and unmaps the backing arena safely; returns released bytes (0 if empty or on failure).
+    /// (CUDA/HIP builds only: SYCL keeps its own pinned.dp.cpp.)
+    uint64_t release_all();
     ~PinnedArena();
     PinnedArena(const PinnedArena&) = delete;
     PinnedArena& operator=(const PinnedArena&) = delete;

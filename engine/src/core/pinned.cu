@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "strata/core/release_resident_arena.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -1378,37 +1379,49 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
     ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
 }
 
-PinnedArena::~PinnedArena() {
-    if (base && backing == PageBacking::PinnedByCuda) {
-        (void) cudaFreeHost(base);
-        base = nullptr;
-        mapping_base = nullptr;
-        mapping_bytes = 0;
-        return;
-    }
-    if (base && by_need) {
-        for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
-        for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);
-        release_alias_claims(alias_claims);
-        release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
-        base = nullptr;
-        mapping_base = nullptr;
-        mapping_bytes = 0;
-        return;
-    }
-    if (base) {
-        if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
-        if (slice_bytes) {
-            for (uint64_t off : slice_starts) pin_unregister((uint8_t*) base + off);
-        } else {
-            pin_unregister(base);
+uint64_t PinnedArena::release_all() {
+    struct CudaOps {
+        PinnedArena* self;
+        bool sync_device() const { return cudaDeviceSynchronize() == cudaSuccess; }
+        void clear_last_error() const { (void) cudaGetLastError(); }
+        bool free_host(void* p) const { return cudaFreeHost(p) == cudaSuccess; }
+        bool unregister(void* p) const { return pin_unregister(p) == cudaSuccess; }
+        void erase_reg_starts(const std::vector<void*>& removed) const {
+#if defined(__linux__)
+            if (removed.empty()) return;
+            std::lock_guard<std::mutex> lk(g_reg_mu);
+            for (void* p : removed) {
+                auto it = std::find(g_reg_starts.begin(), g_reg_starts.end(), p);
+                if (it != g_reg_starts.end()) g_reg_starts.erase(it);
+            }
+#else
+            (void) removed;
+#endif
         }
-        release_alias_claims(alias_claims);
-        release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
-        base = nullptr;
-        mapping_base = nullptr;
-        mapping_bytes = 0;
-    }
+        void unlock_resident(void* p, uint64_t n) const { strata::platform::unlock_resident(p, n); }
+        void clear_alias_claims() const { release_alias_claims(self->alias_claims); }
+        void unmap(void* p, uint64_t n) const { release(p, n); }
+    };
+    ArenaReleaseState s{base, mapping_base, mapping_bytes, capacity, locked_bytes, registered_bytes,
+                        slice_bytes, registered_slices, backing == PageBacking::PinnedByCuda, by_need,
+                        &pin_ranges, &locked_ranges, &slice_starts};
+    uint64_t freed = 0;
+    if (!release_pinned_arena_ops(s, CudaOps{this}, freed)) return 0;
+    base = s.base;
+    mapping_base = s.mapping_base;
+    mapping_bytes = s.mapping_bytes;
+    capacity = s.capacity;
+    locked_bytes = s.locked_bytes;
+    registered_bytes = s.registered_bytes;
+    registered_slices = s.registered_slices;
+    slice_bytes = s.slice_bytes;
+    alias_claims.clear();
+    shared_state = nullptr;
+    return freed;
+}
+
+PinnedArena::~PinnedArena() {
+    (void) release_all();
 }
 
 LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_bytes, uint64_t blobs_per_layer,

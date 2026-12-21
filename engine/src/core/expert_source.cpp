@@ -7345,6 +7345,24 @@ void ArenaExpertSource::close() {
     n_expert_ = 0;
 }
 
+uint64_t ArenaExpertSource::release_arena() {
+    if (arena_ == nullptr) return 0;
+    auto* pa = static_cast<PinnedArena*>(arena_);
+    const uint64_t freed = pa->release_all();
+    if (freed == 0) return 0;
+    delete pa;
+    arena_ = nullptr;
+    base_ = nullptr;
+    dev_slice_.clear();
+    pin_start_.clear();
+    pin_end_.clear();
+    pin_dev_.clear();
+    layer_pcie_.clear();
+    ranges_ = false;
+    pinned_bytes_ = 0;
+    return freed;
+}
+
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 #if defined(_WIN32)
     (void) layer; (void) expert;

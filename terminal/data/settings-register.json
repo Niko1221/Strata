@@ -78477,6 +78477,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RELEASE_RESIDENT_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/release_resident_arena.hpp",
+     "line": 17,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "v0.2.36",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in switch (default off): unregister and unmap the anonymous host PinnedArena when all routed experts are statically resident in VRAM and cannot be evicted or read on the CPU share.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_REMOTE_SPIN",
    "backends": [
     "cuda",

@@ -1385,6 +1385,8 @@ public:
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
     void close();
+    /// Unregisters and unmaps the owned PinnedArena safely; returns released bytes (0 if none or on failure).
+    uint64_t release_arena();
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }

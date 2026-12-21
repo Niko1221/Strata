@@ -27,6 +27,7 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/reader_room.hpp"
+#include "strata/core/release_resident_arena.hpp"
 #include "strata/core/residency_trim.hpp"
 #include "strata/core/kfd_settle.hpp"
 #include "strata/core/kfd_quiet.hpp"
@@ -15039,6 +15040,32 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "strata generate: STRATA_EVICT_VRAM_PAGE_CACHE=auto: skipped (MemAvailable %.1f GiB >= %.1f GiB threshold, unbounded cgroup)\n",
                          (double) avail_before / GiB, (double) auto_thresh / GiB);
+        }
+    }
+#endif
+#if !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
+    // Opt-in STRATA_RELEASE_RESIDENT_ARENA=1 (default OFF): once every routed expert is statically resident in
+    // GPU VRAM with no path to evict/borrow experts or read the arena from the CPU share, unregister and unmap
+    // the anonymous host PinnedArena.
+    if (strata::core::release_resident_arena_enabled() && srcp == &arena_src) {
+        const int64_t total_exp = g.n_layers * g.n_expert;
+        const int64_t resident_exp = count_gpu_held();
+        const char* cs_env = std::getenv("STRATA_PREFILL_CPU_SHARE");
+        const bool cpu_share_forced = cs_env != nullptr && cs_env[0] != '\0' && std::strcmp(cs_env, "0") != 0;
+        const bool can_evict = pf_borrow || kvg.on || kvg.slot_borrow || o.vram_elastic ||
+                               !o.shared_expert_arena.empty() || multi_gpu || !stages.empty() || cpu_share_forced;
+        if (strata::core::can_release_resident_arena(true, true, resident_exp, total_exp, can_evict)) {
+            const uint64_t freed = arena_src.release_arena();
+            if (freed > 0) {
+                strata::core::pin_note_arena(0);
+                std::fprintf(stderr, "strata generate: released %.2f GiB host expert arena (all %lld/%lld experts resident in VRAM)\n",
+                             (double) freed / 1073741824.0, (long long) resident_exp, (long long) total_exp);
+            }
+        } else {
+            std::fprintf(stderr, "strata generate: STRATA_RELEASE_RESIDENT_ARENA=1: kept host expert arena "
+                                 "(resident=%lld/%lld, pf_borrow=%d, kvg=%d, slot_borrow=%d, vram_elastic=%d, cpu_share_forced=%d)\n",
+                         (long long) resident_exp, (long long) total_exp, (int) pf_borrow, (int) kvg.on,
+                         (int) kvg.slot_borrow, (int) o.vram_elastic, (int) cpu_share_forced);
         }
     }
 #endif
