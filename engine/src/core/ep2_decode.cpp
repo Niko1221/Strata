@@ -4883,24 +4883,36 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
         const size_t full_b = (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float);
         if (full_logits_dev0_ == nullptr && !ck(cudaMalloc((void**) &full_logits_dev0_, full_b), "full_logits_dev0", err))
             return false;
-        for (int t = 0; t < T; ++t) {
-            if (!ck(cudaMemcpyAsync(full_logits_dev0_ + (size_t) t * (size_t) n_vocab_,
-                                    r_[0].head_logits + (size_t) t * (size_t) r_[0].head.rows,
-                                    (size_t) r_[0].head.rows * sizeof(float), cudaMemcpyDeviceToDevice, r_[0].cs),
-                    "gather logits0", err))
+        // Copy every token row from both ranks. sample_tokens reads all T rows when --mtp is on.
+        if (!ck(cudaMemcpy2DAsync(full_logits_dev0_, (size_t) n_vocab_ * sizeof(float),
+                                  r_[0].head_logits, (size_t) r_[0].head.rows * sizeof(float),
+                                  (size_t) r_[0].head.rows * sizeof(float), (size_t) T,
+                                  cudaMemcpyDeviceToDevice, r_[0].cs), "gather logits0", err))
+            return false;
+        if (p2p_active_) {
+            if (!ck(cudaMemcpy2DAsync(full_logits_dev0_ + (size_t) r_[0].head.rows,
+                                      (size_t) n_vocab_ * sizeof(float),
+                                      r_[1].head_logits, (size_t) r_[1].head.rows * sizeof(float),
+                                      (size_t) r_[1].head.rows * sizeof(float), (size_t) T,
+                                      cudaMemcpyDefault, r_[0].cs), "gather logits1 p2p", err))
                 return false;
-            if (p2p_active_) {
-                if (!ck(cudaMemcpyAsync(full_logits_dev0_ + (size_t) t * (size_t) n_vocab_ + (size_t) r_[0].head.rows,
-                                        r_[1].head_logits + (size_t) t * (size_t) r_[1].head.rows,
-                                        (size_t) r_[1].head.rows * sizeof(float), cudaMemcpyDefault, r_[0].cs),
-                        "gather logits1 p2p", err))
+        } else {
+            std::vector<float> tmp((size_t) T * (size_t) r_[1].head.rows);
+            {
+                OnDevice on1(r_[1].dev);
+                if (!ck(cudaMemcpy2D(tmp.data(), (size_t) r_[1].head.rows * sizeof(float),
+                                     r_[1].head_logits, (size_t) r_[1].head.rows * sizeof(float),
+                                     (size_t) r_[1].head.rows * sizeof(float), (size_t) T,
+                                     cudaMemcpyDeviceToHost), "gather logits1 d2h", err))
                     return false;
-            } else {
-                std::vector<float> tmp((size_t) r_[1].head.rows);
-                { OnDevice on1(r_[1].dev); cudaMemcpy(tmp.data(), r_[1].head_logits + (size_t) t * (size_t) r_[1].head.rows, tmp.size() * 4, cudaMemcpyDeviceToHost); }
-                cudaMemcpyAsync(full_logits_dev0_ + (size_t) t * (size_t) n_vocab_ + (size_t) r_[0].head.rows,
-                                tmp.data(), tmp.size() * 4, cudaMemcpyHostToDevice, r_[0].cs);
             }
+            if (!ck(cudaMemcpy2DAsync(full_logits_dev0_ + (size_t) r_[0].head.rows,
+                                      (size_t) n_vocab_ * sizeof(float),
+                                      tmp.data(), (size_t) r_[1].head.rows * sizeof(float),
+                                      (size_t) r_[1].head.rows * sizeof(float), (size_t) T,
+                                      cudaMemcpyHostToDevice, r_[0].cs), "gather logits1 h2d", err))
+                return false;
+            if (!ck(cudaStreamSynchronize(r_[0].cs), "gather logits1 h2d sync", err)) return false;
         }
         strata::kernels::SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
