@@ -534,7 +534,7 @@ void PeerExperts::pc_loop() {
         }
         pc_stage_state_[si] = 1;
         const Expert& x = pack_->experts[(size_t)g];
-        std::memcpy(h_pcs_ + (size_t)si * pc_slot_bytes_, pack_->map + x.off, x.bytes);
+        std::memcpy(h_pcs_ + (size_t)si * pc_slot_bytes_, ram_src((size_t)g), x.bytes);
         pc_stage_g_[si] = g;
         pc_stage_state_[si] = 2;
     }
@@ -1001,7 +1001,7 @@ void PeerExperts::cpu_loop() {
                 if (x.c1 == C_MXFP4) fl &= (uint16_t)~1u;
                 if (x.c2 == C_MXFP4) fl &= (uint16_t)~2u;
                 NcxCpuExpertJob j;
-                j.slab = pack_->map + x.off;
+                j.slab = ram_src((size_t)slot * (size_t)n_exp_ + (size_t)e);
                 j.w2off = x.w2off;
                 j.c1 = x.c1;
                 j.c2 = x.c2;
@@ -1084,7 +1084,7 @@ bool PeerExperts::run_staged(int slot, int T, const int32_t* d_ids0, ExpertScrat
             const Expert& x = pack_->experts[gi];
             const size_t sz = ((size_t)x.bytes + 255u) & ~(size_t)255u;
             if (used + sz > stage_cap_) break;
-            std::memcpy(h_stage_ + used, pack_->map + x.off, x.bytes);
+            std::memcpy(h_stage_ + used, ram_src(gi), x.bytes);
             uint16_t fl = x.flags;
             if (x.c1 == C_MXFP4) fl &= (uint16_t)~1u;
             if (x.c2 == C_MXFP4) fl &= (uint16_t)~2u;
@@ -1152,12 +1152,15 @@ void PeerExperts::fp_init(const Pack& pack, const PeerPlan& plan) {
                         const size_t g = nx.fetch_add(1);
                         if (g >= total) break;
                         if (h_ram_off_[g] < 0) continue;
-                        std::memcpy(h_ram_ + h_ram_off_[g], pack.map + pack.experts[g].off, pack.experts[g].bytes);
+                        // read from the file straight into the pinned copy: the RAM experts are then never paged in through the file view, so
+                        // they are held once (pinned) instead of twice (pinned + the view's pages); the CPU path reads the pinned copy too (ram_src)
+                        if (!pack.pread_all(h_ram_ + h_ram_off_[g], pack.experts[g].off, pack.experts[g].bytes))
+                            std::memcpy(h_ram_ + h_ram_off_[g], pack.map + pack.experts[g].off, pack.experts[g].bytes);
                     }
                 });
             for (auto& x : wt) x.join();
             h_ram_bytes_ = bytes;
-            std::fprintf(stderr, "[ncx] hybrid fast prefill: pinned copy of the RAM experts, %.2f GiB in %.1fs (NCX_HYBRID_PIN_RAM=0: none)\n",
+            std::fprintf(stderr, "[ncx] hybrid fast prefill: RAM experts read into pinned memory (held once, the CPU uses it too), %.2f GiB in %.1fs (NCX_HYBRID_PIN_RAM=0: none)\n",
                          bytes / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         } else {
             (void)cudaGetLastError();
@@ -1304,6 +1307,12 @@ void PeerExperts::stage_finish(int slot, int T, const int32_t* d_ids0, ExpertScr
                      psum_on_ ? "partial sums" : "pair rows");
 }
 
+// DualGPU: where the bytes of a host-RAM expert are read from: the pinned copy when there is one, else the file view
+const uint8_t* PeerExperts::ram_src(size_t g) const {
+    if (h_ram_ && g < h_ram_off_.size() && h_ram_off_[g] >= 0) return h_ram_ + h_ram_off_[g];
+    return pack_->map + pack_->experts[g].off;
+}
+
 void PeerExperts::run_cpu(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, ExpertScratch& xs0, cudaStream_t st0,
                           float clamp, const uint8_t* d_e8p0) {
     if (!has_cpu_ || use_direct(T)) return;  // direct mode: served by cpu_loop()
@@ -1340,7 +1349,7 @@ void PeerExperts::run_cpu(int slot, int T, const int32_t* d_ids0, const __nv_bfl
         if (x.c1 == C_MXFP4) fl &= (uint16_t)~1u;
         if (x.c2 == C_MXFP4) fl &= (uint16_t)~2u;
         NcxCpuExpertJob j;
-        j.slab = pack_->map + x.off;
+        j.slab = ram_src((size_t)slot * (size_t)n_exp_ + (size_t)e);
         j.w2off = x.w2off;
         j.c1 = x.c1;
         j.c2 = x.c2;
