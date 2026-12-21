@@ -259,6 +259,28 @@ inline bool finite_row(const float* lg, int V) {
 }
 
 // ---- the loop --------------------------------------------------------------------------------------------------------------------------------------------------
+// Snapshot the loader's assignments before the runner can resize the adaptive cache.
+inline std::string expert_placement_info(const GpuModel& g) {
+#ifdef STRATA_HY4_DISTRIBUTED
+    if (g.expert_shard >= 0) return {};  // this rank only knows its own shard
+#endif
+    const auto total = g.rd.expert_directory().size();
+    const bool full = g.expert_tier.empty();  // the whole section was loaded in one allocation
+    const bool mapped = full && g.h_arena;
+    const uint64_t adaptive = g.vcache_nslots * g.vcache_slot_bytes;
+    auto gpu = [](int dev, uint64_t count, uint64_t bytes) {
+        return std::to_string(dev) + ":" + std::to_string(count) + ":" + std::to_string(bytes);
+    };
+    std::string devices = gpu(g.primary_gpu, full && !mapped ? total : g.n_vram_experts,
+                              full && !mapped ? g.sec4_bytes : g.vram_expert_bytes - adaptive);
+    for (const auto& pr : g.peers) devices += "," + gpu(pr.dev, pr.n_experts, pr.vram_bytes);
+    return " experts=" + std::to_string(total) + " expert_gpus=" + devices +
+           " ram_experts=" + std::to_string(mapped ? total : g.n_host_experts) +
+           " ram_expert_bytes=" + std::to_string(mapped ? g.sec4_bytes : g.ram_expert_bytes) +
+           " ssd_experts=" + std::to_string(g.n_ssd_experts) + " ssd_expert_bytes=" + std::to_string(g.ssd_expert_bytes) +
+           " adaptive_slots=" + std::to_string(g.vcache_nslots) + " adaptive_bytes=" + std::to_string(adaptive);
+}
+
 inline int hy4_serve_main(const ServeOpts& o) {
     hipDeviceProp_t p;
     HCK(hipGetDeviceProperties(&p, o.primary_gpu));
@@ -295,6 +317,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         proto("ERR cannot load %s", o.model.c_str());
         return 1;
     }
+    const std::string placement = expert_placement_info(g);
     if (!o.dfly_override.empty()) {
         std::string derr;
         if (!load_dfly_override(g, o.dfly_override, derr)) {
@@ -366,8 +389,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
     if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
-    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+    // The device list can exceed proto's fixed buffer. READY flushes both lines.
+    printf("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d%s\n", base.c_str(), r.c.n_layers, V, r.Tc,
+           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1, placement.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;

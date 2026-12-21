@@ -434,6 +434,12 @@ API without the engine or the vision encoder. The first generation request or `P
 `application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
 aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 
+**Hy4-Flash expert placement.** When the CUDA or HIP engine reports placement, `/v1/status` shows the last load
+under `vram`. The counts `vram_experts`, `ram_experts` and `ssd_experts` add up to `experts`. Their sizes are
+`vram_gb`, `ram_gb` and `ssd_gb` in decimal GB. Each GPU in `per_device` has its own `experts` and `gb`, keyed by
+device ID. The monitor uses the static VRAM count. The adaptive cache can hold copies, so its starting capacity
+(`adaptive_slots` and `adaptive_gb`) is separate. These figures do not track cache swaps or resizing during a run.
+
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
 (`"vram_segment_mib"`). `POST /v1/vram` with `{"reserve_mib": 8000}` shrinks it between requests until that much VRAM is free;

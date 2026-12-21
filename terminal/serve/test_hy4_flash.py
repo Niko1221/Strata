@@ -16,7 +16,7 @@ except ImportError:  # the minimal serving runtime check runs unittest with the 
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, engine_args
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, arch_from_tokenizer, engine_args
 from tools.strata_tokenizer import Tokenizer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "chat_template.jinja"
@@ -334,6 +334,43 @@ def service():
     svc.set_family("hy4-flash")
     yield svc
     frontend.use_family(None)
+
+
+def test_expert_placement_counts_each_expert_once(service):
+    service.engine = StrataEngine("strata-hy4", [], lazy=True)
+    service.engine._update_info("INFO arch=hy4flash experts=20 expert_gpus=1:0:0,0:5:1073741824,3:2:536870912 "
+                                "ram_experts=10 ram_expert_bytes=2500000000 ssd_experts=3 ssd_expert_bytes=600000000 "
+                                "adaptive_slots=4 adaptive_bytes=1000000000")
+    assert service.v1_status()["vram"] == {
+        "elastic": False, "experts": 20, "vram_experts": 7, "vram_gb": 1.610612736,
+        "ram_experts": 10, "ram_gb": 2.5, "ssd_experts": 3, "ssd_gb": 0.6,
+        "adaptive_slots": 4, "adaptive_gb": 1.0,
+        "per_device": {"1": {"experts": 0, "gb": 0}, "0": {"experts": 5, "gb": 1.073741824},
+                       "3": {"experts": 2, "gb": 0.536870912}}}
+    engine = service.metrics()["engine"]
+    assert (engine["expert_slots"], engine["experts"], engine["expert_cache_mib"]) == (7, 20, 1536)
+    assert not service._engine_has_vram_command()
+
+
+@pytest.mark.parametrize("devices, ram, slots", [("2:0:0", 10, 0), ("2:10:1000000000", 0, 10)])
+def test_single_gpu_placement_preserves_zero(service, devices, ram, slots):
+    service.engine = StrataEngine("strata-hy4", [], lazy=True)
+    service.engine._update_info(f"INFO arch=hy4flash experts=10 expert_gpus={devices} ram_experts={ram} "
+                                f"ram_expert_bytes={ram * 100000000} ssd_experts=0 ssd_expert_bytes=0 adaptive_slots=0 adaptive_bytes=0")
+    vram = service.v1_status()["vram"]
+    assert vram["per_device"]["2"]["experts"] == service.metrics()["engine"]["expert_slots"] == slots
+    assert vram["ssd_experts"] == vram["ssd_gb"] == 0
+
+
+@pytest.mark.parametrize("extra", ["", " expert_gpus=0:1", " expert_gpus=0:1:1", " expert_gpus=0:1:1,0:1:1"])
+def test_missing_or_inconsistent_expert_placement(service, extra):
+    service.engine = StrataEngine("strata-hy4", [], lazy=True)
+    line = "INFO arch=hy4flash"
+    if extra:
+        line += " experts=2 ram_experts=0 ram_expert_bytes=0 ssd_experts=0 ssd_expert_bytes=0 adaptive_slots=0 adaptive_bytes=0" + extra
+    service.engine._update_info(line)
+    assert service.v1_status()["vram"] == {"elastic": False}
+    assert "expert_slots" not in service.metrics()["engine"]
 
 
 @pytest.mark.parametrize("extra", [
